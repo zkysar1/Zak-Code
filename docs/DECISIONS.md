@@ -10866,6 +10866,21 @@ marker), `tests/test_skills.py` (the vocabulary line), `tests/test_schedule_wake
 (`take_due_prompt`), `tests/test_self_restart.py` (the restart and sentinel doors);
 FEATURE_AUDIT LOOP-92; HOST-FRAMEWORK-COMPAT rows for the veto seam and the sentinel.
 
+**Amendment (2026-11-26): a doom-loop veto answers its tool calls before the re-entry
+message.** Decision 1 moved the append of the re-entry message into `_fire_turn_end`, but
+the doom-loop veto still answered its unexecuted tool batch after that call, so the session
+read assistant `tool_calls`, user, `tool`. A strict provider refuses that order on every
+later call. Measured 2026-11-26 on a served session: after the veto every call returned a
+400 ("An assistant message with 'tool_calls' must be followed by tool messages …"), the turn
+ended `veto_stall`, and later turns were refused the same way. Both doom-loop sites now
+answer the batch before the hook is asked, and a veto and a stop share that answer. Test:
+`tests/test_turn_end_loop.py::test_a_vetoed_doom_loop_answers_its_calls_before_the_re_entry`
+(the rail and a delivered skill, both turn paths, against a provider that refuses a
+mis-paired transcript). Related cases are not changed here: a turn cancelled, its stream
+closed, or its process killed while a tool batch runs can also leave calls unanswered; and a
+session already saved in the old order is not repaired on load, so it stays refused until a
+compaction drops those messages.
+
 ## ADR-0188: function tools on the gpt-5.6 chat route ride with `reasoning_effort="none"`, a remedy the provider names is applied in place, and the sidecar signs the stop it raises
 
 **Status:** Accepted (2026-09-17)
@@ -13394,6 +13409,31 @@ should be: the alternative on some harnesses is a turn end nobody hears. Nothing
 ladder or the doom guard. Nothing about what the model is told on any other call. And it knows
 nothing about any framework — it reads only the shape of the previous completion — so it behaves
 identically on a host framework and on a bare session.
+
+**Amendment (2026-11-28): the line rides only when every call only prints.** The decision above
+reads 200 or more characters of prose beside a tool call as a delivered answer. In a long tool
+loop it usually is not: it is the narration before the next real step, and a line saying to stop
+often ends the turn there. Measured on one long-running hosted session, 2026-11-24 to 11-28, whose
+host refuses a turn that ends in text, so each such ending cost a retry; counted only on requests
+that carried nothing new but tool results: after a completion with 200 or more characters of prose
+and a tool call, the reply was text alone 79 times in 132, and 66 of those 79 said in words that
+nothing had changed or that it was stopping; after shorter prose, 1 in 83; after none, 67 in
+2,462. The share jumps at the line itself (0 of 11 at 175-199 characters, 6 of 11 at 200-224).
+The line is never saved in the transcript, and no decision trace of that session was found, so its
+presence on those requests is inferred from the code and that jump, not read from a record.
+The line now rides only when every call of the completion is a shell call whose whole command is
+one `echo` of literal words, the test ADR-0373 already bounds (`is_print_only`), which is the
+shape the decision above measured; a literal `printf`, `Write-Output` or `Write-Host` does
+not count. Replayed on those 132 completions it rides on none: not one was a bare print. Two
+residuals: a long answer followed by a literal print still carries it, and a long answer sent with
+the `update_plan` call that closes the plan no longer gets it, so at most the finished plan's
+line follows (none where ADR-0205 or ADR-0208 keeps it silent), and that line asks for the answer
+without saying one was given. Tests: `tests/test_already_answered_rail.py` (on both turn paths, a
+read, a command, a print mixed with a read, and a print that expands a variable never carry it).
+Six mutants, each killed: the line
+never rides; the old any-call rule, caught by the new control and by the predicate test; no length
+bound; any shell command counted as a print; the streamed path keeping the flag once set; the
+streamed path not clearing it at the start of a turn.
 
 ---
 
@@ -25925,6 +25965,67 @@ Whether a model fills nested fields as well without the repeated prose was not m
 descriptions are on the outermost step in the same schema. A test holds each description to one
 occurrence and every level to the outer step's fields, with no constraint of its own.
 
+## ADR-0413: a refresh sends a held rule's text once; the next refresh gets a pointer to that copy
+
+Status: accepted. 2026-11-27. Narrows the `refresh=true` way back to a rule's text (ADR-0379,
+ADR-0387), on ADR-0372's conversation check, with the answer flagged as ADR-0399's pointers are.
+
+Context. A `read_rule` ask for a rule whose text the model holds, in the conversation or pinned
+whole in the system prompt, is answered by a pointer that sends no text, and every pointer line says
+`refresh=true` returns the text "only if you need its exact wording". Nothing bounded the refresh:
+each one sent the whole text again, ADR-0399's run does not count it, and ADR-0391's repeat test
+does not see it.
+
+What was measured, before building. Eleven worker sessions on one local model, read from each
+session's transcripts (tool names, times, rule names, result sizes, and whether an answer opened
+"[already read"), 72 h to 2026-11-27 01:25Z. 3,259 `read_rule` asks: 2,220 answered by a pointer,
+180 `refresh=true` asks answered by the text. 138 of those 180 came after an earlier refresh of the
+same rule in the same transcript had been answered by the text, with no compaction summary between:
+646,912 characters, and about 204 minutes of model time before them (the gap from the tool call
+before each, capped at 15 minutes). Four sessions sent 117 of the 138. One asked one rule 32 times
+that way; over about two hours it made 90 calls, 40 of them for that rule, 37 with `refresh=true`.
+The transcripts do not show an elision, so 138 is an upper bound on what the change below answers by
+pointer.
+
+Decision.
+- A `refresh=true` ask for a rule the model holds is answered by the text opened by one line,
+  `[sent again on refresh] Rule '<name>':` (`REFRESH_HEAD`). A refresh for a rule it does not hold
+  is answered by the text alone, as a first read is.
+- A `refresh=true` ask while that whole string, line and text, is still in the conversation is
+  answered by `REFRESHED`: "[already read; ask N] Rule '<name>' was sent again on an earlier
+  refresh=true ask, and that copy is still in your context, unchanged, after "[sent again on
+  refresh] Rule '<name>'". Another refresh sends nothing new. Apply that text to your current step,
+  '<title>', and go on with your work." It opens like the other pointers, so the count goes on, and
+  it carries `RULE_POINTER`.
+- The check reads the conversation, as ADR-0372's does: a compaction or an elision that takes the
+  copy away, or an edit to the rule, lets the next refresh send the text again. Nothing is stored or
+  reset. A refresh of a pinned rule is marked the same way, the prompt holding its text.
+- One decision, `_pointer_template`, so `would_point` (ADR-0399) is true for such a refresh. A
+  completion whose every answer is that pointer is not sent again in the request (ADR-0400).
+- The tool's schema and the other pointer lines are unchanged: they still offer `refresh=true`, and
+  it is still answered by the text once. A schema edit would move every session's cached prefix.
+
+Not done, and not measured. The asks are not bounded, only what they send: a model that keeps asking
+still spends a model call on each, and whether the answer stops it is what the trial reads.
+`lookup_rules` still takes plain lookups only, so a run of refreshes answered by `REFRESHED` does
+not climb ADR-0399's ladder and ADR-0391's lookup repeat test does not see it; how many of the 138
+came in such runs was not measured. Two refreshes of one rule in one completion both run before
+either answer is stored, so both send the marked text (run on the loop: a read, two refreshes in one
+completion, then one more, answered text, marked, marked, pointer). A rule whose text holds a
+credential-shaped token is stored redacted (ADR-0116), so no stored copy matches it and every
+refresh sends its text, as every plain ask for it already did.
+
+The proof. `tests/test_read_rule_tool.py` pins a refresh of a held text answered by the marked copy,
+and a refresh while that copy is held answered by the flagged pointer with no text, its count going
+on and its step named; a refresh of a text not held answered by the plain text; one whose copy is
+gone, or that is a copy of an older wording or of another rule, answered by the marked copy; a plain
+ask after a marked copy answered by the plain pointer; `would_point` true for the second refresh
+and false for the first; and, on both turn paths, a read and three refreshes sending the text
+twice, the last two refreshes answered by the pointer and those completions left out of the request,
+and an elided copy sent again. `tests/test_rule_reask.py` pins a pinned rule's first refresh
+marked and its second answered by the pointer, and `tests/test_lookup_only_bound.py` the second
+refresh among `would_point`'s states and the refresh at the bound answered by the marked copy.
+
 ## ADR-0418: the log names the thinking blocks the API says it changed
 
 Status: accepted. 2026-11-27. Adds a log line; no request changes.
@@ -25943,3 +26044,57 @@ Consequences. A served session's log now says whether and where blocks are dropp
 path and the list a mid-stream fallback puts on `message_delta` are not read. The wrap names a
 litellm internal: a test sends a canned event stream through litellm's own client, so a litellm
 change that moves the parser fails the suite.
+
+## ADR-0425: the narration names the others near the mind from the census's summaries, never the slice's field names
+
+Status: accepted. 2026-11-28. Narrows how the observation narration reads the unit slice, as
+ADR-0408 narrowed its reading of the hearing slice.
+
+Context. An observation can carry a `unitPerception` slice, a census of the other characters the
+observing one can see: `activeCharacterCount`, `aliveCharacterCount` and `characterSummaries`, a list
+with one summary for each other active character, within the observer's sight radius when it has a
+position (an `ayoKey` always, and a `name`, an `intelligenceModule` and an `isDead` when known). The
+narration read the slice as a map keyed by character, so it listed the slice's own keys as the
+people near the mind: a served mind was
+told "3 others are near you: activeCharacterCount, aliveCharacterCount, characterSummaries", and it
+was told so for a census with nobody in it as well, because the three keys are there then too.
+Measured by running the narration over the producer's census on the source before this change, empty
+and with two characters: both read that one line. The empty census never read "you are alone here",
+and the characters in a full one were never named.
+
+Decision.
+- Only `characterSummaries` is read. Each summary that is a mapping is one other and the line counts
+  them: "N others are near you". An empty list says "you are alone here". A slice with no list, or a
+  list holding nothing but non-mappings, says nothing, as an absent census always did.
+- Each other is named by its `name`, else its `ayoKey`, in census order and not made distinct (two
+  characters can share a name): the first three followed by a count of the rest, as the other company
+  lines name people. A summary with neither is counted and not named.
+- A name is the wire's own word and the producer does not bound it, so it is folded to one printable
+  line and cut at `HEARD_SENDER_MAX_CHARS` (64), by the one helper a heard speaker's name also goes
+  through.
+- The counts are not read. `activeCharacterCount` is the list's length, so it only repeats the list,
+  and `aliveCharacterCount` counts a different set (it leaves out the dead and any character with no
+  private state), so it is not how many are near.
+
+Consequences. A producer that sent a map keyed by character would now be narrated as silence. No such
+producer was found: the slice's writer, the Environment Server's unit perception, sends the census
+above. A character the census holds as dead is still one of the others near the mind; `isDead` and
+`intelligenceModule` are not narrated and the raw slice carries them. A name that itself contains ", "
+still reads as several names in the list, as a heard speaker's does; the count before the list is the
+check.
+
+Not verified. The shape was read from the writer's source, not from a live frame. The writer starts a
+census as `activeCharacterCount: 0` with an empty list and no `aliveCharacterCount`, which this
+reading takes as empty too (a census it has taken carries `aliveCharacterCount`, even when empty, and
+reading that key would tell the two apart), so a frame assembled before its first census would read
+"you are alone here"; whether one is ever sent was not measured.
+
+The proof. `tests/test_observation_inbox.py` builds the census as the producer writes it and pins:
+two summaries narrated as "2 others are near you: Mira, Tovan" with no field name in the line; an
+empty census, and the one the producer starts with, as "you are alone here"; a summary with no usable
+name named by its `ayoKey`; five summaries as "5 others are near you: Zed, Abe, Zed (and 2 more)"; a
+summary with neither a name nor a key counted and not named, alone or beside a named one; a string
+beside a mapping not counted; count fields that disagree with the list not read; a name carrying a
+newline, an escape and a line separator folded to one line, and a 500-character name cut at 64; and
+nine shapes of census with no list of people saying nothing. Run against the source before this
+change, 20 of the file's 124 tests fail.
