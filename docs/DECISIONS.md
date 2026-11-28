@@ -26025,3 +26025,51 @@ twice, the last two refreshes answered by the pointer and those completions left
 and an elided copy sent again. `tests/test_rule_reask.py` pins a pinned rule's first refresh
 marked and its second answered by the pointer, and `tests/test_lookup_only_bound.py` the second
 refresh among `would_point`'s states and the refresh at the bound answered by the marked copy.
+
+## ADR-0425: the narration names the others near the mind from the census's summaries, never the slice's field names
+
+Status: accepted. 2026-11-28. Narrows how the observation narration reads the unit slice, as
+ADR-0408 narrowed its reading of the hearing slice.
+
+Context. An observation can carry a `unitPerception` slice, a census of the other characters the
+observing one can see: `activeCharacterCount`, `aliveCharacterCount` and `characterSummaries`, a list
+with one summary for each other character within the observer's sight radius (an `ayoKey` always, and
+a `name`, an `intelligenceModule` and an `isDead` when known). The narration read the slice as a map
+keyed by character, so it listed the slice's own keys as the people near the mind: a served mind was
+told "3 others are near you: activeCharacterCount, aliveCharacterCount, characterSummaries", and it
+was told so for a census with nobody in it as well, because the three keys are there then too.
+Measured by running the narration over the producer's census on the source before this change, empty
+and with two characters: both read that one line. The empty census never read "you are alone here",
+and the characters in a full one were never named.
+
+Decision.
+- Only `characterSummaries` is read. Each summary that is a mapping is one other and the line counts
+  them: "N others are near you". An empty list says "you are alone here". A slice with no list, or a
+  list holding nothing but non-mappings, says nothing, as an absent census always did.
+- Each other is named by its `name`, else its `ayoKey`, in census order and not made distinct (two
+  characters can share a name): the first three followed by a count of the rest, as the other company
+  lines name people. A summary with neither is counted and not named.
+- A name is the wire's own word and the producer does not bound it, so it is folded to one printable
+  line and cut at `HEARD_SENDER_MAX_CHARS` (64), by the one helper a heard speaker's name also goes
+  through.
+- The counts are not read. `activeCharacterCount` is the list's length, and `aliveCharacterCount`
+  leaves out the dead, so neither says how many are near.
+
+Consequences. A producer that sent a map keyed by character would now be narrated as silence. No such
+producer was found: the slice's writer, the Environment Server's unit perception, sends the census
+above. A character the census holds as dead is still one of the others near the mind; `isDead` and
+`intelligenceModule` are not narrated and the raw slice carries them.
+
+Not verified. The shape was read from the writer's source, not from a live frame. The writer starts a
+census as `activeCharacterCount: 0` with no summaries, which is the empty census too, so a frame
+assembled before its first census would read "you are alone here"; whether one is ever sent was not
+measured.
+
+The proof. `tests/test_observation_inbox.py` builds the census as the producer writes it and pins:
+two summaries narrated as "2 others are near you: Mira, Tovan" with no field name in the line; an
+empty census, and the one the producer starts with, as "you are alone here"; a summary with no usable
+name named by its `ayoKey`; five summaries as "5 others are near you: Zed, Abe, Zed (and 2 more)"; a
+summary with neither a name nor a key counted and not named; a name carrying a newline, an escape and
+a line separator folded to one line, and a 500-character name cut at 64; and seven shapes of census
+with no list of people saying nothing. Run against the source before this change, 15 of the file's 119
+tests fail.

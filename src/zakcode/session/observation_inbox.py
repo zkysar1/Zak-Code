@@ -273,7 +273,8 @@ _URGENT_LOG_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 #: How much of the vessel's stated reason a narration line repeats.
 FAREWELL_REASON_MAX_CHARS = 120
 
-#: How much of one heard speaker's name a narration line repeats; the vessel does not cap it.
+#: How much of one person's name a narration line repeats, a heard speaker's or a census
+#: character's; the vessel does not cap it.
 HEARD_SENDER_MAX_CHARS = 64
 
 
@@ -298,6 +299,19 @@ def _name_some(keys: list[str], total: int | None = None) -> str:
     count = total if total is not None and total >= len(keys) else len(keys)
     more = count - len(shown)
     return ", ".join(shown) + (f" (and {more} more)" if more else "")
+
+
+def _wire_name(value: Any) -> str:
+    """One name the wire gave, as a single printable, bounded line — ``""`` when it is not text.
+
+    A name is the producer's own word and reaches the model, so it is trusted for nothing but
+    being text: whitespace is folded, a character that does not print is dropped, and what is
+    left is cut at ``HEARD_SENDER_MAX_CHARS``.
+    """
+    if not isinstance(value, str):
+        return ""
+    folded = "".join(c for c in " ".join(value.split()) if c.isprintable()).strip()
+    return folded[:HEARD_SENDER_MAX_CHARS]
 
 
 def _narrate_changes(observation: dict[str, Any]) -> list[str]:
@@ -781,11 +795,14 @@ def _narrate_place(observation: dict[str, Any]) -> list[str]:
 def _narrate_company(observation: dict[str, Any]) -> list[str]:
     """Who else is here — and, when the vessel says so, that nobody is.
 
-    An EMPTY census is perception; a MISSING one is not. The producer bounds
-    ``unitPerception`` at a census radius, so an empty map means "nobody within it" and
-    warrants ``you are alone here``, whereas an absent slice means the vessel never reported
-    and warrants silence. Collapsing the two would let a mind read an unreported world as a
-    verified-empty one.
+    An EMPTY census is perception; a MISSING one is not. ``unitPerception`` is a census:
+    ``activeCharacterCount``, ``aliveCharacterCount`` and ``characterSummaries``, one summary
+    for each other character within its radius. Only the summaries are read. An empty list
+    means "nobody within it" and warrants ``you are alone here``, whereas an absent slice, or
+    one with no list, means the vessel never reported and warrants silence. Collapsing the two
+    would let a mind read an unreported world as a verified-empty one. Each summary that is a
+    mapping is one other, named by its ``name`` and else its ``ayoKey``; the counts are not
+    read, so the line counts what it names and a field name of the slice is never a person.
 
     Who is HEARD comes from the ``sender`` of each ``communicationPerception.heardChats`` row,
     the Environment Server's window of recently heard lines (distinct, oldest first). Nothing else
@@ -793,25 +810,25 @@ def _narrate_company(observation: dict[str, Any]) -> list[str]:
     the raw slice. A window that names nobody says nothing.
     """
     lines: list[str] = []
-    units = observation.get("unitPerception")
-    if isinstance(units, dict):
-        others = [key for key in units if isinstance(key, str)]
-        lines.append(
-            f"{len(others)} others are near you: {_name_some(others)}"
-            if others
-            else "you are alone here"
-        )
+    summaries = _slice_of(observation, "unitPerception").get("characterSummaries")
+    if isinstance(summaries, list):
+        others = [row for row in summaries if isinstance(row, dict)]
+        names = [_wire_name(row.get("name")) or _wire_name(row.get("ayoKey")) for row in others]
+        named = [name for name in names if name]
+        if others:
+            line = f"{len(others)} others are near you"
+            lines.append(f"{line}: {_name_some(named, len(others))}" if named else line)
+        elif not summaries:
+            lines.append("you are alone here")
     # Only each row's ``sender`` is read: its ``text`` stays out of the narration, so a
     # whispered line is never repeated here. A sender is the wire's own name and reaches the
     # model, so it is kept to one printable, bounded line.
     rows = _slice_of(observation, "communicationPerception").get("heardChats")
     speakers: dict[str, None] = {}
     for row in rows if isinstance(rows, list) else []:
-        sender = row.get("sender") if isinstance(row, dict) else None
-        if isinstance(sender, str):
-            name = "".join(c for c in " ".join(sender.split()) if c.isprintable()).strip()
-            if name:
-                speakers[name[:HEARD_SENDER_MAX_CHARS]] = None
+        name = _wire_name(row.get("sender") if isinstance(row, dict) else None)
+        if name:
+            speakers[name] = None
     if speakers:
         lines.append(f"you can hear {_name_some(list(speakers))}")
     return lines
