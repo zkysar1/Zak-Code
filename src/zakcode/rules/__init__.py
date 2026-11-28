@@ -469,8 +469,9 @@ def save_rule(
     let a turn permanently spend the shared context budget. An author who genuinely wants
     that sets the frontmatter flag by hand, as a human review step.
 
-    Raises :class:`RuleError` on a bad name, a multi-line name/description, an out-of-tree
-    target, an empty or over-budget body, or an existing rule when ``overwrite`` is false.
+    Raises :class:`RuleError` on a bad name, a multi-line name/description, a description or body
+    that cannot be written as UTF-8, an out-of-tree target, an empty or over-budget body, or an
+    existing rule when ``overwrite`` is false.
     """
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", name):
         raise RuleError(
@@ -487,6 +488,16 @@ def save_rule(
     # CR (an empty description has no lines, hence the first operand).
     if description and description.splitlines() != [description]:
         raise RuleError("rule description must be a single line (the frontmatter is line-based)")
+    # write_text opens, and so truncates, the file before it encodes, so text with no UTF-8 form
+    # (a lone surrogate) is refused here: written, it would leave a 0-byte rule behind.
+    for field, text in (("description", description), ("body", body)):
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise RuleError(
+                f"rule {field} holds a character that cannot be saved as UTF-8 "
+                "(a lone surrogate); remove it and save again"
+            ) from exc
     root = Path(rules_dir)
     path = root / f"{name}.md"
     if not _within(path, root):
