@@ -204,9 +204,10 @@ def test_take_observation_end_to_end(tmp_path: Path) -> None:
 
 def _census(*summaries: object) -> dict[str, object]:
     """A ``unitPerception`` census as its producer writes it: the people are its summaries."""
+    alive = [s for s in summaries if not (isinstance(s, dict) and s.get("isDead") is True)]
     return {
         "activeCharacterCount": len(summaries),
-        "aliveCharacterCount": len(summaries),
+        "aliveCharacterCount": len(alive),
         "characterSummaries": list(summaries),
     }
 
@@ -305,11 +306,7 @@ def test_company_names_the_census_people_never_the_slices_own_field_names() -> N
         }
     )
 
-    lines = narrate_observation(envelope)
-
-    assert lines == ["2 others are near you: Mira, Tovan"]
-    for field in ("activeCharacterCount", "aliveCharacterCount", "characterSummaries"):
-        assert field not in lines[0]
+    assert narrate_observation(envelope) == ["2 others are near you: Mira, Tovan"]
 
 
 def test_company_names_a_summary_by_its_ayo_key_when_it_has_no_usable_name() -> None:
@@ -340,6 +337,30 @@ def test_company_counts_a_summary_it_cannot_name() -> None:
     assert narrate_observation(envelope) == ["2 others are near you: Mira (and 1 more)"]
 
 
+def test_company_counts_only_the_summaries_that_are_mappings() -> None:
+    envelope = _envelope(
+        observation={"unitPerception": _census({"ayoKey": "unit-1", "name": "Mira"}, "junk")}
+    )
+
+    assert narrate_observation(envelope) == ["1 others are near you: Mira"]
+
+
+def test_company_counts_a_lone_summary_with_no_name_and_no_key() -> None:
+    envelope = _envelope(observation={"unitPerception": _census({})})
+
+    assert narrate_observation(envelope) == ["1 others are near you"]
+
+
+def test_company_counts_the_summaries_and_does_not_read_the_count_fields() -> None:
+    census = _census({"ayoKey": "unit-1", "name": "Mira"})
+    census["activeCharacterCount"] = 9
+    census["aliveCharacterCount"] = 9
+
+    envelope = _envelope(observation={"unitPerception": census})
+
+    assert narrate_observation(envelope) == ["1 others are near you: Mira"]
+
+
 def test_a_census_name_cannot_start_a_narration_line_or_run_long() -> None:
     """A name is the wire's own word and the vessel does not cap it: the narration keeps it to
     one printable line of at most 64 characters, as it does a heard speaker's."""
@@ -361,6 +382,8 @@ def test_a_census_name_cannot_start_a_narration_line_or_run_long() -> None:
         {"activeCharacterCount": 3, "aliveCharacterCount": 3},
         {"activeCharacterCount": 3, "characterSummaries": None},
         {"characterSummaries": "mira"},
+        {"characterSummaries": ""},
+        {"characterSummaries": {}},
         {"characterSummaries": {"mira": {}}},
         {"characterSummaries": ["mira", 7, None]},
         {"mira": {}, "tovan": {}},

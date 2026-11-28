@@ -797,12 +797,13 @@ def _narrate_company(observation: dict[str, Any]) -> list[str]:
 
     An EMPTY census is perception; a MISSING one is not. ``unitPerception`` is a census:
     ``activeCharacterCount``, ``aliveCharacterCount`` and ``characterSummaries``, one summary
-    for each other character within its radius. Only the summaries are read. An empty list
-    means "nobody within it" and warrants ``you are alone here``, whereas an absent slice, or
-    one with no list, means the vessel never reported and warrants silence. Collapsing the two
-    would let a mind read an unreported world as a verified-empty one. Each summary that is a
-    mapping is one other, named by its ``name`` and else its ``ayoKey``; the counts are not
-    read, so the line counts what it names and a field name of the slice is never a person.
+    for each other active character, within the observer's radius when it has a position. Only
+    the summaries are read. An empty list means "nobody within it" and warrants
+    ``you are alone here``, whereas an absent slice, or one with no list, means the vessel never
+    reported and warrants silence. Collapsing the two would let a mind read an unreported world
+    as a verified-empty one. Each summary that is a mapping is one other, named by its ``name``
+    and else its ``ayoKey``, and one with neither is counted and not named. The counts are not
+    read: the list is the census, and a field name of the slice is never a person.
 
     Who is HEARD comes from the ``sender`` of each ``communicationPerception.heardChats`` row,
     the Environment Server's window of recently heard lines (distinct, oldest first). Nothing else

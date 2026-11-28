@@ -26033,9 +26033,10 @@ ADR-0408 narrowed its reading of the hearing slice.
 
 Context. An observation can carry a `unitPerception` slice, a census of the other characters the
 observing one can see: `activeCharacterCount`, `aliveCharacterCount` and `characterSummaries`, a list
-with one summary for each other character within the observer's sight radius (an `ayoKey` always, and
-a `name`, an `intelligenceModule` and an `isDead` when known). The narration read the slice as a map
-keyed by character, so it listed the slice's own keys as the people near the mind: a served mind was
+with one summary for each other active character, within the observer's sight radius when it has a
+position (an `ayoKey` always, and a `name`, an `intelligenceModule` and an `isDead` when known). The
+narration read the slice as a map keyed by character, so it listed the slice's own keys as the
+people near the mind: a served mind was
 told "3 others are near you: activeCharacterCount, aliveCharacterCount, characterSummaries", and it
 was told so for a census with nobody in it as well, because the three keys are there then too.
 Measured by running the narration over the producer's census on the source before this change, empty
@@ -26052,24 +26053,29 @@ Decision.
 - A name is the wire's own word and the producer does not bound it, so it is folded to one printable
   line and cut at `HEARD_SENDER_MAX_CHARS` (64), by the one helper a heard speaker's name also goes
   through.
-- The counts are not read. `activeCharacterCount` is the list's length, and `aliveCharacterCount`
-  leaves out the dead, so neither says how many are near.
+- The counts are not read. `activeCharacterCount` is the list's length, so it only repeats the list,
+  and `aliveCharacterCount` counts a different set (it leaves out the dead and any character with no
+  private state), so it is not how many are near.
 
 Consequences. A producer that sent a map keyed by character would now be narrated as silence. No such
 producer was found: the slice's writer, the Environment Server's unit perception, sends the census
 above. A character the census holds as dead is still one of the others near the mind; `isDead` and
-`intelligenceModule` are not narrated and the raw slice carries them.
+`intelligenceModule` are not narrated and the raw slice carries them. A name that itself contains ", "
+still reads as several names in the list, as a heard speaker's does; the count before the list is the
+check.
 
 Not verified. The shape was read from the writer's source, not from a live frame. The writer starts a
-census as `activeCharacterCount: 0` with no summaries, which is the empty census too, so a frame
-assembled before its first census would read "you are alone here"; whether one is ever sent was not
-measured.
+census as `activeCharacterCount: 0` with an empty list and no `aliveCharacterCount`, which this
+reading takes as empty too (a census it has taken carries `aliveCharacterCount`, even when empty, and
+reading that key would tell the two apart), so a frame assembled before its first census would read
+"you are alone here"; whether one is ever sent was not measured.
 
 The proof. `tests/test_observation_inbox.py` builds the census as the producer writes it and pins:
 two summaries narrated as "2 others are near you: Mira, Tovan" with no field name in the line; an
 empty census, and the one the producer starts with, as "you are alone here"; a summary with no usable
 name named by its `ayoKey`; five summaries as "5 others are near you: Zed, Abe, Zed (and 2 more)"; a
-summary with neither a name nor a key counted and not named; a name carrying a newline, an escape and
-a line separator folded to one line, and a 500-character name cut at 64; and seven shapes of census
-with no list of people saying nothing. Run against the source before this change, 15 of the file's 119
-tests fail.
+summary with neither a name nor a key counted and not named, alone or beside a named one; a string
+beside a mapping not counted; count fields that disagree with the list not read; a name carrying a
+newline, an escape and a line separator folded to one line, and a 500-character name cut at 64; and
+nine shapes of census with no list of people saying nothing. Run against the source before this
+change, 20 of the file's 124 tests fail.
