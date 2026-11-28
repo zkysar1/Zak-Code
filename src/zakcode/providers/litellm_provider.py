@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import functools
+import hashlib
 import html
 import inspect
 import json
@@ -232,6 +234,137 @@ def _watch_stream_events() -> None:
 
 
 _watch_stream_events()
+
+
+#: The blocks of the last requests (:func:`_request_blocks`), newest last, each with its model.
+_recent_requests: deque[tuple[Any, list[tuple[str, str, str, int, bool]]]] = deque(maxlen=8)
+
+
+def _request_blocks(body: dict[str, Any]) -> list[tuple[str, str, str, int, bool]]:
+    """Each block of a Messages API request, in the order its prompt cache reads them.
+
+    The cache covers ``tools``, ``system``, then ``messages``, up to a marked block
+    (https://platform.claude.com/docs/en/build-with-claude/prompt-caching). A block is
+    ``(where, digest, shape, position, marked)``: its place as sent; a digest of its role and
+    content without ``cache_control``, key order kept, since the cache reads that order too; its
+    role, type and size; its place as the 20-block lookback counts it, where a run of
+    ``tool_use`` or of ``tool_result`` blocks is one place; and whether it carries a marker.
+    """
+    parts: list[tuple[str, str, Any]] = [
+        (f"tools.{i}", "tool", tool) for i, tool in enumerate(body.get("tools") or [])
+    ]
+    system = body.get("system")
+    if isinstance(system, str):
+        system = [{"type": "text", "text": system}]
+    parts += [(f"system.{i}", "system", block) for i, block in enumerate(system or [])]
+    for m, message in enumerate(body["messages"]):
+        content = message.get("content")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        parts += [
+            (f"messages.{m}.content.{c}", str(message.get("role")), block)
+            for c, block in enumerate(content or [])
+        ]
+    blocks: list[tuple[str, str, str, int, bool]] = []
+    position, run = 0, ""
+    for where, role, block in parts:
+        marked = isinstance(block, dict) and "cache_control" in block
+        if isinstance(block, dict):
+            block = {key: value for key, value in block.items() if key != "cache_control"}
+        text = json.dumps([role, block], default=str)
+        kind = str(block.get("type") or "") if isinstance(block, dict) else ""
+        if kind != run or kind not in ("tool_use", "tool_result"):
+            position += 1
+        run = kind
+        shape = f"{role} {kind}".strip() + f" ({len(text)} chars)"
+        blocks.append((where, hashlib.sha256(text.encode()).hexdigest(), shape, position, marked))
+    return blocks
+
+
+def _marked_positions(blocks: list[tuple[str, str, str, int, bool]]) -> str:
+    """The positions of the blocks that carry a cache marker, e.g. ``1, 12``, or ``none``."""
+    return ", ".join(str(position) for *_, position, marked in blocks if marked) or "none"
+
+
+def _log_request_prefix(body: Any) -> None:
+    """Log how far this request repeats the most similar recent one, block by block.
+
+    One line per request: among the last eight requests of the same model, the one whose start
+    this request repeats furthest (the newer of two alike), how many requests back it was, the
+    first block that differs, where each puts its cache markers, and whether that request's
+    prefix up to its last marker repeats whole; blocks after that marker are not cached, so
+    their change costs no read. Places, roles, types and sizes are logged, never content.
+    Finding what changed before a dropped thinking block starts with this comparison:
+    https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/fix-bound-to-a-different-conversation
+    """
+    if not isinstance(body, dict) or not body.get("messages"):
+        return
+    model, blocks = body.get("model"), _request_blocks(body)
+    closest: list[tuple[str, str, str, int, bool]] = []
+    same = back = 0
+    for age, (other_model, other) in enumerate(reversed(_recent_requests), start=1):
+        if other_model != model:
+            continue
+        pairs = zip(other, blocks, strict=False)
+        n = next(
+            (i for i, (old, new) in enumerate(pairs) if old[:2] != new[:2]),
+            min(len(other), len(blocks)),
+        )
+        if n > same:
+            closest, same, back = other, n, age
+    _recent_requests.append((model, blocks))
+    if not same:
+        logger.info(
+            "request_prefix: no recent request starts as this one does; now %d blocks, cache "
+            "markers at positions %s",
+            len(blocks),
+            _marked_positions(blocks),
+        )
+        return
+    change = ""
+    if same < len(closest):
+        now = blocks[same][2] if same < len(blocks) else "nothing"
+        change = f"; first difference at {closest[same][0]}: was {closest[same][2]}, now {now}"
+    last = max((i for i, block in enumerate(closest) if block[4]), default=None)
+    if last is None:
+        marked = "no marked prefix"
+    else:
+        marked = "marked prefix unchanged" if last < same else "marked prefix changed"
+    logger.info(
+        "request_prefix: %d of the %d blocks of the request %d back unchanged at the start; now "
+        "%d blocks, cache markers at positions %s (that request: %s, %s)%s",
+        same,
+        len(closest),
+        back,
+        len(blocks),
+        _marked_positions(blocks),
+        _marked_positions(closest),
+        marked,
+        change,
+    )
+
+
+def _watch_request_bodies() -> None:
+    """Run :func:`_log_request_prefix` on each Messages API body litellm posts."""
+    post = AsyncHTTPHandler.post
+    if getattr(post, "_zakcode_watched", False):
+        return
+
+    @functools.wraps(post)
+    async def watched(self: Any, url: str, *args: Any, **kwargs: Any) -> Any:
+        if str(url).partition("?")[0].endswith("/v1/messages"):
+            try:
+                body = kwargs.get("json") or kwargs.get("data", args[0] if args else None)
+                _log_request_prefix(json.loads(body) if isinstance(body, str | bytes) else body)
+            except Exception:  # noqa: BLE001 -- an observation never fails the call it watches
+                logger.warning("request_prefix: this request was not compared", exc_info=True)
+        return await post(self, url, *args, **kwargs)
+
+    watched._zakcode_watched = True  # type: ignore[attr-defined]
+    setattr(AsyncHTTPHandler, "post", watched)  # noqa: B010
+
+
+_watch_request_bodies()
 
 
 class _DropLoggingWorkerCancellation(logging.Filter):
