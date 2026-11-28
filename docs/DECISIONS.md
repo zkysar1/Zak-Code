@@ -26857,3 +26857,32 @@ and five refusals, and refreshes between real steps never refused. A mutation ru
 changed site in turn (the due test, the refusal count, the run count, the sentence, the parameter),
 plus two mutations that widen the bound past this decision (counting an answer that sent the text,
 never ending the run), and each turned its case red while a control case stayed green.
+
+## ADR-0427: a doom-loop stop of a refresh loop counts toward the lookup-loop fence
+
+Status: accepted. 2026-11-28. Amends ADR-0422's lookup flag, on ADR-0426's reading of a refresh.
+
+Context. ADR-0422's fence counts the stops of a rule-lookup loop that a turn-end hook sends back,
+compacting at the second and ending the turn at the next trip. Its doom-loop stop said whether the
+loop was one of lookups with `lookup_rules(signature)`, which reads a `refresh=true` ask as no
+lookup. ADR-0426 counts a refresh answered by a pointer toward the lookup-only bound, and its record
+left one case open: an exact repeat of one refresh meets the doom guard first. That stop told the
+fence the loop was not one of lookups, so a model repeating one refresh, every answer after the
+first the pointer to the copy it sent (ADR-0413), was stopped every third ask and sent back by the
+hook every time, with nothing counting the trips.
+
+What was measured. One worker session, 2026-11-28, from transcript metadata only: 38 `refresh=true`
+asks for one rule in 37 minutes, every answer after the first the pointer, every third ask refused
+as an exact repeat, and the hook sending each stop back.
+
+Decision. Both doom-loop stops, the buffered turn's and the streaming turn's, pass
+`lookup_rules(signature, refresh=True)`, so a refresh loop's stop counts toward the fence as a plain
+lookup loop's does. The fence's reset is unchanged: a `read_rule` call keeps the count, and any
+other call that runs starts it over.
+
+Not done and not measured. Whether the compaction ends such a loop in the field: after it, the next
+refresh sends the text again. A doom loop of anything but rule lookups is still not counted.
+
+The proof. `tests/test_lookup_veto_fence.py`, on both turn paths: the same refresh ask repeated is
+compacted after its second stop sent back, and its turn ends `veto_stall` after the fourth. Reverting
+either site's flag turns that turn path's two cases red.

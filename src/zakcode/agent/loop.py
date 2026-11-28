@@ -10995,7 +10995,8 @@ class AgentLoop:
                     veto_count=turn_end_vetoes,
                     turn_assistant=turn_assistant,
                     stuck_took_action=stuck.took_action,
-                    lookup=lookup_rules(signature) is not None,
+                    # A repeated refresh the pointer answers is a lookup loop too (ADR-0427).
+                    lookup=lookup_rules(signature, refresh=True) is not None,
                 )
                 if prompt is not None:
                     turn_end_vetoes += 1
@@ -13203,7 +13204,8 @@ class AgentLoop:
                         veto_count=turn_end_vetoes,
                         turn_assistant=turn_assistant,
                         stuck_took_action=stuck.took_action,
-                        lookup=lookup_rules(signature) is not None,
+                        # A repeated refresh the pointer answers is a lookup loop too (ADR-0427).
+                        lookup=lookup_rules(signature, refresh=True) is not None,
                     )
                     if prompt is not None:
                         turn_end_vetoes += 1

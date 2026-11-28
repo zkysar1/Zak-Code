@@ -5,7 +5,9 @@ every stop sends it back each time with those guards reset, so nothing else ever
 fence counts the stops such a loop has had sent back with nothing but lookups between them: at
 the second, the next call's compaction check compacts whatever the size; a second trip with still
 no work between ends the turn as ``veto_stall``, the ADR-0187 fence's ending. A work call that is
-not a lookup starts the count over, and a doom loop of anything but lookups is not counted.
+not a lookup starts the count over, and a doom loop of anything but lookups is not counted. A
+repeated ``refresh=true`` ask, answered by the pointer to the copy the first one sent, is a lookup
+loop too (ADR-0427).
 """
 
 from __future__ import annotations
@@ -85,6 +87,15 @@ class _FailTool(Tool):
 def _ask(i: int, name: str = "error-response") -> LLMResult:
     return LLMResult(
         tool_calls=[ToolCall(id=f"r{i}", name="read_rule", arguments={"name": name})],
+        usage=Usage(total_tokens=1),
+    )
+
+
+def _refresh(i: int, name: str = "error-response") -> LLMResult:
+    return LLMResult(
+        tool_calls=[
+            ToolCall(id=f"f{i}", name="read_rule", arguments={"name": name, "refresh": True})
+        ],
         usage=Usage(total_tokens=1),
     )
 
@@ -222,6 +233,31 @@ async def test_a_lookup_loop_the_stuck_ladder_stops_is_counted_too(
     lookup-only bound refuses them and the ladder stops the turn, and the hook sends it back."""
     names = ("error-response", "return-protocol")
     loop, compactor, hook = _loop(tmp_path, [*(_ask(i, names[i % 2]) for i in range(asks)), _DONE])
+    stop_reason, _ = await _turn(loop, streamed=streamed)
+    assert stop_reason == ends
+    assert hook.asked == asked
+    assert len(compactor.last_texts) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize(
+    ("streaks", "ends", "asked"),
+    [
+        (3, "completed", ["doom_loop", "doom_loop", "completed"]),
+        (5, "veto_stall", ["doom_loop"] * 4),
+    ],
+    ids=["compacts", "ends"],
+)
+async def test_a_loop_of_one_refresh_the_doom_guard_stops_is_counted_too(
+    tmp_path: Path, streaks: int, ends: str, asked: list[str], streamed: bool
+) -> None:
+    """The same ``refresh=true`` ask over and over: after its first answer each is the pointer to
+    the copy that one sent (ADR-0413), and the doom guard stops every third. Measured 2026-11-28
+    on one worker session: 38 such asks for one rule in 37 minutes, every stop sent back."""
+    loop, compactor, hook = _loop(
+        tmp_path, [*(_refresh(i) for i in range(streaks * _STREAK)), _DONE]
+    )
     stop_reason, _ = await _turn(loop, streamed=streamed)
     assert stop_reason == ends
     assert hook.asked == asked
