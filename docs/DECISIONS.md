@@ -26079,3 +26079,43 @@ beside a mapping not counted; count fields that disagree with the list not read;
 newline, an escape and a line separator folded to one line, and a 500-character name cut at 64; and
 nine shapes of census with no list of people saying nothing. Run against the source before this
 change, 20 of the file's 124 tests fail.
+
+## ADR-0429: the difficulty verdict goes on the turn's trace, with where it came from
+
+Status: accepted. 2026-11-29. Adds one trace event; routing is unchanged.
+
+Context. Under zakpick, the difficulty side call (`Agent._classify_difficulty`, the `classify`
+category) asks a cheap model whether a short request over a small context is quick or deep work. It
+is the one side call whose answer is a single label from a short input, so it is the first call a
+small trained classifier, with no model call at all, could take over. Training one needs examples:
+what the call was asked, what it answered, and whether the answer held. None was kept. The verdict
+lived only in a local variable; the turn's trace recorded a `route` event only when the category
+changed, the same whether the model, the length rule or a failed call had chosen it, and the session
+kept the call's cost (`side_call="difficulty_classifier"`) but not its answer. Whether the answer
+held is already recorded: the trace's `stop` event carries `escalated`, true when a struggle signal
+moved a quick turn onto the deep coder.
+
+Decision.
+- `DifficultyVerdict` gains `source`: `"model"` when the classify model answered, `"fast_path"` for
+  a long request or large context decided deep with no call, and `"provider_error"` or
+  `"invalid_output"` when the call failed and the verdict failed up to deep. It defaults to
+  `"model"`, so a classifier written before this keeps working.
+- Each time the loop consults the classifier (once a turn, on the buffered and the streaming path),
+  it notes one `classify` event on the turn's trace: `category`, `skill`, `source`,
+  `request_chars` and `context_frac`. The request's text is not copied; the session transcript
+  holds it, and the trace file's name (`<session-id>/turn_<n>.jsonl`) joins the two.
+
+Consequences. With `trace_dir` set, each turn's trace file is one labelled example: the `classify`
+event's inputs and verdict, and the `stop` event's `escalated` as the label (a `quick_code` verdict
+with `escalated` true is one the classifier got wrong). A deep verdict carries no such label, since
+nothing moves a deep turn down; a deep turn that ran on the deep coder but never needed to is not
+measured here. A clean turn whose classifier was consulted now has a non-empty trace.
+
+Not verified. No trace from a served workspace has been read since; how many turns consult the
+classifier, and how often a quick verdict escalates, are not measured.
+
+The proof. `tests/test_zakpick.py` pins: a buffered turn with a quick verdict notes one `classify`
+event with its category, `source="model"`, no skill, the request length and a context fraction, and
+its `stop` event has `escalated` false; the streaming twin notes the event with a fail-up verdict's
+`source`; and `Agent._classify_difficulty` returns `fast_path`, `provider_error` and
+`invalid_output` on a long request, a provider error and output that is not JSON.
