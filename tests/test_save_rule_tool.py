@@ -225,3 +225,31 @@ def test_tool_writes_where_the_workspace_helper_points(tmp_path: Path) -> None:
 
     assert project_rules_dir(tmp_path) == tmp_path / ".zakcode" / "rules"
     assert project_rules_dir(tmp_path) in default_rule_dirs(tmp_path)
+
+
+# --- text that cannot be written as UTF-8 -------------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["description", "body"])
+def test_a_lone_surrogate_is_refused_and_nothing_is_written(tmp_path: Path, field: str) -> None:
+    """A lone UTF-16 surrogate has no UTF-8 encoding. write_text opens (and truncates) the file
+    before it encodes, so the refusal must come first: otherwise a 0-byte rule takes the name and
+    the next session reports it as a rule with an empty body."""
+    rules_dir = tmp_path / "rules"
+    args = {"name": "lone-surrogate", "description": "d", "body": "b"}
+    args[field] = "broken \ud800 text"
+    result = _run(args, rules_dir)
+    assert result.is_error
+    assert field in result.output
+    assert not rules_dir.exists()
+
+
+@pytest.mark.parametrize("field", ["description", "body"])
+def test_a_lone_surrogate_leaves_an_existing_rule_unchanged(tmp_path: Path, field: str) -> None:
+    path = save_rule("keep-me", "d", "the original body", rules_dir=tmp_path)
+    before = path.read_bytes()
+    args = {"name": "keep-me", "description": "d2", "body": "b2", "overwrite": True}
+    args[field] = "broken \udfff text"
+    result = _run(args, tmp_path)
+    assert result.is_error
+    assert path.read_bytes() == before
