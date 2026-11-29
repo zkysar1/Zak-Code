@@ -22,6 +22,7 @@ from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
 from zakcode.rules import RuleRegistry, discover_rules, reread_rule
 from zakcode.session.store import Session
 from zakcode.tools.base import ToolContext, ToolRegistry
+from zakcode.tools.builtins import read_rule as read_rule_module
 from zakcode.tools.builtins.read_rule import (
     ALREADY_READ,
     EDITED_HEAD,
@@ -32,6 +33,15 @@ from zakcode.tools.builtins.read_rule import (
     would_point,
 )
 from zakcode.usage import Usage
+
+
+@pytest.fixture(autouse=True)
+def _pointer_on_the_first_repeat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These cases pin the pointer answers. Since ADR-0429 a window sends a held rule's text twice
+    more before the first pointer; none is allowed here, so the first repeat meets the pointer as
+    these cases were written. tests/test_read_rule_resend.py pins the resends themselves."""
+    monkeypatch.setattr(read_rule_module, "_MAX_RESENDS", 0)
+
 
 _OLD = "# Errors\nAfter a remote call, run the check named in the settings file."
 _NEW = "# Errors\nAfter a remote call, run: tool check-errors."
