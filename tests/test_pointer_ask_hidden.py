@@ -22,6 +22,16 @@ from tests.test_plan_only_bound import _probe_call, _steps
 from zakcode.agent.loop import _hide_pointer_asks
 from zakcode.messages import Message, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
 from zakcode.tools.base import RULE_POINTER
+from zakcode.tools.builtins import read_rule as read_rule_module
+
+
+@pytest.fixture(autouse=True)
+def _pointer_on_the_first_repeat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These cases pin the pointer answers. Since ADR-0429 a window sends a held rule's text twice
+    more before the first pointer; none is allowed here, so the first repeat meets the pointer as
+    these cases were written. tests/test_read_rule_resend.py pins the resends themselves."""
+    monkeypatch.setattr(read_rule_module, "_MAX_RESENDS", 0)
+
 
 _POINTER = "[already read; ask 1] Rule 'a-rule' is in your context from an earlier read_rule call"
 

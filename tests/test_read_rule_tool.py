@@ -19,6 +19,7 @@ from zakcode.rules import Rule, RuleRegistry, discover_rules
 from zakcode.session.store import Session
 from zakcode.tasks import Task, TaskNetwork
 from zakcode.tools.base import RULE_POINTER, ToolContext, ToolRegistry
+from zakcode.tools.builtins import read_rule as read_rule_module
 from zakcode.tools.builtins.read_rule import (
     ALREADY_READ,
     JUST_ASKED,
@@ -30,6 +31,14 @@ from zakcode.tools.builtins.read_rule import (
     would_point,
 )
 from zakcode.usage import Usage
+
+
+@pytest.fixture(autouse=True)
+def _pointer_on_the_first_repeat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These cases pin the pointer answers. Since ADR-0429 a window sends a held rule's text twice
+    more before the first pointer; none is allowed here, so the first repeat meets the pointer as
+    these cases were written. tests/test_read_rule_resend.py pins the resends themselves."""
+    monkeypatch.setattr(read_rule_module, "_MAX_RESENDS", 0)
 
 
 def _registry() -> RuleRegistry:
