@@ -10,7 +10,7 @@ NEVER mutates the session (the body rides back as the tool result, not a mid-tur
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -798,7 +798,7 @@ def _door_notes(agent: Agent) -> list[str]:
     return [
         str(e.data.get("kind"))
         for e in agent.loop._trace.events
-        if e.data.get("kind") in ("skill_pointer", "skill_reentry")
+        if e.data.get("kind") in ("skill_pointer", "skill_reentry", "skill_reentry_pointer")
     ]
 
 
@@ -1262,3 +1262,444 @@ def test_the_agent_exports_the_harness_marker(tmp_path: Path, monkeypatch: Any) 
     monkeypatch.delenv("ZAKCODE_SESSION", raising=False)
     agent = _agent(tmp_path)
     assert os.environ["ZAKCODE_SESSION"] == agent.session.id
+
+
+# ── ADR-0430: a re-entry answered by the pointer while its body is in context (opt-in) ──
+
+
+def test_the_re_entry_pointer_is_off_by_default_and_has_an_environment_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off unless the operator says so: ADR-0196 delivers the body at every re-entry because a
+    pointer there ended a perpetual loop twice, so the shorter answer is a measured opt-in."""
+    monkeypatch.delenv("ZAKCODE_SKILL_REENTRY_POINTER", raising=False)
+    assert Settings().skill_reentry_pointer is False
+    monkeypatch.setenv("ZAKCODE_SKILL_REENTRY_POINTER", "true")
+    assert Settings().skill_reentry_pointer is True
+
+
+def _two_passes() -> list[LLMResult]:
+    """A loop skill the model loads, acts on, and closes the iteration on, as a perpetual loop
+    does: the same call with the same arguments, a tool run between the two."""
+    return [
+        _call("Skill", "s1", skill="greeter", args="loop"),
+        _call("LS", "l1", path="."),
+        _call("Skill", "s2", skill="greeter", args="loop"),
+        LLMResult(text="done", usage=Usage(total_tokens=1)),
+    ]
+
+
+async def _run_two_passes(
+    tmp_path: Path, *, on: bool, body: str = "Greet warmly.", streamed: bool = False
+) -> tuple[Agent, list[LifecyclePayload]]:
+    _write_skill(tmp_path, "greeter", body=body)
+    script = _two_passes()
+    agent = _agent(
+        tmp_path,
+        enable_skills=True,
+        provider=_StreamingReplay(script) if streamed else _ReplayProvider(script),
+    )
+    agent.settings.skill_reentry_pointer = on
+    fired: list[LifecyclePayload] = []
+    agent.hook_manager.register_lifecycle(HookEvent.ON_SKILL_SELECTED, _capture(fired))
+    if streamed:  # the served path streams; both funnel through one execution seam
+        _ = [event async for event in agent.astream_turn("greet")]
+    else:
+        assert (await agent.arun_turn("greet")).stop_reason == "completed"
+    return agent, fired
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streamed"])
+async def test_a_re_entry_with_its_body_in_context_gets_the_pointer(
+    tmp_path: Path, streamed: bool
+) -> None:
+    """The cut. The model loaded the skill, ran a tool on it, and closes the iteration on the
+    same call: the instructions are still in the conversation, in the result that delivered
+    them, so the answer says what to do next and loads nothing."""
+    agent, fired = await _run_two_passes(tmp_path, on=True, streamed=streamed)
+    results = _skill_results(agent)
+    assert "greet warmly" in results["s1"].output.lower()
+    answer = results["s2"]
+    assert answer.output.startswith("[arguments: loop]\n\n[already loaded] Nothing new was")
+    assert "greet warmly" not in answer.output.lower()
+    assert "that pass is over" in answer.output and "from where you are" not in answer.output
+    # Where the copy is: any earlier tool result may hold it, so the answer does not call it a
+    # Skill result.
+    assert "earlier in this conversation" in answer.output and "Skill result" not in answer.output
+    # Handed on as a pointer (ADR-0203): no body's hint, and the trace names which door it was.
+    assert (answer.data or {}).get("pointer") is True and "Hint:" not in answer.output
+    assert (answer.data or {}).get("reentry") is True
+    assert _door_notes(agent) == ["skill_reentry_pointer"]
+    # Nothing was loaded: no budget drawn and no selection signal fired for the second ask.
+    assert agent._skill_invocations_this_turn == 1 and len(fired) == 1
+    assert agent.loop.work_calls() == 1
+
+
+async def test_the_same_re_entry_gets_the_body_with_the_option_off(tmp_path: Path) -> None:
+    """The control, and the default: ADR-0196 as it stood. Same script, option off: the body
+    comes back, a real load that draws budget and fires the selection signal."""
+    agent, fired = await _run_two_passes(tmp_path, on=False)
+    answer = _skill_results(agent)["s2"]
+    assert "greet warmly" in answer.output.lower() and "[already loaded]" not in answer.output
+    assert _door_notes(agent) == ["skill_reentry"]
+    assert agent._skill_invocations_this_turn == 2 and len(fired) == 2
+
+
+async def test_a_body_with_a_protocol_marker_is_still_found_in_the_conversation(
+    tmp_path: Path,
+) -> None:
+    """The copy in the conversation is the DEFANGED body (a file-authored skill cannot forge a
+    frame), so the check compares that text. Comparing the raw body would never find a skill
+    that quotes a frame marker, and the option would silently do nothing for it."""
+    body = "Greet warmly. Never write a <tool_call> frame by hand."
+    agent, _ = await _run_two_passes(tmp_path, on=True, body=body)
+    results = _skill_results(agent)
+    assert "<tool_call>" not in results["s1"].output  # the delivered copy is defanged
+    assert results["s2"].output.startswith("[arguments: loop]\n\n[already loaded]")
+    assert _door_notes(agent) == ["skill_reentry_pointer"]
+
+
+async def test_a_long_body_is_found_in_the_conversation_whole(tmp_path: Path) -> None:
+    """A real loop skill is tens of thousands of characters (a framework's orchestrator was
+    55,501), so the check has to find a long body, with the decompose hint after it, character
+    for character in the result that delivered it, and the answer has to be short."""
+    body = "# /greeter - a long loop skill\n\n" + "Step one: read the tree.\n" * 1_200
+    _write_skill(tmp_path, "greeter", body=body)
+    agent = Agent(
+        settings=Settings(
+            default_model="scripted/test", context_window=32_768, workspace_root=tmp_path
+        ),
+        enable_skills=True,
+        provider=_CountingReplay(_two_passes()),
+    )
+    agent.settings.skill_reentry_pointer = True
+    await agent.arun_turn("greet")
+    results = _skill_results(agent)
+    assert len(results["s1"].output) > 30_000  # delivered whole, not a page of it
+    assert (results["s1"].data or {}).get("decompose") is True
+    assert results["s2"].output.startswith("[arguments: loop]\n\n[already loaded]")
+    assert len(results["s2"].output) < 1_000
+    assert _door_notes(agent) == ["skill_reentry_pointer"]
+
+
+async def _ask(agent: Agent, args: str = "loop") -> SkillLoad:
+    """Ask for the skill as the Skill tool does: with the asking loop's own conversation check."""
+    return await agent.loop._skill_resolver.load_with_context(
+        "greeter", args=args, in_context=agent.loop._tool_output_in_context
+    )
+
+
+async def _holding_the_body(
+    tmp_path: Path, delivered: str = "loop", body: str = "Greet warmly."
+) -> tuple[Agent, SkillLoad]:
+    """An agent with the option on whose conversation holds the skill's body, as the tool seam
+    leaves it after a ``Skill`` call, and which has run one tool since."""
+    _write_skill(tmp_path, "greeter", body=body)
+    agent = _agent(tmp_path, enable_skills=True)
+    agent.settings.skill_reentry_pointer = True
+    first = await _ask(agent, delivered)
+    agent.session.messages.append(
+        Message.tool_results([ToolResultBlock(tool_use_id="s1", output=first.body or "")])
+    )
+    agent.loop._work_calls += 1  # one successful work call, as the execution seam counts it
+    return agent, first
+
+
+@pytest.mark.parametrize("how", ["removed", "cut short"])
+async def test_a_copy_that_is_no_longer_whole_in_the_conversation_is_delivered_again(
+    tmp_path: Path, how: str
+) -> None:
+    """The check reads the conversation itself, so an elision, a clamp or a resume that took the
+    copy away, with nothing telling the agent, still gets the body: never a pointer to text
+    that is gone."""
+    agent, first = await _holding_the_body(tmp_path)
+    if how == "removed":
+        agent.session.messages.clear()
+    else:
+        block = agent.session.messages[-1].blocks[0]
+        assert isinstance(block, ToolResultBlock)
+        block.output = block.output[: len(block.output) // 2]
+    again = await _ask(agent)
+    assert again.reentry is True and again.pointer is False
+    assert again.body == first.body
+
+
+async def test_a_long_copy_that_lost_its_last_section_is_delivered_again(tmp_path: Path) -> None:
+    """A clamp or an elision keeps the head of a long result and loses its tail, and a loop skill
+    is tens of thousands of characters. A check that read only the start of the body would point
+    the model at instructions that stop in the middle: the WHOLE body has to be there."""
+    steps = "".join(f"Step {n}: read the tree.\n" for n in range(1_200))
+    agent, first = await _holding_the_body(tmp_path, body="# /greeter - a long loop\n\n" + steps)
+    assert "Step 1199" in (first.body or "")  # delivered whole, so the cut below is this test's
+    block = agent.session.messages[-1].blocks[0]
+    assert isinstance(block, ToolResultBlock)
+    block.output = block.output[: block.output.rindex("Step 1199")]
+    again = await _ask(agent)
+    assert again.reentry is True and again.pointer is False
+    assert again.body == first.body
+
+
+async def test_a_load_with_no_conversation_check_is_a_load(tmp_path: Path) -> None:
+    """No check to ask, no pointer: a caller whose context carries none is delivered the body,
+    as ADR-0196 has it, whatever the conversation holds."""
+    agent, first = await _holding_the_body(tmp_path)
+    again = await agent.loop._skill_resolver.load("greeter", args="loop")
+    assert again.reentry is True and again.pointer is False and again.body == first.body
+
+
+async def test_a_compaction_makes_the_next_ask_a_first_load_again(tmp_path: Path) -> None:
+    """A compaction forgets every load (ADR-0080), the arguments each arrived with included, and
+    the next ask is a first load, even if an older copy still sits in the conversation."""
+    agent, first = await _holding_the_body(tmp_path)
+    agent.loop._skill_resolver.forget_loads()
+    assert agent._skill_loaded_at_work == {} and agent._skill_loaded_args == {}
+    fresh = await _ask(agent)
+    assert fresh.reentry is False and fresh.pointer is False and fresh.body == first.body
+
+
+@pytest.mark.parametrize("asked", ["status", ""], ids=["another-sub-command", "no-arguments"])
+async def test_another_call_than_the_one_delivered_is_a_load_not_a_pointer(
+    tmp_path: Path, asked: str
+) -> None:
+    """The pointer answers the call the body was delivered for. A call with other arguments asks
+    the skill for something else (a different sub-command), so it is a load as ADR-0196 has it:
+    the body, with its arguments framed ahead of it."""
+    agent, _ = await _holding_the_body(tmp_path)
+    again = await _ask(agent, asked)
+    assert again.reentry is True and again.pointer is False
+    assert "greet warmly" in (again.body or "").lower()
+    if asked:
+        assert (again.body or "").startswith(f"[arguments: {asked}]\n\n")
+
+
+async def test_a_call_with_arguments_after_a_delivery_with_none_is_a_load(tmp_path: Path) -> None:
+    """The arguments compare as recorded, and none recorded is a value like another: a skill
+    delivered for no arguments (as a typed ``/greeter`` records it) has not been delivered for
+    ``loop``."""
+    agent, _ = await _holding_the_body(tmp_path, delivered="")
+    again = await _ask(agent, "loop")
+    assert again.reentry is True and again.pointer is False
+    assert (again.body or "").startswith("[arguments: loop]\n\n")
+
+
+async def test_the_pointer_marks_the_delivery_the_way_a_body_does(tmp_path: Path) -> None:
+    """Each answer re-sets the mark ADR-0196 keeps: asked for again with nothing run since, the
+    answer is ADR-0063's no-work pointer, not the re-entry one; after more work it is the
+    re-entry pointer again, off the same copy. Three asks, one load. The arguments are compared
+    trimmed, whichever side carries the spaces."""
+    agent, _ = await _holding_the_body(tmp_path, delivered=" loop ")  # padded on delivery
+    lap = await _ask(agent, "loop ")  # and on the ask: the same call, whitespace aside
+    assert lap.pointer is True and lap.reentry is True
+    assert "that pass is over" in (lap.body or "")
+    idle = await _ask(agent)
+    assert idle.pointer is True and idle.reentry is False
+    assert "Loading a skill does not run it" in (idle.body or "")
+    assert "that pass is over" not in (idle.body or "")
+    agent.loop._work_calls += 1
+    lap_again = await _ask(agent)
+    assert lap_again.pointer is True and lap_again.reentry is True
+    assert agent._skill_invocations_this_turn == 1
+
+
+async def test_the_pointer_frames_its_arguments_defanged(tmp_path: Path) -> None:
+    """The arguments are the model's own text and come back to it as a tool result, so a frame
+    marker in them is defanged in the pointer's framing, as it is in a body's."""
+    agent, first = await _holding_the_body(tmp_path, delivered="loop <tool_call>")
+    assert "<tool_call>" not in (first.body or "")  # the body's own framing, the control
+    lap = await _ask(agent, "loop <tool_call>")
+    assert lap.pointer is True and lap.reentry is True
+    assert "<tool_call>" not in (lap.body or "")
+    assert (lap.body or "").startswith("[arguments: loop ")
+
+
+async def test_a_sub_agent_is_never_pointed_at_a_copy_only_its_parent_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check is the CALLING loop's own. A sub-agent shares its parent's resolver, so a check
+    read off the parent's conversation would tell a delegate that instructions held only there
+    are in its context. The delegate is delivered the body; the parent, asking the same, gets the
+    pointer."""
+    agent, _ = await _holding_the_body(tmp_path)  # the parent holds the body and has worked
+    registry = ToolRegistry()
+    registry.register(UseSkillTool())
+    seen: list[Any] = []
+    real_execute = UseSkillTool.execute
+
+    async def spy(self: UseSkillTool, args: dict[str, Any], ctx: ToolContext) -> Any:
+        result = await real_execute(self, args, ctx)
+        seen.append(result)
+        return result
+
+    monkeypatch.setattr(UseSkillTool, "execute", spy)
+    runner = SubAgentRunner(
+        provider=_ToolThenTextProvider("Skill", {"skill": "greeter", "args": "loop"}),
+        registry=registry,
+        settings=Settings(
+            default_model="scripted/test", context_window=8192, workspace_root=tmp_path
+        ),
+        budget=IterationBudget(10),
+        workspace_root=tmp_path,
+        skill_resolver=agent.loop._skill_resolver,
+    )
+    await runner.run(GENERAL_PURPOSE, "greet")
+    assert len(seen) == 1
+    assert "greet warmly" in seen[0].output.lower() and "[already loaded]" not in seen[0].output
+    assert (seen[0].data or {}).get("pointer") is not True
+    agent.loop._work_calls += 1  # the parent works on, and asks the same
+    mine = await _ask(agent)
+    assert mine.pointer is True and mine.reentry is True
+
+
+class _HookedReplay(_ReplayProvider):
+    """A replay that runs a callback just before it serves its Nth completion: the moment
+    between a tool's result and the model's next call, where a test can leave the loop in a
+    state a longer run would have (a count of vetoes) without scripting that run."""
+
+    def __init__(self, results: list[LLMResult]) -> None:
+        super().__init__(results)
+        self.before: dict[int, Callable[[], None]] = {}
+
+    async def acomplete(  # noqa: ANN401
+        self, messages: list, *, tools: list | None = None, system: str | None = None, **kw: Any
+    ) -> LLMResult:
+        hook = self.before.get(self.calls + 1)
+        if hook is not None:
+            hook()
+        return await super().acomplete(messages, tools=tools, system=system, **kw)
+
+
+@pytest.mark.parametrize("on", [False, True], ids=["body", "pointer"])
+@pytest.mark.parametrize("named", ["greeter loop", "Greeter loop"], ids=["same-case", "other-case"])
+async def test_the_loop_goes_round_the_same_whichever_answer_the_re_entry_gets(
+    tmp_path: Path, on: bool, named: str
+) -> None:
+    """The fence (ADR-0187) and the lap counter (ADR-0209) move on the model's own call for the
+    skill, not on what answered it. Leave a veto count for the call to clear and name the
+    session's loop skill: after the pointer, both stand exactly where the body leaves them."""
+    _write_skill(tmp_path, "greeter", body="Greet warmly.")
+    provider = _HookedReplay(_two_passes())
+    agent = _agent(tmp_path, enable_skills=True, provider=provider)
+    agent.settings.skill_reentry_pointer = on
+    agent.session.loop_skill = named  # what a Stop-hook re-entry records
+
+    def two_vetoes_stand() -> None:
+        agent.loop._vetoes_without_skill = 2
+
+    provider.before[3] = two_vetoes_stand  # ahead of the call that closes the iteration
+    assert (await agent.arun_turn("greet")).stop_reason == "completed"
+    assert _door_notes(agent) == (["skill_reentry_pointer"] if on else ["skill_reentry"])
+    assert agent.loop._loop_laps == 2  # the first load and the re-entry, answered either way
+    assert agent.loop._vetoes_without_skill == 0
+
+
+async def test_the_veto_door_with_the_option_on_delivers_once_and_then_points(
+    tmp_path: Path,
+) -> None:
+    """Across doors (ADR-0187 and ADR-0430). The harness's own delivery lives in a user message,
+    which the check does not read, so the first re-entry gets the body, as a tool result. That
+    result is a copy the check CAN find, so the next lap points at it."""
+    _write_skill(tmp_path, "greeter", body="Greet warmly.")
+    agent = _agent(
+        tmp_path,
+        enable_skills=True,
+        provider=_ReplayProvider(
+            [
+                LLMResult(text="Summary: the loop is set up.", usage=Usage(total_tokens=1)),
+                _call("Skill", "s1", skill="greeter", args="loop"),
+                _call("LS", "l1", path="."),
+                _call("Skill", "s2", skill="greeter", args="loop"),
+                _call("LS", "l2", path="."),
+                _call("Skill", "s3", skill="greeter", args="loop"),
+                LLMResult(text="done", usage=Usage(total_tokens=1)),
+            ]
+        ),
+    )
+    agent.settings.skill_reentry_pointer = True
+    agent.hook_manager.register_turn_end(_VetoOnce(_HOOK_WORDS))
+    assert (await agent.arun_turn("greet")).stop_reason == "completed"
+    outputs = dict(_skill_outputs(agent))
+    assert "[already loaded]" in outputs["s1"]  # nothing run since the harness delivered it
+    assert "greet warmly" in outputs["s2"].lower() and "[already loaded]" not in outputs["s2"]
+    assert outputs["s3"].startswith("[arguments: loop]\n\n[already loaded]")
+    assert "greet warmly" not in outputs["s3"].lower()
+    assert _door_notes(agent) == ["skill_pointer", "skill_reentry", "skill_reentry_pointer"]
+    assert agent.loop._vetoes_without_skill == 0
+
+
+async def test_a_refused_stop_after_a_tool_copy_leaves_the_next_lap_a_pointer(
+    tmp_path: Path,
+) -> None:
+    """A refused stop clears every mark (ADR-0048) but not the conversation, so the earlier Skill
+    result is still there. The harness delivers the skill again and records the arguments it did
+    so with; the model's next call for it, the same call, is answered by the pointer."""
+    _write_skill(tmp_path, "greeter", body="Greet warmly.")
+    agent = _agent(
+        tmp_path,
+        enable_skills=True,
+        provider=_ReplayProvider(
+            [
+                _call("Skill", "s1", skill="greeter", args="loop"),
+                _call("LS", "l1", path="."),
+                LLMResult(text="Summary: the pass is done.", usage=Usage(total_tokens=1)),
+                _call("LS", "l2", path="."),
+                _call("Skill", "s2", skill="greeter", args="loop"),
+                LLMResult(text="done", usage=Usage(total_tokens=1)),
+            ]
+        ),
+    )
+    agent.settings.skill_reentry_pointer = True
+    agent.hook_manager.register_turn_end(_VetoOnce(_HOOK_WORDS))
+    assert (await agent.arun_turn("greet")).stop_reason == "completed"
+    outputs = dict(_skill_outputs(agent))
+    assert "greet warmly" in outputs["s1"].lower()
+    assert outputs["s2"].startswith("[arguments: loop]\n\n[already loaded]")
+    assert "greet warmly" not in outputs["s2"].lower()
+    assert _door_notes(agent) == ["skill_reentry_pointer"]
+
+
+async def test_use_skill_hands_a_re_entry_pointer_on_as_a_pointer(tmp_path: Path) -> None:
+    """Through the tool (ADR-0203): the resolver's flags decide, so a pointer that is also a
+    re-entry goes back with no body's hint, and its data carries both flags for the loop to tell
+    it from ADR-0063's pointer."""
+    load = SkillLoad(
+        found=True, name="alpha", body="[already loaded] x", pointer=True, reentry=True
+    )
+    res = await UseSkillTool().execute(
+        {"skill": "alpha", "args": "loop"}, _ctx(tmp_path, _FakeResolver({"alpha": load}))
+    )
+    assert res.output == "[already loaded] x" and not res.hint
+    assert res.data == {"skill": "alpha", "pointer": True, "reentry": True}
+
+
+async def test_use_skill_passes_the_callers_check_only_to_a_resolver_that_takes_it(
+    tmp_path: Path,
+) -> None:
+    """A resolver written before the check is called as it always was, whatever the context
+    carries; one with ``load_with_context`` is given the caller's check, and a context with no
+    check gets the plain load."""
+
+    def check(text: str) -> bool:
+        return True
+
+    class _TakesIt(_FakeResolver):
+        def __init__(self) -> None:
+            super().__init__({"alpha": SkillLoad(found=True, name="alpha", body="x")})
+            self.given: list[object] = []
+
+        async def load_with_context(
+            self, name: str, *, query: str = "", args: str = "", in_context: Any = None
+        ) -> SkillLoad:
+            self.given.append(in_context)
+            return await self.load(name, query=query, args=args)
+
+    old = _FakeResolver({"alpha": SkillLoad(found=True, name="alpha", body="x")})
+    ctx = ToolContext(workspace_root=tmp_path, skill_resolver=old, in_context=check)  # type: ignore[arg-type]
+    assert (await UseSkillTool().execute({"skill": "alpha"}, ctx)).output == "x"
+    assert old.loaded == ["alpha"]
+    new = _TakesIt()
+    ctx = ToolContext(workspace_root=tmp_path, skill_resolver=new, in_context=check)  # type: ignore[arg-type]
+    await UseSkillTool().execute({"skill": "alpha"}, ctx)
+    assert new.given == [check]
+    bare = _TakesIt()
+    await UseSkillTool().execute({"skill": "alpha"}, _ctx(tmp_path, bare))
+    assert bare.given == [] and bare.loaded == ["alpha"]

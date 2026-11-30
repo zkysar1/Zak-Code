@@ -5690,12 +5690,23 @@ class AgentLoop:
                 # (ADR-0196): the pointer is not a load, and the fence keeps counting. The
                 # tool's flag says so, from the resolver that built the text (ADR-0203): a
                 # search of the output would take a BODY that quotes the tag for a pointer.
-                self._note(
-                    "intervention",
-                    f"/{name} asked for again — already loaded, answered with the pointer",
-                    kind="skill_pointer",
-                    skill=name,
-                )
+                if data.get("reentry"):
+                    # ADR-0430: a re-entry answered by the pointer is the loop going round all
+                    # the same, so the fence starts over and the lap counts.
+                    self._note(
+                        "intervention",
+                        f"/{name} asked for again after work — re-entry answered with the pointer",
+                        kind="skill_reentry_pointer",
+                        skill=name,
+                    )
+                    self._skill_went_round(name)
+                else:
+                    self._note(
+                        "intervention",
+                        f"/{name} asked for again — already loaded, answered with the pointer",
+                        kind="skill_pointer",
+                        skill=name,
+                    )
                 continue
             if not name:
                 continue
@@ -5707,17 +5718,23 @@ class AgentLoop:
                     skill=name,
                 )
             self._register_skill_load(name)  # a paged skill starts over at page 1 (ADR-0067)
-            self._vetoes_without_skill = 0  # a skill ran: the ADR-0187 fence starts over
-            loop_skill = str(self.session.loop_skill or "").split()
-            if loop_skill and loop_skill[0].lower() == name.lower():
-                # ADR-0209: the body of the skill a hook named as this session's loop, loaded
-                # by the model itself: the loop went round. Until a hook has named one, no
-                # skill is known to be the loop and nothing is a lap.
-                self._loop_laps += 1
+            self._skill_went_round(name)
             steps = self._seed_skill_skeleton(name, block.output, seeded)
             if steps:
                 out.append((name, steps))
         return out
+
+    def _skill_went_round(self, name: str) -> None:
+        """The model's own call for a skill ran: the ADR-0187 fence starts over, and a call for
+        the skill a hook named as this session's loop is a lap — whether it was answered by the
+        body or, at a re-entry, by the pointer (ADR-0430)."""
+        self._vetoes_without_skill = 0  # a skill ran: the ADR-0187 fence starts over
+        loop_skill = str(self.session.loop_skill or "").split()
+        if loop_skill and loop_skill[0].lower() == name.lower():
+            # ADR-0209: the skill a hook named as this session's loop, called by the model
+            # itself: the loop went round. Until a hook has named one, no skill is known to be
+            # the loop and nothing is a lap.
+            self._loop_laps += 1
 
     # ── skill paging: one section at a time, turned by the plan (ADR-0067) ─────────────
 

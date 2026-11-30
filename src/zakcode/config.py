@@ -520,6 +520,17 @@ class Settings(BaseSettings):
     skill_invocation_budget: int = Field(
         default=0, ge=0, description="Max model-driven Skill invocations per turn (0 = off)."
     )
+    # Answer a model's re-entry of a skill — the same skill, the same arguments, asked for again
+    # after it has run tools on the body — with a pointer to the copy already in the conversation
+    # instead of a second copy (ADR-0430). Off by default: ADR-0196 delivers the body at every
+    # re-entry because a pointer ended a perpetual loop twice (2026-08-26, 2026-09-18). Turn it on
+    # only for a deployment that has measured its model closing iterations on the pointer. It is
+    # used only while the body is still in the conversation; otherwise, and with the option off,
+    # the body is delivered as before.
+    skill_reentry_pointer: bool = Field(
+        default=False,
+        description="Answer a skill's re-entry with a pointer while its body is in context.",
+    )
     # Fold the workspace README.md into the agent's project-context block (alongside the discovered
     # AGENTS.md / CLAUDE.md / ZAK.md guides). The guides are always loaded; this toggles ONLY the
     # README, which is human-facing and can be large — content/total caps still bound it. Default
