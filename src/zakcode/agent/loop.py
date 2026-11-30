@@ -3545,6 +3545,25 @@ class AgentLoop:
         """
         self._trace.note(kind, detail, **data)
 
+    def _note_difficulty(self, verdict: Any, user_text: str, context_frac: float) -> None:
+        """Record the difficulty verdict on the turn's trace (ADR-0429).
+
+        One ``"classify"`` event per consult: the category, the skill it named, where the verdict
+        came from (``verdict.source``), and the request length and context fraction it was judged
+        on. Paired with the same trace's ``"stop"`` event (``escalated`` says whether the soft
+        latch overruled a quick pick), it is one labelled example for a classifier that needs no
+        model call. ``getattr`` keeps a classifier stub that returns a bare category tuple working.
+        """
+        self._note(
+            "classify",
+            verdict.category,
+            category=verdict.category,
+            skill=getattr(verdict, "skill", None),
+            source=getattr(verdict, "source", "model"),
+            request_chars=len(user_text),
+            context_frac=round(context_frac, 4),
+        )
+
     def _stream_sample(self) -> dict[str, Any] | None:
         """The provider's sample of the last stream's raw deltas, when it keeps one.
 
@@ -9430,6 +9449,7 @@ class AgentLoop:
                 ):
                     verdict = await self.difficulty_classifier(user_text, ctx_frac)
                     base_difficulty = verdict.category
+                    self._note_difficulty(verdict, user_text, ctx_frac)
                     # Skill intent (ADR-0035): the request names its skill in prose — hold
                     # the turn to it like a typed /slash, and rebuild the call so the model
                     # sees the seeded step on THIS iteration.
@@ -11164,6 +11184,7 @@ class AgentLoop:
                     ):
                         verdict = await self.difficulty_classifier(user_text, ctx_frac)
                         base_difficulty = verdict.category
+                        self._note_difficulty(verdict, user_text, ctx_frac)
                         # Skill intent (ADR-0035) — see the buffered twin.
                         if verdict.skill is not None:
                             if self._hand_user_only_skill_to_operator(verdict.skill):
