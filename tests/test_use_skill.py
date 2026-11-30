@@ -1474,7 +1474,8 @@ async def test_another_call_than_the_one_delivered_is_a_load_not_a_pointer(
 
 async def test_a_call_with_arguments_after_a_delivery_with_none_is_a_load(tmp_path: Path) -> None:
     """The arguments compare as recorded, and none recorded is a value like another: a skill
-    delivered for no arguments (a typed ``/greeter``) has not been delivered for ``loop``."""
+    delivered for no arguments (as a typed ``/greeter`` records it) has not been delivered for
+    ``loop``."""
     agent, _ = await _holding_the_body(tmp_path, delivered="")
     again = await _ask(agent, "loop")
     assert again.reentry is True and again.pointer is False

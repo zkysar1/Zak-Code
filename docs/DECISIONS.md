@@ -26267,10 +26267,11 @@ Decision.
   body. `SkillLoad` carries `pointer` and `reentry` together, the Skill result's data carries both
   flags, and the trace names the door `skill_reentry_pointer`.
 - A copy the harness delivers (a typed `/<skill>`, a vetoed stop's re-delivery) is a user message,
-  which the check does not read, so it never makes a pointer possible by itself: where the
-  harness's copy is the only one, the re-entry is a body, and the lap after it points at that. A
-  vetoed stop's re-delivery records the arguments it was made for; a typed `/<skill>` records none,
-  so the first `Skill` call that follows it is a load.
+  which the check does not read, so it never makes a pointer possible by itself. A vetoed stop's
+  re-delivery records the arguments it was made for; a typed `/<skill>` records none, even when it
+  was typed with arguments. Neither decides what the next `Skill` call gets: where the harness's
+  copy is the only one, a call after work is a body, a call with nothing run since gets ADR-0063's
+  pointer, and the lap after the body points at that.
 
 Alternatives rejected. On by default: ADR-0196 measured a pointer at this door ending a loop (in
 other words than these), and whether a model closes iterations on THIS pointer is unmeasured, so it
