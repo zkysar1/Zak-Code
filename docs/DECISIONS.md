@@ -22931,6 +22931,11 @@ Not verified.
 - A browser. The page's script ran under node against a live server, as ADR-0286's tests run it.
 - A real provider failing; the tests' providers raise.
 
+**Amended by ADR-0423 (2026-11-28):** a compaction that summarizes, and the elision it falls back
+to, first drop the `read_rule` asks a request does not carry, with their answers. An end moves back
+by the messages dropped before it, then with the messages it followed as above; after such a drop,
+an elision keeps every message but the dropped ones.
+
 ## ADR-0362: a page showing another chat keeps its chat list current, and says when a chat waits on a permission
 
 Status: accepted. 2026-11-04. Builds on ADR-0319 (the chat list, and viewing a chat that is not
@@ -26389,14 +26394,15 @@ buffered, and a cut-off first answer still continued.
 ## ADR-0423: a compaction drops the rule lookups a request does not carry
 
 Status: accepted. 2026-11-28. Follows ADR-0400 on the compaction side, and changes the last
-sentence of its harness line and of ADR-0387's pinned-rule pointer.
+sentence of its harness line and of ADR-0387's pinned-rule pointer. Amends ADR-0361 for the turn
+ends a compaction moves.
 
 Context. ADR-0400 sends a completion that only asked `read_rule` for rules the model holds, with
 the tool message answering it, as one harness line, and the session keeps both messages. A
 compaction reads the session, so the summarizer was handed every such ask and its pointer answer,
-and the kept tail could be a run of them: the lookup-loop fence (ADR-0422) compacts in the middle
-of a run, so the next window could open on the run it was meant to end. The harness line and the
-pinned-rule pointer both told the model to apply the rule to the step it was on.
+and the kept tail could be a run of them: a compaction in the middle of a run, by size or on
+overflow, could open the next window on that run. The harness line and the pinned-rule pointer
+both told the model to apply the rule to the step it was on.
 
 What was measured, before building. One served worker session, read from its own transcript
 (tool names, times, rule names, fixed answer labels, and counts of rule names in each summary
@@ -26409,8 +26415,7 @@ hour (26, 47 and 33 for that rule): a new window did not end the run. In the two
 completions that only asked for it (84 asks) took 51.8 of the session's 86.4 model-minutes (60%;
 a completion's minutes are the time from the record before it). In ten other worker sessions over
 the same two hours such completions took 0 to 27%. The compaction at 05:56 came at 67k tokens of
-a 131k window, right after six such completions with no other call between: the fence's
-compaction, by its size and trigger.
+a 131k window, right after six such completions with no other call between.
 
 Decision.
 - `_compact_or_elide` hands the compactor `_drop_pointer_asks(session.messages)`: the history
@@ -26418,6 +26423,10 @@ Decision.
   and with no line in its place. The summarizer never reads such a pair, and the history a
   compaction installs (summary, carried rules, kept tail) holds none. The elision fallback
   (ADR-0083) is handed the same list.
+- Each turn end (ADR-0361) moves back by the messages dropped before it, then with the messages
+  it followed: `_compact_or_elide` hands `Session.shift_turn_ends` where the dropped messages
+  stood, on the summary path and on the elision fallback. An end that followed a dropped pair
+  moves with the last message kept before it.
 - What ADR-0400 sends as it is stays: a first read, a `refresh=true` text, an error, a refusal
   (ADR-0399), a batch with another tool, text beside the call. A lookup that brought something
   back is summarized as before.
@@ -26431,10 +26440,16 @@ Decision.
 
 Consequences.
 - The counters read their own state, not the messages, and are unchanged: ADR-0399's run, the doom
-  guard (ADR-0391), the ask count a carry ranks by (ADR-0386) and the fence (ADR-0422). A pointer's
-  ask number starts over after a compaction, as before.
+  guard (ADR-0391) and the ask count a carry ranks by (ADR-0386). A pointer's ask number starts
+  over after a compaction, as before.
 - A compaction's outcome line counts the session before the drop, so "compacted N → M" includes
   the dropped pairs.
+- `elide_now`, the second rung of the overflow recovery (ADR-0083), is still handed the session's
+  own list, so what it installs keeps every such pair.
+- A compaction soon after one that summarized, with only such lookups in between, now does
+  nothing: the drop leaves nothing older than the kept tail but the summary and the rules carried
+  after it, so the compactor answers "nothing old enough to compact" and the session keeps the
+  pairs, where before this ADR it compacted.
 - Not measured yet: how fast the asks fall in a session whose summary already names the rule. The
   earlier summary is folded into the next (ADR-0330), so the names it carries go only as later
   summaries condense it. The wording is the smaller lever: ADR-0400 measured that new words for

@@ -4386,7 +4386,12 @@ class AgentLoop:
         return f"context near the window — {outcome}"
 
     def _adopt_compacted(
-        self, messages: list[Message], *, summary: str | None = None, trigger: str = ""
+        self,
+        messages: list[Message],
+        *,
+        summary: str | None = None,
+        trigger: str = "",
+        dropped: Sequence[int] = (),
     ) -> None:
         """Install a compacted transcript and drop every cache keyed to the old one.
 
@@ -4411,9 +4416,12 @@ class AgentLoop:
         before = len(self.session.messages)
         pre_tokens = self.session.prompt_anchor_tokens  # measured, and about to be forgotten
         self.session.messages[:] = messages
-        # ADR-0361; the rules carried after the summary lead the kept tail too (ADR-0386).
+        # ADR-0361; the rules carried after the summary lead the kept tail too (ADR-0386), and
+        # an end moves back by the messages the compaction dropped before it (ADR-0423).
         head = 2 if len(messages) > 1 and is_carried_rules(messages[1]) else 1
-        self.session.shift_turn_ends(before, summarized=summary is not None, head=head)
+        self.session.shift_turn_ends(
+            before, summarized=summary is not None, head=head, dropped=dropped
+        )
         self._mark_transcript_compacted(
             summary, trigger=trigger, before=before, pre_tokens=pre_tokens
         )
@@ -4715,8 +4723,11 @@ class AgentLoop:
             ):
                 return await self._summarize_for_compaction(old)
 
-        # ADR-0423: lookups that brought back nothing are neither summarized nor kept.
+        # ADR-0423: lookups that brought back nothing are neither summarized nor kept, and each
+        # turn end moves back by the messages dropped before it (ADR-0361).
         history = _drop_pointer_asks(self.session.messages)
+        handed = {id(message) for message in history}
+        dropped = [i for i, m in enumerate(self.session.messages) if id(m) not in handed]
         try:
             result = await self.compactor.compact(
                 history,
@@ -4763,7 +4774,9 @@ class AgentLoop:
             )
         # ``summary`` is None when the summarizer failed and only tool outputs were elided:
         # nothing was summarized, so the transcript gets no compaction rows (ADR-0206).
-        await self._install_compaction(messages, outcome, summary=summary, trigger=trigger)
+        await self._install_compaction(
+            messages, outcome, summary=summary, trigger=trigger, dropped=dropped
+        )
         return True, outcome
 
     async def _fire_pre_compact(self, trigger: str) -> None:
@@ -4790,8 +4803,9 @@ class AgentLoop:
         *,
         summary: str | None = None,
         trigger: str = "",
+        dropped: Sequence[int] = (),
     ) -> None:
-        self._adopt_compacted(messages, summary=summary, trigger=trigger)
+        self._adopt_compacted(messages, summary=summary, trigger=trigger, dropped=dropped)
         if summary is not None:
             # ADR-0241 amendment: the summary's size rides on the cost record. The summarizer's
             # completion tokens include a reasoning model's thinking (llama.cpp bills it there),
