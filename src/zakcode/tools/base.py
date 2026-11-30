@@ -216,7 +216,8 @@ class SkillLoad(BaseModel):
     path: str | None = None
     #: True when this load delivered a body the turn ALREADY held, because the model had
     #: acted on it since (ADR-0196): a loop's re-entry, not a redundant reload. The body is
-    #: handed over exactly as a first load is; the flag is for the trace.
+    #: handed over exactly as a first load is; the flag is for the trace. With ``pointer``
+    #: also set, the re-entry was answered by the pointer instead (ADR-0430, opt-in).
     reentry: bool = False
     #: True when ``body`` is NOT the skill's instructions but the answer to a redundant call:
     #: the ``[already loaded]`` pointer (ADR-0063), a paged skill's current section again
@@ -253,6 +254,12 @@ class SkillResolver(Protocol):
         (sub-agents) must pass a non-empty ``query`` (the loop stamps ``caller_query`` for this)."""
         ...
 
+    # Optional, like ``forget_loads`` below:
+    # ``load_with_context(name, *, query, args, in_context)``, :meth:`load` plus the CALLER's
+    # conversation check (``ToolContext.in_context``, ADR-0372). The tool calls it when the
+    # resolver has it and the context carries a check (ADR-0430): a sub-agent shares its
+    # parent's resolver, so only the caller can say what its own conversation holds.
+    #
     # Optional (not part of the structural check, so a minimal test double still satisfies
     # the protocol): ``forget_loads() -> None`` — forget which bodies are "already loaded"
     # this turn (ADR-0080). The loop looks it up with getattr right after a compaction: the
