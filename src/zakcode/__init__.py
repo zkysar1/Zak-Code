@@ -1887,7 +1887,7 @@ class Agent:
         )
 
         if not should_consult_classifier(user_text, context_frac):
-            return DifficultyVerdict("deep_code")  # long / large-context -> capable coder, no call
+            return DifficultyVerdict("deep_code", source="fast_path")  # long/large: deep, no call
         provider, model = self._resolve_task_provider("classify")
         # model_catalog (ADR-0109) is what the model may RUN; the user-only commands travel
         # separately (ADR-0127) so the classifier can NAME one without the loop ever seeding
@@ -1914,7 +1914,7 @@ class Agent:
                     temperature=0.0,
                 )
         except ProviderError:
-            return DifficultyVerdict("deep_code")  # classifier unavailable -> fail UP
+            return DifficultyVerdict("deep_code", source="provider_error")  # fail UP
         with contextlib.suppress(Exception):  # accounting must never break routing
             self.session.add_usage(result.usage, model=model, side_call="difficulty_classifier")
             if self._shared_budget is not None:
@@ -1924,7 +1924,9 @@ class Agent:
         try:
             data = coerce_structured(result.text, schema=DIFFICULTY_SCHEMA)
         except StructuredValidationError:
-            return DifficultyVerdict("deep_code")  # output was not schema-valid JSON -> fail UP
+            return DifficultyVerdict(
+                "deep_code", source="invalid_output"
+            )  # not schema-valid: fail UP
         verdict = parse_verdict(data, known=[name for name, _desc in listed])
         if verdict.skill is not None:
             # ADR-0036: the deterministic floor under "never guess" — a skill the request is
