@@ -26310,3 +26310,92 @@ is answered by the pointer; the fence reset and the lap count identical with the
 the vetoed-stop door with the option on, one body and then a pointer, and with an earlier tool copy
 in the conversation a pointer straight away; and the Skill tool handing the caller's check only to
 a resolver that takes it, with the result carrying both flags.
+
+
+## ADR-0432: a stored user message says who wrote it, and the transcript returns that
+
+Status: accepted. 2026-11-30. Builds on ADR-0041 (the transcript route), ADR-0211 (what a
+SessionStart hook says reaches the model), ADR-0335 (a skill turn reads as the command typed) and
+ADR-0344 (the page draws a hook's words as a note, not as a typed line).
+
+Context. A user-role message in the session document is one of four kinds of thing: a line that came
+in through a door, a line the loop or the server wrote itself (a rail, a verify note, the files read
+back after a write, a skill delivered for a turn-end hook, a wake-up, a finished background task, the
+idle nudge), what a SessionStart hook said, and the world reporting itself. The transcript route
+returned all four as `role: user` and marked only the hook's (ADR-0344). A reader that must show the
+conversation as it was said had to guess the writer from the first characters of a line, and the
+guess fails two ways. A skill the harness delivers for a turn-end veto or a loop wake-up is shown as
+the command typed (ADR-0335), so nothing in its words tells it from the same command typed by a
+person. And a person who types a line that starts like one of the loop's own tags is taken for the
+loop. Each new kind of line the loop learns to write would need a new guess in every reader.
+
+Decision.
+1. `Message.written_by` is `None` or one of `said`, `harness`, `hook`, `perception`, set by the code
+   that creates the message, at the moment it does. `said` is a line that arrived through a door the
+   loop reads: a typed line, a say, a request body, a say or a skill typed into a running turn. A
+   person can have said it and so can a client of the daemon, and the loop cannot tell which, so the
+   mark does not claim a person. `harness` is a line the loop or the server wrote, `hook` is what a
+   SessionStart hook said, and `perception` is the world reporting itself.
+2. The turn doors of the loop and of `Agent` take `written_by` (default `said`). The server passes
+   `harness` only for a turn it composed itself: a due wake-up, a finished background task's report,
+   a line a restart carried across, the idle nudge's line and the digest prompt that ends a run. A
+   say, a chat message and a nudge folded in front of a say stay `said`. The terminal REPL does the
+   same for the lines its input door hands over as the harness's own (a due wake-up, a finished
+   background command's report, a continuation kick); a typed or said line stays `said`. An agent
+   written before the mark, which takes the text alone, still serves every turn a person sends.
+3. A message the loop rewrites to a shorter one (an ended skill's body, elided) keeps its mark.
+4. The transcript route returns `written_by` on each user-role message: null on an assistant message
+   and on a user message stored before the mark. A document stored before the mark loads with
+   `None`, and a mark this build does not know loads as it is, since the field is a plain string.
+   Schema v1 stays append-only with no version bump: an older build ignores the field and drops it at
+   its next save, and a reader of that conversation falls back to the words, as it did.
+5. A test reads the loop's source and fails for a site that builds a user message without saying who
+   wrote it, unless the site builds a view for one request and never stores it. A writer added later
+   without a mark is a failing test, not a line that reads as `said`.
+
+Alternatives rejected. Reading the first characters of the words: it is what readers did, and it
+fails for a skill delivered as the command typed and for a person's line that starts like a tag.
+Deriving the mark at the route from the words: the same guess, moved to one place. A boolean for
+"automated": it loses the difference between the loop's line, a hook's words and a perception, which
+a reader draws differently (ADR-0344 draws a hook's words as a note). A separate index beside the
+session document: a second record to keep in step with the first, which a resume or a compaction can
+leave behind. Marking assistant messages: every one is the model's. A schema version bump: a build
+that predates it refuses the document (`SessionVersionError`), and a served vessel can be moved back
+to an older build.
+
+Consequences. A reader can tell who wrote a user-role row without reading its words, including where
+the words cannot say. The page and the terminal client draw the rows as before: the field is
+additive and nothing in this repository reads it yet, so no drawing changes with it. A reader outside
+it, such as a web app that shows the transcript to a person, can leave out what the daemon wrote by
+this field and keep the first-characters guess for rows with no mark. A row stored before this change
+stays unmarked for good.
+
+Not claimed. That `said` means a person typed it: a client of the daemon writes through the same
+doors. That every stored user message carries a mark: a skill invoked through `Agent.invoke_skill`,
+whose caller can be a person or a program, is stored unmarked, as is every document from before the
+change. That the say inbox can say who wrote a line: the launch ceremony's `/start` and a run's
+ending `/stop` are written to the same file as a person's say and arrive `said`, so a reader that
+must drop them reads their words. That an older build keeps the field through a save. That a
+conversation copied out of the daemon by another reader keeps the field: a copy that writes the words
+alone has no mark. That a row the watch bus replays carries the mark: the bus's `user_message`
+event holds the text alone, so the user row of a running turn, which a reader joins from the replay,
+has none and a reader falls back to the words for it.
+
+The proof. `tests/test_written_by_mark.py` pins: the field absent unless a writer sets it, written to
+the session document and read back, a document from before it loading unmarked, and an unknown kind
+loading; a typed turn marked `said` on the buffered and the streamed door, and a turn entered as the
+harness marked so; the `Agent` handing the caller's mark to the loop on every turn door, sync and
+async; a SessionStart hook's words marked `hook`; a say and a skill typed into a running turn marked
+`said`; a perception marked `perception` on both of its doors; a skill the harness delivers for a veto,
+the rails around it, a plain turn-end refusal, the notice of a changed workspace input, a write's
+read-back and the read-back as built each marked `harness`; the server's say marked `said`, a due
+wake-up, the idle nudge's line, a line carried across a restart, a finished background command's
+report and the digest prompt that ends a run marked `harness`, a nudge folded in front of a say
+leaving it `said`, and a `/chat` and `/chat/stream` message marked `said`; the terminal REPL handing
+a due wake-up and the kick a restart hands the new build to their turns as `harness`, and a said
+line and a line typed during a turn as `said`; the transcript route returning each user row's mark
+and null on the rest; and the source census of item 5. Forty sabotages of a mark (removed from a
+writer, set to the wrong kind, dropped on the way to the document or to the route) are each caught
+by one of them: each sabotage was applied to the source with the tests green before it, turned them
+red, was restored byte for byte and left them green. The stand-in agents and loop stubs of six other
+test files take the new keyword.
