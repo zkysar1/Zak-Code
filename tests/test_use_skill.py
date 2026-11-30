@@ -1323,6 +1323,9 @@ async def test_a_re_entry_with_its_body_in_context_gets_the_pointer(
     assert answer.output.startswith("[arguments: loop]\n\n[already loaded] Nothing new was")
     assert "greet warmly" not in answer.output.lower()
     assert "that pass is over" in answer.output and "from where you are" not in answer.output
+    # Where the copy is: any earlier tool result may hold it, so the answer does not call it a
+    # Skill result.
+    assert "earlier in this conversation" in answer.output and "Skill result" not in answer.output
     # Handed on as a pointer (ADR-0203): no body's hint, and the trace names which door it was.
     assert (answer.data or {}).get("pointer") is True and "Hint:" not in answer.output
     assert (answer.data or {}).get("reentry") is True
@@ -1386,10 +1389,12 @@ async def _ask(agent: Agent, args: str = "loop") -> SkillLoad:
     )
 
 
-async def _holding_the_body(tmp_path: Path, delivered: str = "loop") -> tuple[Agent, SkillLoad]:
+async def _holding_the_body(
+    tmp_path: Path, delivered: str = "loop", body: str = "Greet warmly."
+) -> tuple[Agent, SkillLoad]:
     """An agent with the option on whose conversation holds the skill's body, as the tool seam
     leaves it after a ``Skill`` call, and which has run one tool since."""
-    _write_skill(tmp_path, "greeter", body="Greet warmly.")
+    _write_skill(tmp_path, "greeter", body=body)
     agent = _agent(tmp_path, enable_skills=True)
     agent.settings.skill_reentry_pointer = True
     first = await _ask(agent, delivered)
@@ -1414,6 +1419,21 @@ async def test_a_copy_that_is_no_longer_whole_in_the_conversation_is_delivered_a
         block = agent.session.messages[-1].blocks[0]
         assert isinstance(block, ToolResultBlock)
         block.output = block.output[: len(block.output) // 2]
+    again = await _ask(agent)
+    assert again.reentry is True and again.pointer is False
+    assert again.body == first.body
+
+
+async def test_a_long_copy_that_lost_its_last_section_is_delivered_again(tmp_path: Path) -> None:
+    """A clamp or an elision keeps the head of a long result and loses its tail, and a loop skill
+    is tens of thousands of characters. A check that read only the start of the body would point
+    the model at instructions that stop in the middle: the WHOLE body has to be there."""
+    steps = "".join(f"Step {n}: read the tree.\n" for n in range(1_200))
+    agent, first = await _holding_the_body(tmp_path, body="# /greeter - a long loop\n\n" + steps)
+    assert "Step 1199" in (first.body or "")  # delivered whole, so the cut below is this test's
+    block = agent.session.messages[-1].blocks[0]
+    assert isinstance(block, ToolResultBlock)
+    block.output = block.output[: block.output.rindex("Step 1199")]
     again = await _ask(agent)
     assert again.reentry is True and again.pointer is False
     assert again.body == first.body
@@ -1452,6 +1472,15 @@ async def test_another_call_than_the_one_delivered_is_a_load_not_a_pointer(
         assert (again.body or "").startswith(f"[arguments: {asked}]\n\n")
 
 
+async def test_a_call_with_arguments_after_a_delivery_with_none_is_a_load(tmp_path: Path) -> None:
+    """The arguments compare as recorded, and none recorded is a value like another: a skill
+    delivered for no arguments (a typed ``/greeter``) has not been delivered for ``loop``."""
+    agent, _ = await _holding_the_body(tmp_path, delivered="")
+    again = await _ask(agent, "loop")
+    assert again.reentry is True and again.pointer is False
+    assert (again.body or "").startswith("[arguments: loop]\n\n")
+
+
 async def test_the_pointer_marks_the_delivery_the_way_a_body_does(tmp_path: Path) -> None:
     """Each answer re-sets the mark ADR-0196 keeps: asked for again with nothing run since, the
     answer is ADR-0063's no-work pointer, not the re-entry one; after more work it is the
@@ -1469,6 +1498,17 @@ async def test_the_pointer_marks_the_delivery_the_way_a_body_does(tmp_path: Path
     lap_again = await _ask(agent)
     assert lap_again.pointer is True and lap_again.reentry is True
     assert agent._skill_invocations_this_turn == 1
+
+
+async def test_the_pointer_frames_its_arguments_defanged(tmp_path: Path) -> None:
+    """The arguments are the model's own text and come back to it as a tool result, so a frame
+    marker in them is defanged in the pointer's framing, as it is in a body's."""
+    agent, first = await _holding_the_body(tmp_path, delivered="loop <tool_call>")
+    assert "<tool_call>" not in (first.body or "")  # the body's own framing, the control
+    lap = await _ask(agent, "loop <tool_call>")
+    assert lap.pointer is True and lap.reentry is True
+    assert "<tool_call>" not in (lap.body or "")
+    assert (lap.body or "").startswith("[arguments: loop ")
 
 
 async def test_a_sub_agent_is_never_pointed_at_a_copy_only_its_parent_holds(
@@ -1528,8 +1568,9 @@ class _HookedReplay(_ReplayProvider):
 
 
 @pytest.mark.parametrize("on", [False, True], ids=["body", "pointer"])
+@pytest.mark.parametrize("named", ["greeter loop", "Greeter loop"], ids=["same-case", "other-case"])
 async def test_the_loop_goes_round_the_same_whichever_answer_the_re_entry_gets(
-    tmp_path: Path, on: bool
+    tmp_path: Path, on: bool, named: str
 ) -> None:
     """The fence (ADR-0187) and the lap counter (ADR-0209) move on the model's own call for the
     skill, not on what answered it. Leave a veto count for the call to clear and name the
@@ -1538,7 +1579,7 @@ async def test_the_loop_goes_round_the_same_whichever_answer_the_re_entry_gets(
     provider = _HookedReplay(_two_passes())
     agent = _agent(tmp_path, enable_skills=True, provider=provider)
     agent.settings.skill_reentry_pointer = on
-    agent.session.loop_skill = "greeter loop"  # what a Stop-hook re-entry records
+    agent.session.loop_skill = named  # what a Stop-hook re-entry records
 
     def two_vetoes_stand() -> None:
         agent.loop._vetoes_without_skill = 2
