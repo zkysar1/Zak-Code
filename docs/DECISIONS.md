@@ -26212,3 +26212,98 @@ event with its category, `source="model"`, no skill, the request length and a co
 its `stop` event has `escalated` false; the streaming twin notes the event with a fail-up verdict's
 `source`; and `Agent._classify_difficulty` returns `fast_path`, `provider_error` and
 `invalid_output` on a long request, a provider error and output that is not JSON.
+
+
+## ADR-0430: a skill's re-entry can be answered by a pointer while its body is still whole in the conversation (opt-in)
+
+Status: accepted. 2026-11-30. Narrows ADR-0196's "a re-entry gets the body" for a deployment that
+chooses it, on ADR-0372's conversation check. Off by default.
+
+Context. ADR-0196 answers a skill asked for again after the model has run tools on it, a re-entry
+and the call a perpetual loop closes every iteration on, with a second copy of the body, because
+ADR-0063's pointer there ended a loop twice (2026-08-26, 2026-09-18). It named the price: one body
+per iteration in the conversation, and an earlier compaction. For a loop skill of tens of thousands
+of characters that price is most of the conversation.
+
+What was measured, before building. One served first run, read from its transcript (472 records, 21
+minutes). The loop skill, 55,501 characters, was loaded 34 times: 1,887,034 characters, 63.9% of the
+run's 2,953,864 message characters (skill results of every kind were 66.42%). The run compacted 12
+times, 72 to 150 seconds apart, at 122,450 to 139,926 tokens, and the loop skill was loaded 2, 3, 3,
+3, 2, 2, 4, 2, 4, 3, 3, 3 and 0 times in the 13 windows between the compactions. The first load in a
+window has to be a body, since a compaction takes the copy away; the other 22 of the 34 came with an
+earlier load's copy still in the same window. That is the most this change can answer by pointer:
+22 x 55,501 = 1,221,022 characters, 41.3% of the run's message characters. It is an upper bound: the
+transcript does not show whether each of the 22 repeated the arguments of the delivery, or whether a
+tool result rather than a harness message held the copy.
+
+Decision.
+- `Settings.skill_reentry_pointer` (`ZAKCODE_SKILL_REENTRY_POINTER`), default false. With it off
+  nothing changes. It is a measurement switch and an exception to the no-knobs ruling, for the
+  reason ADR-0164 and ADR-0168 were: a pointer at this door ended a loop twice in another form, and
+  in this one it is unmeasured. It is not meant to stay: once a served run has read it, the next
+  change makes the pointer the one behaviour, or deletes it, and the setting goes (one way of doing
+  things).
+- With it on, a re-entry (ADR-0196's test, unchanged: the same unchanged body, no section open, the
+  work count moved since it arrived) is answered by a pointer when two more things hold: the call
+  carries the arguments the body was delivered for (compared trimmed on both sides), and the CALLING
+  loop's own check (`ToolContext.in_context`, ADR-0372's `_tool_output_in_context`) finds the
+  defanged body character for character in a tool result of its own conversation. Otherwise the
+  body is delivered as ADR-0196 has it, and so it is whenever no check is at hand.
+- The check is the caller's, never the resolver's. A sub-agent shares its parent's resolver but has a
+  conversation of its own, so a check read off the parent's would tell a delegate that instructions
+  held only there are in its context. The tool hands its context's check to the resolver through an
+  optional `load_with_context` (a resolver without it is called as before), and a sub-agent is
+  answered by a pointer only for a copy its own conversation holds.
+- The pointer says what to do, as ADR-0196's no-work pointer does: the full instructions are in the
+  conversation, unchanged, earlier on (it does not say where, since any tool result may hold the
+  copy); the model has run tools on them since, so that pass is over; start the next pass now from
+  their first step; the next action is that step's tool call, not another Skill call and not a
+  summary. The call's arguments are framed ahead of it (ADR-0203).
+- The answer marks the delivery as a body does: the work count is re-recorded, so a second ask with
+  nothing run since is ADR-0063's no-work pointer, and one after more work is the re-entry pointer
+  again, off the same copy.
+- It loads nothing: no budget is drawn and no selection signal fires. The loop still counts the call
+  as the model going round: ADR-0187's fence starts over and ADR-0209's lap counter moves, as for a
+  body. `SkillLoad` carries `pointer` and `reentry` together, the Skill result's data carries both
+  flags, and the trace names the door `skill_reentry_pointer`.
+- A copy the harness delivers (a typed `/<skill>`, a vetoed stop's re-delivery) is a user message,
+  which the check does not read, so it never makes a pointer possible by itself. The arguments it
+  was delivered for are recorded, but a re-entry is answered by the pointer only when a tool result
+  holds the copy. Where the harness's copy is the only one, the re-entry is a body, and the lap
+  after it points at that.
+
+Alternatives rejected. On by default: ADR-0196 measured a pointer at this door ending a loop (in
+other words than these), and whether a model closes iterations on THIS pointer is unmeasured, so it
+is a choice made after reading a trace.
+Replacing each earlier copy with a marker when a newer one arrives: the edit sits in the middle of
+the conversation, so every message after it is sent again uncached on a provider that caches the
+prompt prefix, and the cost moves instead of falling. A pointer with no check of the conversation:
+ADR-0080 forgets the marks at a compaction, but an elision, a clamp or a resume takes the copy away
+with nothing to reset, and the pointer would name text that is gone. A check read off the
+resolver's own agent: a sub-agent shares that resolver, so a delegate could be pointed at a copy
+only its parent holds. A work-call threshold:
+ADR-0196 found no count that separates losing one's place from finishing a pass.
+
+Consequences. With the option on, a loop's window holds one copy of its skill rather than one per
+iteration, so it runs longer between compactions and each call carries fewer characters. A compaction
+still takes the copy away, and the next re-entry is a body again.
+
+Not claimed. That any model closes an iteration on the pointer: the first run with the option on
+reads it, from the `skill_reentry_pointer` notes, the lap count and whether iterations close; if a
+loop stalls on it, turn the option off and ADR-0196 stands. The size of the cut: 41.3% is the ceiling
+from one run, and no run has measured it. A skill delivered in sections (ADR-0067) is untouched, as
+is every call with other arguments than the delivery's.
+
+The proof. `tests/test_use_skill.py` pins: a re-entry with its body in a tool result answered by the
+pointer, on the buffered and the streamed path, with no body in it, the trace naming
+`skill_reentry_pointer`, one load counted and one selection signal fired; the same script with the
+option off answered by the body; a body quoting a protocol marker still found; a 30,000-character
+body found whole and answered by a short pointer; a copy removed or cut short answered by the body;
+a load with no conversation check answered by the body; a compaction making the next ask a first
+load; other or no arguments answered by the body; the pointer's delivery mark (an idle ask gets
+ADR-0063's pointer, a later one the re-entry pointer again), the arguments compared trimmed
+whichever side carries the spaces; a sub-agent delivered the body while its parent, asking the same,
+is answered by the pointer; the fence reset and the lap count identical with the option on and off;
+the vetoed-stop door with the option on, one body and then a pointer, and with an earlier tool copy
+in the conversation a pointer straight away; and the Skill tool handing the caller's check only to
+a resolver that takes it, with the result carrying both flags.
