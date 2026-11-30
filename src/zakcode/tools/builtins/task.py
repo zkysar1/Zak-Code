@@ -60,10 +60,10 @@ def _batch_key(prepared: list[tuple[str, str]]) -> str:
 
 
 #: What the tool's description says about a step the model can take itself (ADR-0415). A sub-agent
-#: starts with nothing but its prompt and runs on the same model while the parent waits, so a read,
+#: starts with nothing but its prompt and runs while the parent waits, so a read,
 #: a search or a status check handed to one costs many calls where doing it directly costs one.
 DO_IT_YOURSELF = (
-    "A sub-agent knows only the prompt you write, runs on the same model, and you wait until it "
+    "A sub-agent knows only the prompt you write, and you wait until it "
     "finishes, so a step you could take yourself in a call or three costs it many calls and much "
     "longer: read a file, search for a name, list records, or check a process or one of your own "
     "background tasks directly, with the tool for it."

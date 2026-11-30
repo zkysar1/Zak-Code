@@ -370,7 +370,7 @@ async def test_the_loop_answers_a_repeat_in_the_turn_and_runs_it_in_the_next(
 
 def test_the_description_tells_the_model_to_take_a_short_step_itself() -> None:
     """ADR-0415: the model reads the tool's description when it decides to delegate. It names what
-    a sub-agent costs (it knows only its prompt, runs on the same model, the caller waits) and the
+    a sub-agent costs (it knows only its prompt, the caller waits) and the
     steps to take directly, and it still names the work delegation is for."""
     desc = TaskTool.spec.description
     assert DO_IT_YOURSELF in desc

@@ -26209,7 +26209,8 @@ Status: accepted. 2026-11-27. Narrows when the `task` tool is reached for (ADR-0
 
 Context. The description said "Use it to parallelize independent research or work" and nothing
 about what a delegation costs. A sub-agent starts with only its prompt and the always-on rules,
-runs on the same model as its parent, and the parent's turn waits on the call (`NEVER_PARALLEL`).
+and the parent's turn waits on the call (`NEVER_PARALLEL`). In the sessions measured below, each
+sub-agent ran on the same model as its parent.
 On a slow local model that wait is long, and the sub-agent's own calls compete with every other
 session for the same inference capacity. Measured from transcript metadata over the 24 hours to
 2026-11-27T16:00Z on eleven worker sessions sharing one local model: 48 `task` calls, and 1,460
@@ -26225,7 +26226,7 @@ research across many files, the work delegation is for.
 
 Decision. The description keeps its first and last sentences and between them says what a
 sub-agent costs and which steps to take directly (`DO_IT_YOURSELF`): a sub-agent knows only the
-prompt it is given, runs on the same model, and the caller waits until it finishes, so a step the
+prompt it is given, and the caller waits until it finishes, so a step the
 caller could take in a call or three costs it many calls and much longer; reading a file,
 searching for a name, listing records, and checking a process or one of the caller's own
 background tasks are named. It then names what delegation is for: work of many steps that does not
@@ -26240,7 +26241,7 @@ choice to delegate where it was). A line in the system prompt instead (the descr
 model reads when it picks the tool, and it reaches every caller of the tool whatever system prompt
 that caller composes).
 
-Consequences. The description grows from 283 to 765 characters in every request's tool list, in
+Consequences. The description grows from 283 to 741 characters in every request's tool list, in
 the cached prefix. Pinned in `tests/test_task_tool.py`: the description carries the paragraph, which
 names the four steps, what a sub-agent knows and that the caller waits, and the description still
 names the review and parallel uses after it and ends with the budget sentence. The effect is read on
