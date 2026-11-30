@@ -26238,19 +26238,30 @@ Decision.
    as usual. The model's own call is left as it sent it, so the transcript keeps the argument. The evidence
    owner is read after the close, so the call's evidence is credited to the step it starts (ADR-0110,
    ADR-0237).
-4. One line goes ahead of the call's output: `[plan] Step 3 done ('...'); step 4 ('...') is current.` The same
-   path serves the buffered batch, the streamed path and harness-made calls.
-5. Four cases are not applied, and the call still runs, with `[plan] step_done not applied: <reason>`:
+4. One line goes ahead of the call's output: `[plan] Step 3 done ('...'); step 4 ('...') is current.` The
+   `advance` receipt's notes follow it when it has any, and when the close finished the plan so does the
+   receipt's verdict rail (ADR-0108, the loop's own once a hook has named one, ADR-0392); the receipt's other
+   rails and its nudge stay out. When the close does not hold, because `update_plan` reopened the step
+   (ADR-0116's null-close challenge), the line is `[plan] step_done not applied: step 3 ('...') did not stay
+   done.` with the receipt's notes and rail, which say why and what to do first: that receipt is the
+   challenge's one nudge. The same path serves the buffered batch, the streamed path and harness-made calls.
+5. Five cases are not applied, and the call still runs, with `[plan] step_done not applied: <reason>.`:
    - no plan of the model's (empty, or only the request anchor);
-   - the current step has no evidence and no outcome (ADR-0168 lever N's trigger), so the argument cannot
-     invent progress. A step that a `step_done` close just started counts only its own evidence: when every
-     call of a parallel batch carries the argument, the first closes the step and the rest are refused until
-     a call's work lands on the new one;
+   - an earlier call of the same model response already carried a `step_done` that was applied (`an earlier
+     call of this response already carried step_done, and one response closes one step at most`). Every call
+     of a response is written before any result comes back, so a second close would rest on work the model
+     has not read. The rule is the same on the buffered path, which runs a batch of read-only calls
+     concurrently and any other batch in order, and on the streamed path, which runs every batch in order.
+     The response is the assistant message that holds the call, compared by identity, not by call ids: a
+     text-protocol backend numbers its calls afresh in each response;
+   - the current step itself has no evidence and no outcome (`step 3 has no work recorded on it yet`), so the
+     argument cannot invent progress. Only that step counts, not ADR-0168 lever N's plan-wide trigger: right
+     after a stand-alone `advance`, the step it started has nothing on it while the step before it does;
    - the current step is a section of a paged skill (ADR-0067): the next section arrives only in the reply to
      `update_plan`, so the model is told to call it alone;
    - an empty or whitespace value is stripped and ignored, with no line.
    The traces carry `kind="plan_step_done"` for a close and `kind="plan_step_done_refused"` for the
-   not-applied cases.
+   not-applied cases, a close that did not hold among them.
 6. The wording leads with `step_done` on every surface that says how the plan moves: `PLAN_ADVANCE` (tool
    description, system prompt, the plan line the loop re-shows) and the receipt's rail. `advance` and the
    whole plan stay valid: a re-plan still needs `update_plan`, a paged section still needs it alone, and
@@ -26265,9 +26276,12 @@ Alternatives rejected.
 
 Consequences. Each declared tool schema grows by one short optional property whenever `update_plan` is on
 offer. A model that never uses `step_done` pays only that. A close inside a call is refused for a step with
-nothing recorded on it and for a paged section, and the model learns so from the line. To measure after the
-roll: the plan-only responses' share of model-response time (17.7 percent before), `plan_step_done` uses, and
-`plan_step_done_refused` counts by reason.
+nothing recorded on it, for a second close in one response and for a paged section, and the model learns so
+from the line, as it does when `update_plan` reopens the step it closed. The close runs before the carrying
+call's own gates and goes to `update_plan` directly, so it stands when that call is then refused (a stuck
+step's restriction, a permission denial, a hook's veto), and no PreToolUse or PostToolUse hook on
+`update_plan` sees it. To measure after the roll: the plan-only responses' share of model-response time (17.7
+percent before), `plan_step_done` uses, and `plan_step_done_refused` counts by reason.
 
 Amendment, the same day, after a trial on two worker sessions from 17:47 to 18:25 UTC. On one, plan-only
 responses went from 7 of 73 to 0 of 36, and `step_done` closed a step. The other never used it: twice it sent

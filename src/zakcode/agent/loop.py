@@ -3293,10 +3293,11 @@ class AgentLoop:
         # the operator's control input, so no fresh-eyes review may reopen its finished plan.
         self._turn_operator_command = False
         self._turn_plan_judged = False
-        # The step a ``step_done`` close made current (ADR-0416). Until a call's work lands on
-        # it, a second ``step_done`` cannot close it: a batch where every call carries the
-        # argument closes one step, not one per call.
-        self._step_done_opened: str | None = None
+        # The model response the last applied ``step_done`` came from (ADR-0416). Every call of a
+        # response is written before any result comes back, so a response closes one step at
+        # most, whether its batch runs concurrently or in order. Compared by identity: a later
+        # response is a new message even when its backend numbers its calls afresh.
+        self._step_done_response: Message | None = None
         # Dropped-section restores per paged skill this turn (ADR-0075): bounded by
         # ``_MAX_SECTION_RESTORES``, after which a drop is the model's decision. Per-turn.
         self._turn_section_restores: dict[str, int] = {}
@@ -7040,13 +7041,16 @@ class AgentLoop:
         """Close the plan's current step for a call that carries ``step_done`` (ADR-0416).
 
         Returns the call stripped of the argument (the model's own call object is left as it
-        sent it, for the transcript) and the one line that goes ahead of its output. The close
-        goes through update_plan's ``advance`` (ADR-0388), the one writer of the plan's
-        statuses. It is not applied, and the call still runs, when there is no plan of the
-        model's, when the current step has no work recorded on it (ADR-0168 lever N's trigger:
-        the argument cannot invent progress), when the step belongs to a paged skill (the next
+        sent it, for the transcript) and the line that goes ahead of its output. The close goes
+        through update_plan's ``advance`` (ADR-0388), the one writer of the plan's statuses. It
+        is not applied, and the call still runs, when there is no plan of the model's, when an
+        earlier call of the same response already carried an applied ``step_done`` (one close
+        per response), when the current step itself has no evidence and no outcome (the
+        argument cannot invent progress), when the step belongs to a paged skill (the next
         section arrives only in the reply to update_plan, ADR-0067), or when the value is empty
-        (stripped and ignored, with no line).
+        (stripped and ignored, with no line). A close update_plan reopens (ADR-0116's null-close
+        challenge) is reported as not applied, with the receipt's notes and rail; a close that
+        holds carries the receipt's notes, and its verdict rail when it finished the plan.
         """
         arguments = dict(call.arguments)
         outcome = arguments.pop(STEP_DONE_ARG)
@@ -7056,14 +7060,27 @@ class AgentLoop:
             return stripped, ""
         network = self.session.task_network
         current = network.current()
+        # The response this call came from: the newest assistant message that holds its id.
+        response = next(
+            (
+                message
+                for message in reversed(self.session.messages)
+                if message.role == "assistant"
+                and any(isinstance(b, ToolUseBlock) and b.id == call.id for b in message.blocks)
+            ),
+            None,
+        )
         refusal = ""
         if network.is_anchor_only():
             refusal = "there is no plan of yours; lay one out with update_plan first"
+        elif response is not None and response is self._step_done_response:
+            refusal = (
+                "an earlier call of this response already carried step_done, and one response "
+                "closes one step at most"
+            )
         elif current is None:
             refusal = "no step is current"
-        elif not (
-            current.evidence or current.outcome or any(leaf.evidence for leaf in network.leaves())
-        ) or (current.id == self._step_done_opened and not (current.evidence or current.outcome)):
+        elif not (current.evidence or current.outcome):
             refusal = f"step {current.id} has no work recorded on it yet"
         elif self._step_is_paged(current):
             refusal = (
@@ -7087,19 +7104,43 @@ class AgentLoop:
                 kind="plan_step_done_refused",
             )
             return stripped, f"[plan] step_done not applied: {result.output}"
+        self._step_done_response = response
+        data = result.data or {}
+        notes = "".join(f"\n- {a}" for a in data.get("advisories") or [] if isinstance(a, str))
+        notes = f"\nNotes:{notes}" if notes else ""
+        closed = network.get(closed_id)
+        if closed is None or closed.status != "done":
+            # The advance ran and the step did not stay closed: update_plan reopened it (ADR-0116's
+            # null-close challenge spends its one nudge on this receipt). The receipt's notes say
+            # why and its rail says what to do first, so the line carries both.
+            self._note(
+                "intervention",
+                f"step_done not applied: step {closed_id} did not stay done",
+                kind="plan_step_done_refused",
+            )
+            line = (
+                f"[plan] step_done not applied: step {closed_id} ({clip(closed_title, 60)!r}) "
+                f"did not stay done.{notes}"
+            )
+            return stripped, _append_rail(line, hint=result.hint, fix=None)
         self._note(
             "intervention",
             f"plan step {closed_id} closed inside {call.name}",
             kind="plan_step_done",
         )
         following = network.current()
-        self._step_done_opened = following.id if following is not None else None
         tail = (
             f"step {following.id} ({clip(following.title, 60)!r}) is current."
             if following is not None
             else "the plan is complete."
         )
-        return stripped, f"[plan] Step {closed_id} done ({clip(closed_title, 60)!r}); {tail}"
+        line = f"[plan] Step {closed_id} done ({clip(closed_title, 60)!r}); {tail}{notes}"
+        if data.get("complete"):
+            # The receipt's verdict rail (ADR-0108), the loop's own once a hook has named one
+            # (ADR-0392). Its other rails stay out: the line names the current step, and the
+            # advance's nudge is for a response that only closed a step.
+            line = _append_rail(line, hint=result.hint, fix=None)
+        return stripped, line
 
     def _step_is_paged(self, step: Task) -> bool:
         """Whether ``step`` is a section of a skill delivered a page at a time (ADR-0067)."""
