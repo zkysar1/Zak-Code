@@ -26269,9 +26269,11 @@ Decision.
 - A copy the harness delivers (a typed `/<skill>`, a vetoed stop's re-delivery) is a user message,
   which the check does not read, so it never makes a pointer possible by itself. A vetoed stop's
   re-delivery records the arguments it was made for; a typed `/<skill>` records none, even when it
-  was typed with arguments. Neither decides what the next `Skill` call gets: where the harness's
-  copy is the only one, a call after work is a body, a call with nothing run since gets ADR-0063's
-  pointer, and the lap after the body points at that.
+  was typed with arguments. Where the harness's copy is the only one, neither decides what the next
+  `Skill` call gets: a call after work is a body, a call with nothing run since gets ADR-0063's
+  pointer, and the lap after the body points at that. Where a tool result also holds the body, the
+  recorded arguments decide what a call after work gets: a pointer when its arguments equal them, a
+  body when they do not.
 
 Alternatives rejected. On by default: ADR-0196 measured a pointer at this door ending a loop (in
 other words than these), and whether a model closes iterations on THIS pointer is unmeasured, so it
