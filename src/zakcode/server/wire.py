@@ -414,7 +414,7 @@ class TranscriptMessage(BaseModel):
     hook: str | None = None
     #: Who wrote this message, when it is a user-role one the daemon stored with a mark: ``said``
     #: (it arrived through a door; a person or a client of the daemon, which one is not known),
-    #: ``harness`` (the loop or the server wrote it), ``hook`` (a workspace hook's words) or
+    #: ``harness`` (the loop or the server wrote it), ``hook`` (a SessionStart hook's words) or
     #: ``perception`` (the world reporting itself) (ADR-0432). ``None`` for an assistant message
     #: and for a user message stored before the mark existed, whose writer is not known: a reader
     #: that must tell the two apart falls back to the words. Written at the moment the message is

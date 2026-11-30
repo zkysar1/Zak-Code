@@ -14,6 +14,8 @@ One test per hop, from the door a message comes in by to the field a reader sees
 - the loop's doors: a typed turn, a say folded in mid-turn, a perception, a hook's words, a skill
   the harness delivers and the rails around it, a write the harness reads back,
 - the server's doors: a say, a chat, a due wake-up, the idle nudge, a line set aside for a restart,
+  a finished background command's report, the digest prompt that ends a run,
+- the terminal REPL's door: a line the harness hands it is marked, a typed or said one is not,
 - the route: `GET /sessions/{id}/transcript`,
 - the guard against a new writer that forgets to say who it is.
 
@@ -30,22 +32,28 @@ import sys
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, ClassVar
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from typer.testing import CliRunner
 
+import zakcode
 import zakcode.agent.grounding as grounding_module
 import zakcode.agent.loop as loop_module
 from zakcode import Agent
 from zakcode.agent.grounding import build_write_grounding
 from zakcode.agent.loop import _MAX_PLAN_NUDGES, AgentLoop
+from zakcode.background import NOTIFICATION_HEAD, BackgroundTask
+from zakcode.cli import app as cli_app
 from zakcode.config import Settings, load_settings
 from zakcode.evals.harness import ScriptedProvider, reply
 from zakcode.events import AgentDone, AgentEvent, AgentTextDelta
 from zakcode.hooks import HookEvent, HookManager, HookSpec, TurnEndPayload, TurnEndResult
 from zakcode.messages import Message, TextBlock, ToolResultBlock, WrittenBy
+from zakcode.permissions import PermissionPolicy
 from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
 from zakcode.server.app import IDLE_NUDGE_LINE, create_app
 from zakcode.session import Session
@@ -660,6 +668,38 @@ def test_the_digest_prompt_the_server_sends_when_a_run_ends_is_marked_harness(
     assert _marks(_current(store, tmp_path)) == [("wrap up: what did we do?", "harness")]
 
 
+def test_a_finished_background_commands_report_is_marked_harness(tmp_path: Path) -> None:
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    session = Session(cwd=str(tmp_path), model=MODEL)
+    out = tmp_path / "t9.out"
+    out.write_text("suite: 12 passed\n", encoding="utf-8")
+    (tmp_path / "t9.exit").write_text("0\n", encoding="utf-8")
+    session.background_tasks.append(
+        BackgroundTask(
+            id="t9",
+            command="pytest -q",
+            cwd=str(tmp_path),
+            output_file=str(out),
+            exit_file=str(tmp_path / "t9.exit"),
+            pid=-1,
+            started_at="2026-09-18T00:00:00+00:00",
+        )
+    )
+    store.save(session)
+    (tmp_path / ".current-session").write_text(session.id + "\n", encoding="utf-8")
+    app = create_app(
+        settings=_settings(tmp_path),
+        store=store,
+        agent_factory=lambda session, model, prompter: _MarkingAgent(session),
+    )
+
+    assert _beat(app) is True
+
+    [(text, mark)] = _marks(store.load(session.id))
+    assert text.startswith(NOTIFICATION_HEAD)
+    assert mark == "harness"
+
+
 @pytest.mark.parametrize("path", ["/chat", "/chat/stream"])
 def test_a_chat_message_a_client_sends_is_marked_said(tmp_path: Path, path: str) -> None:
     store = SessionStore(base_dir=tmp_path / "sessions")
@@ -680,6 +720,76 @@ def test_a_chat_message_a_client_sends_is_marked_said(tmp_path: Path, path: str)
 
     assert response.status_code == 200
     assert _marks(store.load(sid)) == [("open the gate", "said")]
+
+
+# ── the terminal REPL's door ─────────────────────────────────────────────────
+
+
+class _ReplAgent:
+    """Just enough Agent for the terminal REPL: it records each turn with the mark it was handed,
+    holds the wake-ups that are already due, and ends the session at its first turn's end."""
+
+    turns: ClassVar[list[tuple[str, str]]] = []
+    wakeups: ClassVar[list[str]] = []
+
+    def __init__(self, **overrides: object) -> None:
+        self.overrides = overrides
+        self.settings = load_settings()
+        self.session = Session(cwd=".", model=self.settings.default_model)
+        self.permission_policy = PermissionPolicy(self.settings.permission_mode)
+        self.hook_manager = HookManager()
+        self.loop = SimpleNamespace(
+            background_tasks=None,
+            wakeup_slot=SimpleNamespace(
+                take_due_prompt=lambda: _ReplAgent.wakeups.pop() if _ReplAgent.wakeups else None
+            ),
+        )
+
+    def take_typed_lines(self) -> list[str]:
+        # What the REPL takes when a turn ends (ADR-0354): here, the line that ends the session.
+        return ["/exit"]
+
+    def astream_turn(
+        self, text: str, *, written_by: WrittenBy = "said"
+    ) -> AsyncIterator[AgentEvent]:
+        _ReplAgent.turns.append((text, written_by))
+        return self._events()
+
+    async def _events(self) -> AsyncIterator[AgentEvent]:
+        yield AgentTextDelta(text="ok\n")
+        yield AgentDone(stop_reason="completed", iterations=1, usage=Usage())
+
+
+def _run_repl(monkeypatch: pytest.MonkeyPatch, workspace: Path) -> None:
+    _ReplAgent.turns = []
+    monkeypatch.setattr(zakcode, "Agent", _ReplAgent)
+    monkeypatch.setenv("ZAKCODE_WORKSPACE_ROOT", str(workspace))
+    # A cockpit pane reads no keyboard, so a due wake-up fires at the idle prompt and is not
+    # queued behind an end of input.
+    monkeypatch.setenv("ZAKCODE_COCKPIT_PANE", "1")
+    result = CliRunner().invoke(cli_app, ["cli"], input="")
+    assert result.exit_code == 0, result.output
+
+
+def test_the_repl_marks_a_wakeup_the_harness_fires_at_its_prompt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _ReplAgent.wakeups = ["check the build"]
+
+    _run_repl(monkeypatch, tmp_path)
+
+    assert _ReplAgent.turns == [(fired_line("check the build"), "harness")]
+
+
+def test_the_repl_leaves_a_said_line_marked_said(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _ReplAgent.wakeups = []
+    assert write_say(say_path(tmp_path), "hello there")
+
+    _run_repl(monkeypatch, tmp_path)
+
+    assert _ReplAgent.turns == [("hello there", "said")]
 
 
 # ── the route ────────────────────────────────────────────────────────────────

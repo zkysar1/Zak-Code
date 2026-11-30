@@ -26339,8 +26339,10 @@ Decision.
 2. The turn doors of the loop and of `Agent` take `written_by` (default `said`). The server passes
    `harness` only for a turn it composed itself: a due wake-up, a finished background task's report,
    a line a restart carried across, the idle nudge's line and the digest prompt that ends a run. A
-   say, a chat message and a nudge folded in front of a say stay `said`. An agent written before the
-   mark, which takes the text alone, still serves every turn a person sends.
+   say, a chat message and a nudge folded in front of a say stay `said`. The terminal REPL does the
+   same for the lines its input door hands over as the harness's own (a due wake-up, a finished
+   background command's report, a continuation kick); a typed or said line stays `said`. An agent
+   written before the mark, which takes the text alone, still serves every turn a person sends.
 3. A message the loop rewrites to a shorter one (an ended skill's body, elided) keeps its mark.
 4. The transcript route returns `written_by` on each user-role message: null on an assistant message
    and on a user message stored before the mark. A document stored before the mark loads with
@@ -26375,7 +26377,9 @@ change. That the say inbox can say who wrote a line: the launch ceremony's `/sta
 ending `/stop` are written to the same file as a person's say and arrive `said`, so a reader that
 must drop them reads their words. That an older build keeps the field through a save. That a
 conversation copied out of the daemon by another reader keeps the field: a copy that writes the words
-alone has no mark.
+alone has no mark. That a row the watch bus replays carries the mark: the bus's `user_message`
+event holds the text alone, so the user row of a running turn, which a reader joins from the replay,
+has none and a reader falls back to the words for it.
 
 The proof. `tests/test_written_by_mark.py` pins: the field absent unless a writer sets it, written to
 the session document and read back, a document from before it loading unmarked, and an unknown kind
@@ -26385,11 +26389,12 @@ async; a SessionStart hook's words marked `hook`; a say and a skill typed into a
 `said`; a perception marked `perception` on both of its doors; a skill the harness delivers for a veto,
 the rails around it, a plain turn-end refusal, the notice of a changed workspace input, a write's
 read-back and the read-back as built each marked `harness`; the server's say marked `said`, a due
-wake-up, the idle nudge's line, a line carried across a restart and the digest prompt that ends a run
-marked `harness`, a nudge folded in front of a say leaving it `said`, and a `/chat` and
-`/chat/stream` message marked `said`; the transcript route returning each user row's mark and null on
-the rest; and the source census of item 5. Thirty-three sabotages of a mark (removed from a writer, set
-to the wrong kind, dropped on the way to the document or to the route) are each caught by one of
-them: each sabotage was applied to the source with the tests green before it, turned them red, was
+wake-up, the idle nudge's line, a line carried across a restart, a finished background command's
+report and the digest prompt that ends a run marked `harness`, a nudge folded in front of a say
+leaving it `said`, and a `/chat` and `/chat/stream` message marked `said`; the terminal REPL handing
+a due wake-up to its turn as `harness` and a said line as `said`; the transcript route returning each
+user row's mark and null on the rest; and the source census of item 5. Thirty-eight sabotages of a
+mark (removed from a writer, set to the wrong kind, dropped on the way to the document or to the
+route) are each caught by one of them: each sabotage was applied to the source with the tests green before it, turned them red, was
 restored byte for byte and left them green. The stand-in agents and loop stubs of six other test
 files take the new keyword.

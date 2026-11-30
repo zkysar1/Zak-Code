@@ -30,7 +30,7 @@ Role = Literal["system", "user", "assistant", "tool"]
 #: * ``harness``: the loop or the server wrote it: a rail or a nudge, a verify note, the files it
 #:   read back after a write, a skill it delivered for a turn-end hook, a wake-up it ran, a finished
 #:   background task it reported.
-#: * ``hook``: a workspace hook's words, handed to the model (ADR-0211).
+#: * ``hook``: a SessionStart hook's words, handed to the model (ADR-0211).
 #: * ``perception``: the world reporting itself; the words in it were written by others.
 WrittenBy = Literal["said", "harness", "hook", "perception"]
 
