@@ -73,6 +73,14 @@ MAX_OUTPUT_CHARS = 64_000
 #: ``TaskOutput(block=true)`` waits this long by default, and at most this long (ms).
 DEFAULT_BLOCK_MS = 30_000
 MAX_BLOCK_MS = 600_000
+#: The shortest blocking wait whose "still running" answer ``TaskOutput`` marks a WAIT, not a
+#: look (ADR-0410): one minute. A shorter wait is a check, and a run of checks stays an ordinary
+#: repeat for the exact-repeat guard and the stuck ladder.
+WAIT_MARK_MIN_MS = 60_000
+#: How old a task may be and still have its waits marked (ADR-0410): six hours, above the longest
+#: job ADR-0410 measured a worker waiting on. Past it the waits count again, so a wait on a task
+#: that never exits still ends the turn (ADR-0407).
+WAIT_MARK_MAX_AGE_S = 6 * 3600
 #: How often a blocking wait re-reads the task's status.
 _POLL_SECONDS = 0.2
 
@@ -132,7 +140,8 @@ def tasks_dir_for(store_base_dir: Path | None, session_id: str) -> Path:
 
 def pid_alive(pid: int) -> bool:
     """Whether a process with ``pid`` exists (best-effort; a zombie counts as alive until
-    reaped, which the in-process watcher does)."""
+    reaped, which the in-process watcher does, or for a child an earlier build spawned the
+    next status read, see :func:`_reap_earlier_builds_child`)."""
     if pid <= 0:
         return False
     if sys.platform == "win32":
@@ -232,6 +241,36 @@ def task_is_live(task: BackgroundTask) -> bool:
     return observed is None or observed == task.start_token
 
 
+def _reap_earlier_builds_child(task: BackgroundTask) -> None:
+    """Reap ``task``'s process if it is a child of this process that has exited but that this
+    build did not spawn, and record its exit code the way :func:`_watch` records one.
+
+    The ADR-0034 restart into a new build replaces the program and keeps the process, so a
+    task an earlier build started is still this process's child, and no watcher in this build
+    knows it. Once it exits (by itself, by ``TaskStop``, or by any other kill) it stays a
+    zombie that signal 0 still finds, so it read ``running`` until the process exited.
+    Measured on one worker session: a task stopped after a restart read ``running`` for four
+    hours, and every delegation that named it was refused. The start token must match first:
+    a pid the OS reused for another child of this process is never reaped here, because that
+    would take the child's exit from its own watcher."""
+    if sys.platform == "win32":
+        return  # Windows has no zombies: an exited process's code reads through any handle
+    if task.id in _PROCS or task.start_token is None:
+        return
+    if not pid_alive(task.pid) or process_start_token(task.pid) != task.start_token:
+        return
+    try:
+        pid, status = os.waitpid(task.pid, os.WNOHANG)
+    except OSError:
+        return  # not this process's child: its own parent reaps it
+    if pid != task.pid:
+        return  # still running
+    path = Path(task.exit_file)
+    if not path.exists():  # the bash wrapper records its command's code itself
+        with contextlib.suppress(OSError):
+            path.write_text(f"{os.waitstatus_to_exitcode(status)}\n", encoding="utf-8")
+
+
 def _read_exit_code(exit_file: str) -> int | None:
     try:
         text = Path(exit_file).read_text(encoding="utf-8").strip()
@@ -248,7 +287,9 @@ def task_status(task: BackgroundTask) -> tuple[str, int | None]:
     ``completed`` (with its code), ``killed`` (``TaskStop`` asked; a code if the wrapper
     still wrote one), or ``lost`` (gone without a recorded code — the process that spawned
     it, on a platform with no bash wrapper, restarted before it exited; or the pid now
-    names another process, see :func:`task_is_live`)."""
+    names another process, see :func:`task_is_live`). A child of an earlier build that has
+    exited is reaped first (:func:`_reap_earlier_builds_child`), so its code is read here."""
+    _reap_earlier_builds_child(task)
     code = _read_exit_code(task.exit_file)
     if code is not None:
         return ("killed" if task.stopped else "completed", code)
@@ -386,6 +427,16 @@ class BackgroundTasks:
 
     def output(self, task: BackgroundTask, *, max_chars: int = MAX_OUTPUT_CHARS) -> str:
         return output_tail(task.output_file, max_chars=max_chars)
+
+    def age_seconds(self, task: BackgroundTask) -> float | None:
+        """Seconds since ``task`` started, by this table's clock, or ``None`` when the record's
+        start time does not parse. A command moved to the background (ADR-0236) counts from
+        its spawn, not from the move."""
+        try:
+            started = datetime.fromisoformat(task.started_at)
+        except (TypeError, ValueError):
+            return None
+        return self._clock() - started.timestamp()
 
     # ── the output directory ──────────────────────────────────────────────────────
 
