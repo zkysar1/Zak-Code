@@ -8005,7 +8005,12 @@ class AgentLoop:
         return blocks
 
     async def _completion_critic(
-        self, request: str, claimed_result: str, *, record: str = ""
+        self,
+        request: str,
+        claimed_result: str,
+        *,
+        record: str = "",
+        gate: str = "completion_review",
     ) -> tuple[bool, str]:
         """Independent fresh-context review of a finishing turn (the completion-review gate).
 
@@ -8022,6 +8027,9 @@ class AgentLoop:
         the session + shared budget here. The provider is the loop's own — the independence is the
         FRESH CONTEXT, not a different model; routing to a dedicated small model and fanning out to
         an N-judge vote (the full small-model fan-out) is the next increment of the quality engine.
+
+        ``gate`` names the caller (``"completion_review"`` or ``"plan_review"``) on the ``review``
+        event this notes on the turn's trace (ADR-0431).
         """
         artifact = claimed_result or ""
         if record:
@@ -8047,7 +8055,26 @@ class AgentLoop:
             self.session.add_usage(usage, model=self.provider.model_id(), side_call="critic")
             if self.budget is not None:
                 self.budget.add_usage(usage.cost_usd, usage.total_tokens, usage.cost_unpriced)
+        self._note_review(verdict, gate)
         return verdict.approved, verdict.issues
+
+    def _note_review(self, verdict: Any, gate: str) -> None:
+        """Record the reviewer's verdict on the turn's trace (ADR-0431).
+
+        One ``"review"`` event per judge call: which gate asked, whether it approved, where the
+        verdict came from (``"model"``, or ``"error"`` for a call that failed open to approved),
+        and the length of the issues it named. The issues' text is not copied: a flag already
+        seeds a plan step titled with it, and that step's later close (done: the gap was real;
+        cancelled: the reviewer was wrong) is the verdict's label.
+        """
+        self._note(
+            "review",
+            "approved" if verdict.approved else "flagged",
+            gate=gate,
+            approved=bool(verdict.approved),
+            source=getattr(verdict, "source", "model"),
+            issues_chars=len(verdict.issues or ""),
+        )
 
     def _judge_provider(self) -> Provider:
         """The provider for quality-engine calls (seam A) — today the loop's own (fresh context,
@@ -10490,7 +10517,10 @@ class AgentLoop:
                         "intervention", "fresh eyes on the finished plan", kind="plan_review"
                     )
                     approved, issues = await self._completion_critic(
-                        user_text, result.text or "", record=self.session.task_network.render()
+                        user_text,
+                        result.text or "",
+                        record=self.session.task_network.render(),
+                        gate="plan_review",
                     )
                     if not approved:
                         self._seed_review_step(issues)
@@ -12593,6 +12623,7 @@ class AgentLoop:
                             user_text,
                             assistant_text or "",
                             record=self.session.task_network.render(),
+                            gate="plan_review",
                         )
                         if not approved:
                             self._seed_review_step(issues)
