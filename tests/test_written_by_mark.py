@@ -762,7 +762,7 @@ def _parse(module: Any) -> tuple[ast.AST, dict[ast.AST, ast.AST]]:
 
 _AUTHOR_OF = {
     "_rail_message": {"harness"},
-    "_elide_ended_skill_bodies": {"message.written_by"},  # shortens a message, keeps its mark
+    "_elide_ended_skill_bodies": {"kept"},  # the replaced message's own mark
     "_try_harness_verify": {"harness"},
     "_try_project_verify": {"harness"},
     "_say_session_start": {"hook"},

@@ -105,7 +105,7 @@ import time
 from collections import Counter, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, Field
 
@@ -3693,7 +3693,10 @@ class AgentLoop:
             compact = _elide_skill_body(block.text, user_only=user_only)
             if compact is None:
                 continue
-            self.session.messages[index] = Message.user(compact, written_by=message.written_by)
+            # A kind this build does not know passes through: the field is a plain string so that a
+            # build which predates a later kind still loads a document that holds it.
+            kept = cast("WrittenBy | None", message.written_by)
+            self.session.messages[index] = Message.user(compact, written_by=kept)
             elided += 1
         if elided:
             logger.info("elided the body of %d ended skill turn(s) from the session", elided)
