@@ -26079,3 +26079,43 @@ beside a mapping not counted; count fields that disagree with the list not read;
 newline, an escape and a line separator folded to one line, and a 500-character name cut at 64; and
 nine shapes of census with no list of people saying nothing. Run against the source before this
 change, 20 of the file's 124 tests fail.
+
+## ADR-0428: a delegation that names a finished background task of this session is sent with that task's facts
+
+Status: accepted. 2026-11-28. Follows ADR-0397, and keeps ADR-0382's pointer for a batch that
+already ran.
+
+Context. ADR-0397 refuses a delegation that names a still-running background task of this session
+and lets one that names a finished task through, since the task's output file is readable from a
+child. Nothing told the child where that file is, and its own `TaskOutput` answers "no background
+task with id ..." for its parent's ids: a sub-agent has its own task table. Measured from
+sub-agent transcripts of worker sessions on 2026-11-28 (tool names, times, and each `TaskOutput`
+call's `task_id`): two sub-agents spent 43 and 78 tool calls looking for finished tasks of their
+parents that their `TaskOutput` could not see. Other `TaskOutput` calls named ids another tool had
+made (a letter and eight base-36 characters), copied from a note; one session's sub-agents spent 388
+calls, over three hours, looking for two of them.
+
+Decision.
+- A subtask whose prompt names a finished task of this session, as ADR-0397 matches (the id as a
+  whole token, or the output file), is sent with one paragraph the tool writes after the prompt:
+  the id, the status and exit code, the command's first line, the output file, and "A sub-agent has
+  its own task table, so TaskOutput cannot read this task; read the output file instead." A sibling
+  that names no task is sent as written. A running task is still refused, before any of this.
+- The paragraph is inside ADR-0382's batch key, as it is part of what the child is sent. It holds
+  no time, so an identical batch over the same finished task still gets the pointer, and a task
+  that reads otherwise at the second ask (an exit file that landed late) runs the batch again,
+  where the pointer would call a result unchanged that its child was told otherwise.
+- `TaskOutput`'s not-found answer keeps its sentence and its known list and adds that a task id
+  belongs to the session that started it (a sub-agent and its parent do not share a task table)
+  and that this tool's ids are 9 hex characters, so an id of another shape was not made here; an id
+  of another shape is named as one.
+
+Not verified. Whether a child sent the paragraph reads the file and stops searching. To read after
+the roll: sub-agent `TaskOutput` calls answered not-found, which should fall.
+
+The proof. `tests/test_task_own_background_task.py` pins the paragraph word for word, sent only to
+the child whose prompt names the task, by id or by output file alone; two tasks in one paragraph,
+one of them lost; a running task still refused beside a finished one; prompts that name no task
+sent as written; the pointer for an identical batch; and a second ask run again once the task reads
+otherwise. `tests/test_background_bash.py` pins the not-found answer for a 9-hex id and for one of
+another shape.
