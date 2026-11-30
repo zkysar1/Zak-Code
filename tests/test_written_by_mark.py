@@ -15,7 +15,8 @@ One test per hop, from the door a message comes in by to the field a reader sees
   the harness delivers and the rails around it, a write the harness reads back,
 - the server's doors: a say, a chat, a due wake-up, the idle nudge, a line set aside for a restart,
   a finished background command's report, the digest prompt that ends a run,
-- the terminal REPL's door: a line the harness hands it is marked, a typed or said one is not,
+- the terminal REPL's door: a due wake-up and the kick a restart hands the new build are marked,
+  a said line and a line typed during a turn are not,
 - the route: `GET /sessions/{id}/transcript`,
 - the guard against a new writer that forgets to say who it is.
 
@@ -731,6 +732,7 @@ class _ReplAgent:
 
     turns: ClassVar[list[tuple[str, str]]] = []
     wakeups: ClassVar[list[str]] = []
+    typed: ClassVar[list[list[str]]] = []
 
     def __init__(self, **overrides: object) -> None:
         self.overrides = overrides
@@ -746,8 +748,9 @@ class _ReplAgent:
         )
 
     def take_typed_lines(self) -> list[str]:
-        # What the REPL takes when a turn ends (ADR-0354): here, the line that ends the session.
-        return ["/exit"]
+        # What the REPL takes when a turn ends (ADR-0354): the lines a test typed during that
+        # turn, then the line that ends the session.
+        return _ReplAgent.typed.pop(0) if _ReplAgent.typed else ["/exit"]
 
     def astream_turn(
         self, text: str, *, written_by: WrittenBy = "said"
@@ -760,8 +763,11 @@ class _ReplAgent:
         yield AgentDone(stop_reason="completed", iterations=1, usage=Usage())
 
 
-def _run_repl(monkeypatch: pytest.MonkeyPatch, workspace: Path) -> None:
+def _run_repl(
+    monkeypatch: pytest.MonkeyPatch, workspace: Path, typed: list[list[str]] | None = None
+) -> None:
     _ReplAgent.turns = []
+    _ReplAgent.typed = [list(batch) for batch in typed or []]
     monkeypatch.setattr(zakcode, "Agent", _ReplAgent)
     monkeypatch.setenv("ZAKCODE_WORKSPACE_ROOT", str(workspace))
     # A cockpit pane reads no keyboard, so a due wake-up fires at the idle prompt and is not
@@ -790,6 +796,33 @@ def test_the_repl_leaves_a_said_line_marked_said(
     _run_repl(monkeypatch, tmp_path)
 
     assert _ReplAgent.turns == [("hello there", "said")]
+
+
+def test_the_repl_leaves_a_line_typed_during_a_turn_marked_said(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _ReplAgent.wakeups = []
+    assert write_say(say_path(tmp_path), "hello there")
+
+    _run_repl(monkeypatch, tmp_path, typed=[["typed while it ran"]])
+
+    assert _ReplAgent.turns == [("hello there", "said"), ("typed while it ran", "said")]
+
+
+def test_the_repl_marks_the_kick_a_restart_hands_the_new_build_harness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _ReplAgent.wakeups = []
+    monkeypatch.setenv("ZAKCODE_RESTARTED_INTO", "next-build")
+    monkeypatch.setenv("ZAKCODE_RESTART_CONTINUATION", "carry on with the plan")
+    monkeypatch.setenv("ZAKCODE_RESTART_BOUNDARY", "skill")
+
+    _run_repl(monkeypatch, tmp_path)
+
+    [(text, mark)] = _ReplAgent.turns
+    assert text.startswith("[harness] this session was restarted into build next-build")
+    assert text.endswith("carry on with the plan")
+    assert mark == "harness"
 
 
 # ── the route ────────────────────────────────────────────────────────────────

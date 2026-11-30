@@ -26392,9 +26392,10 @@ read-back and the read-back as built each marked `harness`; the server's say mar
 wake-up, the idle nudge's line, a line carried across a restart, a finished background command's
 report and the digest prompt that ends a run marked `harness`, a nudge folded in front of a say
 leaving it `said`, and a `/chat` and `/chat/stream` message marked `said`; the terminal REPL handing
-a due wake-up to its turn as `harness` and a said line as `said`; the transcript route returning each
-user row's mark and null on the rest; and the source census of item 5. Thirty-eight sabotages of a
-mark (removed from a writer, set to the wrong kind, dropped on the way to the document or to the
-route) are each caught by one of them: each sabotage was applied to the source with the tests green before it, turned them red, was
-restored byte for byte and left them green. The stand-in agents and loop stubs of six other test
-files take the new keyword.
+a due wake-up and the kick a restart hands the new build to their turns as `harness`, and a said
+line and a line typed during a turn as `said`; the transcript route returning each user row's mark
+and null on the rest; and the source census of item 5. Forty sabotages of a mark (removed from a
+writer, set to the wrong kind, dropped on the way to the document or to the route) are each caught
+by one of them: each sabotage was applied to the source with the tests green before it, turned them
+red, was restored byte for byte and left them green. The stand-in agents and loop stubs of six other
+test files take the new keyword.
