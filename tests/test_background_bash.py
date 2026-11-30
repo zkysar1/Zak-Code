@@ -510,7 +510,9 @@ def test_the_served_consumer_beat_delivers_the_notification_verbatim(tmp_path: P
                 assistant_messages=[assistant], tool_results=[], iterations=1, usage=Usage()
             )
 
-        async def astream_turn(self, user_text: str):  # type: ignore[no-untyped-def]
+        async def astream_turn(  # type: ignore[no-untyped-def]
+            self, user_text: str, *, written_by: str = "said"
+        ):
             self.turns.append(user_text)
             self.session.add_message(Message.user(user_text))
             self.session.add_message(Message.assistant_text("ok"))

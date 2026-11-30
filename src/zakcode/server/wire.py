@@ -412,6 +412,15 @@ class TranscriptMessage(BaseModel):
     #: words as a note from the workspace, not ``text`` as a line typed in the chat (ADR-0344).
     #: ``text`` stays the whole message, so a page that predates this field shows what it did.
     hook: str | None = None
+    #: Who wrote this message, when it is a user-role one the daemon stored with a mark: ``said``
+    #: (it arrived through a door; a person or a client of the daemon, which one is not known),
+    #: ``harness`` (the loop or the server wrote it), ``hook`` (a workspace hook's words) or
+    #: ``perception`` (the world reporting itself) (ADR-0432). ``None`` for an assistant message
+    #: and for a user message stored before the mark existed, whose writer is not known: a reader
+    #: that must tell the two apart falls back to the words. Written at the moment the message is
+    #: stored, so it holds even where the words alone cannot say, as in a skill turn the harness
+    #: delivered, which ``text`` shows as the command typed (ADR-0335).
+    written_by: str | None = None
 
 
 class TranscriptTurnEnd(BaseModel):
