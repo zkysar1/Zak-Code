@@ -4457,7 +4457,7 @@ class AgentLoop:
         if self._context_full:
             return
         self._context_full = True
-        self.session.add_message(Message.user(_control_rail(_CONTEXT_FULL_RAIL)))
+        self.session.add_message(_rail_message(_CONTEXT_FULL_RAIL))
         self._persist()
 
     def _adopt_compacted(
@@ -10152,7 +10152,7 @@ class AgentLoop:
                                 result.tool_calls, _CONTEXT_FULL_NOT_RUN_REASK, "context_full"
                             )
                         )
-                    self.session.add_message(Message.user(_control_rail(_CONTEXT_FULL_REASK)))
+                    self.session.add_message(_rail_message(_CONTEXT_FULL_REASK))
                     await self._compact_for_clamped_overflow(
                         result.finish_reason, result.clamped_output_cap
                     )
@@ -12305,7 +12305,7 @@ class AgentLoop:
                                     tool_calls, _CONTEXT_FULL_NOT_RUN_REASK, "context_full"
                                 )
                             )
-                        self.session.add_message(Message.user(_control_rail(_CONTEXT_FULL_REASK)))
+                        self.session.add_message(_rail_message(_CONTEXT_FULL_REASK))
                         await self._compact_for_clamped_overflow(
                             stream_finish_reason, stream_clamped_cap
                         )
