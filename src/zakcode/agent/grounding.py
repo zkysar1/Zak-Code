@@ -175,4 +175,4 @@ def build_write_grounding(
         "is the real, current content. Use it; do not assume what the files contain:\n\n"
         + "\n\n".join(sections)
     )
-    return Message.user(body)
+    return Message.user(body, written_by="harness")

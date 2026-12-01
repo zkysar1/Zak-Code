@@ -79,7 +79,7 @@ from zakcode.events import AgentEvent
 from zakcode.hooks import HookEvent, HookManager, LifecyclePayload
 from zakcode.hooks.settings_loader import SettingsHooks
 from zakcode.knowledge import okf_bundle, read_knowledge_bundle
-from zakcode.messages import Message
+from zakcode.messages import Message, WrittenBy
 from zakcode.permissions import PermissionOutcome, PermissionPrompter, PermissionRequest
 from zakcode.providers.base import Provider, ProviderError
 from zakcode.providers.spend_gate import STOP_REASON as SPEND_STOP_REASON
@@ -392,7 +392,12 @@ class AgentLike(Protocol):
     session: Session
 
     async def arun_turn(self, user_text: str) -> TurnResult: ...
-    def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]: ...
+
+    # ``written_by`` (ADR-0432) is passed only for a turn the server composed itself, so an agent
+    # written before the mark, which takes the text alone, still serves every other turn.
+    def astream_turn(
+        self, user_text: str, *, written_by: WrittenBy = ...
+    ) -> AsyncIterator[AgentEvent]: ...
 
 
 async def _release_agent(agent: Any) -> None:
@@ -1318,6 +1323,7 @@ def create_app(
                     text=safe_projection.redact(text),
                     at=epoch(message.created_at),
                     hook=None if hook is None else safe_projection.redact(hook),
+                    written_by=message.written_by if message.role == "user" else None,
                 )
             )
         ends_at(len(messages))
@@ -3112,7 +3118,9 @@ def create_app(
     #: The line the process this one replaced set aside; the consumer runs it before any say.
     pending_resume = resume_turn
 
-    async def _run_turn_for_say(text: str, *, wakeup: bool = False, verbatim: bool = False) -> None:
+    async def _run_turn_for_say(
+        text: str, *, wakeup: bool = False, verbatim: bool = False, harness_line: bool = False
+    ) -> None:
         nonlocal last_turn_stop_reason, restart_carry
         sid = _current_session_id()
         session: Session | None = None
@@ -3180,7 +3188,13 @@ def create_app(
                 from zakcode.events import AgentDone as _AgentDone
 
                 assert agent is not None
-                async for event in agent.astream_turn(message):
+                # A wake-up, a task notification, a line set aside for a restart and the idle
+                # nudge's line are the harness's own turns, not something said (ADR-0432); only
+                # they say so.
+                turn_kw: dict[str, Any] = (
+                    {"written_by": "harness"} if wakeup or verbatim or harness_line else {}
+                )
+                async for event in agent.astream_turn(message, **turn_kw):
                     with contextlib.suppress(Exception):
                         bus.publish(event)
                     # Capture the turn's stop_reason for the DONE check.
@@ -3393,9 +3407,11 @@ def create_app(
             await _run_turn_for_say(line, verbatim=True)
             return True
         text = read_say(say_path(resolved_settings.workspace_root))
+        harness_line = False
         if text is None:
             if _nudge_pending():
                 text = IDLE_NUDGE_LINE
+                harness_line = True
             else:
                 # ADR-0191: a background command that exited is reported first, as the
                 # harness's own line (Claude Code's <task-notification>), at this door.
@@ -3410,7 +3426,7 @@ def create_app(
                     return False
                 await _run_turn_for_say(fired, wakeup=True)
                 return True
-        await _run_turn_for_say(text)
+        await _run_turn_for_say(text, harness_line=harness_line)
         return True
 
     # ── bounded runs ─────────────────────────────────────────────────────────────
@@ -3535,7 +3551,8 @@ def create_app(
             run_stop_reason,
         )
         try:
-            await asyncio.wait_for(_run_turn_for_say(message), timeout=budget)
+            # The digest prompt is the server's own line, not one a person sent (ADR-0432).
+            await asyncio.wait_for(_run_turn_for_say(message, harness_line=True), timeout=budget)
         except TimeoutError:
             logger.warning("consolidation turn exceeded its %.0fs reserve", budget)
         except Exception as exc:  # noqa: BLE001 — fail-open; see the docstring
