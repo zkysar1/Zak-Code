@@ -37,7 +37,7 @@ from zakcode.agent.prompt import SystemPromptBuilder
 from zakcode.config import Settings, load_settings
 from zakcode.events import AgentEvent
 from zakcode.hooks import HookEvent, HookManager, LifecyclePayload
-from zakcode.messages import Message
+from zakcode.messages import Message, WrittenBy
 from zakcode.permissions import PermissionPolicy, PermissionPrompter
 from zakcode.providers.base import Provider, ProviderError, UnknownContextWindow, WindowResolution
 from zakcode.providers.labels import ModelRef
@@ -2394,8 +2394,8 @@ class Agent:
                 )
             )
 
-    async def arun_turn(self, user_text: str) -> TurnResult:
-        """Run one user turn asynchronously.
+    async def arun_turn(self, user_text: str, *, written_by: WrittenBy = "said") -> TurnResult:
+        """Run one user turn asynchronously. ``written_by`` is who wrote ``user_text`` (ADR-0432).
 
         Seam B: when the turn STALLS and ``best_of_attempts > 1`` with a ``verify_command`` set, fan
         out best-of-N isolated retries and adopt (diff-apply) the first that verifies.
@@ -2405,7 +2405,7 @@ class Agent:
         self._register_composed_skill(user_text)  # …except the skill this turn IS (ADR-0063)
         if self._shared_budget is not None:
             self._shared_budget.reset()  # the pool is per-TURN-tree, not per-Agent
-        result = await self.loop.arun_turn(user_text)
+        result = await self.loop.arun_turn(user_text, written_by=written_by)
         if (
             self.settings.best_of_attempts > 1
             and self.settings.verify_command
@@ -2416,7 +2416,7 @@ class Agent:
             result = await run_best_of_attempts(self, user_text, result)
         return result
 
-    def run_turn(self, user_text: str) -> TurnResult:
+    def run_turn(self, user_text: str, *, written_by: WrittenBy = "said") -> TurnResult:
         """Run one user turn synchronously (wraps :meth:`arun_turn`, so seam B applies).
 
         Refuses to run if an event loop is already active; await ``arun_turn`` from async code.
@@ -2424,12 +2424,14 @@ class Agent:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self.arun_turn(user_text))
+            return asyncio.run(self.arun_turn(user_text, written_by=written_by))
         raise RuntimeError(
             "run_turn() cannot be called from a running event loop; await arun_turn() instead."
         )
 
-    def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    def astream_turn(
+        self, user_text: str, *, written_by: WrittenBy = "said"
+    ) -> AsyncIterator[AgentEvent]:
         """Stream one user turn as a sequence of :class:`~zakcode.events.AgentEvent`.
 
         Returns the loop's async iterator directly (no ``await`` needed to obtain
@@ -2441,7 +2443,7 @@ class Agent:
         self._register_composed_skill(user_text)  # …except the skill this turn IS (ADR-0063)
         if self._shared_budget is not None:
             self._shared_budget.reset()  # the pool is per-TURN-tree, not per-Agent
-        return self.loop.astream_turn(user_text)
+        return self.loop.astream_turn(user_text, written_by=written_by)
 
     def refresh_settings_hooks(self) -> bool:
         """Re-read the workspace's settings.json hooks if any settings file changed (ADR-0079).
