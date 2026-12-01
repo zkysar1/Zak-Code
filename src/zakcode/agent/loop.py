@@ -111,7 +111,7 @@ import time
 from collections import Counter, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, Field
 
@@ -190,6 +190,7 @@ from zakcode.messages import (
     ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
+    WrittenBy,
 )
 from zakcode.permissions import PermissionMode, PermissionPolicy
 from zakcode.providers.base import (
@@ -2752,6 +2753,12 @@ def _control_rail(text: str) -> str:
     return f"[harness] {_RAIL_HINT} {text}"
 
 
+def _rail_message(text: str) -> Message:
+    """The user-role message that carries ``text`` as a rail (:func:`_control_rail`), marked as
+    the loop's own writing (ADR-0432)."""
+    return Message.user(_control_rail(text), written_by="harness")
+
+
 def _pointer_ask_names(call: Message, answer: Message) -> list[str] | None:
     """The rules ``call`` asked for, when it is a completion that did nothing but ask
     ``read_rule`` and ``answer`` holds exactly its answers, each a pointer (ADR-0400); otherwise
@@ -3802,7 +3809,10 @@ class AgentLoop:
             compact = _elide_skill_body(block.text, user_only=user_only)
             if compact is None:
                 continue
-            self.session.messages[index] = Message.user(compact)
+            # A kind this build does not know passes through: the field is a plain string so that a
+            # build which predates a later kind still loads a document that holds it.
+            kept = cast("WrittenBy | None", message.written_by)
+            self.session.messages[index] = Message.user(compact, written_by=kept)
             elided += 1
         if elided:
             logger.info("elided the body of %d ended skill turn(s) from the session", elided)
@@ -4467,7 +4477,7 @@ class AgentLoop:
         if self._context_full:
             return
         self._context_full = True
-        self.session.add_message(Message.user(_control_rail(_CONTEXT_FULL_RAIL)))
+        self.session.add_message(_rail_message(_CONTEXT_FULL_RAIL))
         self._persist()
 
     def _adopt_compacted(
@@ -5817,9 +5827,7 @@ class AgentLoop:
             kind="skill_skeleton",
         )
         paged = self._ensure_skill_pages(skill) is not None
-        self.session.add_message(
-            Message.user(_control_rail(_skeleton_rail(skill, steps, paged=paged)))
-        )
+        self.session.add_message(_rail_message(_skeleton_rail(skill, steps, paged=paged)))
         self._persist()
         return steps
 
@@ -6424,7 +6432,7 @@ class AgentLoop:
                     # No new page to carry the explanation: say it on its own (ADR-0075).
                     # A silent restore reads as a plan edit that did not take, and the
                     # model re-issues the same collapse until the window overflows.
-                    self.session.add_message(Message.user(_control_rail(" ".join(rails))))
+                    self.session.add_message(_rail_message(" ".join(rails)))
                     self._persist()
                 continue
             text = pages.render(current)
@@ -6436,11 +6444,11 @@ class AgentLoop:
                 )
             too_large = self._verbatim_overflow(text, what=f"section {current} of skill {name!r}")
             if too_large is not None:
-                self.session.add_message(Message.user(_control_rail(too_large)))
+                self.session.add_message(_rail_message(too_large))
                 self._persist()
                 self._turn_fatal = ("skill_too_large", too_large)
                 return out
-            self.session.add_message(Message.user(_control_rail(text)))
+            self.session.add_message(_rail_message(text))
             self._persist()
             # Sections below this page that were never held: a forward jump's cost. A page
             # delivered after a higher one (the plan came back to it) skips nothing.
@@ -6572,9 +6580,7 @@ class AgentLoop:
             return False
         if name not in self._turn_handed_off:
             self._turn_handed_off.append(name)  # the reviewer grades the ask minus this
-        self.session.add_message(
-            Message.user(_control_rail(_USER_ONLY_SKILL_NUDGE.format(name=name)))
-        )
+        self.session.add_message(_rail_message(_USER_ONLY_SKILL_NUDGE.format(name=name)))
         self._note(
             "intervention",
             f"request implies /{name}, an operator-only command — handed to the operator",
@@ -7818,7 +7824,9 @@ class AgentLoop:
         # next text-protocol turn. (audit2 #2)
         safe_output = defang_untrusted(block.output)
         self.session.add_message(
-            Message.user(f"[harness] I ran the file to verify it:\n{safe_output}")
+            Message.user(
+                f"[harness] I ran the file to verify it:\n{safe_output}", written_by="harness"
+            )
         )
         return call, block
 
@@ -7856,7 +7864,10 @@ class AgentLoop:
         # sentinels so it cannot forge a frame in the next text-protocol turn. (audit2 #2)
         safe_output = defang_untrusted(block.output)
         self.session.add_message(
-            Message.user(f"[harness] I ran the project checks to verify:\n{safe_output}")
+            Message.user(
+                f"[harness] I ran the project checks to verify:\n{safe_output}",
+                written_by="harness",
+            )
         )
         return call, block
 
@@ -8690,7 +8701,9 @@ class AgentLoop:
             return
         text = "\n\n".join(said)
         why = _SESSION_START_WHY.get(source, f"source={source}")
-        self.session.add_message(Message.user(_SESSION_START_FRAME.format(why=why, text=text)))
+        self.session.add_message(
+            Message.user(_SESSION_START_FRAME.format(why=why, text=text), written_by="hook")
+        )
         self._note(
             "intervention",
             f"a SessionStart hook's words handed to the model ({source}, {len(text)} chars)",
@@ -8725,7 +8738,7 @@ class AgentLoop:
         notice = change_notice(self.session, items)
         if notice is None:
             return
-        self.session.add_message(Message.user(notice))
+        self.session.add_message(Message.user(notice, written_by="harness"))
         self._note(
             "intervention",
             f"workspace inputs changed since the session began ({len(notice)} chars)",
@@ -8736,12 +8749,14 @@ class AgentLoop:
 
     # ── public API ───────────────────────────────────────────────────────────
 
-    async def arun_turn(self, user_text: str) -> TurnResult:
+    async def arun_turn(self, user_text: str, *, written_by: WrittenBy = "said") -> TurnResult:
         """Run one user turn to completion (or until a stop condition fires).
 
         Stop conditions are documented on this module. ``asyncio.CancelledError``
         is re-raised (never reported as a normal stop) after the session is left
-        in a consistent, persisted state.
+        in a consistent, persisted state. ``written_by`` is who wrote ``user_text``
+        (ADR-0432): a line that arrived through a door is ``said``, and a caller that composed
+        the turn itself passes ``harness``.
         """
         # Reset the per-turn decision trace before any work (this turn's events only).
         self._trace = TurnTrace()
@@ -8751,7 +8766,7 @@ class AgentLoop:
         if lease is not None:
             await lease.acquire()
         try:
-            return await self._run_turn(user_text)
+            return await self._run_turn(user_text, written_by)
         except asyncio.CancelledError as exc:
             # Cancellation is a control signal, not a stop reason. The session has
             # only ever been mutated + persisted at message boundaries (see
@@ -8968,7 +8983,7 @@ class AgentLoop:
             if delivered is not None:
                 return delivered
         rail = _control_rail(reason)
-        self.session.add_message(Message.user(rail))
+        self.session.add_message(Message.user(rail, written_by="harness"))
         self._persist()
         return rail
 
@@ -9027,7 +9042,7 @@ class AgentLoop:
         # it stubs the previous copy and leaves the body just delivered live for this turn
         # (the sweep is idempotent and only matches ended turns' composed skill bodies).
         self._elide_ended_skill_bodies()
-        self.session.add_message(Message.user(text))
+        self.session.add_message(Message.user(text, written_by="harness"))
         self._persist()
         # The skill's sections become plan steps (ADR-0062) and page 1 counts as delivered
         # (ADR-0067) — exactly the turn-opening and say-inbox paths.
@@ -9300,7 +9315,9 @@ class AgentLoop:
         self._loop_floor = False  # a person has spoken (ADR-0421)
         if text.startswith("/") and self._compose_skill is not None:
             return await self._deliver_midturn_skill(text, source=source)
-        self.session.add_message(Message.user(_MIDTURN_SAY_FRAME.format(text=text)))
+        self.session.add_message(
+            Message.user(_MIDTURN_SAY_FRAME.format(text=text), written_by="said")
+        )
         self._persist()
         self._note("intervention", f"user message delivered mid-turn from {source}", kind="say")
         logger.info("%s: delivered a user message mid-turn (%d chars)", source, len(text))
@@ -9373,7 +9390,9 @@ class AgentLoop:
         eid = envelope_id(envelope)
         self.session.last_envelope = eid or ""
         self.session.add_message(
-            Message.user(_OBSERVATION_FRAME.format(envelope_id=eid, text=rendered))
+            Message.user(
+                _OBSERVATION_FRAME.format(envelope_id=eid, text=rendered), written_by="perception"
+            )
         )
         self._observation_delivered_at = time.monotonic()
         self._persist()
@@ -9418,7 +9437,9 @@ class AgentLoop:
         eid = envelope_id(envelope)
         self.session.last_envelope = eid or ""
         self.session.add_message(
-            Message.user(_OBSERVATION_FRAME.format(envelope_id=eid, text=rendered))
+            Message.user(
+                _OBSERVATION_FRAME.format(envelope_id=eid, text=rendered), written_by="perception"
+            )
         )
         self._urgent_delivered_at = time.monotonic()
         self._persist()
@@ -9478,7 +9499,9 @@ class AgentLoop:
             args = f"{args}\n{rest.strip()}" if args else rest.strip()
         result = await self._compose_skill(name, args)  # type: ignore[misc]
         if not getattr(result, "invoked", False):
-            self.session.add_message(Message.user(_MIDTURN_SAY_FRAME.format(text=text)))
+            self.session.add_message(
+                Message.user(_MIDTURN_SAY_FRAME.format(text=text), written_by="said")
+            )
             self._persist()
             self._note("intervention", f"user message delivered mid-turn from {source}", kind="say")
             return text
@@ -9500,7 +9523,7 @@ class AgentLoop:
             # ADR-0265: the rest of this turn is the operator's command, not the request the
             # turn opened with — the fresh-eyes review would judge the wrong ask.
             self._turn_operator_command = True
-        self.session.add_message(Message.user(str(turn_text)))
+        self.session.add_message(Message.user(str(turn_text), written_by="said"))
         self._persist()
         # The typed skill's sections become plan steps (ADR-0062) and page 1 counts as
         # delivered (ADR-0067) — exactly the turn-opening path.
@@ -9542,7 +9565,7 @@ class AgentLoop:
             )
         )
 
-    async def _run_turn(self, user_text: str) -> TurnResult:
+    async def _run_turn(self, user_text: str, written_by: WrittenBy = "said") -> TurnResult:
         # Wall-clock span reported as duration_s on the turn-ended line. Started here,
         # once the busy lease is held, so the streamed twin measures the same span and
         # neither includes lease wait.
@@ -9553,7 +9576,7 @@ class AgentLoop:
         await self._maybe_compact()
         self._reset_stale_or_completed_plan()
         self._anchor_request(user_text)  # ADR-0110: a fresh plan knows what it is for
-        self.session.add_message(Message.user(user_text))
+        self.session.add_message(Message.user(user_text, written_by=written_by))
         self._say_held_session_start()  # ADR-0211 (both turn paths)
         self._say_input_changes()  # ADR-0260 (both turn paths)
         await self._fire_user_prompt_submit(user_text)  # ADR-0134 (both turn paths)
@@ -9565,7 +9588,7 @@ class AgentLoop:
                 "user contests the previous answer — asking for a re-measurement",
                 kind="challenge",
             )
-            self.session.add_message(Message.user(_control_rail(_CHALLENGE_RAIL)))
+            self.session.add_message(_rail_message(_CHALLENGE_RAIL))
         # A typed /<skill> turn carries the skill's body as the message (ADR-0036): the
         # body is documentation — never seed skill MENTIONS from it, never demand its
         # re-load. Its numbered SECTIONS are the plan, seeded below (ADR-0062).
@@ -10066,7 +10089,7 @@ class AgentLoop:
                                 kind="restatement",
                             )
                             nudge = _RESTATEMENT_NUDGE
-                        self.session.add_message(Message.user(_control_rail(nudge)))
+                        self.session.add_message(_rail_message(nudge))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -10099,7 +10122,7 @@ class AgentLoop:
                     "response was an apology spiral — discarded; asking for the measurement",
                     kind="apology_spiral",
                 )
-                self.session.add_message(Message.user(_control_rail(_APOLOGY_NUDGE)))
+                self.session.add_message(_rail_message(_APOLOGY_NUDGE))
                 self._persist()
                 last_signature = None
                 repeat_count = 0
@@ -10199,7 +10222,7 @@ class AgentLoop:
                                 result.tool_calls, _CONTEXT_FULL_NOT_RUN_REASK, "context_full"
                             )
                         )
-                    self.session.add_message(Message.user(_control_rail(_CONTEXT_FULL_REASK)))
+                    self.session.add_message(_rail_message(_CONTEXT_FULL_REASK))
                     await self._compact_for_clamped_overflow(
                         result.finish_reason, result.clamped_output_cap
                     )
@@ -10270,11 +10293,9 @@ class AgentLoop:
                     answer_continued = True
                     turn_degraded = True
                     self.session.add_message(
-                        Message.user(
-                            _control_rail(
-                                "Your previous response was cut off at the output limit. "
-                                "Continue exactly where you left off."
-                            )
+                        _rail_message(
+                            "Your previous response was cut off at the output limit. "
+                            "Continue exactly where you left off."
                         )
                     )
                     self._persist()
@@ -10342,7 +10363,7 @@ class AgentLoop:
                             "wrote a file that has not been run; asked to run it",
                             kind="recipe_gate",
                         )
-                        self.session.add_message(Message.user(_control_rail(cursor.nudge())))
+                        self.session.add_message(_rail_message(cursor.nudge()))
                         # A nudge over an empty completion did no work — refund the unit so a
                         # stalling recipe turn doesn't drain a shared budget. (audit2 #14)
                         if not result.text:
@@ -10369,7 +10390,7 @@ class AgentLoop:
                             "changed code has not passed the project checks; asked to run them",
                             kind="verify_gate",
                         )
-                        self.session.add_message(Message.user(_control_rail(verify.nudge())))
+                        self.session.add_message(_rail_message(verify.nudge()))
                         if not result.text:
                             self._refund_iteration()
                     verify.consume_attempt()
@@ -10389,7 +10410,7 @@ class AgentLoop:
                         "unscoped run",
                         kind="suite_scope_gate",
                     )
-                    self.session.add_message(Message.user(_control_rail(_SCOPE_NUDGE)))
+                    self.session.add_message(_rail_message(_SCOPE_NUDGE))
                     self._persist()
                     last_signature = None
                     repeat_count = 0
@@ -10423,7 +10444,7 @@ class AgentLoop:
                             open_steps=open_now,
                             nudge=plan_nudges,
                         )
-                        self.session.add_message(Message.user(_control_rail(plan_nudge)))
+                        self.session.add_message(_rail_message(plan_nudge))
                         if not result.text:
                             self._refund_iteration()  # an empty nudged completion did no work
                         self._persist()
@@ -10451,7 +10472,7 @@ class AgentLoop:
                             "request named a skill that never ran — asking for it",
                             kind="skill_coverage",
                         )
-                        self.session.add_message(Message.user(_control_rail(coverage)))
+                        self.session.add_message(_rail_message(coverage))
                         if not result.text:
                             self._refund_iteration()
                         self._persist()
@@ -10505,7 +10526,7 @@ class AgentLoop:
                                 if composed_skill is not None
                                 else _EMPTY_COMPLETION_NUDGE
                             )
-                        self.session.add_message(Message.user(_control_rail(rail)))
+                        self.session.add_message(_rail_message(rail))
                         self._refund_iteration()  # an empty completion did no work
                         self._persist()
                         last_signature = None
@@ -10561,9 +10582,7 @@ class AgentLoop:
                             kind="broken_record",
                         )
                         self.session.add_message(
-                            Message.user(
-                                _control_rail(_broken_record_nudge(completion_counts[record_key]))
-                            )
+                            _rail_message(_broken_record_nudge(completion_counts[record_key]))
                         )
                         self._persist()
                         last_signature = None
@@ -10596,7 +10615,7 @@ class AgentLoop:
                     )
                     approved, issues = await self._completion_critic(user_text, result.text or "")
                     if not approved:
-                        self.session.add_message(Message.user(_control_rail(_critic_nudge(issues))))
+                        self.session.add_message(_rail_message(_critic_nudge(issues)))
                         if not result.text:
                             self._refund_iteration()  # an empty completion did no work pre-review
                         self._persist()
@@ -10622,7 +10641,7 @@ class AgentLoop:
                         user_text, result.text or "", cursor.written_paths
                     )
                     if not ship:
-                        self.session.add_message(Message.user(_control_rail(_quality_nudge(weak))))
+                        self.session.add_message(_rail_message(_quality_nudge(weak)))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -10664,7 +10683,7 @@ class AgentLoop:
                         "completion reports a change no tool call made — asking for the work",
                         kind="claim_gate",
                     )
-                    self.session.add_message(Message.user(_control_rail(_CLAIM_NUDGE)))
+                    self.session.add_message(_rail_message(_CLAIM_NUDGE))
                     self._persist()
                     last_signature = None
                     repeat_count = 0
@@ -10697,9 +10716,7 @@ class AgentLoop:
                         refusals=self._turn_content_refusals,
                     )
                     self.session.add_message(
-                        Message.user(
-                            _control_rail(_REFUSAL_BLOCKER_NUDGE if refused else _BLOCKER_NUDGE)
-                        )
+                        _rail_message(_REFUSAL_BLOCKER_NUDGE if refused else _BLOCKER_NUDGE)
                     )
                     self._persist()
                     last_signature = None
@@ -10723,7 +10740,7 @@ class AgentLoop:
                         "— asking for the grep",
                         kind="missing_gate",
                     )
-                    self.session.add_message(Message.user(_control_rail(_MISSING_NUDGE)))
+                    self.session.add_message(_rail_message(_MISSING_NUDGE))
                     self._persist()
                     last_signature = None
                     repeat_count = 0
@@ -10755,9 +10772,7 @@ class AgentLoop:
                         "— asking for an unsilenced re-run or a positive control",
                         kind="silenced_gate",
                     )
-                    self.session.add_message(
-                        Message.user(_control_rail(_SILENCED_NUDGE.format(why=why)))
-                    )
+                    self.session.add_message(_rail_message(_SILENCED_NUDGE.format(why=why)))
                     self._persist()
                     last_signature = None
                     repeat_count = 0
@@ -10780,7 +10795,7 @@ class AgentLoop:
                         "pre-change tree — asking for the stash-and-re-run",
                         kind="attribution_gate",
                     )
-                    self.session.add_message(Message.user(_control_rail(_ATTRIB_NUDGE)))
+                    self.session.add_message(_rail_message(_ATTRIB_NUDGE))
                     self._persist()
                     last_signature = None
                     repeat_count = 0
@@ -10803,7 +10818,7 @@ class AgentLoop:
                         "for the evidence",
                         kind="identity_gate",
                     )
-                    self.session.add_message(Message.user(_control_rail(_IDENTITY_NUDGE)))
+                    self.session.add_message(_rail_message(_IDENTITY_NUDGE))
                     self._persist()
                     last_signature = None
                     repeat_count = 0
@@ -10823,9 +10838,7 @@ class AgentLoop:
                             f"the measurement: {', '.join(unsourced)}",
                             kind="figure_gate",
                         )
-                        self.session.add_message(
-                            Message.user(_control_rail(_figure_nudge(unsourced)))
-                        )
+                        self.session.add_message(_rail_message(_figure_nudge(unsourced)))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -10841,7 +10854,7 @@ class AgentLoop:
                         "completion announces unperformed actions — asking for the work",
                         kind="intent_gate",
                     )
-                    self.session.add_message(Message.user(_control_rail(_INTENT_NUDGE)))
+                    self.session.add_message(_rail_message(_INTENT_NUDGE))
                     self._persist()
                     last_signature = None
                     repeat_count = 0
@@ -10866,7 +10879,7 @@ class AgentLoop:
                         "asking for the verdict",
                         kind="verdict_gate",
                     )
-                    self.session.add_message(Message.user(_control_rail(_VERDICT_NUDGE)))
+                    self.session.add_message(_rail_message(_VERDICT_NUDGE))
                     self._persist()
                     last_signature = None
                     repeat_count = 0
@@ -10882,7 +10895,7 @@ class AgentLoop:
                         "completion defers part of the request to later — asking for the work",
                         kind="deferral_gate",
                     )
-                    self.session.add_message(Message.user(_control_rail(_DEFERRAL_NUDGE)))
+                    self.session.add_message(_rail_message(_DEFERRAL_NUDGE))
                     self._persist()
                     last_signature = None
                     repeat_count = 0
@@ -10907,7 +10920,7 @@ class AgentLoop:
                         of=count,
                     )
                     self.session.add_message(
-                        Message.user(_control_rail(_section_nudge(name, index, count, title)))
+                        _rail_message(_section_nudge(name, index, count, title))
                     )
                     self._persist()
                     last_signature = None
@@ -10928,9 +10941,7 @@ class AgentLoop:
                     )
                     if not approved:
                         self._seed_review_step(issues)
-                        self.session.add_message(
-                            Message.user(_control_rail(_plan_review_nudge(issues)))
-                        )
+                        self.session.add_message(_rail_message(_plan_review_nudge(issues)))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -11008,7 +11019,7 @@ class AgentLoop:
                     self.session.add_message(
                         _unexecuted_tool_results(result.tool_calls, unexecuted, "doom_recovery")
                     )
-                    self.session.add_message(Message.user(_control_rail(nudge)))
+                    self.session.add_message(_rail_message(nudge))
                     self._persist()
                     last_signature = None
                     repeat_count = 0
@@ -11067,11 +11078,9 @@ class AgentLoop:
                         )
                     )
                     self.session.add_message(
-                        Message.user(
-                            _control_rail(
-                                "Before editing, break this multi-step task into steps with "
-                                "update_plan, then proceed."
-                            )
+                        _rail_message(
+                            "Before editing, break this multi-step task into steps with "
+                            "update_plan, then proceed."
                         )
                     )
                     self._refund_iteration()  # the batch never executed — no work happened
@@ -11227,13 +11236,15 @@ class AgentLoop:
                     **stuck.evidence(),
                 )
                 rail = _investigation_rail(stuck.nudge_message(), open_steps, fresh=fresh)
-                self.session.add_message(Message.user(_control_rail(rail)))
+                self.session.add_message(_rail_message(rail))
                 self._persist()
             elif action is StuckAction.NARROW:
                 self._note(
                     "intervention", "limiting to read-only tools", kind="stuck", **stuck.evidence()
                 )
-                self.session.add_message(Message.user(self._narrow_rail(stuck)))
+                self.session.add_message(
+                    Message.user(self._narrow_rail(stuck), written_by="harness")
+                )
                 restrict_readonly_next = True
                 self._persist()
             elif action is StuckAction.STEP_BACK:
@@ -11246,7 +11257,7 @@ class AgentLoop:
                     kind="stuck",
                     **stuck.evidence(),
                 )
-                self.session.add_message(Message.user(_control_rail(stuck.step_back_message())))
+                self.session.add_message(_rail_message(stuck.step_back_message()))
                 self._persist()
             elif (ahead := self._summary_ahead_rail()) is not None:
                 # ADR-0405: a summary is near and nothing this stretch printed is written down.
@@ -11255,7 +11266,7 @@ class AgentLoop:
                     "summary near — asked to write down what was read",
                     kind="summary_ahead",
                 )
-                self.session.add_message(Message.user(_control_rail(ahead)))
+                self.session.add_message(_rail_message(ahead))
                 self._persist()
 
         if self._veto_stall:
@@ -11313,7 +11324,7 @@ class AgentLoop:
             trace=self._trace,
         )
 
-    def run_turn(self, user_text: str) -> TurnResult:
+    def run_turn(self, user_text: str, *, written_by: WrittenBy = "said") -> TurnResult:
         """Synchronous wrapper around :meth:`arun_turn`.
 
         Refuses to run if an event loop is already active in this thread, since
@@ -11322,14 +11333,16 @@ class AgentLoop:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self.arun_turn(user_text))
+            return asyncio.run(self.arun_turn(user_text, written_by=written_by))
         raise RuntimeError(
             "run_turn() cannot be called from a running event loop; await arun_turn() instead."
         )
 
     # ── streaming API ──────────────────────────────────────────────────────────
 
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    async def astream_turn(
+        self, user_text: str, *, written_by: WrittenBy = "said"
+    ) -> AsyncIterator[AgentEvent]:
         """Run one user turn, yielding :data:`AgentEvent`s as the turn unfolds.
 
         This is the incremental twin of :meth:`arun_turn`: it consumes
@@ -11371,7 +11384,7 @@ class AgentLoop:
             yield AgentStatus(message=compact_note)
         self._reset_stale_or_completed_plan()
         self._anchor_request(user_text)  # ADR-0110 — see _run_turn (buffered twin)
-        self.session.add_message(Message.user(user_text))
+        self.session.add_message(Message.user(user_text, written_by=written_by))
         self._say_held_session_start()  # ADR-0211 (both turn paths)
         self._say_input_changes()  # ADR-0260 (both turn paths)
         await self._fire_user_prompt_submit(user_text)  # ADR-0134 (both turn paths)
@@ -11382,7 +11395,7 @@ class AgentLoop:
                 "user contests the previous answer — asking for a re-measurement",
                 kind="challenge",
             )
-            self.session.add_message(Message.user(_control_rail(_CHALLENGE_RAIL)))
+            self.session.add_message(_rail_message(_CHALLENGE_RAIL))
         # Compound-ask decomposition + coverage state — see _run_turn (buffered twin).
         composed_skill = _composed_skill_name(user_text)
         request_names_skills = composed_skill is None and not is_fired_line(user_text)
@@ -12100,12 +12113,10 @@ class AgentLoop:
                     if partial_text:
                         self.session.add_message(self._stream_assistant_message(partial_text, []))
                         self.session.add_message(
-                            Message.user(
-                                _control_rail(
-                                    "Your previous response was interrupted partway "
-                                    "through by a provider failure. When the session "
-                                    "resumes, continue from where it left off."
-                                )
+                            _rail_message(
+                                "Your previous response was interrupted partway "
+                                "through by a provider failure. When the session "
+                                "resumes, continue from where it left off."
                             )
                         )
                         self._persist()
@@ -12217,7 +12228,7 @@ class AgentLoop:
                             status = (
                                 "response restated itself at the output limit; discarded — retrying"
                             )
-                        self.session.add_message(Message.user(_control_rail(nudge)))
+                        self.session.add_message(_rail_message(nudge))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -12253,7 +12264,7 @@ class AgentLoop:
                         "response was an apology spiral — discarded; asking for the measurement",
                         kind="apology_spiral",
                     )
-                    self.session.add_message(Message.user(_control_rail(_APOLOGY_NUDGE)))
+                    self.session.add_message(_rail_message(_APOLOGY_NUDGE))
                     self._persist()
                     last_signature = None
                     repeat_count = 0
@@ -12370,7 +12381,7 @@ class AgentLoop:
                                     tool_calls, _CONTEXT_FULL_NOT_RUN_REASK, "context_full"
                                 )
                             )
-                        self.session.add_message(Message.user(_control_rail(_CONTEXT_FULL_REASK)))
+                        self.session.add_message(_rail_message(_CONTEXT_FULL_REASK))
                         await self._compact_for_clamped_overflow(
                             stream_finish_reason, stream_clamped_cap
                         )
@@ -12452,11 +12463,9 @@ class AgentLoop:
                         answer_continued = True
                         turn_degraded = True
                         self.session.add_message(
-                            Message.user(
-                                _control_rail(
-                                    "Your previous response was cut off at the output limit. "
-                                    "Continue exactly where you left off."
-                                )
+                            _rail_message(
+                                "Your previous response was cut off at the output limit. "
+                                "Continue exactly where you left off."
                             )
                         )
                         self._persist()
@@ -12530,7 +12539,7 @@ class AgentLoop:
                                 "wrote a file that has not been run; asked to run it",
                                 kind="recipe_gate",
                             )
-                            self.session.add_message(Message.user(_control_rail(cursor.nudge())))
+                            self.session.add_message(_rail_message(cursor.nudge()))
                             # Empty completion + a nudge did no work — refund. (audit2 #14)
                             if not assistant_text:
                                 self._refund_iteration()
@@ -12573,7 +12582,7 @@ class AgentLoop:
                                 "changed code has not passed the project checks; asked to run them",
                                 kind="verify_gate",
                             )
-                            self.session.add_message(Message.user(_control_rail(verify.nudge())))
+                            self.session.add_message(_rail_message(verify.nudge()))
                             if not assistant_text:
                                 self._refund_iteration()
                         verify.consume_attempt()
@@ -12593,7 +12602,7 @@ class AgentLoop:
                             "subset — asking for one unscoped run",
                             kind="suite_scope_gate",
                         )
-                        self.session.add_message(Message.user(_control_rail(_SCOPE_NUDGE)))
+                        self.session.add_message(_rail_message(_SCOPE_NUDGE))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -12623,7 +12632,7 @@ class AgentLoop:
                                 open_steps=open_now,
                                 nudge=plan_nudges,
                             )
-                            self.session.add_message(Message.user(_control_rail(plan_nudge)))
+                            self.session.add_message(_rail_message(plan_nudge))
                             if not assistant_text:
                                 self._refund_iteration()
                             self._persist()
@@ -12650,7 +12659,7 @@ class AgentLoop:
                                 "request named a skill that never ran — asking for it",
                                 kind="skill_coverage",
                             )
-                            self.session.add_message(Message.user(_control_rail(coverage)))
+                            self.session.add_message(_rail_message(coverage))
                             if not assistant_text:
                                 self._refund_iteration()
                             self._persist()
@@ -12712,7 +12721,7 @@ class AgentLoop:
                                     else _EMPTY_COMPLETION_NUDGE
                                 )
                                 status = f"model went silent{silent}; asking for a real answer"
-                            self.session.add_message(Message.user(_control_rail(rail)))
+                            self.session.add_message(_rail_message(rail))
                             self._refund_iteration()  # an empty completion did no work
                             self._persist()
                             last_signature = None
@@ -12767,11 +12776,7 @@ class AgentLoop:
                                 kind="broken_record",
                             )
                             self.session.add_message(
-                                Message.user(
-                                    _control_rail(
-                                        _broken_record_nudge(completion_counts[record_key])
-                                    )
-                                )
+                                _rail_message(_broken_record_nudge(completion_counts[record_key]))
                             )
                             self._persist()
                             last_signature = None
@@ -12803,9 +12808,7 @@ class AgentLoop:
                             user_text, assistant_text or ""
                         )
                         if not approved:
-                            self.session.add_message(
-                                Message.user(_control_rail(_critic_nudge(issues)))
-                            )
+                            self.session.add_message(_rail_message(_critic_nudge(issues)))
                             if not assistant_text:
                                 self._refund_iteration()
                             self._persist()
@@ -12831,9 +12834,7 @@ class AgentLoop:
                             user_text, assistant_text or "", cursor.written_paths
                         )
                         if not ship:
-                            self.session.add_message(
-                                Message.user(_control_rail(_quality_nudge(weak)))
-                            )
+                            self.session.add_message(_rail_message(_quality_nudge(weak)))
                             self._persist()
                             last_signature = None
                             repeat_count = 0
@@ -12870,7 +12871,7 @@ class AgentLoop:
                             "completion reports a change no tool call made — asking for the work",
                             kind="claim_gate",
                         )
-                        self.session.add_message(Message.user(_control_rail(_CLAIM_NUDGE)))
+                        self.session.add_message(_rail_message(_CLAIM_NUDGE))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -12902,9 +12903,7 @@ class AgentLoop:
                             refusals=self._turn_content_refusals,
                         )
                         self.session.add_message(
-                            Message.user(
-                                _control_rail(_REFUSAL_BLOCKER_NUDGE if refused else _BLOCKER_NUDGE)
-                            )
+                            _rail_message(_REFUSAL_BLOCKER_NUDGE if refused else _BLOCKER_NUDGE)
                         )
                         self._persist()
                         last_signature = None
@@ -12930,7 +12929,7 @@ class AgentLoop:
                             "search — asking for the grep",
                             kind="missing_gate",
                         )
-                        self.session.add_message(Message.user(_control_rail(_MISSING_NUDGE)))
+                        self.session.add_message(_rail_message(_MISSING_NUDGE))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -12969,9 +12968,7 @@ class AgentLoop:
                             "— asking for an unsilenced re-run or a positive control",
                             kind="silenced_gate",
                         )
-                        self.session.add_message(
-                            Message.user(_control_rail(_SILENCED_NUDGE.format(why=why)))
-                        )
+                        self.session.add_message(_rail_message(_SILENCED_NUDGE.format(why=why)))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -12993,7 +12990,7 @@ class AgentLoop:
                             "pre-change tree — asking for the stash-and-re-run",
                             kind="attribution_gate",
                         )
-                        self.session.add_message(Message.user(_control_rail(_ATTRIB_NUDGE)))
+                        self.session.add_message(_rail_message(_ATTRIB_NUDGE))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -13018,7 +13015,7 @@ class AgentLoop:
                             "asking for the evidence",
                             kind="identity_gate",
                         )
-                        self.session.add_message(Message.user(_control_rail(_IDENTITY_NUDGE)))
+                        self.session.add_message(_rail_message(_IDENTITY_NUDGE))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -13040,9 +13037,7 @@ class AgentLoop:
                                 f"for the measurement: {', '.join(unsourced)}",
                                 kind="figure_gate",
                             )
-                            self.session.add_message(
-                                Message.user(_control_rail(_figure_nudge(unsourced)))
-                            )
+                            self.session.add_message(_rail_message(_figure_nudge(unsourced)))
                             self._persist()
                             last_signature = None
                             repeat_count = 0
@@ -13064,7 +13059,7 @@ class AgentLoop:
                             "completion announces unperformed actions — asking for the work",
                             kind="intent_gate",
                         )
-                        self.session.add_message(Message.user(_control_rail(_INTENT_NUDGE)))
+                        self.session.add_message(_rail_message(_INTENT_NUDGE))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -13086,7 +13081,7 @@ class AgentLoop:
                             "asking for the verdict",
                             kind="verdict_gate",
                         )
-                        self.session.add_message(Message.user(_control_rail(_VERDICT_NUDGE)))
+                        self.session.add_message(_rail_message(_VERDICT_NUDGE))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -13103,7 +13098,7 @@ class AgentLoop:
                             "completion defers part of the request to later — asking for the work",
                             kind="deferral_gate",
                         )
-                        self.session.add_message(Message.user(_control_rail(_DEFERRAL_NUDGE)))
+                        self.session.add_message(_rail_message(_DEFERRAL_NUDGE))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -13127,7 +13122,7 @@ class AgentLoop:
                             of=count,
                         )
                         self.session.add_message(
-                            Message.user(_control_rail(_section_nudge(name, index, count, title)))
+                            _rail_message(_section_nudge(name, index, count, title))
                         )
                         self._persist()
                         last_signature = None
@@ -13151,9 +13146,7 @@ class AgentLoop:
                         )
                         if not approved:
                             self._seed_review_step(issues)
-                            self.session.add_message(
-                                Message.user(_control_rail(_plan_review_nudge(issues)))
-                            )
+                            self.session.add_message(_rail_message(_plan_review_nudge(issues)))
                             self._persist()
                             last_signature = None
                             repeat_count = 0
@@ -13219,7 +13212,7 @@ class AgentLoop:
                         self.session.add_message(
                             _unexecuted_tool_results(tool_calls, unexecuted, "doom_recovery")
                         )
-                        self.session.add_message(Message.user(_control_rail(nudge)))
+                        self.session.add_message(_rail_message(nudge))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
@@ -13278,11 +13271,9 @@ class AgentLoop:
                             )
                         )
                         self.session.add_message(
-                            Message.user(
-                                _control_rail(
-                                    "Before editing, break this multi-step task into steps with "
-                                    "update_plan, then proceed."
-                                )
+                            _rail_message(
+                                "Before editing, break this multi-step task into steps with "
+                                "update_plan, then proceed."
                             )
                         )
                         self._refund_iteration()
@@ -13463,7 +13454,7 @@ class AgentLoop:
                         **stuck.evidence(),
                     )
                     rail = _investigation_rail(stuck.nudge_message(), open_steps, fresh=fresh)
-                    self.session.add_message(Message.user(_control_rail(rail)))
+                    self.session.add_message(_rail_message(rail))
                     self._persist()
                     task_event = self._task_update_event()
                     if task_event is not None and task_event.plan != last_plan_render:
@@ -13480,7 +13471,9 @@ class AgentLoop:
                         kind="stuck",
                         **stuck.evidence(),
                     )
-                    self.session.add_message(Message.user(self._narrow_rail(stuck)))
+                    self.session.add_message(
+                        Message.user(self._narrow_rail(stuck), written_by="harness")
+                    )
                     restrict_readonly_next = True
                     self._persist()
                     yield AgentStatus(
@@ -13495,7 +13488,7 @@ class AgentLoop:
                         kind="stuck",
                         **stuck.evidence(),
                     )
-                    self.session.add_message(Message.user(_control_rail(stuck.step_back_message())))
+                    self.session.add_message(_rail_message(stuck.step_back_message()))
                     self._persist()
                     yield AgentStatus(message="recovering: stepping back to re-check assumptions")
                 elif (ahead := self._summary_ahead_rail()) is not None:
@@ -13505,7 +13498,7 @@ class AgentLoop:
                         "summary near — asked to write down what was read",
                         kind="summary_ahead",
                     )
-                    self.session.add_message(Message.user(_control_rail(ahead)))
+                    self.session.add_message(_rail_message(ahead))
                     self._persist()
                     yield AgentStatus(
                         message="note: summary near — asked to write down what was read"
