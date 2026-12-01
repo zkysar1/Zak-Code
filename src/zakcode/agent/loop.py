@@ -73,6 +73,12 @@ Stop conditions
 * ``"budget_exhausted"`` — an optional cumulative cost/token ceiling
   (``Settings.max_cost_usd`` / ``max_tokens``, shared across the whole sub-agent tree)
   was crossed (parity #4). A hard, non-vetoable bound like ``max_iterations``.
+* ``"context_full"`` — a SUB-AGENT's context reached the compaction threshold, or overflowed
+  and was recovered (ADR-0412). A sub-agent is not summarized and left to read on: it is
+  asked for its report, and its turn ends with that reply, which the parent receives as its
+  answer. A reply with no text is asked for once more. A parent's own turn never ends this way.
+* ``"context_full_no_report"`` — as ``"context_full"``, but the reply to the second ask held no
+  text either: the sub-agent gave no report, and the parent is told so (ADR-0412).
 * ``"skill_too_large"`` — a skill (or rule) body that cannot fit this model's context
   window at all: beside the system prompt it leaves less than the answer room. Nothing the
   model does changes that, so the turn ends loudly here instead of continuing without the
@@ -211,7 +217,8 @@ from zakcode.providers.base import (
 )
 from zakcode.providers.labels import ModelRef, display_model_id
 from zakcode.providers.routing import DifficultyVerdict, classify_main_turn, thinking_extra_body
-from zakcode.providers.text_tools import defang_untrusted
+from zakcode.providers.spend_gate import get_gate
+from zakcode.providers.text_tools import defang_untrusted, speaks_tool_protocol
 from zakcode.quality import binary_judge, score_plan, score_rubric, weak_dimensions
 from zakcode.secrets import redact_credential_tokens
 from zakcode.session.discovery_ledger import discovery_path, fold_observation
@@ -354,11 +361,12 @@ _LOOKUP_RECOVERY_NUDGE = (
 
 #: What a request carries in place of a completion that only asked ``read_rule`` for rules the
 #: model holds, and its answers (ADR-0400). Built from the rule names alone, never from state that
-#: moves such as the plan step, so every request renders it the same at the same place.
+#: moves such as the plan step, so every request renders it the same at the same place. It sends
+#: the model back to its step and no longer tells it to apply the rules there (ADR-0423), as the
+#: pinned rule's pointer no longer does either.
 _POINTER_ASK_HIDDEN = (
     "You asked read_rule for {names}: {they} already in your context, so nothing new came back, "
-    "and an ask like this one is not shown in the conversation. Apply {it} to the step you are on "
-    "and take its next action."
+    "and an ask like this one is not shown in the conversation. Go on with the step you are on."
 )
 
 
@@ -642,6 +650,34 @@ _SUMMARY_AHEAD_SPAN = (
 _SUMMARY_AHEAD_SPAN_AFTER_WRITE = (
     "Since you last wrote a file, you have read files {reads} times, most often {files}, and "
     "written nothing more."
+)
+#: ADR-0412: what a sub-agent is told, once, when its context reaches the compaction threshold.
+#: A summary would let it read on: measured on a self-hosted fleet, sub-agents that compacted ran
+#: on for up to 172 minutes more, reading again what the summary had dropped, while the parent
+#: that started them waited with no way to act. This reply is its last; the turn ends with it.
+_CONTEXT_FULL_RAIL = (
+    "Your context is full. You are a sub-agent, and the agent that started you is waiting for "
+    "your answer and can do nothing until it has it. Write your report now, in plain text: what "
+    "you found (with the paths, line numbers and values that support it) and what you did not get "
+    "to. This reply is your last one: no tool you call in it will run, and the agent that started "
+    "you receives this reply as your answer."
+)
+#: ADR-0412: the result a tool call in that last reply gets, so the session stays resumable.
+_CONTEXT_FULL_NOT_RUN = (
+    "Not executed: this sub-agent's context is full, so its turn ended with this reply as its "
+    "report."
+)
+#: ADR-0412: a reply to the ask with no text in it is no report. Thinking took the room the
+#: window left, or the model called a tool. It is asked once more, with thinking off, and the
+#: reply to that ends the turn whatever it holds.
+_CONTEXT_FULL_REASK = (
+    "Your last reply held no report. Write it now, in plain text and with no tool call: what you "
+    "found (with the paths, line numbers and values that support it) and what you did not get "
+    "to. This reply ends your turn, and the agent that started you receives it as your answer."
+)
+#: ADR-0412: the result a tool called in a reply with no text gets, before that second ask.
+_CONTEXT_FULL_NOT_RUN_REASK = (
+    "Not executed: this sub-agent's context is full. Write your report as plain text instead."
 )
 #: The line a summary that was cut or held adds to that note (ADR-0369): a resumed model must not
 #: read it as the whole history (ADR-0275), and the note is written fresh at every compaction, so
@@ -2494,6 +2530,13 @@ _WRITE_AFTER_FAILED_READ_NOTE = (
 #: so it is bounded separately from — and far below — the iteration cap.
 _MAX_LENGTH_CONTINUATIONS = 3
 
+#: Prose no one reads (ADR-0421): how many characters of it a streamed reply may write before
+#: any tool call starts. Past it the stream is cut and the reply ends as written. Thinking is
+#: not counted.
+_LOOP_PROSE_CAP = 2500
+#: The finish reason of a stream cut by that cap: not a length finish, so it is never continued.
+_PROSE_CAP_FINISH = "prose_cap"
+
 #: How many CONSECUTIVE plan-gate nudges that produce no progress a turn may spend before it
 #: is allowed to finish with open steps (flagged ``degraded``). Progress = the count of open
 #: steps FELL since the previous nudge; a nudge that earned progress resets the count, so a
@@ -2750,9 +2793,8 @@ def _hide_pointer_asks(messages: list[Message]) -> list[Message]:
             continue
         if out is None:
             out = messages[:i]
-        one = len(names) == 1
         line = _POINTER_ASK_HIDDEN.format(
-            names=", ".join(names), they="it is" if one else "they are", it="it" if one else "them"
+            names=", ".join(names), they="it is" if len(names) == 1 else "they are"
         )
         out.append(
             Message(
@@ -2762,6 +2804,27 @@ def _hide_pointer_asks(messages: list[Message]) -> list[Message]:
             )
         )
         i += 2
+    return messages if out is None else out
+
+
+def _drop_pointer_asks(messages: list[Message]) -> list[Message]:
+    """``messages`` as a compaction reads them (ADR-0423): without the pairs a request does not
+    carry (ADR-0400), the completion that only asked ``read_rule`` for rules the model holds and
+    the tool message answering it, and without a line in their place. Such a pair brought back
+    nothing, so the summarizer never reads a run of them as work worth recording, and the kept
+    tail never opens the next window on one. ``messages`` itself comes back when there is
+    nothing to drop."""
+    out: list[Message] | None = None
+    i = 0
+    while i < len(messages):
+        if i + 1 < len(messages) and _pointer_ask_names(messages[i], messages[i + 1]) is not None:
+            if out is None:
+                out = messages[:i]
+            i += 2
+            continue
+        if out is not None:
+            out.append(messages[i])
+        i += 1
     return messages if out is None else out
 
 
@@ -2811,8 +2874,8 @@ def _unexecuted_tool_results(tool_calls: list[ToolCall], reason: str, marker: st
     a user message with no ``tool_result``). Answering each call with an
     ``is_error`` result first keeps the session replayable. Add it before anything
     else enters the session: a TURN_END veto adds its own re-entry message.
-    Used where a batch is never run: the budget stops and the doom-loop recovery,
-    veto and stop (both twins).
+    Used where a batch is never run: the budget stops, the doom-loop recovery,
+    veto and stop, and a sub-agent's ``context_full`` reply (ADR-0412) (both twins).
     """
     return Message.tool_results(
         [
@@ -3123,6 +3186,7 @@ class AgentLoop:
         consume_observation_inbox: bool = False,
         compose_skill: Callable[..., Any] | None = None,
         refresh_hooks: Callable[[], object] | None = None,
+        report_at_window: bool = False,
     ) -> None:
         self.provider = provider
         # A loop cannot run on a model whose window nobody knows (ADR-0066): every
@@ -3182,6 +3246,17 @@ class AgentLoop:
         # return to the parent — a Stop hook must not resurrect them). A registered hook
         # IS a live hook; vetoes are unbounded and the cost budget is the real bound.
         self.turn_end_vetoable = turn_end_vetoable
+        # ADR-0412: a SUB-AGENT loop is not summarized when its context reaches the compaction
+        # threshold. It is asked for its report (_maybe_compact, or at the first rung of the
+        # in-call overflow recovery that makes room), and its turn ends with the reply,
+        # ``stop_reason="context_full"``, or ``"context_full_no_report"`` when it was asked twice
+        # and neither reply held text. Structural, like the veto seam above: SubAgentRunner
+        # sets it on every child, a parent's own loop never has it. ``_context_full`` records
+        # that the ask was made, ``_report_reasked`` that a reply with no text was asked again.
+        # A sub-agent's loop runs one turn, so both hold for the loop's life.
+        self._report_at_window = report_at_window
+        self._context_full = False
+        self._report_reasked = False
         # A turn a client is waiting on ends on a quota refusal instead of offering it to a
         # veto-capable hook (ADR-0393). Off here: a turn the workspace drives itself keeps the
         # bounded, paced re-entry of ADR-0181. The server turns it on, per turn, for
@@ -3296,6 +3371,10 @@ class AgentLoop:
         # The composed /skill this turn is running, else None (ADR-0059): its "goal" is a
         # skill body, and a plan that tracks a ceremony by phase is never judged against it.
         self._turn_skill: str | None = None
+        # The loop holds the floor (ADR-0421): a turn-end hook continued this turn and no
+        # person has spoken since, so prose the model writes now is read by no one. False at
+        # every turn start, as whoever opened the turn may be waiting for its answer.
+        self._loop_floor = False
         # An operator-only command reached this turn MID-TURN (ADR-0265): the turn now runs
         # the operator's control input, so no fresh-eyes review may reopen its finished plan.
         self._turn_operator_command = False
@@ -4270,9 +4349,10 @@ class AgentLoop:
         it began or last wrote one (ADR-0405), or ``None``. Once a stretch, from
         :data:`_SUMMARY_AHEAD_AT` of the compaction threshold up to the threshold: past it the
         compaction runs before the next call, and the note would arrive after the loss it warns
-        of. A courtesy: never raises.
+        of. A courtesy: never raises. A sub-agent is not told: it is not summarized at the
+        threshold but asked for its report there (ADR-0412), so the note would be false.
         """
-        if self.compactor is None or self._stretch_noted:
+        if self.compactor is None or self._report_at_window or self._stretch_noted:
             return None
         reads = sum(self._stretch_reads.values())
         if reads < _SUMMARY_AHEAD_MIN_READS:
@@ -4356,12 +4436,30 @@ class AgentLoop:
             answer_room=_answer_room(caps),
         ):
             return None
+        if self._report_at_window:
+            # ADR-0412: a sub-agent is asked for its report instead of being summarized, and its
+            # turn ends with the reply. Nothing is rewritten, so no PreCompact hook fires.
+            self._ask_for_report()
+            return "context near the window — a sub-agent reports instead of being summarized"
         # Let a host serialize learning/state before the transcript is compacted.
         await self._fire_pre_compact("auto")
         compacted, outcome = await self._compact_or_elide(trigger="auto")
         if not compacted:
             return f"compaction failed — {outcome}; continuing with the full history"
         return f"context near the window — {outcome}"
+
+    def _ask_for_report(self) -> None:
+        """Ask a sub-agent for its report, once (ADR-0412): the rail joins the conversation, and
+        the turn ends with the reply (``stop_reason="context_full"``; ``"context_full_no_report"``
+        when a reply with no text, asked once more, holds none either). The threshold check asks
+        before the call that would cross the window; when the loop could not see the size
+        coming, the in-call overflow recovery asks at the first rung that makes room, on the
+        retried call."""
+        if self._context_full:
+            return
+        self._context_full = True
+        self.session.add_message(_rail_message(_CONTEXT_FULL_RAIL))
+        self._persist()
 
     def _adopt_compacted(
         self, messages: list[Message], *, summary: str | None = None, trigger: str = ""
@@ -4418,12 +4516,18 @@ class AgentLoop:
         needs no reset. ``read_rule`` closes its text with a line naming the rule, so a contained
         copy is the rule as it reads now, with or without a note after it.
         """
+        return self._tool_result_holds(text) or any(
+            is_carried_rules(message) and text in message.text for message in self.session.messages
+        )
+
+    def _tool_result_holds(self, text: str) -> bool:
+        """True if a tool result in the conversation contains ``text``, the carried rules message
+        not counted (ADR-0417): ``read_rule`` sends a rule's text once when only that message
+        holds it."""
         return any(
             isinstance(block, ToolResultBlock) and text in block.output
             for message in self.session.messages
             for block in message.blocks
-        ) or any(
-            is_carried_rules(message) and text in message.text for message in self.session.messages
         )
 
     def _note_rule_read(self, name: str) -> None:
@@ -4693,9 +4797,11 @@ class AgentLoop:
             ):
                 return await self._summarize_for_compaction(old)
 
+        # ADR-0423: lookups that brought back nothing are neither summarized nor kept.
+        history = _drop_pointer_asks(self.session.messages)
         try:
             result = await self.compactor.compact(
-                self.session.messages,
+                history,
                 summarize=summarize,
                 context_window=window,
                 count_tokens=self._tail_tokens,
@@ -4706,7 +4812,7 @@ class AgentLoop:
                 "compaction summarizer failed; eliding tool outputs instead", exc_info=True
             )
             result = self.compactor.elide(
-                self.session.messages, context_window=window, count_tokens=self._tail_tokens
+                history, context_window=window, count_tokens=self._tail_tokens
             )
         if not result.compacted:
             outcome = (
@@ -4799,10 +4905,18 @@ class AgentLoop:
         """One rung of the overflow-recovery ladder (ADR-0083), by attempt number: the
         first summarizes (eliding old tool outputs if the summarizer fails); the second
         elides every long tool output, tail included — model-free, so it cannot fail the
-        way the first can. ``_MAX_CONTEXT_RECOVERY`` is the ladder's length."""
+        way the first can. ``_MAX_CONTEXT_RECOVERY`` is the ladder's length.
+
+        A sub-agent that recovered here is then asked for its report (ADR-0412): it ran into
+        the window without the threshold check seeing it coming, and the recovery buys the
+        room for that one reply, not for reading on."""
         if attempt == 0 and await self.compact_now(trigger="auto"):
-            return True
-        return await self.elide_now(trigger="auto")
+            recovered = True
+        else:
+            recovered = await self.elide_now(trigger="auto")
+        if recovered and self._report_at_window:
+            self._ask_for_report()
+        return recovered
 
     async def _compact_for_clamped_overflow(
         self, finish_reason: str | None, clamped_cap: int | None
@@ -4935,6 +5049,10 @@ class AgentLoop:
             # once. Looked at on EVERY request, before the rest decision below: a plan reopened on
             # a resting call and closed again by the next would otherwise never be seen to move.
             self._refused_plan = None
+        if self._context_full:
+            # ADR-0412: a sub-agent asked for its report reads that ask last. No plan, context or
+            # answered note follows it on the calls that end its turn.
+            return history
         if self._tail_rests_this_call():
             # ADR-0193: this call goes out as the persisted history alone, so the provider
             # holds a full prompt the NEXT call extends. Nothing is gathered for a tail that
@@ -6510,8 +6628,10 @@ class AgentLoop:
 
     def _plan_review_due(self, spent: int) -> bool:
         """The fresh-eyes review fires once per turn, on a completed plan the model authored
-        (an anchor-only board is a record, not a plan), never on a composed /skill turn, and
-        never once an operator-only command has arrived mid-turn (ADR-0265)."""
+        (an anchor-only board is a record, not a plan), never on a composed /skill turn, never
+        once an operator-only command has arrived mid-turn (ADR-0265), and never in a session
+        whose turn-end hook has named its loop (ADR-0419): the review reads an answer against a
+        request, and a loop's pass has no request waiting on it (ADR-0392)."""
         network = self.session.task_network
         return (
             self.settings.plan_review
@@ -6520,7 +6640,14 @@ class AgentLoop:
             and not network.is_anchor_only()
             and self._turn_skill is None
             and not self._turn_operator_command
+            and not str(self.session.loop_skill or "").split()
         )
+
+    def _prose_unread(self) -> bool:
+        """Whether prose in the next reply is read by no one (ADR-0421): the session runs a
+        loop skill, and the loop holds the floor (its turn-end hook continued this turn and
+        no person has spoken since)."""
+        return self._loop_floor and bool(str(self.session.loop_skill or "").split())
 
     def _seed_review_step(self, issues: str) -> None:
         """Append the reviewer's gap as a harness step: the plan gate now holds the turn."""
@@ -8685,6 +8812,7 @@ class AgentLoop:
         turn_assistant: list[Message],
         stuck_took_action: bool,
         allow_veto: bool = True,
+        replied: bool = False,
     ) -> str | None:
         """Run TURN_END hooks at a vetoable break site (the Stop-hook seam, T2/T3).
 
@@ -8702,7 +8830,9 @@ class AgentLoop:
         fence, ADR-0187). Observe-only hooks (``register_turn_end_observer``) fire on EVERY
         turn end, vetoable or not. ``allow_veto=False`` is a turn end the caller has decided is
         final (a quota refusal on a turn a client waits on, ADR-0393): the observers run, no
-        veto-capable hook is asked. Fail-open: a crashing hook run never blocks the stop.
+        veto-capable hook is asked. ``replied`` says the reply that ended the turn had visible
+        text; an empty one is stored as a placeholder, so the turn's messages cannot tell
+        (ADR-0421). Fail-open: a crashing hook run never blocks the stop.
         """
         observe = self.hook_manager.has_turn_end_observers()
         vetoable = (
@@ -8821,6 +8951,13 @@ class AgentLoop:
                 kind="turn_end_governed",
                 skill=reentry[0],
             )
+        # A reply with text ended the turn and the hook goes on with it, so the loop holds the
+        # floor until a person speaks (ADR-0421), however short the reply: the hook refusing the
+        # stop is the loop taking the turn over. A turn that ended any other way (silence, even
+        # after a preface earlier in the turn; a provider error; a stall) has not answered
+        # whoever opened it.
+        if stop_reason == "completed" and replied:
+            self._loop_floor = True
         if reentry is not None:
             self._vetoes_without_skill += 1
             delivered = await self._deliver_veto_skill(reentry[0], reentry[1], reason)
@@ -9156,6 +9293,7 @@ class AgentLoop:
         self._say_waited = 0
         if text is None:
             return None
+        self._loop_floor = False  # a person has spoken (ADR-0421)
         if text.startswith("/") and self._compose_skill is not None:
             return await self._deliver_midturn_skill(text, source=source)
         self.session.add_message(
@@ -9487,6 +9625,7 @@ class AgentLoop:
         provider_error_vetoes = 0  # CONSECUTIVE hook-vetoed provider-error re-entries (ADR-0181)
         refusal_ends_turn = False  # this turn's provider_error is a quota refusal it ends on
         length_continuations = 0  # finish_reason="length" auto-continuations (parity #5)
+        answer_continued = False  # the next reply continues an answer cut off (ADR-0421)
         degen_retries = 0  # degenerate completions discarded + retried this turn (ADR-0018)
         turn_degraded = False  # rolled into TurnResult.degraded (e.g. a length recovery)
         # zakpick main-turn routing state (no-op when main_provider_for is None): the last
@@ -9526,6 +9665,7 @@ class AgentLoop:
             skill_pages_for=self._skill_pages_for_delivery,  # whole when it fits (ADR-0192)
             rule_registry=self._rule_registry,  # read_rule's source (None = rules disabled)
             in_context=self._tool_output_in_context,  # read_rule's repeat check (ADR-0372)
+            in_tool_results=self._tool_result_holds,  # read_rule, carried text (ADR-0417)
             last_tool_output=self._last_tool_output,  # read_rule: after its pointer (ADR-0381)
             in_prompt=self._rules_in_prompt,  # read_rule: a rule pinned whole there (ADR-0387)
             note_rule_read=self._note_rule_read,  # read_rule's ask count, for the carry (ADR-0386)
@@ -9586,6 +9726,7 @@ class AgentLoop:
             user_text
         )  # a ceremony plan is not judged (ADR-0059)
         self._turn_operator_command = False  # ADR-0265: per turn
+        self._loop_floor = False  # ADR-0421: per turn
         self._turn_plan_judged = False  # judged decomposition (ADR-0050): once per turn
         self._say_waited = 0  # task-boundary say hold (ADR-0052): per-turn
         self._say_prev_finished = self.session.task_network.progress()[0]  # ADR-0052 seam baseline
@@ -9630,7 +9771,8 @@ class AgentLoop:
             # while the turn runs is folded in at this boundary, so the NEXT provider call
             # sees it. Vital for perpetual-loop deployments whose turn never ends; inert
             # (consume_say_inbox=False) on sub-agents and bare loops.
-            await self._deliver_midturn_say()
+            if await self._deliver_midturn_say() is not None:
+                answer_continued = False  # a person spoke: the next reply answers them (ADR-0421)
             # Perception delivery (Portability P4): after the say, so a person's message
             # keeps its place in the conversation ahead of the world's report. Urgent events
             # go first: they are the part of the report the producer wants answered.
@@ -9712,6 +9854,7 @@ class AgentLoop:
             result: LLMResult | None = None
             context_recoveries = 0  # compact-then-retry attempts on THIS call (ADR-0074)
             refused_override: tuple[Provider, str] | None = None  # dropped last (ADR-0315)
+            prose_unread = self._prose_unread()  # ADR-0421
             while result is None:
                 try:
                     result = await self._call_provider(
@@ -10032,6 +10175,57 @@ class AgentLoop:
                     self._persist()
                 break
 
+            # The reply after a continuation is the continued answer; the mark lasts that one
+            # reply, whether it calls a tool or not (ADR-0421).
+            continued_answer, answer_continued = answer_continued, False
+
+            # ADR-0412: this reply is a sub-agent's report, asked for when its context filled
+            # (_ask_for_report). Its turn ends here; a tool it called in the reply does not run.
+            # A reply with no text is no report: it is asked once more, with thinking off where
+            # the provider takes that, and with the room a clamped call lacked
+            # (_compact_for_clamped_overflow). When the reply to that holds no text either, the
+            # turn ends context_full_no_report, so the parent is not told a report came.
+            if self._context_full:
+                if not result.text.strip() and not self._report_reasked:
+                    self._report_reasked = True
+                    thinking_off_next_call = True
+                    self._note(
+                        "intervention",
+                        "sub-agent reply held no report: asked once more, thinking off",
+                        kind="context_full_reask",
+                    )
+                    if result.has_tool_calls:
+                        self.session.add_message(
+                            _unexecuted_tool_results(
+                                result.tool_calls, _CONTEXT_FULL_NOT_RUN_REASK, "context_full"
+                            )
+                        )
+                    self.session.add_message(_rail_message(_CONTEXT_FULL_REASK))
+                    await self._compact_for_clamped_overflow(
+                        result.finish_reason, result.clamped_output_cap
+                    )
+                    self._refund_iteration()  # a reply with no report did no work
+                    self._persist()
+                    continue
+                stop_reason = "context_full" if result.text.strip() else "context_full_no_report"
+                self._note(
+                    "intervention",
+                    "sub-agent context full: its report ends the turn"
+                    if stop_reason == "context_full"
+                    else "sub-agent context full: asked twice, it gave no report",
+                    kind=stop_reason,
+                )
+                if result.has_tool_calls:
+                    self.session.add_message(
+                        _unexecuted_tool_results(
+                            result.tool_calls,
+                            _CONTEXT_FULL_NOT_RUN,
+                            "context_full",
+                        )
+                    )
+                    self._persist()
+                break
+
             # No tool calls → the turn is finishing (cleanly when the model has said
             # anything this turn; the empty give-up gate below handles total silence).
             if not result.has_tool_calls:
@@ -10057,13 +10251,24 @@ class AgentLoop:
                 # hook (#18) so a hook only ever sees the resolved completion. Scoped to the
                 # no-tool-calls branch: a truncated response carrying tool calls self-heals
                 # via the normal tool round-trip, and injecting a user message there would
-                # break tool_use/tool_result pairing for strict providers.
-                if (
+                # break tool_use/tool_result pairing for strict providers. Prose no one reads
+                # is not continued (ADR-0421): the reply ends as written, still degraded, and
+                # the TURN_END hook decides what follows.
+                if prose_unread and result.finish_reason in _LENGTH_FINISH_REASONS and result.text:
+                    turn_degraded = True
+                    self._note(
+                        "intervention",
+                        "prose reply cut off at the output limit in a loop session: not "
+                        "continued, as no one reads it",
+                        kind="prose_not_continued",
+                    )
+                elif (
                     result.finish_reason in _LENGTH_FINISH_REASONS
                     and result.text
                     and length_continuations < _MAX_LENGTH_CONTINUATIONS
                 ):
                     length_continuations += 1
+                    answer_continued = True
                     turn_degraded = True
                     self.session.add_message(
                         _rail_message(
@@ -10078,6 +10283,14 @@ class AgentLoop:
                     repeat_count = 0
                     stuck.reset()
                     continue
+                # A reply that says more than the cap, or the last piece of an answer continued
+                # at the output limit, is a full answer, and it now tries to end the turn. If
+                # anything sends it back (a gate below or the TURN_END hook), the next reply goes
+                # to the loop, which holds the floor until a person speaks; if nothing does, the
+                # turn ends and the floor with it. A shorter reply may be a preface, so only the
+                # hook's refusal passes the floor on it, in _fire_turn_end (ADR-0421).
+                if continued_answer or len(result.text.strip()) > _LOOP_PROSE_CAP:
+                    self._loop_floor = True
                 # Recipe gate: a create-and-run turn may not end until the written file
                 # has actually been run successfully. Nudge the model to verify; give up
                 # gracefully (recipe_stalled) once the attempt cap is hit.
@@ -10721,6 +10934,7 @@ class AgentLoop:
                     veto_count=turn_end_vetoes,
                     turn_assistant=turn_assistant,
                     stuck_took_action=stuck.took_action,
+                    replied=bool(result.text.strip()),
                 )
                 if prompt is not None:
                     turn_end_vetoes += 1
@@ -11201,6 +11415,7 @@ class AgentLoop:
         self._veto_delivered = None
         provider_error_vetoes = 0  # CONSECUTIVE hook-vetoed provider-error re-entries (ADR-0181)
         length_continuations = 0  # finish_reason="length" auto-continuations (parity #5)
+        answer_continued = False  # the next reply continues an answer cut off (ADR-0421)
         degen_retries = 0  # degenerate completions discarded + retried this turn (ADR-0018)
         turn_degraded = False  # rolled into AgentDone.degraded (e.g. a length recovery)
         # zakpick main-turn routing state (no-op when main_provider_for is None) — see _run_turn.
@@ -11239,6 +11454,7 @@ class AgentLoop:
             skill_pages_for=self._skill_pages_for_delivery,  # whole when it fits (ADR-0192)
             rule_registry=self._rule_registry,  # read_rule's source (None = rules disabled)
             in_context=self._tool_output_in_context,  # read_rule's repeat check (ADR-0372)
+            in_tool_results=self._tool_result_holds,  # read_rule, carried text (ADR-0417)
             last_tool_output=self._last_tool_output,  # read_rule: after its pointer (ADR-0381)
             in_prompt=self._rules_in_prompt,  # read_rule: a rule pinned whole there (ADR-0387)
             note_rule_read=self._note_rule_read,  # read_rule's ask count, for the carry (ADR-0386)
@@ -11299,6 +11515,7 @@ class AgentLoop:
             user_text
         )  # a ceremony plan is not judged (ADR-0059)
         self._turn_operator_command = False  # ADR-0265: per turn
+        self._loop_floor = False  # ADR-0421: per turn
         self._turn_plan_judged = False  # judged decomposition (ADR-0050): once per turn
         self._say_waited = 0  # task-boundary say hold (ADR-0052): per-turn
         self._say_prev_finished = self.session.task_network.progress()[0]  # ADR-0052 seam baseline
@@ -11341,6 +11558,7 @@ class AgentLoop:
                 # client shows the operator their message was taken into the running turn.
                 delivered_say = await self._deliver_midturn_say()
                 if delivered_say is not None:
+                    answer_continued = False  # ADR-0421 — see _run_turn (buffered twin)
                     shown = (
                         delivered_say if len(delivered_say) <= 200 else delivered_say[:200] + "…"
                     )
@@ -11476,6 +11694,13 @@ class AgentLoop:
                 thinking_off_next_call = False
                 context_recoveries = 0  # compact-then-retry attempts on THIS call (ADR-0074)
                 refused_override: tuple[Provider, str] | None = None  # dropped last (ADR-0315)
+                prose_unread = self._prose_unread()  # ADR-0421
+                # A cut stream reports no usage, so the cap stands down where a turn ceiling or
+                # the spend gate counts every call's (ADR-0421).
+                prose_cap_on = prose_unread and not (
+                    (self.budget is not None and self.budget.meters_usage)
+                    or bool(get_gate().snapshot().get("armed"))
+                )
                 while True:
                     text_parts: list[str] = []
                     self._reply_parts = text_parts  # what a page opened mid-reply draws (ADR-0363)
@@ -11499,6 +11724,7 @@ class AgentLoop:
                     stream_text_len = 0
                     degen_next_check = _DEGEN_FIRST_CHECK
                     degen_unit: str | None = None
+                    prose_cap_armed = prose_cap_on  # the prose cap (ADR-0421), per attempt too
                     # A rejection retry resamples at a raised temperature (see the buffered
                     # twin); every other attempt uses the configured temperature.
                     call_kw: dict[str, Any] = (
@@ -11576,6 +11802,34 @@ class AgentLoop:
                                     degen_next_check = stream_text_len + _DEGEN_CHECK_EVERY
                                     degen_unit = repeated_tail("".join(text_parts))
                                     if degen_unit is not None:
+                                        break
+                                # Prose cap (ADR-0421), decided once, where the text first
+                                # passes it: prose no one reads, with no tool call started, is
+                                # cut by the probe's exit and the reply ends as written. A reply
+                                # that arrived whole (nothing left to save) or is writing a text
+                                # tool call streams on.
+                                if prose_cap_armed and stream_text_len > _LOOP_PROSE_CAP:
+                                    prose_cap_armed = False
+                                    if (
+                                        not accumulator
+                                        and len(ev.text) < stream_text_len
+                                        and not speaks_tool_protocol("".join(text_parts))
+                                    ):
+                                        stream_finish_reason = _PROSE_CAP_FINISH
+                                        turn_degraded = True
+                                        self._note(
+                                            "intervention",
+                                            f"prose reply cut at {stream_text_len} characters: "
+                                            "in a loop session no one reads a reply to a tool "
+                                            "result or a harness message, and no tool call had "
+                                            "started",
+                                            kind="prose_cap",
+                                            chars=stream_text_len,
+                                        )
+                                        yield AgentStatus(
+                                            message=f"prose reply cut at {stream_text_len} "
+                                            "characters (loop session, no tool call started)"
+                                        )
                                         break
                             elif isinstance(ev, StreamToolCallDelta):
                                 _status_writer().on_tool_call_delta(
@@ -12080,6 +12334,61 @@ class AgentLoop:
                     )
                     break
 
+                continued_answer, answer_continued = answer_continued, False  # ADR-0421
+
+                # ADR-0412, streaming twin of the buffered path: a sub-agent's report ends its turn,
+                # a reply with no text is asked once more, with thinking off where the provider
+                # takes that, and a second reply with no text ends it context_full_no_report.
+                if self._context_full:
+                    if not assistant_text.strip() and not self._report_reasked:
+                        self._report_reasked = True
+                        thinking_off_next_call = True
+                        self._note(
+                            "intervention",
+                            "sub-agent reply held no report: asked once more, thinking off",
+                            kind="context_full_reask",
+                        )
+                        if tool_calls:
+                            self.session.add_message(
+                                _unexecuted_tool_results(
+                                    tool_calls, _CONTEXT_FULL_NOT_RUN_REASK, "context_full"
+                                )
+                            )
+                        self.session.add_message(_rail_message(_CONTEXT_FULL_REASK))
+                        await self._compact_for_clamped_overflow(
+                            stream_finish_reason, stream_clamped_cap
+                        )
+                        self._refund_iteration()  # a reply with no report did no work
+                        self._persist()
+                        yield AgentStatus(
+                            message="sub-agent reply held no report; asking once more"
+                        )
+                        continue
+                    reported = bool(assistant_text.strip())
+                    stop_reason = "context_full" if reported else "context_full_no_report"
+                    self._note(
+                        "intervention",
+                        "sub-agent context full: its report ends the turn"
+                        if reported
+                        else "sub-agent context full: asked twice, it gave no report",
+                        kind=stop_reason,
+                    )
+                    if tool_calls:
+                        self.session.add_message(
+                            _unexecuted_tool_results(
+                                tool_calls,
+                                _CONTEXT_FULL_NOT_RUN,
+                                "context_full",
+                            )
+                        )
+                        self._persist()
+                    yield AgentStatus(
+                        message="stopping: sub-agent context full, its report returned"
+                        if reported
+                        else "stopping: sub-agent context full, it gave no report"
+                    )
+                    break
+
                 # No tool calls → the turn is complete.
                 if not tool_calls:
                     # Text-only stall (ADR-0033) — see the buffered twin. The count is also
@@ -12101,13 +12410,30 @@ class AgentLoop:
                             kind="text_only_stall",
                         )
                     # Length-truncation continuation (parity #5), streaming twin. See the
-                    # buffered path for the rationale and the no-tool-calls scoping.
+                    # buffered path for the rationale, the no-tool-calls scoping and the
+                    # prose no one reads, which is not continued (ADR-0421).
                     if (
+                        prose_unread
+                        and stream_finish_reason in _LENGTH_FINISH_REASONS
+                        and assistant_text
+                    ):
+                        turn_degraded = True
+                        self._note(
+                            "intervention",
+                            "prose reply cut off at the output limit in a loop session: not "
+                            "continued, as no one reads it",
+                            kind="prose_not_continued",
+                        )
+                        yield AgentStatus(
+                            message="response truncated; not continued (loop session prose)"
+                        )
+                    elif (
                         stream_finish_reason in _LENGTH_FINISH_REASONS
                         and assistant_text
                         and length_continuations < _MAX_LENGTH_CONTINUATIONS
                     ):
                         length_continuations += 1
+                        answer_continued = True
                         turn_degraded = True
                         self.session.add_message(
                             _rail_message(
@@ -12121,6 +12447,9 @@ class AgentLoop:
                         stuck.reset()
                         yield AgentStatus(message="response truncated; continuing")
                         continue
+                    # A full answer passes the floor to the loop (ADR-0421): see the buffered twin.
+                    if continued_answer or len(assistant_text.strip()) > _LOOP_PROSE_CAP:
+                        self._loop_floor = True
                     if cursor.needs_verification():
                         if not cursor.can_nudge():
                             # ADR-0244 — see the buffered twin.
@@ -12807,6 +13136,7 @@ class AgentLoop:
                         veto_count=turn_end_vetoes,
                         turn_assistant=turn_assistant,
                         stuck_took_action=stuck.took_action,
+                        replied=bool(assistant_text.strip()),
                     )
                     if prompt is not None:
                         turn_end_vetoes += 1
