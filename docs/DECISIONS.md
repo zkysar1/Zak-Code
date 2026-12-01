@@ -16269,6 +16269,17 @@ above stays true, and starts `idle` with the new session's armed wake-up and, fo
 removed under the write lock, so a refresher write already under way cannot recreate it. A nested
 run never rebinds, so the session binding still keeps it out of the parent's file.
 
+**Amended 2026-12-01 (a streamed turn closes the file however early it unwinds).** `astream_turn`
+opened the file's turn and took the busy marker (ADR-0060) about two hundred lines before its `try`:
+the session-start hook, the compaction with its summarizer (ADR-0100) and the prompt hooks all ran
+outside it. A turn cancelled or closed there unwound past both `except` clauses and the `finally`,
+so the file kept saying `working`, with no call, no tool and no steps, while the REPL sat back at
+its prompt, and the marker stayed on disk with nothing left to refresh it. From outside that reads
+as one turn that never ends. Measured 2026-11-30 on two terminal REPLs interrupted in that stretch:
+they read that way for 11 h and 8 h, until each was restarted. The `try` now opens right after the
+marker is taken, as `arun_turn`'s always has, so the same clauses close the file's turn as
+`interrupted` and drop the marker however early the turn unwinds.
+
 ## ADR-0267: hook matchers follow Claude Code's matcher contract
 
 Status: accepted. 2026-09-29.
