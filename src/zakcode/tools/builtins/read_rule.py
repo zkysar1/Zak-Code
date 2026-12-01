@@ -13,9 +13,10 @@ affordance explicit *in the tool schema itself* — an expressive signature guid
 without needing examples. It also decouples retrieval from the on-disk layout: the model asks
 for a rule by the name it was shown, and the registry resolves it.
 
-Read-only by construction: the tool reads from the already-discovered in-memory
-:class:`~zakcode.rules.RuleRegistry` and touches no filesystem path the model supplies, so it
-cannot be steered into reading an arbitrary file. ``READ_ONLY`` tier, never prompts.
+Read-only by construction: the tool answers from the already-discovered
+:class:`~zakcode.rules.RuleRegistry` and takes no path from the model. Before it answers it
+re-reads the file each rule was discovered at, following a symlink there as discovery does, and
+keeps that copy when the body changed (ADR-0420). ``READ_ONLY`` tier, never prompts.
 
 The registry arrives on the :class:`ToolContext`; it is ``None`` when rules are disabled, and
 the tool degrades to a clean error rather than raising.
@@ -172,14 +173,25 @@ def _pointer(
     )
 
 
-def _pinned_in_prompt(ctx: ToolContext, rule: Any) -> bool:
-    """True when the system prompt holds this rule's whole text: pinned (ADR-0105), and its block
-    in the prompt's rules uncut, so neither the per-rule cap nor the rules budget took any of it."""
-    in_prompt = getattr(ctx, "in_prompt", None)
+def pinned_in_prompt(rule: Any, in_prompt: Callable[[str], bool] | None) -> bool:
+    """True when ``in_prompt`` finds this rule's whole text in the system prompt: pinned
+    (ADR-0105), and its block in the prompt's rules uncut, so neither the per-rule cap nor the
+    rules budget took any of it.
+
+    Never for a copy taken after the rule's file was edited (ADR-0420): the prompt was rendered
+    before the edit, and a block that only begins the same way, as after an edit that cut the
+    rule's last lines, is not its text. The tool and a compaction's carry (ADR-0386) both ask
+    this, so a pointer and the carry agree on what the prompt holds."""
     body = (rule.content or "").strip()
-    if not getattr(rule, "always_apply", False) or not body or in_prompt is None:
+    pinned = getattr(rule, "always_apply", False) and not getattr(rule, "edited", False)
+    if not pinned or not body or in_prompt is None:
         return False
     return bool(in_prompt(f"## {rule.name}\n{body}"))
+
+
+def _pinned_in_prompt(ctx: ToolContext, rule: Any) -> bool:
+    """:func:`pinned_in_prompt`, asked through the context's view of the system prompt."""
+    return pinned_in_prompt(rule, getattr(ctx, "in_prompt", None))
 
 
 def _find_rule(registry: Any, name: str) -> tuple[str, Any] | None:
@@ -289,8 +301,10 @@ class ReadRuleTool(Tool):
             "required": ["name"],
         },
         required_permission=PermissionTier.READ_ONLY,
-        # A pure in-memory lookup with no side effects — safe to fan out alongside other reads
-        # when the model wants several rules at once (the common case after scanning the index).
+        # A registry lookup plus a read of the rule's own file (ADR-0420). Its writes are the ask
+        # count and an edited copy kept in the registry, so two asks for one rule in one batch at
+        # worst both send its text: safe to fan out alongside other reads when the model wants
+        # several rules at once (the common case after scanning the index).
         concurrency=ConcurrencyClass.READ_ONLY_SAFE,
     )
 
@@ -344,7 +358,13 @@ class ReadRuleTool(Tool):
             note(name)
         refresh = args.get("refresh") is True
         in_context = getattr(ctx, "in_context", None)
-        template = _pointer_template(ctx, rule, name, text, refresh)
+        # A file edited since the last answer sends its text whatever the pointers would say, as
+        # would_point already tells the loop (ADR-0420). The prompt or an earlier result can hold
+        # this very text, after an edit and a revert, and a pointer to it would say nothing
+        # changed while the newest copy the model holds says the edit replaced it.
+        template = None
+        if edited is None:
+            template = _pointer_template(ctx, rule, name, text, refresh)
         if template is not None:
             # Flagged, so the stuck ladder can count a run of asks answered this way (ADR-0399).
             pointer = _pointer(rule, name, ctx, in_context, template)

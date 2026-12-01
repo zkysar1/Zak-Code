@@ -26531,6 +26531,10 @@ Decision.
 - The new text goes out whatever the pointers would have said, behind a line saying it was changed
   on disk after the session loaded it and replaces every earlier copy, the prompt's included. Every
   later copy of it carries the same line, so a copy sent after a compaction says it too.
+- That holds when the conversation or the prompt already holds the new text, as after an edit and
+  a revert. An edited copy never counts as pinned in the prompt, since the prompt was rendered
+  before the edit and a block that only begins the same way is not its text. A compaction's carry
+  asks the same, so it carries an edited pinned rule too, behind the same line.
 - A file that is gone, unreadable, empty, or now names another rule leaves the loaded copy in
   place. `would_point` (ADR-0399) reads the file the same way and changes nothing.
 - Discovery and the re-read parse a file with one function, so both read a rule the same way.
@@ -26541,7 +26545,8 @@ stays there: the marked text is what says which one is current. A session that n
 rule still sees only the old copy until its next start, where ADR-0260's notice names the change.
 Each ask now reads one small file. Pinned in `tests/test_read_rule_edited_on_disk.py`; eight
 mutations, each reverting one line of the re-read, its guards, the registry update, the mark, the
-`would_point` check or discovery's pinned flag, each turned the tests red.
+`would_point` check or discovery's pinned flag, each turned the tests red. An edit and a revert, an
+edit that cuts the last line, and the carry are pinned there and in `tests/test_carry_rules.py`.
 
 ## ADR-0421: a loop session's unread prose is cut at 2,500 characters and never continued
 
