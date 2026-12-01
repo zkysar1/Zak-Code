@@ -29,6 +29,7 @@ from collections.abc import Callable
 from typing import Any
 
 from zakcode.config import PermissionTier
+from zakcode.rules import reread_rule
 from zakcode.tools.base import (
     RULE_POINTER,
     ConcurrencyClass,
@@ -83,10 +84,14 @@ JUST_ASKED = (
 #: held, and later ones alternated pointer and text: measured 2026-11-17 on one worker session,
 #: three pinned rules sent 13,834 such characters, and the rule its host pinned for being read
 #: most was asked seven times in three minutes. Opens like the pointer, so the count goes on.
+#: It sends the model back to its step and no longer tells it to apply the rule there (ADR-0423):
+#: a pinned rule states its own condition, and measured 2026-11-28 on one worker session a pinned
+#: rule was asked 84 times in two hours, most asks answered by this line telling the model to
+#: apply it to the step it was on.
 PINNED = (
     "[already read; ask {n}] Rule {name!r} is pinned: its full text is in your system prompt, "
-    'under the heading "## {name}", and it is always in force. Apply it{step}; refresh=true '
-    "returns it here only if you need it as a tool result."
+    'under the heading "## {name}", and it is always in force, so this ask changed nothing. Go '
+    "back{step} and carry on; refresh=true returns it here only if you need it as a tool result."
 )
 
 #: How the text a ``refresh=true`` ask sends begins when the model already holds it, in the
@@ -104,6 +109,14 @@ REFRESHED = (
     "[already read; ask {n}] Rule {name!r} was sent again on an earlier refresh=true ask, and that "
     'copy is still in your context, unchanged, after "[sent again on refresh] Rule {name!r}". '
     "Another refresh sends nothing new. Apply that text{step} and go on with your work."
+)
+
+#: How the text begins when the rule's file was edited after the session loaded it (ADR-0420).
+#: The prompt keeps the copy it was rendered with, so this line is what says which copy is current.
+EDITED_HEAD = (
+    "[edited since loaded] Rule {name!r} was changed on disk after this session loaded it. This "
+    "is its current text, and it replaces every earlier copy, the one in your system prompt "
+    "included:\n"
 )
 
 
@@ -211,7 +224,11 @@ def _pointer_template(
     # A repeat while the text is in the conversation gets the numbered pointer (ADR-0379); one
     # right after this rule's own pointer gets the firmer line that says where the text is, not
     # the text again (ADR-0387). The body comes back only when asked for on purpose.
-    if in_context is not None and in_context(text):
+    # The text a compaction carried sits in a system message, not in a tool result, so the first
+    # ask after it gets the text and later ones the pointer (ADR-0417). A context without the
+    # narrower check keeps the ADR-0372 behaviour.
+    held = getattr(ctx, "in_tool_results", None) or in_context
+    if held is not None and held(text):
         return JUST_ASKED if _right_after_its_pointer(ctx, name) else ALREADY_READ
     return None
 
@@ -231,6 +248,8 @@ def would_point(args: dict[str, Any], ctx: ToolContext) -> bool:
     if found is None:
         return False
     name, rule = found
+    if reread_rule(rule) is not None:
+        return False  # its file was edited since it was loaded: the new text goes out (ADR-0420)
     text = rule_text(name, rule)
     refresh = args.get("refresh") is True
     return text is not None and _pointer_template(ctx, rule, name, text, refresh) is not None
@@ -305,6 +324,13 @@ class ReadRuleTool(Tool):
             )
 
         name, rule = found
+        edited = reread_rule(rule)
+        if edited is not None:
+            # The file was edited after the session loaded it (ADR-0420). The prompt, earlier
+            # results and a carried copy hold the old text, so the new one is answered against
+            # from now on: kept in the registry, which a compaction's carry also reads.
+            registry.add(edited, replace=True)
+            rule = edited
         text = rule_text(name, rule)
         if text is None:
             return ToolResult.error(
@@ -328,5 +354,9 @@ class ReadRuleTool(Tool):
         ):
             # A text the model holds, sent again on purpose: marked, so the next refresh can tell
             # this copy is still there (ADR-0413).
-            return ToolResult.ok(_refreshed(name, text), verbatim=True)
+            text = _refreshed(name, text)
+        if getattr(rule, "edited", False):
+            # Newer than the copy in the prompt: said so, every time this text goes out. The line
+            # goes before a refresh's own line, so the next refresh still finds that copy.
+            return ToolResult.ok(EDITED_HEAD.format(name=name) + text, verbatim=True)
         return ToolResult.ok(text, verbatim=True)  # instructions, never clamped
