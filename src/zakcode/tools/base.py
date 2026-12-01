@@ -24,6 +24,7 @@ Design rules (see ``docs/ARCHITECTURE.md`` / ``docs/GUARDRAILS.md``):
 
 from __future__ import annotations
 
+import copy
 import difflib
 import logging
 from abc import ABC, abstractmethod
@@ -347,6 +348,11 @@ class ToolContext(BaseModel):
     #: nothing has to be reset when a compaction or an elision takes the body away. ``None`` (a
     #: bare context) always delivers.
     in_context: Callable[[str], bool] | None = None
+    #: True when a tool result in the conversation contains this text, the rules a compaction
+    #: carried not counted (ADR-0417). ``in_context`` also counts that carried system message; the
+    #: ``read_rule`` tool sends a rule's text on the first ask when only the carried message holds
+    #: it, and a pointer once a tool result does. ``None`` falls back to ``in_context``.
+    in_tool_results: Callable[[str], bool] | None = None
     #: The output of the conversation's most recent tool result, or ``None`` (ADR-0381). The
     #: ``read_rule`` tool answers a repeat that comes right after its own pointer with a firmer
     #: line that says where the text is (ADR-0387). ``None`` (a bare context) never treats a
@@ -673,7 +679,31 @@ class ToolRegistry:
                 for name, t in self._tools.items()
                 if name in wanted and self.exposure_allows(name)
             ]
-        return [t.spec.to_openai() for t in chosen]
+        definitions = [t.spec.to_openai() for t in chosen]
+        if any(t.spec.name == "update_plan" for t in chosen):
+            # ADR-0416: with the plan tool on offer, every other tool may carry ``step_done``,
+            # which closes the plan's current step inside the call. A backend builds its
+            # tool-call grammar from the schema, so the property must be declared or the model
+            # cannot emit it. Deep copies (a ToolSpec is never mutated) and the same output on
+            # every call (the definitions render first in the prompt, ADR-0268). Imported here:
+            # the plan tool imports this module.
+            from zakcode.tools.builtins.update_plan import (
+                PLAN_TOOL_NAMES,
+                STEP_DONE_ARG,
+                STEP_DONE_PROPERTY,
+            )
+
+            for definition in definitions:
+                function = definition["function"]
+                if function["name"] in PLAN_TOOL_NAMES:
+                    continue
+                parameters = copy.deepcopy(function.get("parameters") or {"type": "object"})
+                parameters.setdefault("type", "object")
+                properties = parameters.setdefault("properties", {})
+                if STEP_DONE_ARG not in properties:  # a tool's own argument of that name wins
+                    properties[STEP_DONE_ARG] = copy.deepcopy(STEP_DONE_PROPERTY)
+                function["parameters"] = parameters
+        return definitions
 
     async def execute(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         """Dispatch a tool call by name/alias.
