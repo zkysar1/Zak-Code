@@ -22931,6 +22931,11 @@ Not verified.
 - A browser. The page's script ran under node against a live server, as ADR-0286's tests run it.
 - A real provider failing; the tests' providers raise.
 
+**Amended by ADR-0423 (2026-11-28):** a compaction that summarizes, and the elision it falls back
+to, first drop the `read_rule` asks a request does not carry, with their answers. An end moves back
+by the messages dropped before it, then with the messages it followed as above; after such a drop,
+an elision keeps every message but the dropped ones.
+
 ## ADR-0362: a page showing another chat keeps its chat list current, and says when a chat waits on a permission
 
 Status: accepted. 2026-11-04. Builds on ADR-0319 (the chat list, and viewing a chat that is not
@@ -26058,6 +26063,113 @@ Whether a model fills nested fields as well without the repeated prose was not m
 descriptions are on the outermost step in the same schema. A test holds each description to one
 occurrence and every level to the outer step's fields, with no constraint of its own.
 
+## ADR-0412: a sub-agent whose context fills reports to its parent instead of being summarized
+
+Status: accepted. 2026-11-26. Amends #751 (2026-10-09), which gave a delegated sub-agent the
+parent's compactor so that a child no longer dies at the window. It keeps that change's aim, an
+answer for the parent and not a stop, and ends the child there instead of letting it read on.
+
+Context. A sub-agent's loop runs with no iteration bound (`DEFAULT_MAX_ITERATIONS` is 0), and its
+parent's turn waits inside the `task` call until the child's turn ends. With the parent's
+compactor, a child that fills its window is summarized and goes on reading, and a summary keeps
+only a short account of what it read (ADR-0405), so it reads much of it again. ADR-0038 rejected a
+finite default iteration cap and a wall-clock cap, because a legitimate long task would hit
+them; this decision adds neither. The bound here is the child's own window, which the loop
+already measures: a delegate is one context of work, and what it did not get to is a narrower task
+the parent can delegate again.
+
+What was measured, before building. Eleven served sessions on local models, 72 h to 23:18Z on
+2026-11-26, from their transcripts (tool names, timestamps and counts only). 221 `task` calls; the
+parents waited 7,328 minutes inside them, 15% of the sessions' wall time; 83 waits ran 30 minutes
+or more, 53 an hour or more, 10 two hours or more. On three of those sessions, each child
+transcript linked to its call by start time: of the 21 children whose parent waited an hour or
+more, 13 had been summarized at least once. Their first summary came 9 to 101 minutes in, and
+they ran on after it for 7 to 172 minutes, 815 minutes in all. One child was summarized twice in
+83 minutes while its parent waited on a one-line code lookup.
+
+Decision.
+- `AgentLoop(report_at_window=True)` marks a sub-agent loop; `SubAgentRunner` sets it on every
+  child and nothing else does. Structural, like `turn_end_vetoable`, not a setting.
+- At the compaction threshold, `_maybe_compact` does not summarize such a loop. It adds one
+  `[harness]` rail asking for the report (what was found, with paths, line numbers and values, and
+  what was not reached), and the turn ends after the next reply with
+  `stop_reason="context_full"`. A tool called in that reply does not run; it gets a "Not executed"
+  result so the session stays resumable. At the threshold nothing is rewritten, so no PreCompact
+  hook fires there; the overflow recovery, and the room made before a second ask, compact as
+  they did before and fire it.
+- An overflow the threshold check did not see coming is still recovered in the call by the
+  existing ladder (`_recover_context`), and the first rung that makes room asks for the report on
+  the retried call. The compactor stays on the child for that reason only.
+- A reply to the ask with no text in it, or only whitespace, is no report: thinking took the room
+  the window left, or the model called a tool. It is asked once more, with the room a call the
+  window held down lacked (ADR-0310), and with thinking off where the provider takes that
+  override (`providers/thinking.py`): an OpenAI-compatible route (a bare model name, or an
+  `openai/`, `openai_like/`, `hosted_vllm/` or `text-completion-openai/` one) reached through a
+  configured `api_base` gets the switch as written, a Gemini model the lowest thinking budget it
+  accepts (2.5-pro cannot switch thinking off), and every other route, Anthropic and Ollama among
+  them, gets none, so there the second ask goes out with thinking as it was. A tool it
+  called gets a "Not executed" result. That first reply with no report did no work, so its unit
+  goes back to the shared iteration pool, as a discarded completion's does; a loop's own per-turn
+  cap still counts it (`IterationBudget.refund`). The reply to the second ask ends the turn
+  whatever it holds, so a child is asked at most twice; a retried call can come before it (the
+  overflow recovery's, or a retry of a discarded reply, next point), and so can the stops listed
+  under "Not done". When it holds no text either, the turn ends
+  `stop_reason="context_full_no_report"`, and that reply is not refunded.
+- Once the ask is made, no plan reminder, injected context or answered note rides the ephemeral
+  tail, so no other instruction outranks it. A reply discarded as degenerate, as a capped
+  restatement or as an apology spiral is still retried once behind its own rail (ADR-0018,
+  ADR-0368, ADR-0040), and the reply to that is handled as above.
+- The `task` tool tells the parent the child's context filled and it was asked for its report,
+  which ends the text (the text is every reply the child wrote), and that what it did not reach is
+  a task for a new, narrower sub-agent. A `context_full` child ran to its end for ADR-0382: the
+  same batch again gets the pointer, since it would fill the same window at the same place. The
+  pointer fires only while the earlier result, with that note, is still in the conversation.
+  `rerun=true` still runs it. For `context_full_no_report` the parent is told the text is not a
+  report (it is what the child wrote before, the output of the last tool it ran, or a line saying
+  it wrote nothing). That batch did not run to its end: the parent holds no report from it, so a
+  pointer would send it back to text that is not one, and the same batch runs again. The note
+  still tells the parent to narrow it.
+- ADR-0405's note that a summary is near is not given to a sub-agent: it is not summarized at the
+  threshold, so the note would be false, and the note suggests a sub-agent, which a child cannot
+  start.
+- A parent's own loop is unchanged: it is summarized at the threshold and reads on, and it is
+  told a summary is near as before.
+
+Not done, and not measured. How much of what a child read after its first summary went into its
+answer is not measured: the transcripts were read for metadata only. A child is given no notice
+before its window fills; the ask is the first it hears of it. The ask needs the compactor's
+threshold: a child with no compactor still dies at the window,
+as before. A child can still end with no report: when it answers both asks with no text
+(`context_full_no_report`), when the overflow ladder runs out (`provider_error`), when an
+iteration bound is spent before the ask is answered (`max_iterations`), when the report reply
+crosses a cost budget (`budget_exhausted`), or when it degenerates twice; a report cut at the
+output cap is delivered as cut. `context_full` is not a degraded stop: the report is the designed
+end of a delegate whose window filled. `context_full_no_report` is not marked degraded either:
+nothing reads a child's degraded flag, since the parent gets a child's turn only through
+`SubAgentResult`, which carries none. Thinking stays on for the second ask where the provider
+takes no thinking override, so there an empty second reply is likelier; that is not measured on
+such a provider. Whether parents delegate a narrower task, do the
+rest themselves, or stop is what the trial reads: per session, minutes waited in `task` calls,
+waits over an hour, and `context_full` ends, against each session's previous 72 h.
+
+The proof. `tests/test_subagent_compaction.py` drives the real delegation seam on a scripted
+small-window server: with compaction off the child still dies at the window (the control); at the
+threshold the child is asked once and its report is the answer, with reads left undone; blind to
+the size, the child runs into the window, the recovery compacts and the retried call is the
+report; a Write called in the report does not run; an empty reply and a tool-only reply are each
+asked once more, with thinking off, and the reply to that ends the turn, even when it is empty or
+a tool call again, and then the parent is told the child gave no report; a child with a plan reads
+the ask last; and a parent reading the same files itself is summarized and finishes every read. A
+loop built directly with `report_at_window`, buffered and streaming, ends its turn on the report,
+answers the Write called in it "Not executed", asks once more after a tool-only reply, a blank one
+and one the window held down, which it compacts first, and ends `context_full_no_report` on a
+second reply that is empty, blank or a tool call, which does not run; asking twice costs the
+shared pool what asking once does, whether the second reply is a report or not.
+`tests/test_task_tool.py` pins
+the parent's notes, the pointer for a repeated `context_full` batch and a second run for a
+`context_full_no_report` one, and `tests/test_summary_ahead.py` that the stretch which tells a
+parent loop a summary is near tells a sub-agent nothing.
+
 ## ADR-0413: a refresh sends a held rule's text once; the next refresh gets a pointer to that copy
 
 Status: accepted. 2026-11-27. Narrows the `refresh=true` way back to a rule's text (ADR-0379,
@@ -26119,6 +26231,566 @@ and an elided copy sent again. `tests/test_rule_reask.py` pins a pinned rule's f
 marked and its second answered by the pointer, and `tests/test_lookup_only_bound.py` the second
 refresh among `would_point`'s states and the refresh at the bound answered by the marked copy.
 
+## ADR-0414: a degenerated end that nothing will continue leaves the loop's stall net behind it
+
+Status: accepted. 2026-11-27. Extends ADR-0090's continuation with ADR-0187's stall net.
+
+Context. `degenerated` is the one collapse no turn-end hook may veto (ADR-0018), so a framework
+whose Stop hook keeps a perpetual loop alive never hears of it. The REPL continues an unattended
+session once after a collapse with plan steps open (ADR-0090). A second collapse in a row, or a
+collapse with no open plan, ended at the prompt "for the operator to see", and nothing else brought
+the session back: no wake-up was held, because the model that degenerated had not armed one.
+Measured 2026-11-27 on one worker session, twice in one night: a degenerated end, its continuation,
+a second degenerated end, and then the session sat at its prompt for 72 and then 118 minutes, until
+an operator's note arrived.
+
+Decision.
+- When an unattended session's turn ends `degenerated` and the REPL will not continue it (its one
+  continuation is spent, or there is no open plan), the REPL asks the loop for its stall net,
+  `AgentLoop.arm_collapse_net`: the sentinel a `veto_stall` leaves (ADR-0187), due in
+  `DEFAULT_DELAY_SECONDS` (600). When it fires, the loop's skill re-enters on a compacted context:
+  a sentinel turn compacts after a `degenerated` end, whoever armed the sentinel, as it does after
+  a `veto_stall`.
+- At most `MAX_COLLAPSE_NETS` (2) such nets are armed in any `COLLAPSE_NET_WINDOW_SECONDS` (six
+  hours). The session keeps the time each was armed (`Session.collapse_nets_at`, persisted, so a
+  restart into a new build keeps them), and a time ages out of the window on its own. A net
+  counts whether or not its turn recovers, so a third within six hours of two is refused.
+- The bound is a rate, and no turn end resets it. A count of nets in a row, reset by every other
+  end, is unbounded: degenerated ends alternate with `stuck`, `provider_error` or `veto_stall`
+  ends, and each of those would reset it. Reset only by `completed`, it sticks shut, because a
+  worker session's turn runs for hours and seldom ends `completed`. The repeat guard's verdict
+  (ADR-0216) is no bound either: it is an exact match on a turn's last words, which a turn that
+  does some work before it degenerates never repeats. A rate needs no reset path to get wrong.
+  The nets themselves add at most two sentinel turns per session in six hours; each can go on
+  through a wake-up its own turn re-arms, as the next two bullets and Not done describe.
+- A wake-up already held is kept and not counted, whoever armed it, and re-enters as it did
+  before: the loop's own net, a hook's prompt, or the one a net's own turn re-arms, as the line a
+  fired sentinel opens with tells it to. Counting held wake-ups and cancelling them at the bound
+  was tried: it cut the net of a loop that re-arms every turn at its third degenerated end in six
+  hours.
+- So a session the net has brought back re-enters through its own wake-up after each later
+  degenerated end, as a loop that keeps its own net always has. A turn that re-arms the sentinel
+  and degenerates with nothing done ends as the last one did, so the repeat guard cancels the
+  sentinel (ADR-0216), and the net takes its place and counts: such a session is left at its
+  prompt after four wake-up turns in six hours. The repeat guard never cancels a free-text
+  wake-up, as before.
+- No net without the loop's skill (`Session.loop_skill`, set when a turn-end hook names it).
+  Without one the sentinel fires as the prose line (ADR-0094) on the context that degenerated,
+  uncompacted, so such a session is left at its prompt as before.
+- Every other collapse is unchanged. `doom_loop`, `stuck` and `gave_up` reach the turn-end hooks,
+  which own the re-entry, and an attended session is its operator's.
+
+Not done.
+- A session that does some work, in new words, before every collapse keeps re-entering: through
+  its own wake-up, or through the two nets in six hours. Nothing here tells that work from
+  progress; the turn-end hooks and the framework that runs the loop own that judgment.
+- The continuation stays once in a row, immediate and on the same context. A second immediate
+  continuation is what ADR-0018 rules out; the net differs in its delay and its compacted context.
+- The net is armed after the turn has ended, so that turn's trace does not record it. The REPL
+  prints one line, and the live status file shows the wake-up as due.
+- A session no hook has named the loop's skill for yet gets no net. Measured 2026-11-27: 10 of 11
+  worker sessions had one; the eleventh was in its first turn, eight hours long, with no stop yet.
+- The window runs on the wall clock: a clock set back keeps the times counted until it catches
+  up, and the bound shut for that long.
+- A typed turn does not cancel a held net, as with the `veto_stall` net: a net armed before an
+  operator's turn still fires after it.
+- The server door (`server/app.py`) continues no collapse at all, ADR-0090's continuation
+  included, and is unchanged.
+
+Proof. `tests/test_self_restart.py`: the REPL arms the net after a spent continuation and after a
+collapse with no open plan, and never after a vetoable collapse or in an attended session; the
+sentinel turn compacts after a `degenerated` end. `tests/test_wake_repeat_guard.py`, through the
+real loop: the net is the sentinel at the default delay; a held wake-up of either kind is kept and
+not counted, at the bound too; no net without the loop's skill; wake-up turns that work and then
+degenerate, each ending in new words, get two nets and no third; a loop that re-arms keeps its own
+net through every degenerated end, the bound spent; turns that re-arm the sentinel and degenerate
+with nothing done stop after four, between the repeat guard and the net's rate; all three buffered
+and streaming; a turn that finished gives no spent net back, and the window running out does; the
+bound is two nets in any six hours, to the second; the nets' times, the net and the loop's skill are
+on disk, and a resumed process's first collapse finds the nets counted; the REPL arms the real
+loop's net and prints its line, and at the bound arms nothing and prints nothing. Twenty-one
+single-site mutations each fail their own test: no bound, a bound of three, a one-hour window, the
+window's edge moved by one, a net left unrecorded or recorded after the arm, a turn end clearing the
+times, no loop-skill gate, a held wake-up replaced, cancelled, counted, or cancelled once the bound
+is spent, the bound lifted for turns that do nothing, the method renamed from under the REPL, the
+REPL speaking when refused, and one for each REPL and sentinel case above.
+
+## ADR-0415: the task tool's description tells the model to take a short step itself
+
+Status: accepted. 2026-11-27. Narrows when the `task` tool is reached for (ADR-0382, ADR-0397).
+
+Context. The description said "Use it to parallelize independent research or work" and nothing
+about what a delegation costs. A sub-agent starts with only its prompt and the always-on rules,
+and the parent's turn waits on the call (`NEVER_PARALLEL`). In the sessions measured below, each
+sub-agent ran on the same model as its parent.
+On a slow local model that wait is long, and the sub-agent's own calls compete with every other
+session for the same inference capacity. Measured from transcript metadata over the 24 hours to
+2026-11-27T16:00Z on eleven worker sessions sharing one local model: 48 `task` calls, and 1,460
+minutes in which a parent waited on one, about 9% of those sessions' wall time. The six sessions
+that delegated ran 36 sub-agents, which made 1,466 model calls of their own, about 15% of every
+model call the eleven sessions made. Fourteen of the runs were one lookup: read a file and report
+on it, list the records of one kind, find the files whose names carry an id, read one attribute of
+a process, find one pattern in one file. Two of those named a background task of the parent that
+was still running, which ADR-0397 now refuses. The other twelve made 652 model calls and kept
+their parents waiting 716 minutes, 15 to 107 minutes each (median 56), for an answer the parent
+could have read in one to three calls of its own. The remaining runs were independent reviews and
+research across many files, the work delegation is for.
+
+Decision. The description keeps its first and last sentences and between them says what a
+sub-agent costs and which steps to take directly (`DO_IT_YOURSELF`): a sub-agent knows only the
+prompt it is given, and the caller waits until it finishes, so a step the
+caller could take in a call or three costs it many calls and much longer; reading a file,
+searching for a name, listing records, and checking a process or one of the caller's own
+background tasks are named. It then names what delegation is for: work of many steps that does not
+need the caller's context, such as research across many files or a review that must not share the
+caller's reasoning, with independent subtasks put in one call so they run in parallel. Nothing is
+refused and the tool behaves as before: a short step can still be delegated.
+
+Alternatives rejected. A refusal keyed on the prompt's wording (a lookup and a review use the same
+verbs: the measured briefs of both said "read", "check" and "report"). A cap on a sub-agent's calls
+(it would cut the reviews and research the tool exists for along with the lookups, and it leaves the
+choice to delegate where it was). A line in the system prompt instead (the description is what the
+model reads when it picks the tool, and it reaches every caller of the tool whatever system prompt
+that caller composes).
+
+Consequences. The description grows from 283 to 741 characters in every request's tool list, in
+the cached prefix. Pinned in `tests/test_task_tool.py`: the description carries the paragraph, which
+names the four steps, what a sub-agent knows and that the caller waits, and the description still
+names the review and parallel uses after it and ends with the budget sentence. The effect is read on
+the same sessions once the build reaches them: the sub-agent runs that are one lookup, and the
+minutes parents wait on them.
+
+## ADR-0416: a plan step closes inside the next call (`step_done`)
+
+Status: accepted. 2026-11-27. Builds on ADR-0237 (the pairing request), ADR-0371 (the plan line) and
+ADR-0388 (`advance`).
+
+Context. ADR-0237 asked the model to send the plan update in the same response as the next step's first
+call, and ADR-0388 made the update short. Measured 2026-11-27, 14:35 to 17:10 UTC, from each session's
+transcript, on eleven unattended worker sessions sharing one local 27B model behind one inference pod:
+
+- 811 model responses. 109 of them (13.4 percent) called update_plan and nothing else.
+- Those 109 took 14,425 of the 81,457 seconds of model-response time: 17.7 percent. On some sessions their
+  median latency was several times a work call's (226 s against 32 s; 86 s against 11 s).
+- 61 of the 109 used `advance`; 47 resent the whole plan.
+- Not one update_plan call shared a response with another call (0 of 108). Responses with two or more calls
+  of any kind are rare: 0 to 33 percent per session.
+
+The model makes one call per response, so asking it to pair two calls does not work. The close has to ride
+inside a call it was going to make anyway.
+
+Decision.
+
+1. Any tool call except the plan tools may carry an optional string argument `step_done`: what the finished
+   step produced. The plan tools are `update_plan`, `plan`, `todo`, `plan_recall` and `plan_history`
+   (`PLAN_TOOL_NAMES`, defined once in the plan tool and shared with the loop).
+2. The wire schema declares it. When `update_plan` is among the tools offered, `ToolRegistry.definitions()`
+   adds one optional `step_done` property, with a one-sentence description, to every other tool's
+   parameters. It works on deep copies, so no `ToolSpec` changes, and the output is identical on every call,
+   so the cached prompt prefix does not move (ADR-0268). A backend that builds its tool-call grammar from the
+   schema can only emit what the schema declares, so the property has to be there.
+3. The loop applies it first. In `_execute_tool_call`, before anything else about the call, the harness closes
+   the plan's current step with that outcome and starts the next through `update_plan`'s `advance` (ADR-0388),
+   the one writer of the plan's statuses. It then strips `step_done` from a copy of the call and runs the call
+   as usual. The model's own call is left as it sent it, so the transcript keeps the argument. The evidence
+   owner is read after the close, so the call's evidence is credited to the step it starts (ADR-0110,
+   ADR-0237).
+4. One line goes ahead of the call's output: `[plan] Step 3 done ('...'); step 4 ('...') is current.` The
+   `advance` receipt's notes follow it when it has any, and when the close finished the plan so does the
+   receipt's verdict rail (ADR-0108, the loop's own once a hook has named one, ADR-0392); the receipt's other
+   rails and its nudge stay out. When the close does not hold, because `update_plan` reopened the step
+   (ADR-0116's null-close challenge), the line is `[plan] step_done not applied: step 3 ('...') did not stay
+   done.` with the receipt's notes and rail, which say why and what to do first: that receipt is the
+   challenge's one nudge. The same path serves the buffered batch, the streamed path and harness-made calls.
+5. Five cases are not applied, and the call still runs, with `[plan] step_done not applied: <reason>.`:
+   - no plan of the model's (empty, or only the request anchor);
+   - an earlier call of the same model response already carried a `step_done` that was applied (`an earlier
+     call of this response already carried step_done, and one response closes one step at most`). Every call
+     of a response is written before any result comes back, so a second close would rest on work the model
+     has not read. The rule is the same on the buffered path, which runs a batch of read-only calls
+     concurrently and any other batch in order, and on the streamed path, which runs every batch in order.
+     The response is the assistant message that holds the call, compared by identity, not by call ids: a
+     text-protocol backend numbers its calls afresh in each response;
+   - the current step itself has no evidence and no outcome (`step 3 has no work recorded on it yet`), so the
+     argument cannot invent progress. Only that step counts, not ADR-0168 lever N's plan-wide trigger: right
+     after a stand-alone `advance`, the step it started has nothing on it while the step before it does;
+   - the current step is a section of a paged skill (ADR-0067): the next section arrives only in the reply to
+     `update_plan`, so the model is told to call it alone;
+   - an empty or whitespace value is stripped and ignored, with no line.
+   The traces carry `kind="plan_step_done"` for a close and `kind="plan_step_done_refused"` for the
+   not-applied cases, a close that did not hold among them.
+6. The wording leads with `step_done` on every surface that says how the plan moves: `PLAN_ADVANCE` (tool
+   description, system prompt, the plan line the loop re-shows) and the receipt's rail. `advance` and the
+   whole plan stay valid: a re-plan still needs `update_plan`, a paged section still needs it alone, and
+   `PLAN_SHORT_FORM` now says it is for a response with no other call to make.
+
+Alternatives rejected.
+
+- Keep asking for the pairing in one response. Measured not to happen: 0 of 108.
+- Close the step automatically, with no word from the model. The harness cannot tell that a step is done; it
+  would invent progress. The close stays the model's statement, now made inside a call.
+- A harness-side tool that closes the step. It is the same extra response.
+
+Consequences. Each declared tool schema grows by one short optional property whenever `update_plan` is on
+offer. A model that never uses `step_done` pays only that. A close inside a call is refused for a step with
+nothing recorded on it, for a second close in one response and for a paged section, and the model learns so
+from the line, as it does when `update_plan` reopens the step it closed. The close runs before the carrying
+call's own gates and goes to `update_plan` directly, so it stands when that call is then refused (a stuck
+step's restriction, a permission denial, a hook's veto), and no PreToolUse or PostToolUse hook on
+`update_plan` sees it. To measure after the roll: the plan-only responses' share of model-response time (17.7
+percent before), `plan_step_done` uses, and `plan_step_done_refused` counts by reason.
+
+Amendment, the same day, after a trial on two worker sessions from 17:47 to 18:25 UTC. On one, plan-only
+responses went from 7 of 73 to 0 of 36, and `step_done` closed a step. The other never used it: twice it sent
+`advance` in a response of its own just before a call that could have carried the close. Its receipt and plan
+line showed both the `step_done` wording and the advance call, and its context held dozens of its own earlier
+advance calls. A small model copies the call it is shown (ADR-0388), so the rails now show only `step_done`:
+the plan line and the receipt after an update no longer name the advance call, which the tool description and
+the system prompt still give for a response with no other call to make. The receipt of an `advance` adds one
+line (`STEP_DONE_NUDGE`): a response that only closes a step costs a whole model call, so put `step_done` on
+the next step's first call.
+
+## ADR-0417: a rule carried across a compaction is sent as a tool result on its first ask
+
+Status: accepted. 2026-11-27. Narrows when `read_rule` answers with a pointer (ADR-0372, ADR-0379, ADR-0387);
+the carry itself (ADR-0386) is unchanged.
+
+Context. After a compaction the loop carries the texts of the rules the session read into one system message
+right after the summary (ADR-0386). The pointer's check, `_tool_output_in_context`, answers true when a tool
+result or that carried message holds the text, so the first ask after a compaction got `ALREADY_READ` ("is in
+your context from an earlier read_rule call") or `JUST_ASKED` ("was answered by the tool result just before
+this call"). Both are false in that state: no read_rule call and no tool result holds the text, only the
+carried system message does. Measured 2026-11-27, 06:00 to 18:15 UTC, from the transcripts of eleven
+unattended worker sessions on one local 27B model:
+- 357 `read_rule` asks: 245 answered with a pointer (69 percent), 53 refused by the lookup-only bound (15
+  percent), 57 with the rule text (16 percent).
+- Counted per compaction segment and rule: 96 rule-segments where the rule was never answered with its text
+  took 254 asks (158 beyond the first); 42 rule-segments where it was answered with its text took 104 asks (45
+  non-text asks after the text).
+- Responses whose only calls were `read_rule` took 4.2 percent of all model-response time (274 responses,
+  15,575 of about 374,000 seconds).
+- One session asked for one short rule 13 times in nine minutes this way, each answer a 237-byte pointer,
+  never the text.
+
+Decision.
+- A plain ask (not `refresh=true`) for a rule whose text is held only by the carried-rules message, with no
+  tool result holding it, is answered with the rule's text itself, the same `rule_text` string a first read
+  returns. That result now holds the text, so later asks get the existing pointers exactly as before.
+- `ToolContext` gets `in_tool_results`, a narrower sibling of `in_context` that reads tool results only; the
+  loop backs it with `_tool_result_holds`, and `_tool_output_in_context` is now that check or the carried
+  message, so its other users (the task tool) are unchanged. `_pointer_template` decides on `in_tool_results`,
+  and on `in_context` when a context does not set it, so a bare context or a test double behaves as before.
+- The pinned branch, the refresh path and the pointer count are unchanged. `would_point` calls
+  `_pointer_template`, so the lookup-only bound (ADR-0399) still refuses only an ask the tool would answer
+  with a pointer: in the carried-only state it is false.
+
+Alternatives rejected.
+- Reword the pointer to say where the carried copy is. `JUST_ASKED` already names the text's first and last
+  lines and the model still asked again.
+- Stop carrying rule texts. The carry saves the re-fetch for the rules the model applies without asking.
+- Send the text on every ask. Measured re-asks after a text are about one per rule per segment (45 over 42
+  rule-segments), so the pointers stay for those.
+
+Consequences. The first ask for a carried rule costs the rule's text once (bounded by `MAX_RULE_BODY_CHARS`)
+instead of a pointer and the asks that follow it. The carried copy stays in the conversation, so the text is
+held twice until the next compaction. Pinned in `tests/test_read_rule_carried_text.py`;
+`tests/test_carry_rules.py` now expects the text, then the pointer. To measure after the roll, on the same
+kind of sessions: the pointer and refusal shares of `read_rule` asks (69 and 15 percent before), runs of three
+or more pointers for one rule, and the share of model time in responses whose only calls are `read_rule` (4.2
+percent before).
+
+## ADR-0419: no fresh-eyes plan review in a session whose turn-end hook has named its loop
+
+Status: accepted. 2026-11-27. Narrows when the plan review (ADR-0117) runs; the review is unchanged.
+
+Context. Once a plan is finished, the fresh-eyes review reads the model's last answer against the
+turn's request and, on a gap, seeds a "Reviewer flagged" step that the plan gate then holds the turn
+for. A session whose turn-end hook has named its loop (`Session.loop_skill`, ADR-0187) has no
+request waiting on that answer: its turns are the loop's own passes and its turn end is the hook's
+(ADR-0392). There the review reads a pass's report against the loop's re-entry prompt, and the gaps
+it flags are gaps against that prompt. Measured on 11 served loop sessions over 102 session-hours on
+2026-11-27 (3,536 model responses, 301,221 model seconds): the review flagged a gap 25 times, and
+the 49 responses that followed, until the next call that was not a plan tool, a wakeup or an echo,
+took 8,299 seconds, 2.8% of all model time. The review's own model call on each finished plan is
+not in that figure.
+
+Decision. The review is not due once `Session.loop_skill` names a loop; an empty or blank name keeps
+it. A plan finished before any hook has named the loop is reviewed as before, so ADR-0208's first
+finish is unchanged.
+
+Consequences. In a session with a named loop a finished plan goes to the hook unreviewed: no review
+call, no seeded step, no plan-gate hold on one. Every other session keeps the review. Whether a loop
+pass ever had a real gap that the review caught and the hook would not have was not measured.
+Pinned in `tests/test_plan_review_loop_session.py` on both turn paths: a session with a named loop
+finishes its plan with no review call; an empty and a blank name are still reviewed; a session's
+first finish is reviewed and, once its hook has named the loop, its next turn's finish is not.
+Removing the new condition turns the four loop-session tests red and leaves the four controls green.
+ADR-0208's new-turn test no longer scripts a review call for its second turn, which runs after
+the first turn's hook has named the loop.
+
+## ADR-0420: `read_rule` answers with the rule's file as it reads now
+
+Status: accepted. 2026-11-28. Changes what `read_rule` returns for a rule whose file was edited
+after the session loaded it, and keeps that rule's new copy in the registry; the prompt and every
+other answer are unchanged.
+
+Context. The rule registry is read once, when the process starts, and the system prompt's rules are
+rendered from it. A rule file edited after that reached a running session only at its next restart:
+a pinned rule (ADR-0105) was answered with the pointer to the prompt's old copy (ADR-0387), and a
+rule read before was answered with the pointer to the old text (ADR-0379). Measured 2026-11-28 on
+eleven worker sessions behind one pod: a pinned rule's fix landed about three hours before, every
+session still held the copy it started with, and each of the 46 asks for it in those hours was
+answered with the pointer to that copy or refused as a repeat. The asks and the searches for what
+the old text named took 4.7 percent of all model time, up to 17.8 percent of one session's.
+
+Decision.
+- Before it answers, `read_rule` re-reads the rule's file (`reread_rule`). When the file still
+  names the same rule and its body changed, that copy replaces the registry's, so later asks are
+  answered against it and a compaction's carry (ADR-0386) reads it.
+- The new text goes out whatever the pointers would have said, behind a line saying it was changed
+  on disk after the session loaded it and replaces every earlier copy, the prompt's included. Every
+  later copy of it carries the same line, so a copy sent after a compaction says it too.
+- That holds when the conversation or the prompt already holds the new text, as after an edit and
+  a revert. An edited copy never counts as pinned in the prompt, since the prompt was rendered
+  before the edit and a block that only begins the same way is not its text. A compaction's carry
+  asks the same, so it carries an edited pinned rule too, behind the same line.
+- A file that is gone, unreadable, empty, or now names another rule leaves the loaded copy in
+  place. `would_point` (ADR-0399) reads the file the same way and changes nothing.
+- Discovery and the re-read parse a file with one function, so both read a rule the same way.
+
+Consequences. A fix to a rule reaches a running session the next time it asks for that rule, with
+no restart. The prompt is not re-rendered, so the cached prefix is untouched and the old pinned copy
+stays there: the marked text is what says which one is current. A session that never asks for the
+rule still sees only the old copy until its next start, where ADR-0260's notice names the change.
+Each ask now reads one small file. Pinned in `tests/test_read_rule_edited_on_disk.py`; eight
+mutations, each reverting one line of the re-read, its guards, the registry update, the mark, the
+`would_point` check or discovery's pinned flag, each turned the tests red. An edit and a revert, an
+edit that cuts the last line, and the carry are pinned there and in `tests/test_carry_rules.py`.
+
+## ADR-0421: a loop session's unread prose is cut at 2,500 characters and never continued
+
+Status: accepted. 2026-11-28.
+
+Context. A session running a loop skill answers tool results and the harness's own messages, and
+its turn-end hook refuses each stop so the loop goes on. Once the hook has continued a turn, a
+prose reply is read by no one: the hook answers it, and the model then does the work it described.
+Measured over three hours of eleven such sessions on one self-hosted 27B model (1,820 model-minutes;
+transcript times and sizes only), replies with no tool call took 254 minutes (13.9%), and the 23 of
+them over 2,000 characters took 116 of those minutes. A cap at 2,500 characters of prose before any
+tool call would have cut 18 replies, an estimated 55 minutes past the cap (each reply's minutes
+times its share of characters past the cap; thinking time is not separated out, so this is an upper
+bound), and 2 replies that called a tool after more than 2,500 characters of prose. Three replies
+that reached the output limit were continued ("Continue exactly where you left off"), and the
+continuations, prose again, took 20 more minutes.
+
+Amended the same day, after the first rollout. The floor passed only when a turn-end hook refused a
+`completed` stop. In one such session, 24.5 of the 36.1 model-minutes measured went to three prose
+replies of 15,000 to 16,000 characters, in a turn a person's message had opened. The plan gate,
+not the hook, kept sending that turn's replies back, so the floor never passed and nothing was cut.
+A review of the first fix found that a gate sending back a short preface with no tool call would
+pass the floor too, and the person's answer after the work would be cut.
+
+Decision.
+- The loop holds the floor from the moment a reply with text tries to end a turn and the turn goes
+  on, until a person speaks (a message delivered mid-turn) or the turn ends. A turn-end hook that
+  refuses the stop passes the floor on any such reply: the hook refusing it is the loop taking the
+  turn over. A gate that sends the reply back (the plan gate, or another) passes it only on a full
+  answer, one with more than the cap of text or one continued at the output limit; a shorter reply
+  may be a preface, and the answer may still be coming. The first answer of a turn is never
+  touched: whoever opened the turn may be waiting for it, and in a turn a person opened the answer
+  often comes after tool results. An answer cut off at the output limit and continued has not yet
+  tried to end the turn, so its continuation is the first answer too. That mark lasts one reply: a
+  continuation that calls a tool has not tried to end the turn either, and a person speaking before
+  it lands makes the next reply theirs. A turn that goes on after no
+  reply with text (silence, even after a preface earlier in the turn, which ends as `completed`
+  too; a provider error; a stall) has not answered them, so the floor does not pass.
+- While the loop holds the floor in a session with a loop skill, a streamed reply whose visible
+  text passes 2,500 characters before any tool call starts is cut where it passes, by the exit the
+  degeneration probe takes (ADR-0018). The reply ends as written with the finish reason
+  `prose_cap`, the turn is marked degraded, and the turn-end hook decides what follows. Thinking is
+  not counted.
+- Two replies are not cut: one that arrived whole (its text in a single delta, a provider replaying
+  a finished result: nothing is left to save, and the calls that follow would be lost) and one
+  already writing a text tool call when it passes the cap (`speaks_tool_protocol`, new in the
+  text-tool module).
+- The cut stands down when a turn ceiling (`max_cost_usd` or `max_tokens`, `meters_usage`) or an
+  armed spend gate counts each call's usage, because a cut stream never receives the usage the
+  provider sends at its end.
+- Prose of that kind that reaches the output limit is not continued, on the buffered path as on the
+  streaming one, and the turn is marked degraded as before.
+- A constant, not a setting (the no-knobs ruling).
+
+Alternatives rejected. A prompt line asking for short prose: after each such reply the hook already
+tells the model a text reply is not a stop, and the replies above were measured with that in place.
+A lower output limit on these calls: it would cut tool calls and thinking with the prose. Cutting
+every reply that follows a tool result: an answer to a person arrives after tool results.
+
+Consequences. Closing the stream is what frees the engine: the provider closes its response when the
+loop stops reading (ADR-0018's exit), and a server that aborts a generation whose client is gone
+stops decoding there. A cut call reports no usage, exactly like a call the degeneration probe cuts,
+so `/cost` and the usage notes do not count it; a ceiling or an armed gate keeps every stream whole
+for that reason. A false cut costs the call it would have made: the hook continues the turn and the
+model makes it again. That holds for a call written in the text protocol after more than the cap of
+prose too, since the native path salvages such a call only when its stream ends. Pinned in
+`tests/test_loop_prose_cap.py`: the cut (the stream left unread, the turn degraded, no
+continuation), a reply exactly at the cap kept whole, a call after too much prose cut with it; the
+first answer of a turn, a veto after silence, a silent end after a preface (streamed and
+buffered), a new turn after one the loop held (streamed and buffered), an answer after a person's
+mid-turn message and a session without a loop skill left whole; the floor held after a cut; the
+floor passed by the plan gate, streamed and buffered, with the continued first answer left whole
+and continued again, and not passed on a short preface the plan gate sent back, after a
+continuation that called a tool, or after a person spoke between a cut-off reply and its
+continuation, each streamed and buffered; a short preface before a call, text after a native call has
+started, thinking, a reply that arrived whole and a text tool call left whole; a turn ceiling and an
+armed spend gate keeping the stream; prose cut off at the output limit not continued, streamed and
+buffered, and a cut-off first answer still continued.
+
+## ADR-0422: a rule-lookup loop a turn-end hook keeps sending back is compacted, then ended
+
+Status: accepted. 2026-11-28. Adds a fence to the turn-end veto; amends nothing else.
+
+Context. Two guards stop a loop of `read_rule` asks for rules the model already holds: the doom
+guard (the same batch three times, ADR-0391) and the lookup-only bound with the stuck ladder behind
+it (ADR-0399). A loop run by a framework whose turn-end hook refuses every stop sends each of those
+stops back, and every honoured veto resets both guards, so the loop starts over two asks later. The
+ADR-0187 fence does not count these vetoes: it counts only a reason that names a skill re-entry,
+and a skill call starts it over. Measured 2026-11-28 on one worker session's transcript: one pinned
+rule asked for 16 times in 37 minutes, in the shape "two pointer answers, a doom-loop stop the hook
+sent back" five times over, until the model ran a command. On the same sessions about one call in
+seven was a rule ask answered by a pointer, at 44 to 62 seconds of model time each, and the asks
+in a stretch between two compactions grew with the stretch's length.
+
+Decision.
+- `_fire_turn_end` takes `lookup`: the doom-loop sites pass whether the repeated batch was plain
+  lookups, the stuck sites whether the lookup-only bound fired. A veto of such a stop counts.
+- A work call that is not `read_rule` (ADR-0196's count, a lookup left out) starts the count over,
+  and so does a new turn.
+- At the second counted veto the loop goes on as before, and the next call's compaction check
+  compacts whatever the size, saying why in its notice.
+- At the second counted veto after that compaction, still with no work call between, the veto is
+  refused and the turn ends as `veto_stall` with the ADR-0187 net behind it.
+- The count marks the compaction when it asks for it, not when one runs: with no compactor, or a
+  compaction that fails, the second trip still ends the turn, since nothing changed the context the
+  loop runs on. A compaction asked for that has not run when the turn ends goes with the turn.
+
+Alternatives rejected. Ending the turn at the first trip: an unattended session continues a doom
+loop's end only with plan steps open and once in a row (ADR-0090), and a `stuck` end is not
+compacted on resume, so the turn could end at a prompt with the same context. Folding these vetoes
+into the ADR-0187 count: its reason test and its reset belong to a skill re-entry, which a lookup
+loop need not involve. Keeping the guards' counts across a veto: the loop would be refused sooner,
+and a refused ask is still a model call.
+
+Consequences. A lookup loop on a vetoing hook costs two cycles and one compaction before it goes
+on, and at most one more pair of cycles before the turn ends. Not measured: whether the compaction
+ends the loop; a trial on a running session is how it will be. A loop that puts a successful
+command between its asks is not counted; a failed call is no work, so it does not start the count
+over. Pinned in `tests/test_lookup_veto_fence.py`, both turn paths: the compaction after two vetoes
+of a doom-loop lookup stop and of a stuck lookup stop, the `veto_stall` end after two more, the
+count started over by a work call and by a new turn, a second compaction after a work call and in a
+new turn, the turn ended with no compactor, an asked-for compaction dropped with its turn, and a
+doom loop of failing calls that is not counted.
+
+## ADR-0423: a compaction drops the rule lookups a request does not carry
+
+Status: accepted. 2026-11-28. Follows ADR-0400 on the compaction side, and changes the last
+sentence of its harness line and of ADR-0387's pinned-rule pointer. Amends ADR-0361 for the turn
+ends a compaction moves.
+
+Context. ADR-0400 sends a completion that only asked `read_rule` for rules the model holds, with
+the tool message answering it, as one harness line, and the session keeps both messages. A
+compaction reads the session, so the summarizer was handed every such ask and its pointer answer,
+and the kept tail could be a run of them: a compaction in the middle of a run, by size or on
+overflow, could open the next window on that run. The harness line and the pinned-rule pointer
+both told the model to apply the rule to the step it was on.
+
+What was measured, before building. One served worker session, read from its own transcript
+(tool names, times, rule names, fixed answer labels, and counts of rule names in each summary
+only), 2026-11-22 to 2026-11-28 06:00. One pinned rule, whose text names its own condition (a
+deploy or a remote service call), was asked 0 to 3 times an hour for five days. A summary at
+23:58 named it five times after two asks; from 02:00 it was asked 14, 23, 45 and 43 times in the
+next four hours, and each of the five summaries after that named it two to seven times. Three
+resume compactions in that stretch (ADR-0033) were followed by 39, 47 and 42 rule asks in the next
+hour (26, 47 and 33 for that rule): a new window did not end the run. In the two hours to 06:00,
+completions that only asked for it (84 asks) took 51.8 of the session's 86.4 model-minutes (60%;
+a completion's minutes are the time from the record before it). In ten other worker sessions over
+the same two hours such completions took 0 to 27%. The compaction at 05:56 came at 67k tokens of
+a 131k window, right after six such completions with no other call between.
+
+Decision.
+- `_compact_or_elide` hands the compactor `_drop_pointer_asks(session.messages)`: the history
+  without each pair `_hide_pointer_asks` replaces with a line (`_pointer_ask_names`, ADR-0400),
+  and with no line in its place. The summarizer never reads such a pair, and the history a
+  compaction installs (summary, carried rules, kept tail) holds none. The elision fallback
+  (ADR-0083) is handed the same list.
+- Each turn end (ADR-0361) moves back by the messages dropped before it, then with the messages
+  it followed: `_compact_or_elide` hands `Session.shift_turn_ends` where the dropped messages
+  stood, on the summary path and on the elision fallback. An end that followed a dropped pair
+  moves with the last message kept before it.
+- What ADR-0400 sends as it is stays: a first read, a `refresh=true` text, an error, a refusal
+  (ADR-0399), a batch with another tool, text beside the call. A lookup that brought something
+  back is summarized as before.
+- The harness line ends "Go on with the step you are on." instead of "Apply it to the step you are
+  on and take its next action.". The pinned pointer says "and it is always in force, so this ask
+  changed nothing. Go back to your current step, '<title>' and carry on;" ("Go back and carry
+  on;" with no plan) instead of "Apply it to your current step, '<title>';", in the same step
+  field the other pointers fill, so every caller formats it as before. A pinned rule states its
+  own condition, and the answer to an ask that changed nothing sends the model back to its work
+  instead of making the rule that work.
+
+Consequences.
+- The counters read their own state, not the messages, and are unchanged: ADR-0399's run, the doom
+  guard (ADR-0391) and the ask count a carry ranks by (ADR-0386). A pointer's ask number starts
+  over after a compaction, as before.
+- A compaction's outcome line counts the session before the drop, so "compacted N → M" includes
+  the dropped pairs.
+- `elide_now`, the second rung of the overflow recovery (ADR-0083), is still handed the session's
+  own list, so what it installs keeps every such pair.
+- A compaction soon after one that summarized, with only such lookups in between, now does
+  nothing: the drop leaves nothing older than the kept tail but the summary and the rules carried
+  after it, so the compactor answers "nothing old enough to compact" and the session keeps the
+  pairs, where before this ADR it compacted.
+- Not measured yet: how fast the asks fall in a session whose summary already names the rule. The
+  earlier summary is folded into the next (ADR-0330), so the names it carries go only as later
+  summaries condense it. The wording is the smaller lever: ADR-0400 measured that new words for
+  the index line that brings a rule up did not move the total asks.
+
+## ADR-0424: read_rule's answer to a name that is no rule says where to look, not every rule name
+
+Status: accepted. 2026-11-28. Changes the fix text of ADR-0380; its closest-name lead is kept.
+
+Context. A name that matches no rule was answered "no rule named X", the one or two closest rule
+names, then "Use one of the available rules:" and every rule name. Measured 2026-11-28 over 12
+hours on eleven worker sessions of a host framework, from transcript metadata only: 32 such
+answers. Of the 15 distinct names asked for whose spelling the measurement kept, four are skills,
+two are a few letters off a rule, six are other documents of the workspace (each a file named
+`<name>.md`), and three exist nowhere. Four of the 32 answers were each followed within a minute
+by a run of 13 to 29 responses whose only calls were `read_rule`, 8 to 11 minutes long, with 14 to
+18 rule texts read in the 10 minutes after the answer; after a first read, the per-session median
+was 0 to 8 rule texts in the next 10 minutes. On that framework's rules directory the rules index
+names all 39 rules and drops none, so the list was a second copy of it, most of the answer's 930
+to 980 characters.
+
+Decision. A name that matches a skill (the matcher the shell's not-found answer and the tool
+registry use: case-insensitive, a leading slash stripped) is answered "'X' is a skill, not a rule:
+load it with Skill(skill="x")". Any other name keeps the closest-name lead, then reads "Your
+system prompt lists the rules by name. For another document, find a file named 'X.md' with your
+file tools and read it." No rule names are listed. The line does not say the prompt names every
+rule: a rules budget can drop some (the full render drops some of those 39), and the closest-name
+lead still offers a dropped rule's name, because it matches against every rule.
+
+Alternatives rejected. Searching the workspace for the file in the tool: a walk of the whole
+workspace on every miss, for a search the model's file tools make in one call. Keeping the list
+under a softer verb: it is still the index again, and the runs began right after it.
+
+Consequences. A miss answer is about 200 characters. Not verified: that the runs came from the
+list rather than from what the model was looking for, nor that a session told where a document is
+goes there and stops asking for rules. To read after the roll, per session against its own hours
+before: rule texts read in the 10 minutes after a miss answer (14 to 18 after four of 32 before),
+miss answers per session-hour, and how often the call after a skill answer is that Skill call.
+Tests in `tests/test_read_rule_tool.py`: the whole answer for an unknown name, a skill named as a
+skill whatever its case, a name that is neither not called a skill with skills on, and the near
+and far names with the lead before the index line.
+
 ## ADR-0425: the narration names the others near the mind from the census's summaries, never the slice's field names
 
 Status: accepted. 2026-11-28. Narrows how the observation narration reads the unit slice, as
@@ -26172,6 +26844,99 @@ beside a mapping not counted; count fields that disagree with the list not read;
 newline, an escape and a line separator folded to one line, and a 500-character name cut at 64; and
 nine shapes of census with no list of people saying nothing. Run against the source before this
 change, 20 of the file's 124 tests fail.
+
+## ADR-0426: a refresh answered by a pointer counts toward the lookup-only bound
+
+Status: accepted. 2026-11-28. Amends ADR-0399's count, on ADR-0413's pointer.
+
+Context. ADR-0399 bounds completions that only ask `read_rule` for rules the model holds: the third
+such completion in a row whose every answer would be a pointer is refused unexecuted and climbs the
+stuck ladder. It counted plain lookups only. A `refresh=true` ask was an ask on purpose, and then it
+was always answered by the text. ADR-0413 changed that answer: a refresh while the copy an earlier
+refresh sent is still in the conversation is answered by `REFRESHED`, a flagged pointer that sends
+nothing new. Its record names the gap this left: "a run of refreshes answered by `REFRESHED` does
+not climb ADR-0399's ladder and ADR-0391's lookup repeat test does not see it".
+
+What was measured. One worker session on one local model, from its transcripts only (tool names,
+times, rule names, the `refresh` flag, which fixed template opened each answer, result sizes),
+2026-11-28: one run of 212 `read_rule` asks in a row over 28 minutes, no other tool between them,
+five rules in turn. It ended when a compaction took the copies away. Of the 76 asks for two of
+those five rules from 16:30, 71 were `refresh=true` asks answered by `REFRESHED`, 3 plain asks
+answered by the pinned pointer, and 2 refreshes answered by the text. Nothing counted them: each
+completion named another rule than the one before it, so ADR-0391's test of adjacent batches never
+matched; ADR-0399's run skipped every refresh; and each answer's ask number made every outcome new.
+Over the same six hours on eleven worker sessions, `read_rule` was 728 of 3,708 tool calls, and
+runs of ten or more in a row held 263 calls, 212 of them that one run.
+
+Decision.
+- `lookup_rules` takes `refresh=True`, which reads a `refresh=true` ask as a lookup. The bound passes
+  it at all three places it reads a completion: the run counts a completion whose every answer is a
+  pointer, refreshes among them; a completion the bound refused counts on `SIG_LOOKUP_ONLY`; and
+  `lookup_only_due` is true for refreshes at the bound.
+- The loop still refuses only what `would_point` says the tool would answer with a pointer, the one
+  decision ADR-0413 kept. The first refresh of a held rule sends its text marked and ends the run, as
+  a first read does; a refresh after the rule's file changed, or after a compaction or an elision
+  took the copy away, sends the text again and is never refused.
+- The refusal's last sentence no longer offers `refresh=true` as the way back to the text, the very
+  ask it may be refusing: "refresh=true sends a rule's text again once, and while that copy is in
+  your context another refresh sends nothing new."
+- Every other reader of `lookup_rules` keeps plain lookups, the default: ADR-0391's repeat test and
+  the doom guard's recovery texts are unchanged.
+
+Not done, and not measured. A run like the measured one is now refused from its third pointer in a
+row, and the ladder stops the turn at the fifth refusal; what a session does after that stop, sent
+back by a turn-end hook for instance, is outside this change. An exact repeat of one refresh still
+meets the doom guard first, with its general recovery texts, as before. The trial reads the longest
+run of `read_rule` asks per session before and after.
+
+The proof. `tests/test_lookup_only_bound.py` pins a refresh answered by a pointer counted, and due
+at the bound, alone or beside a plain ask; a refresh answered by its text ending the run; a refused
+refresh counted as a lookup refusal; the refusal's sentence; and, on both turn paths, the measured
+shape (three held rules each refreshed once, then refreshed in turn) ended `stuck` after two pointers
+and five refusals, and refreshes between real steps never refused. A mutation run reverted each
+changed site in turn (the due test, the refusal count, the run count, the sentence, the parameter),
+plus two mutations that widen the bound past this decision (counting an answer that sent the text,
+never ending the run), and each turned its case red while a control case stayed green.
+
+## ADR-0428: a delegation that names a finished background task of this session is sent with that task's facts
+
+Status: accepted. 2026-11-28. Follows ADR-0397, and keeps ADR-0382's pointer for a batch that
+already ran.
+
+Context. ADR-0397 refuses a delegation that names a still-running background task of this session
+and lets one that names a finished task through, since the task's output file is readable from a
+child. Nothing told the child where that file is, and its own `TaskOutput` answers "no background
+task with id ..." for its parent's ids: a sub-agent has its own task table. Measured from
+sub-agent transcripts of worker sessions on 2026-11-28 (tool names, times, and each `TaskOutput`
+call's `task_id`): two sub-agents spent 43 and 78 tool calls looking for finished tasks of their
+parents that their `TaskOutput` could not see. Other `TaskOutput` calls named ids another tool had
+made (a letter and eight base-36 characters), copied from a note; one session's sub-agents spent 388
+calls, over three hours, looking for two of them.
+
+Decision.
+- A subtask whose prompt names a finished task of this session, as ADR-0397 matches (the id as a
+  whole token, or the output file), is sent with one paragraph the tool writes after the prompt:
+  the id, the status and exit code, the command's first line, the output file, and "A sub-agent has
+  its own task table, so TaskOutput cannot read this task; read the output file instead." A sibling
+  that names no task is sent as written. A running task is still refused, before any of this.
+- The paragraph is inside ADR-0382's batch key, as it is part of what the child is sent. It holds
+  no time, so an identical batch over the same finished task still gets the pointer, and a task
+  that reads otherwise at the second ask (an exit file that landed late) runs the batch again,
+  where the pointer would call a result unchanged that its child was told otherwise.
+- `TaskOutput`'s not-found answer keeps its sentence and its known list and adds that a task id
+  belongs to the session that started it (a sub-agent and its parent do not share a task table)
+  and that this tool's ids are 9 hex characters, so an id of another shape was not made here; an id
+  of another shape is named as one.
+
+Not verified. Whether a child sent the paragraph reads the file and stops searching. To read after
+the roll: sub-agent `TaskOutput` calls answered not-found, which should fall.
+
+The proof. `tests/test_task_own_background_task.py` pins the paragraph word for word, sent only to
+the child whose prompt names the task, by id or by output file alone; two tasks in one paragraph,
+one of them lost; a running task still refused beside a finished one; prompts that name no task
+sent as written; the pointer for an identical batch; and a second ask run again once the task reads
+otherwise. `tests/test_background_bash.py` pins the not-found answer for a 9-hex id and for one of
+another shape.
 
 ## ADR-0429: the difficulty verdict goes on the turn's trace, with where it came from
 
