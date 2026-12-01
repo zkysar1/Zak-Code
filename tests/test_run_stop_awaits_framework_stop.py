@@ -721,7 +721,9 @@ class _LoopMindAtRest:
         self._root = root
         self._seen = seen
 
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    async def astream_turn(
+        self, user_text: str, *, written_by: str = "said"
+    ) -> AsyncIterator[AgentEvent]:
         self._seen.append(user_text)
         self.session.add_message(Message.user(user_text))
         if len(self._seen) == 1:
