@@ -256,6 +256,34 @@ async def test_task_output_unknown_id_is_an_error(tmp_path: Path) -> None:
     assert res.is_error and "not available" in res.output
 
 
+async def test_task_output_unknown_id_says_whose_ids_it_reads(tmp_path: Path) -> None:
+    """ADR-0428: the answer keeps its sentence and known list, says an id belongs to the session
+    that started it, and that this tool's ids are 9 hex characters; an id of another shape (one
+    another tool made, copied from a note) is named as not made here."""
+    _session, tasks = _tasks(tmp_path)
+    task = await tasks.start("echo here", cwd=str(tmp_path))
+    await _settle(tasks, task)
+    whose = (
+        "A task id belongs to the session that started it: a sub-agent and its parent do not "
+        "share a task table."
+    )
+    res = await TaskOutputTool().execute({"task_id": "0f1e2d3c4"}, _ctx(tmp_path, tasks))
+    assert res.is_error
+    assert res.output == (
+        f"no background task with id '0f1e2d3c4' (known: {task.id}). {whose} This tool's ids are "
+        "9 hex characters, so an id of another shape was not made here and cannot be read with "
+        "TaskOutput."
+    )
+    res = await TaskOutputTool().execute({"task_id": "bq7k2m9xz"}, _ctx(tmp_path, tasks))
+    assert res.is_error
+    assert res.output == (
+        f"no background task with id 'bq7k2m9xz' (known: {task.id}). {whose} This tool's ids are "
+        "9 hex characters, and 'bq7k2m9xz' is not one, so it was not made here and cannot be read "
+        "with TaskOutput."
+    )
+    assert res.data == {"task_id": "bq7k2m9xz"}
+
+
 async def test_task_stop_kills_the_whole_process_group(tmp_path: Path) -> None:
     _session, tasks = _tasks(tmp_path)
     # The command's own child (a grandchild of the wrapper) must die with it.
