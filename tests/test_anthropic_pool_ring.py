@@ -32,8 +32,8 @@ What is pinned:
 * a session seated on a card-billed account, at its start or by a move, is logged as a warning
   with the month's spend and the cap;
 * a streamed call that had sent a first chunk and did not finish, because its reader stopped or the
-  connection broke, is booked unpriced and holds a card-billed account, and one that sent no chunk
-  is not booked;
+  connection broke, is booked unpriced and holds a card-billed account, whether it had sent text or
+  only thinking, and one that sent no chunk is not booked;
 * the pool is off unless asked for, and never under ``hipaa_mode``, behind a gateway, or for a
   model the registry does not name.
 """
@@ -77,6 +77,7 @@ from zakcode.providers.base import (
     QuotaExhausted,
     RateLimited,
     StreamTextDelta,
+    StreamThinkingDelta,
     StreamUsage,
 )
 from zakcode.providers.litellm_provider import LiteLLMProvider
@@ -140,6 +141,10 @@ def _handler(server: _Anthropic) -> type[BaseHTTPRequestHandler]:
                 self._ok(key, stream=bool(body.get("stream")))
             elif behaviour.startswith("cut:"):
                 self._ok(key, stream=True, cut=int(behaviour.removeprefix("cut:")))
+            elif behaviour.startswith("think"):
+                # A stream that thinks before it answers; "think:N" is cut after its first N events.
+                count = behaviour.partition(":")[2]
+                self._ok(key, stream=True, cut=int(count) if count else None, thought=True)
             else:
                 self._error(
                     *_ERRORS[behaviour], retry_after="7" if behaviour == "throttled" else None
@@ -170,7 +175,9 @@ def _handler(server: _Anthropic) -> type[BaseHTTPRequestHandler]:
             extra = {"retry-after": retry_after} if retry_after else {}
             self._send(status, payload, "application/json", extra)
 
-        def _ok(self, key: str, *, stream: bool, cut: int | None = None) -> None:
+        def _ok(
+            self, key: str, *, stream: bool, cut: int | None = None, thought: bool = False
+        ) -> None:
             usage = {
                 "input_tokens": 10,
                 "output_tokens": 2,
@@ -204,13 +211,44 @@ def _handler(server: _Anthropic) -> type[BaseHTTPRequestHandler]:
                     "usage": {**usage, "output_tokens": 1},
                 },
             }
+            text_at = 1 if thought else 0  # the text block follows the thinking block, when any
+            thinking: list[tuple[str, Any]] = []
+            if thought:
+                thinking = [
+                    (
+                        "content_block_start",
+                        {
+                            "type": "content_block_start",
+                            "index": 0,
+                            "content_block": {"type": "thinking", "thinking": ""},
+                        },
+                    ),
+                    (
+                        "content_block_delta",
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "thinking_delta", "thinking": "weighing it"},
+                        },
+                    ),
+                    (
+                        "content_block_delta",
+                        {
+                            "type": "content_block_delta",
+                            "index": 0,
+                            "delta": {"type": "signature_delta", "signature": "sig"},
+                        },
+                    ),
+                    ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                ]
             events = [
                 ("message_start", start),
+                *thinking,
                 (
                     "content_block_start",
                     {
                         "type": "content_block_start",
-                        "index": 0,
+                        "index": text_at,
                         "content_block": {"type": "text", "text": ""},
                     },
                 ),
@@ -218,11 +256,11 @@ def _handler(server: _Anthropic) -> type[BaseHTTPRequestHandler]:
                     "content_block_delta",
                     {
                         "type": "content_block_delta",
-                        "index": 0,
+                        "index": text_at,
                         "delta": {"type": "text_delta", "text": "ok"},
                     },
                 ),
-                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                ("content_block_stop", {"type": "content_block_stop", "index": text_at}),
                 (
                     "message_delta",
                     {
@@ -376,7 +414,10 @@ _VOUCH = "card billing and the month's spend cannot be vouched for"
 _UNREAD = "the month's ledger file has not been read by this process"
 _UNWRITTEN = "a row could not be written to the ledger this month"
 _NOT_A_BOOKING = "a row of the month's ledger file is not a booking"
-_UNPRICED = "a call on this account was booked at zero because it could not be priced"
+_UNPRICED = (
+    "a call on this account was booked at zero because it could not be priced "
+    "(for example its model has no price, or its stream ended before its usage came)"
+)
 _CREDIT_REFUSED = RefusalFacts(
     status=402, error_type="billing_error", message="credit balance is too low"
 )
@@ -1272,6 +1313,45 @@ async def test_a_stream_that_began_and_did_not_finish_is_booked_unpriced_and_hol
     else:
         await _stop_at_the_first(seated, StreamTextDelta)
 
+    [row] = _ledger_rows(tmp_path / "ledger")
+    assert (row["member"], row["est_usd"], row["unpriced"]) == ("acct-00", 0.0, True)
+    sent = anthropic.keys_seen()
+    later = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+    with pytest.raises(QuotaExhausted) as raised:
+        await _text(later, "buffered")
+    assert f"acct-00 (slot 00): {_VOUCH}: {_UNPRICED}" in str(raised.value)
+    assert anthropic.keys_seen() == sent
+
+
+@pytest.mark.parametrize(
+    "ending", ["its reader stops at the first thought", "the connection breaks"]
+)
+async def test_a_stream_that_only_thought_before_it_ended_is_booked_unpriced_and_holds_the_card(
+    tmp_path: Path, anthropic: _Anthropic, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """Thinking is billed and can run a long while before the first word of the answer, which is
+    often where a turn is stopped. A stream that ended in it, with no text delivered, is booked as
+    any other that began and did not finish."""
+    _prod_keys(monkeypatch, "00")
+    broke = ending == "the connection breaks"
+    anthropic.answers = {"key-00": "think:3" if broke else "think"}
+    seated = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+
+    seen: list[type] = []
+    stream: Any = seated.astream([Message.user("hi")])
+    if broke:
+        with pytest.raises(ProviderError):
+            async for event in stream:
+                seen.append(type(event))
+    else:
+        async for event in stream:
+            seen.append(type(event))
+            if isinstance(event, StreamThinkingDelta):
+                break
+        await stream.aclose()
+
+    assert StreamThinkingDelta in seen
+    assert StreamTextDelta not in seen
     [row] = _ledger_rows(tmp_path / "ledger")
     assert (row["member"], row["est_usd"], row["unpriced"]) == ("acct-00", 0.0, True)
     sent = anthropic.keys_seen()

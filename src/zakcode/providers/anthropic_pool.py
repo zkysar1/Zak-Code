@@ -520,7 +520,10 @@ class PoolLedger:
         if month in self._unvouched:
             return self._unvouched[month]
         if member_id in self._unpriced.get(month, ()):
-            return "a call on this account was booked at zero because it could not be priced"
+            return (
+                "a call on this account was booked at zero because it could not be priced "
+                "(for example its model has no price, or its stream ended before its usage came)"
+            )
         if month not in self._read:
             return "the month's ledger file has not been read by this process"
         return None
