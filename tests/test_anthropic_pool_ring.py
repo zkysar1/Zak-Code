@@ -23,17 +23,20 @@ What is pinned:
   past the cap keeps its session there, and a new session, in the same process or in a fresh one
   reading the same ledger, is refused before any request;
 * a card-billed account is seated only while the month's ledger can be vouched for: not when its
-  file cannot be read, when a row of it is not a booking, when a row could not be written, when a
-  call was booked at zero for want of a price, when this process has not read the month's file,
-  nor when no ledger is kept or its directory is the per-user default and not one named for
-  sharing. Neither a new session nor a move onto the account gets past that, a move being decided
-  on the month's file as it is read when the refusal comes, and a promo account is held by none of
-  it;
+  file cannot be read, when a row of it is not a booking, when a row could not be written or a call
+  could not be booked, when a call was booked at zero for want of a price, when this process has
+  not read the month's file, nor when no ledger is kept or its directory is the per-user default
+  and not one named for sharing. Neither a new session nor a move onto the account gets past that,
+  a move being decided on the month's file as it is read when the refusal comes, and a promo
+  account is held by none of it;
 * a session seated on a card-billed account, at its start or by a move, is logged as a warning
   with the month's spend and the cap;
-* a streamed call that had sent a first chunk and did not finish, because its reader stopped or the
-  connection broke, is booked unpriced and holds a card-billed account, whether it had sent text or
-  only thinking, and one that sent no chunk is not booked;
+* a streamed call that had sent a first chunk and did not finish, because its reader stopped, the
+  connection broke or the provider sent an error part way, is booked unpriced and holds a
+  card-billed account, whether it had sent text or only thinking, and one that sent no chunk is
+  not booked;
+* a booking that fails is logged and holds the month for the process, and never replaces what
+  ended the call, whether the call was buffered or a stream that ran to its end or was closed;
 * the pool is off unless asked for, and never under ``hipaa_mode``, behind a gateway, or for a
   model the registry does not name.
 """
@@ -145,6 +148,9 @@ def _handler(server: _Anthropic) -> type[BaseHTTPRequestHandler]:
                 # A stream that thinks before it answers; "think:N" is cut after its first N events.
                 count = behaviour.partition(":")[2]
                 self._ok(key, stream=True, cut=int(count) if count else None, thought=True)
+            elif behaviour.startswith("fail:"):
+                # A provider that gives up part way: its first N events, then an error event.
+                self._ok(key, stream=True, fail=int(behaviour.removeprefix("fail:")))
             else:
                 self._error(
                     *_ERRORS[behaviour], retry_after="7" if behaviour == "throttled" else None
@@ -176,7 +182,13 @@ def _handler(server: _Anthropic) -> type[BaseHTTPRequestHandler]:
             self._send(status, payload, "application/json", extra)
 
         def _ok(
-            self, key: str, *, stream: bool, cut: int | None = None, thought: bool = False
+            self,
+            key: str,
+            *,
+            stream: bool,
+            cut: int | None = None,
+            thought: bool = False,
+            fail: int | None = None,
         ) -> None:
             usage = {
                 "input_tokens": 10,
@@ -277,6 +289,12 @@ def _handler(server: _Anthropic) -> type[BaseHTTPRequestHandler]:
                     f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in items
                 ).encode()
 
+            if fail is not None:
+                gave_up = {
+                    "type": "error",
+                    "error": {"type": "overloaded_error", "message": "Overloaded"},
+                }
+                events = [*events[:fail], ("error", gave_up)]
             payload = sse(events)
             if cut is None:
                 self._send(200, payload, "text/event-stream", {})
@@ -1165,6 +1183,62 @@ def test_a_cost_that_is_not_a_number_of_dollars_is_booked_unpriced_and_never_cou
     assert decision is not None and decision.member == NO_MEMBER
 
 
+def test_a_call_that_could_not_be_booked_is_said_so_and_holds_the_month(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The call was made and billed, so a booking that fails does not fail it. What it cost is not
+    in the month's figure, so the month is held, as it is for a row that could not be written."""
+    ledger = PoolLedger(tmp_path)
+    runtime = _runtime(ledger, "06", "00")
+    ring = AnthropicPoolRing(runtime, "prod")
+    assert ring.apply({}) == "acct-06"
+
+    def fails(*args: object) -> None:
+        raise RuntimeError("add_spend failed")
+
+    monkeypatch.setattr(runtime.pool, "add_spend", fails)
+    priced = Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12, cost_usd=0.001)
+    with caplog.at_level("ERROR", logger="zakcode.providers.anthropic_pool"):
+        ring.on_success(priced, "claude-haiku-5-5", used="acct-06")
+
+    said = [r.getMessage() for r in caplog.records if "could not be booked" in r.getMessage()]
+    assert len(said) == 1 and "acct-06" in said[0]
+    assert _ledger_rows(tmp_path) == []
+    # The card is withheld from this process, and a promo account goes on serving.
+    with pytest.raises(PoolEmpty) as raised:
+        AnthropicPoolRing(_runtime(ledger, "00"), "prod").apply({})
+    assert f"acct-00 (slot 00): {_VOUCH}: {_UNWRITTEN}" in str(raised.value)
+    assert AnthropicPoolRing(runtime, "prod").apply({}) == "acct-06"
+
+
+@pytest.mark.parametrize("ending", ["it runs to its end", "its reader stops at the first text"])
+async def test_a_stream_whose_booking_fails_ends_as_it_would_have_and_holds_the_month(
+    tmp_path: Path, anthropic: _Anthropic, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """A booking that fails in the stream's cleanup replaces nothing: the reader gets the answer it
+    would have, or closes the stream as it meant to, and the month is held."""
+    _prod_keys(monkeypatch, "00")
+    anthropic.answers = {"key-00": "ok"}
+    seated = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+    assert seated._ring is not None
+
+    def fails(*args: object) -> None:
+        raise RuntimeError("add_spend failed")
+
+    monkeypatch.setattr(seated._ring._runtime.pool, "add_spend", fails)
+    if ending == "it runs to its end":
+        assert await _text(seated, "streamed") == "ok"
+    else:
+        await _stop_at_the_first(seated, StreamTextDelta)
+
+    sent = anthropic.keys_seen()
+    later = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+    with pytest.raises(QuotaExhausted) as raised:
+        await _text(later, "buffered")
+    assert f"acct-00 (slot 00): {_VOUCH}: {_UNWRITTEN}" in str(raised.value)
+    assert anthropic.keys_seen() == sent
+
+
 def test_a_priced_call_leaves_the_card_account_available_to_new_sessions(tmp_path: Path) -> None:
     runtime = _runtime(PoolLedger(tmp_path), "00")
     ring = AnthropicPoolRing(runtime, "prod")
@@ -1296,22 +1370,33 @@ async def _stop_at_the_first(provider: LiteLLMProvider, kind: type) -> None:
     await stream.aclose()
 
 
-@pytest.mark.parametrize("ending", ["its reader stops at the first text", "the connection breaks"])
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "its reader stops at the first text",
+        "the connection breaks",
+        "the provider sends an error in the middle of it",
+    ],
+)
 async def test_a_stream_that_began_and_did_not_finish_is_booked_unpriced_and_holds_the_card(
     tmp_path: Path, anthropic: _Anthropic, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
     """A stream that had started is booked whatever ended it. No usage came, so it is booked at
     zero and flagged, as a call that could not be priced is: the account may have been billed."""
     _prod_keys(monkeypatch, "00")
-    broke = ending == "the connection breaks"
-    anthropic.answers = {"key-00": "cut:3" if broke else "ok"}
+    behaviour = {
+        "its reader stops at the first text": "ok",
+        "the connection breaks": "cut:3",
+        "the provider sends an error in the middle of it": "fail:3",
+    }[ending]
+    anthropic.answers = {"key-00": behaviour}
     seated = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
 
-    if broke:
+    if behaviour == "ok":
+        await _stop_at_the_first(seated, StreamTextDelta)
+    else:
         with pytest.raises(ProviderError):
             await _text(seated, "streamed")
-    else:
-        await _stop_at_the_first(seated, StreamTextDelta)
 
     [row] = _ledger_rows(tmp_path / "ledger")
     assert (row["member"], row["est_usd"], row["unpriced"]) == ("acct-00", 0.0, True)
