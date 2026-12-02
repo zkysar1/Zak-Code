@@ -385,6 +385,12 @@ class ToolContext(BaseModel):
     #: one here; ``TaskOutput`` / ``TaskStop`` read and kill them. ``None`` where no session
     #: holds a table (the tool then refuses, like a wake-up with no slot).
     background_tasks: BackgroundTasks | None = None
+    #: True while a message waits for this loop's next iteration boundary (ADR-0051): a line
+    #: typed at the session's own REPL, or one in the workspace say slot this loop consumes. A
+    #: tool that blocks for a long time asks it on every poll and returns early on True, so the
+    #: message reaches the model when it arrives, not when the wait ends (ADR-0433). ``None``
+    #: for a bare context: nothing is delivered there.
+    message_waiting: Callable[[], bool] | None = None
 
     @property
     def all_workspace_roots(self) -> list[Path]:

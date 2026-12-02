@@ -26573,3 +26573,83 @@ writer, set to the wrong kind, dropped on the way to the document or to the rout
 by one of them: each sabotage was applied to the source with the tests green before it, turned them
 red, was restored byte for byte and left them green. The stand-in agents and loop stubs of six other
 test files take the new keyword.
+
+
+## ADR-0433: a message waiting for the loop ends a TaskOutput wait
+
+Status: accepted. 2026-12-02. Builds on ADR-0051 (a say reaches a running turn at an iteration
+boundary), ADR-0078 (a line typed at the session's own REPL), ADR-0191 and ADR-0236 (background
+commands, and waiting on them with `TaskOutput`), ADR-0264 (a run's ending is a line in the
+say inbox) and ADR-0320 (a say a server owns). Amends ADR-0410 (which waits are marked).
+
+Context. A served run's session can be one turn, so a message written to the say inbox reaches the
+model only at an iteration boundary (ADR-0051), and the boundary comes only after every tool call
+of the iteration before it has returned. `TaskOutput` with `block` returns when the command exits or its timeout runs
+out, and the timeout runs to `MAX_BLOCK_MS`, ten minutes. A message written while the model sat in such a
+wait was read when the wait ended, up to ten minutes after it was written. The run's ending line
+(`run_stop_message`, ADR-0264) is such a message, and the stop it asks for runs inside the window the
+ending opens (`run_consolidation_reserve`, which bounds every turn in it).
+
+Measured on a served run on 2026-12-01, from its transcript and its serve log (counts, times and
+tool names only). The model's last three tool calls before the ending were `TaskOutput` waits, each with
+`timeout=600000` on a command that was still running, and each ran its whole timeout (598.5, 600.5 and
+600.7 s from call to result). The ending line was queued 26.8 s into the third, and the log read
+`run ending: taken after 574.6s`. The graceful stop's first call came 593.9 s after the ending opened, and
+the run ended 600.7 s after it opened, 6.8 s into the stop, before the stop had finished. The stop
+had the 26 s that were left after the line was read, and nothing the model could have done in the
+574 s before that would have helped: it was inside the wait.
+
+Decision.
+1. `BackgroundTasks.wait` takes `stop_when`, a callable asked on every poll (0.2 s). The wait returns the
+   task's current status the first time it reads True. The order of the checks is unchanged: a
+   command that has exited is reported as exited, then the timeout, then `stop_when`.
+2. `ToolContext.message_waiting` carries that callable to a tool. The loop sets it to
+   `AgentLoop._message_waiting` on both turn paths. That method is the question
+   `_deliver_midturn_say` asks at the boundary, which now asks it through the same function: a line typed
+   at this session's REPL (ADR-0078), or a say in the workspace slot when this loop consumes the
+   inbox and no other process serves the workspace (ADR-0320). One question in one place, so a wait
+   never ends for a message the boundary would leave where it is: a sub-agent's loop does not
+   consume the inbox, and a served workspace's slot belongs to the server.
+3. `TaskOutput` passes it to the wait. When a blocking wait on a task still running ends with a
+   message waiting, the answer carries one more line, "the wait ended early: a message is waiting
+   for you", and `wait_cut_short: "message"` in its data, and it is not marked `waited_on_running`: ADR-0410
+   marks a whole wait going on, and this one did not. A look (`block=false`), the answer about a
+   command that exited, and a context with no loop behind it read as before.
+4. The tool's description says a waiting message ends the wait early.
+
+Consequences. The ending line is read within one poll of arriving and one model call, not when the
+wait ends. The whole-path test queues the ending 0.5 s into a ten-minute wait: the model's next
+call holds it and the stop's last file effect lands about 0.6 s after the turn began, on both turn
+paths. On the code before this change the same turn is still inside the wait when the test's
+ten-second bound ends it.
+
+A message the loop holds at the boundary (the step-seam hold of ADR-0052: at most three boundaries
+or 120 s, and an operator-only slash line such as the ending is exempt) leaves the wait ending at
+once on each re-ask until the hold ends, so a model gets up to three quick answers where it got one
+long one. The hold's bounds are unchanged.
+
+Left as they were, each for its own change: a foreground shell command (up to 600 s) and a delegated
+sub-agent's run still hold a message until they return. They are the same class, but ending them
+early costs differently: a command would have to move to the background, as ADR-0236 does at its
+timeout.
+
+Tests. `tests/test_wait_ends_on_message.py` holds twelve. The tool: a wait with nothing waiting runs its
+whole timeout, a message that arrives mid-wait ends it within a poll and leaves it unmarked, one
+already waiting ends it at the first poll, an exited command still reads completed, a look is never
+cut short, and a bare context waits as it did. The question: a say in the slot the loop consumes, a
+loop that does not consume, a say another process serves, and a typed line. The whole path, on the
+buffered and the streamed turn. Twelve sabotages are each caught, one per mechanism: the wait given
+no `stop_when`, a wait that always returns at once, each of the two turn paths passing none, each term
+of the question (the served marker, the consume flag, the typed line, the slot), the mark kept on
+a cut-short wait, the line removed from the answer, and the look and the exited command read as cut
+short. Each was applied to the source with the tests green before it, turned them red, was restored
+byte for byte and left them green. Eight of the twelve tests fail on the code before this change;
+the four that pass there are the controls that must (a wait with nothing waiting, an exited
+command, a look, a bare context).
+
+Alternatives rejected. Lowering `MAX_BLOCK_MS` under the window: every legitimate long wait pays for it
+with a model call per wait, and a cap only shortens the delay, it does not end it. Interrupting the
+turn through the interrupt file when the ending opens: that stops the work the way Ctrl-C does and
+the ending would run as a later turn, where a message read at a boundary arrives inside the
+conversation that has the context for the stop. Reading the say slot inside `TaskOutput`: a second copy
+of the question the boundary asks, which would drift from it.
