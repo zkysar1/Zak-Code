@@ -24,11 +24,11 @@ What is pinned:
   reading the same ledger, is refused before any request;
 * a card-billed account is seated only while the month's ledger can be vouched for: not when its
   file cannot be read, when a row of it is not a booking, when a row could not be written, when a
-  call was booked at zero for want of a price, of a usable cost or of any usage figure, when this
-  process has not read the month's file, nor when no ledger is kept or its directory is the
-  per-user default and not one named for sharing.
-  Neither a new session nor a move onto the account gets past that, and a promo account is held
-  by none of it;
+  call was booked at zero for want of a price, when this process has not read the month's file,
+  nor when no ledger is kept or its directory is the per-user default and not one named for
+  sharing. Neither a new session nor a move onto the account gets past that, a move being decided
+  on the month's file as it is read when the refusal comes, and a promo account is held by none of
+  it;
 * a session seated on a card-billed account, at its start or by a move, is logged as a warning
   with the month's spend and the cap;
 * the pool is off unless asked for, and never under ``hipaa_mode``, behind a gateway, or for a
@@ -91,6 +91,10 @@ _ERRORS: dict[str, tuple[int, str, str]] = {
     "overloaded": (529, "overloaded_error", "Overloaded"),
 }
 _MODEL = "claude-haiku-5-5"
+#: The instant every pool in these tests reads as now. A test that names a month's file and a pool
+#: that reads it would straddle a UTC month end, by the milliseconds between them, were either to
+#: read the real clock.
+_NOW = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
 
 
 @dataclass
@@ -265,6 +269,14 @@ def _fresh_runtimes(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         cache._remove_key(key)
 
 
+@pytest.fixture(autouse=True)
+def _pool_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pool built without a clock of its own reads ``_NOW``, not the real one."""
+    defaults = getattr(PoolRuntime.__init__, "__kwdefaults__", None)
+    assert defaults is not None and "clock" in defaults
+    monkeypatch.setitem(defaults, "clock", lambda: _NOW)
+
+
 @pytest.fixture
 def accounts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Three accounts hold keys and workspaces; no other slot does."""
@@ -343,6 +355,12 @@ _UNREAD = "the month's ledger file has not been read by this process"
 _UNWRITTEN = "a row could not be written to the ledger this month"
 _NOT_A_BOOKING = "a row of the month's ledger file is not a booking"
 _UNPRICED = "a call on this account was booked at zero because it could not be priced"
+_CREDIT_REFUSED = RefusalFacts(
+    status=402, error_type="billing_error", message="credit balance is too low"
+)
+_KEY_REFUSED = RefusalFacts(
+    status=401, error_type="authentication_error", message="invalid x-api-key"
+)
 
 
 def _runtime(
@@ -367,7 +385,7 @@ def _prod_keys(monkeypatch: pytest.MonkeyPatch, *slots: str) -> None:
 def _spoil(directory: Path, shape: str) -> Path:
     """Leave this month's ledger in a shape the pool cannot vouch for; return the file's path."""
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"anthropic-pool-ledger-{datetime.now(UTC):%Y-%m}.jsonl"
+    path = directory / f"anthropic-pool-ledger-{_NOW:%Y-%m}.jsonl"
     path.unlink(missing_ok=True)
     if shape == _UNREADABLE[0]:
         path.write_bytes(b"\xff\xfe\n")
@@ -555,7 +573,7 @@ async def test_each_call_writes_a_ledger_row_whose_split_matches_the_wire(
         assert isinstance(row["est_usd"], float)
         assert 0 < row["est_usd"] < 0.01
         assert "unpriced" not in row
-    month = datetime.now(UTC).strftime("%Y-%m")
+    month = _NOW.strftime("%Y-%m")
     assert (tmp_path / "ledger" / f"anthropic-pool-ledger-{month}.jsonl").is_file()
 
 
@@ -566,7 +584,7 @@ async def test_a_new_session_is_seated_off_an_account_at_the_steer_off_line(
     anthropic.answers = {"key-02": "ok", "key-03": "ok"}
     ledger = tmp_path / "ledger"
     ledger.mkdir()
-    now = datetime.now(UTC)
+    now = _NOW
     row = {"member": "acct-02", "est_usd": 190.0}  # 95% of the 200 dollars of credit
     (ledger / f"anthropic-pool-ledger-{now:%Y-%m}.jsonl").write_text(
         json.dumps(row) + "\nnot json\n", encoding="utf-8"
@@ -656,7 +674,7 @@ async def test_a_prod_run_is_not_seated_on_the_card_account_at_its_monthly_cap(
     assert isinstance(cap, (int, float))
     ledger = tmp_path / "ledger"
     ledger.mkdir()
-    month = ledger / f"anthropic-pool-ledger-{datetime.now(UTC):%Y-%m}.jsonl"
+    month = ledger / f"anthropic-pool-ledger-{_NOW:%Y-%m}.jsonl"
 
     just_under = json.dumps({"member": "acct-00", "est_usd": cap - 1}) + "\n"
     month.write_text(just_under, encoding="utf-8")
@@ -730,7 +748,7 @@ def test_a_row_that_is_not_a_booking_counts_for_nothing_and_the_month_is_not_vou
     tmp_path: Path, shape: str
 ) -> None:
     ledger = PoolLedger(tmp_path)
-    now = datetime.now(UTC)
+    now = _NOW
     path = _spoil(tmp_path, shape)
 
     assert ledger.month_totals(now) == {"acct-00": 1.0}
@@ -747,7 +765,7 @@ def test_a_ledger_file_that_cannot_be_read_counts_for_nothing_and_is_not_vouched
     tmp_path: Path, shape: str
 ) -> None:
     ledger = PoolLedger(tmp_path)
-    now = datetime.now(UTC)
+    now = _NOW
     _spoil(tmp_path, shape)
 
     assert ledger.month_totals(now) == {}
@@ -759,7 +777,7 @@ def test_a_month_with_no_file_yet_and_a_month_of_bookings_are_vouched_for(tmp_pa
     is not a reason to refuse: nothing has been booked and nothing is missing. A blank line is not
     a row."""
     ledger = PoolLedger(tmp_path / "not made yet")
-    now = datetime.now(UTC)
+    now = _NOW
     assert ledger.month_totals(now) == {}
     assert ledger.hold("acct-00", now) is None
 
@@ -772,7 +790,7 @@ def test_a_month_with_no_file_yet_and_a_month_of_bookings_are_vouched_for(tmp_pa
 def test_a_month_whose_file_this_process_has_not_read_does_not_vouch(tmp_path: Path) -> None:
     """What a process counted itself is a floor: the file may hold what other runs booked."""
     ledger = PoolLedger(tmp_path)
-    now = datetime.now(UTC)
+    now = _NOW
     assert ledger.hold("acct-00", now) == _UNREAD
 
     ledger.month_totals(now)
@@ -784,7 +802,7 @@ def test_a_month_whose_file_this_process_has_not_read_does_not_vouch(tmp_path: P
 def test_the_reason_a_month_is_not_vouched_for_is_the_first_cause_that_holds(
     tmp_path: Path,
 ) -> None:
-    now = datetime.now(UTC)
+    now = _NOW
     blocker = tmp_path / "blocker"
     blocker.write_text("a file where the ledger's directory should be", encoding="utf-8")
     # Nothing can be read or written here, and an unpriced call is booked on top of that.
@@ -815,7 +833,7 @@ def test_the_reason_a_month_is_not_vouched_for_is_the_first_cause_that_holds(
 def test_a_card_account_at_its_cap_is_refused_for_the_vouching_when_that_fails_too() -> None:
     """The vouching is checked before the cap, as the refusal's text is read by an operator who has
     to put the ledger right and not raise a cap."""
-    now = datetime.now(UTC)
+    now = _NOW
     pool = Pool(
         load_registry(DEFAULT_REGISTRY_PATH),
         {"00"},
@@ -834,7 +852,7 @@ def test_a_call_booked_at_zero_for_want_of_a_price_holds_that_account_for_the_mo
     tmp_path: Path,
 ) -> None:
     ledger = PoolLedger(tmp_path)
-    now = datetime.now(UTC)
+    now = _NOW
     ledger.month_totals(now)  # a seating reads the month before the call is made and booked
     ledger.append({"member": "acct-00", "est_usd": 0.0, "unpriced": True}, now)
 
@@ -862,7 +880,7 @@ def test_a_row_that_could_not_be_written_holds_the_month_whatever_is_written_aft
     blocker = tmp_path / "blocker"
     blocker.write_text("a file where the ledger's directory should be", encoding="utf-8")
     ledger = PoolLedger(blocker / "ledger")
-    now = datetime.now(UTC)
+    now = _NOW
 
     with caplog.at_level("WARNING", logger="zakcode.providers.anthropic_pool"):
         ledger.append({"member": "acct-06", "est_usd": 1.0}, now)
@@ -881,27 +899,85 @@ def test_a_row_that_could_not_be_written_holds_the_month_whatever_is_written_aft
     assert ledger.hold("acct-00", later) is None
 
 
-def test_a_move_after_a_month_rolled_waits_for_a_read_of_the_new_months_file(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("directory", "row"),
+    [
+        ("ledger", {"member": "acct-06", "est_usd": 1.0, "session": {1, 2}}),
+        ("a\0b", {"member": "acct-06", "est_usd": 1.0}),
+    ],
+    ids=["a row that cannot be turned into a line", "a directory name the system refuses"],
+)
+def test_a_row_lost_for_any_reason_holds_the_month(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, directory: str, row: dict[str, Any]
+) -> None:
+    """A disk that refuses the row is the usual way to lose one, not the only way: the call was
+    counted and billed, and a raise out of the write would leave the month short of it and not
+    held."""
+    ledger = PoolLedger(tmp_path / directory)
+
+    with caplog.at_level("WARNING", logger="zakcode.providers.anthropic_pool"):
+        ledger.append(row, _NOW)  # does not raise
+
+    assert ledger.hold("acct-00", _NOW) == _UNWRITTEN
+    assert len([r for r in caplog.records if "was not written" in r.getMessage()]) == 1
+
+
+@pytest.mark.parametrize(
+    "vouches", [True, False], ids=["a month that vouches", "a month that does not"]
+)
+def test_a_move_after_a_month_rolled_reads_the_new_months_file(
+    tmp_path: Path, vouches: bool
 ) -> None:
     """A session outlives its month and is moved on the first day of the next, before any seating
-    has read that month's file. The card's figure is then what this process counted since midnight,
-    and the file may already hold what other runs booked."""
+    has read that month's file. The card's figure is what other runs have booked there, and not
+    what this process counted since midnight."""
     at = {"now": datetime(2026, 11, 30, 23, 0, tzinfo=UTC)}
     runtime = _runtime(PoolLedger(tmp_path), "06", "00", clock=lambda: at["now"])
     ring = AnthropicPoolRing(runtime, "prod")
     assert ring.apply({}) == "acct-06"
-    (tmp_path / "anthropic-pool-ledger-2026-12.jsonl").write_text(_GOOD_ROW, encoding="utf-8")
+    december = tmp_path / "anthropic-pool-ledger-2026-12.jsonl"
+    december.write_text(_GOOD_ROW if vouches else _GOOD_ROW + "not json\n", encoding="utf-8")
     at["now"] = datetime(2026, 12, 1, 0, 5, tzinfo=UTC)
 
-    spent = RefusalFacts(
-        status=402, error_type="billing_error", message="credit balance is too low"
-    )
-    decision = runtime.answer(ring, "acct-06", spent, None)
-    assert decision is not None and decision.member == NO_MEMBER
+    decision = runtime.answer(ring, "acct-06", _CREDIT_REFUSED, None)
 
-    # A session seated now reads the month, and the card is then open to it.
-    assert AnthropicPoolRing(runtime, "prod").apply({}) == "acct-00"
+    assert decision is not None
+    assert decision.member == ("acct-00" if vouches else NO_MEMBER)
+
+
+@pytest.mark.parametrize(
+    "refusal", [_CREDIT_REFUSED, _KEY_REFUSED], ids=["a credit refusal", "a refused key"]
+)
+@pytest.mark.parametrize(
+    ("written_since", "moves"),
+    [
+        ("", True),
+        (json.dumps({"member": "acct-00", "est_usd": 200.0}) + "\n", False),
+        ("not json\n", False),
+    ],
+    ids=[
+        "nothing was written since",
+        "another run booked the card past its cap",
+        "the file went bad",
+    ],
+)
+def test_a_move_goes_by_the_month_as_it_is_when_the_refusal_comes(
+    tmp_path: Path, refusal: RefusalFacts, written_since: str, moves: bool
+) -> None:
+    """A session can be hours old when its account refuses it, and the card's figure and the
+    file's verdict at its seating are then stale. A new session at that moment would be seated by
+    the file as it is, and so is a move."""
+    ledger = PoolLedger(tmp_path)
+    runtime = _runtime(ledger, "06", "00")
+    ring = AnthropicPoolRing(runtime, "prod")
+    assert ring.apply({}) == "acct-06"
+    if written_since:
+        ledger.path_for(_NOW).write_text(written_since, encoding="utf-8")
+
+    decision = runtime.answer(ring, "acct-06", refusal, None)
+
+    assert decision is not None
+    assert decision.member == ("acct-00" if moves else NO_MEMBER)
 
 
 class _WatchedLedger(PoolLedger):
@@ -962,12 +1038,28 @@ def test_a_runtime_that_keeps_no_ledger_never_seats_the_card_account() -> None:
 
 @pytest.mark.parametrize(
     "usage",
-    [Usage(prompt_tokens=10, cost_unpriced=True), Usage()],
-    ids=["a model with no price", "an answer that reports no usage"],
+    [
+        Usage(prompt_tokens=10, cost_unpriced=True),
+        Usage(prompt_tokens=10, cost_usd=5.0, cost_unpriced=True),
+        Usage(),
+        Usage(prompt_tokens=5),
+        Usage(completion_tokens=5),
+        Usage(total_tokens=5),
+    ],
+    ids=[
+        "a model with no price",
+        "a figure the provider says is not a price",
+        "an answer that reports no usage",
+        "prompt tokens and a cost of zero",
+        "completion tokens and a cost of zero",
+        "a total of tokens and a cost of zero",
+    ],
 )
 def test_a_call_that_could_not_be_priced_is_booked_at_zero_and_holds_the_card_account(
     tmp_path: Path, usage: Usage
 ) -> None:
+    """A price is a finite number above zero. No call on a pool account is free, so a call that
+    came to zero was not priced, whatever token counts it carried."""
     runtime = _runtime(PoolLedger(tmp_path), "00")
     ring = AnthropicPoolRing(runtime, "prod")
     assert ring.apply({}) == "acct-00"
@@ -985,7 +1077,11 @@ def test_a_call_that_could_not_be_priced_is_booked_at_zero_and_holds_the_card_ac
         assert f"acct-00 (slot 00): {_VOUCH}: {_UNPRICED}" in str(raised.value)
 
 
-@pytest.mark.parametrize("cost", [math.nan, math.inf, -1.0], ids=["NaN", "infinite", "negative"])
+@pytest.mark.parametrize(
+    "cost",
+    [math.nan, math.inf, -1.0, -0.0],
+    ids=["NaN", "infinite", "negative", "negative zero"],
+)
 def test_a_cost_that_is_not_a_number_of_dollars_is_booked_unpriced_and_never_counted(
     tmp_path: Path, cost: float
 ) -> None:
@@ -1002,30 +1098,8 @@ def test_a_cost_that_is_not_a_number_of_dollars_is_booked_unpriced_and_never_cou
     first, second = _ledger_rows(tmp_path)
     assert "unpriced" not in first
     assert (second["est_usd"], second["unpriced"]) == (0.0, True)
-    spent = RefusalFacts(
-        status=402, error_type="billing_error", message="credit balance is too low"
-    )
-    decision = runtime.answer(ring, "acct-06", spent, None)
+    decision = runtime.answer(ring, "acct-06", _CREDIT_REFUSED, None)
     assert decision is not None and decision.member == NO_MEMBER
-
-
-@pytest.mark.parametrize(
-    "usage",
-    [Usage(prompt_tokens=5), Usage(completion_tokens=5), Usage(total_tokens=5)],
-    ids=["prompt tokens", "completion tokens", "total tokens"],
-)
-def test_a_call_that_reported_any_token_count_is_not_a_call_without_usage(
-    tmp_path: Path, usage: Usage
-) -> None:
-    runtime = _runtime(PoolLedger(tmp_path), "00")
-    ring = AnthropicPoolRing(runtime, "prod")
-    assert ring.apply({}) == "acct-00"
-
-    ring.on_success(usage, "claude-haiku-5-5", used="acct-00")
-
-    [row] = _ledger_rows(tmp_path)
-    assert (row["est_usd"], "unpriced" in row) == (0.0, False)
-    assert AnthropicPoolRing(runtime, "prod").apply({}) == "acct-00"
 
 
 def test_a_priced_call_leaves_the_card_account_available_to_new_sessions(tmp_path: Path) -> None:
@@ -1109,6 +1183,25 @@ async def test_a_session_whose_account_is_spent_is_not_moved_onto_the_card_accou
     assert f"acct-00 (slot 00): {_VOUCH}" in str(raised.value)
 
 
+async def test_a_month_that_went_bad_since_the_seating_withholds_the_card_from_a_move(
+    tmp_path: Path, anthropic: _Anthropic, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refusal that moves a live session reads the month's file again, as a seating does: a
+    session can be hours old when its account runs out, and the file may have gone bad since."""
+    _prod_keys(monkeypatch, "06", "00")
+    anthropic.answers = {"key-06": "ok", "key-00": "ok"}
+    provider = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+    assert await _text(provider, "buffered") == "ok"
+
+    anthropic.answers = {"key-06": "spent_400", "key-00": "ok"}
+    _spoil(tmp_path / "ledger", "not json")
+    with pytest.raises(QuotaExhausted) as raised:
+        await _text(provider, "buffered")
+
+    assert anthropic.keys_seen() == ["key-06", "key-06"]
+    assert f"acct-00 (slot 00): {_VOUCH}" in str(raised.value)
+
+
 async def test_an_answer_that_reports_no_tokens_is_booked_unpriced_and_holds_the_card_account(
     tmp_path: Path, anthropic: _Anthropic, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1140,7 +1233,7 @@ async def test_a_session_seated_on_the_card_account_says_so_with_the_months_spen
     anthropic.answers = {"key-00": "ok"}
     ledger = tmp_path / "ledger"
     ledger.mkdir()
-    month = ledger / f"anthropic-pool-ledger-{datetime.now(UTC):%Y-%m}.jsonl"
+    month = ledger / f"anthropic-pool-ledger-{_NOW:%Y-%m}.jsonl"
     month.write_text(json.dumps({"member": "acct-00", "est_usd": 12.5}) + "\n", encoding="utf-8")
     provider = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
 
@@ -1186,7 +1279,7 @@ _UNSHARED = (
 def test_a_ledger_in_the_per_user_default_directory_cannot_vouch_for_the_month(
     tmp_path: Path,
 ) -> None:
-    now = datetime.now(UTC)
+    now = _NOW
     unshared, shared, named = (
         PoolLedger(tmp_path, shared=False),
         PoolLedger(tmp_path, shared=True),
@@ -1238,7 +1331,7 @@ async def test_a_promo_account_is_seated_and_counted_in_the_per_user_default_dir
 
 
 def test_a_process_counts_its_own_spend_and_takes_the_larger_of_that_and_the_ledgers() -> None:
-    now = datetime.now(UTC)
+    now = _NOW
     pool = Pool(load_registry(DEFAULT_REGISTRY_PATH), {"00"}, {}, now)
 
     def spent() -> float:

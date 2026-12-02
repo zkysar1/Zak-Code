@@ -31,9 +31,8 @@ The policy, in the order a call meets it:
 * **vouching**: a card-billed account is seated only while the ledger can vouch for the month's
   spend: its directory is one the operator named for sharing, this process has read the month's
   file and it reads, every row of it is a booking, no call on the account was booked at zero for
-  want of a price, of a usable cost or of any usage figure, and no row of this process has failed
-  to be written this month. A figure that may be short fails closed, as a missing cap does. A
-  promo account is not held by any of it.
+  want of a price, and no row of this process has failed to be written this month. A figure that
+  may be short fails closed, as a missing cap does. A promo account is not held by any of it.
 
 Three layers: :class:`Pool` is the decision engine (state and rules, no I/O and no clock of its
 own); :class:`PoolLedger` writes the rows; :class:`PoolRuntime` and :class:`AnthropicPoolRing` are
@@ -475,22 +474,22 @@ class PoolLedger:
         return self.directory / f"anthropic-pool-ledger-{moment:%Y-%m}.jsonl"
 
     def append(self, row: Mapping[str, Any], moment: datetime) -> None:
-        """Add one row. A ledger that cannot be written is said so ONCE, and the call goes on:
-        the call already happened and was billed, and refusing its result would not unbill it.
-        What it could not record is remembered, and :meth:`hold` reports it."""
+        """Add one row. A ledger that cannot be written, whatever the reason, is said so ONCE, and
+        the call goes on: the call already happened and was billed, and refusing its result would
+        not unbill it. What it could not record is remembered, and :meth:`hold` reports it."""
         month = f"{moment:%Y-%m}"
         member = row.get("member")
         if row.get("unpriced") is True and isinstance(member, str):
             self._unpriced.setdefault(month, set()).add(member)
-        line = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
         try:
+            line = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
             self.directory.mkdir(parents=True, exist_ok=True)
             fd = os.open(self.path_for(moment), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
                 os.write(fd, line)
             finally:
                 os.close(fd)
-        except OSError as exc:
+        except Exception as exc:  # noqa: BLE001 — a lost row, whatever the cause, holds the month
             self._unwritten.add(month)
             if not self._warned:
                 self._warned = True
@@ -691,6 +690,15 @@ class PoolRuntime:
                 member.monthly_cap_usd,
             )
 
+    def _read_ledger(self, now: datetime) -> None:
+        """Take the month's file into the pool's figures, and its verdict into the card's hold.
+
+        Every route that puts a session on an account reads it first: a new session's seating, and
+        a refusal that moves a live one. The pool's lock is held by the caller.
+        """
+        if self.ledger is not None:
+            self.pool.raise_spend_to(self.ledger.month_totals(now), now)
+
     def credentials_for(self, ring: AnthropicPoolRing) -> PoolCredentials:
         """The account ``ring``'s session is on, seating it first when it has no seat."""
         with self.pool.lock:
@@ -698,8 +706,7 @@ class PoolRuntime:
             seat = ring.member
             if seat is None:
                 self.pool.env_present = self._slots_with_keys()
-                if self.ledger is not None:
-                    self.pool.raise_spend_to(self.ledger.month_totals(now), now)
+                self._read_ledger(now)
                 seat = self.pool.assign(ring.session_id, ring.use, now).member
                 if seat == NO_MEMBER:
                     raise PoolEmpty(
@@ -735,6 +742,10 @@ class PoolRuntime:
                 if (credit or facts.status in _AUTH_STATUSES) and seated is not None:
                     return Decision(member=seated, retry=True, moved=True)
                 return None
+            if credit or facts.status in _AUTH_STATUSES:
+                # This refusal moves the session, and where it goes is decided on the month as it is
+                # now: the session may be hours old, and other runs have booked since it was seated.
+                self._read_ledger(now)
             decision = self.pool.handle_response(
                 ring.session_id,
                 facts.status,
@@ -773,15 +784,14 @@ class PoolRuntime:
             now = self._clock()
             if ring.member == used:
                 self.pool.handle_response(ring.session_id, 200, now)
-            # A cost that is not a finite number of at least zero is no price: counted into the
-            # month it would make the account's figure NaN, which no cap is ever reached by. A call
-            # that reported no tokens and no cost was not free either. Like a model with no price,
-            # each is booked at zero and said to be unpriced, and that is what holds the card.
-            reported = usage.prompt_tokens or usage.completion_tokens or usage.total_tokens
-            unpriced = (
-                usage.cost_unpriced
-                or not (math.isfinite(usage.cost_usd) and usage.cost_usd >= 0)
-                or not (reported or usage.cost_usd)
+            # A price is a finite number above zero, and nothing else is one. No call on a pool
+            # account is free, so one that came to zero was not priced (the model has no price, the
+            # answer reported no usage, or only a total that no price is computed from), and a NaN,
+            # an infinite or a negative figure is no price at all: counted into the month, a NaN
+            # would make the account's figure NaN, which no cap is ever reached by. Each is booked
+            # at zero and said to be unpriced, and that is what holds the card.
+            unpriced = usage.cost_unpriced or not (
+                math.isfinite(usage.cost_usd) and usage.cost_usd > 0
             )
             cost = 0.0 if unpriced else usage.cost_usd
             self.pool.add_spend(used, cost, now)
