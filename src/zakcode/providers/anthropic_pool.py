@@ -29,10 +29,11 @@ The policy, in the order a call meets it:
 * **529 / 5xx**: backoff on the same account. Another org does not cure a provider-wide fault.
 * **ledger**: one row per call, which is what steers a new session off an account near its credit.
 * **vouching**: a card-billed account is seated only while the ledger can vouch for the month's
-  spend: its directory is one the operator named for sharing, its file reads, every row of it is a
-  booking, no call on the account was booked at zero for want of a price or of any usage figure,
-  and no row of this process has failed to be written this month. A figure that may be short
-  fails closed, as a missing cap does. A promo account is not held by any of it.
+  spend: its directory is one the operator named for sharing, this process has read the month's
+  file and it reads, every row of it is a booking, no call on the account was booked at zero for
+  want of a price, of a usable cost or of any usage figure, and no row of this process has failed
+  to be written this month. A figure that may be short fails closed, as a missing cap does. A
+  promo account is not held by any of it.
 
 Three layers: :class:`Pool` is the decision engine (state and rules, no I/O and no clock of its
 own); :class:`PoolLedger` writes the rows; :class:`PoolRuntime` and :class:`AnthropicPoolRing` are
@@ -448,7 +449,8 @@ class PoolLedger:
     to be near its credit by all of them.
 
     :meth:`hold` says whether the totals can be trusted, and a card-billed account is seated only
-    when they can.
+    when they can. The ledger keeps no lock of its own: :class:`PoolRuntime` calls it with the
+    pool's lock held, so no seating falls between a call's booking and its row.
     """
 
     def __init__(self, directory: Path, *, shared: bool = True) -> None:
@@ -465,6 +467,9 @@ class PoolLedger:
         self._unvouched: dict[str, str] = {}
         #: Month -> the accounts with a call booked at zero because it could not be priced.
         self._unpriced: dict[str, set[str]] = {}
+        #: Months whose file this process has read. A month it has not read has no figure of the
+        #: file's to go by, whatever this process counted itself.
+        self._read: set[str] = set()
 
     def path_for(self, moment: datetime) -> Path:
         return self.directory / f"anthropic-pool-ledger-{moment:%Y-%m}.jsonl"
@@ -500,10 +505,10 @@ class PoolLedger:
     def hold(self, member_id: str, moment: datetime) -> str | None:
         """Why the month's figure for ``member_id`` is not to be trusted, or None when it is.
 
-        Reads no file. It reports whether the directory was named for sharing, what the last
-        :meth:`month_totals` of the month found, and what :meth:`append` has recorded since: a row
-        that could not be written, or a call on this account booked at zero because it could not
-        be priced.
+        Reads no file. It reports, in this order: that the directory was not named for sharing; a
+        row of this process that could not be written; what the last :meth:`month_totals` of the
+        month found; a call on this account booked at zero because it could not be priced; and
+        that this process has not read the month's file at all.
         """
         month = f"{moment:%Y-%m}"
         if not self.shared:
@@ -517,15 +522,18 @@ class PoolLedger:
             return self._unvouched[month]
         if member_id in self._unpriced.get(month, ()):
             return "a call on this account was booked at zero because it could not be priced"
+        if month not in self._read:
+            return "the month's ledger file has not been read by this process"
         return None
 
     def month_totals(self, moment: datetime) -> dict[str, float]:
         """Estimated dollars per account over the month ``moment`` falls in.
 
-        A row that is not a booking counts for nothing: it is not valid JSON, it has no member or
-        no ``est_usd``, or its spend is not a finite number of at least zero. Like a file that
-        cannot be read, it leaves the month without a figure to trust, and this read records that
-        for :meth:`hold`. A month with no file yet has nothing booked and nothing missing.
+        A row that is not a booking counts for nothing: it is not valid JSON, its member is not a
+        name or it has no ``est_usd``, or its spend is not a JSON number that is finite and at
+        least zero. Like a file that cannot be read, it leaves the month without a figure to
+        trust, and this read records that for :meth:`hold`. A month with no file yet has nothing
+        booked and nothing missing.
         """
         month = f"{moment:%Y-%m}"
         totals: dict[str, float] = {}
@@ -544,10 +552,12 @@ class PoolLedger:
             try:
                 row = json.loads(line)
                 member = row["member"]
-                spend = float(row["est_usd"])
+                booked = row["est_usd"]
+                # A JSON number only: float() would also read "5.0", "1e2" and true.
+                spend = float(booked) if type(booked) in (int, float) else math.nan
             except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
                 member, spend = None, math.nan  # a line that raises is not a booking
-            if not isinstance(member, str) or not math.isfinite(spend) or spend < 0:
+            if not isinstance(member, str) or not member or not math.isfinite(spend) or spend < 0:
                 unvouched = unvouched or "a row of the month's ledger file is not a booking"
                 continue
             totals[member] = totals.get(member, 0.0) + spend
@@ -558,6 +568,7 @@ class PoolLedger:
         else:
             self._unvouched[month] = unvouched
         self._unpriced.setdefault(month, set()).update(unpriced)
+        self._read.add(month)
         return totals
 
 
@@ -753,33 +764,45 @@ class PoolRuntime:
             return decision
 
     def record(self, ring: AnthropicPoolRing, used: str, usage: Usage, model: str) -> None:
-        """A call succeeded on ``used``: clear the retry run, count the spend, write the row."""
+        """A call succeeded on ``used``: clear the retry run, count the spend, write the row.
+
+        The row is written before the pool's lock is let go, so a session seated next sees what
+        this call booked: a call booked unpriced, or a row that could not be written.
+        """
         with self.pool.lock:
             now = self._clock()
             if ring.member == used:
                 self.pool.handle_response(ring.session_id, 200, now)
-            # A call that reported no tokens and no cost was not free: like a model with no price it
-            # is booked at zero and said to be unpriced, and that is what holds the card account.
+            # A cost that is not a finite number of at least zero is no price: counted into the
+            # month it would make the account's figure NaN, which no cap is ever reached by. A call
+            # that reported no tokens and no cost was not free either. Like a model with no price,
+            # each is booked at zero and said to be unpriced, and that is what holds the card.
             reported = usage.prompt_tokens or usage.completion_tokens or usage.total_tokens
-            unpriced = usage.cost_unpriced or not (reported or usage.cost_usd)
+            unpriced = (
+                usage.cost_unpriced
+                or not (math.isfinite(usage.cost_usd) and usage.cost_usd >= 0)
+                or not (reported or usage.cost_usd)
+            )
             cost = 0.0 if unpriced else usage.cost_usd
             self.pool.add_spend(used, cost, now)
-        if self.ledger is not None:
-            written = usage.cache_creation_tokens
-            row: dict[str, Any] = {
-                "ts": format_iso(now),
-                "member": used,
-                "model": model.removeprefix("anthropic/"),
-                "input_uncached": max(usage.prompt_tokens - usage.cache_read_tokens - written, 0),
-                "cache_read": usage.cache_read_tokens,
-                "cache_write": written,
-                "output": usage.completion_tokens,
-                "est_usd": cost,
-                "session": ring.session_id,
-            }
-            if unpriced:
-                row["unpriced"] = True
-            self.ledger.append(row, now)
+            if self.ledger is not None:
+                written = usage.cache_creation_tokens
+                row: dict[str, Any] = {
+                    "ts": format_iso(now),
+                    "member": used,
+                    "model": model.removeprefix("anthropic/"),
+                    "input_uncached": max(
+                        usage.prompt_tokens - usage.cache_read_tokens - written, 0
+                    ),
+                    "cache_read": usage.cache_read_tokens,
+                    "cache_write": written,
+                    "output": usage.completion_tokens,
+                    "est_usd": cost,
+                    "session": ring.session_id,
+                }
+                if unpriced:
+                    row["unpriced"] = True
+                self.ledger.append(row, now)
 
     def release(self, session_id: str) -> None:
         self.pool.forget(session_id)

@@ -998,6 +998,15 @@ class Settings(BaseSettings):
             )
         return value
 
+    @field_validator("anthropic_pool_ledger_dir", mode="before")
+    @classmethod
+    def _blank_ledger_dir_is_unset(cls, value: object) -> object:
+        """A blank value is no value: ``ZAKCODE_ANTHROPIC_POOL_LEDGER_DIR=`` must not read as the
+        working directory, which would then count as a directory the operator named for sharing."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     @field_validator("reasoning_effort", mode="before")
     @classmethod
     def _check_reasoning_effort(cls, value: object) -> str | None:

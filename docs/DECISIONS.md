@@ -26606,21 +26606,29 @@ Decision.
    `PoolLedger.hold` decides. A promo account never consults it.
 2. `PoolLedger.hold` reports, in this order: the directory is the per-user default and was not named; a row of
    this process could not be written this month; the last read of the month's file found it unreadable, or found a
-   line that is not a booking; a call on that account was booked unpriced. It reads no file. `month_totals`, which
-   every new seating calls first, makes the read and records the verdict.
+   line that is not a booking; a call on that account was booked unpriced; and the month's file has not been read by
+   this process at all. It reads no file. `month_totals`, which every new seating calls first, makes the read and
+   records the verdict. The last clause exists because what this process counted itself is a floor: the file may
+   hold what other runs booked. It matters for a session that outlives its month. A refusal that moves it on the
+   first day of the next month comes before any seating has read that month's file, so the move onto the card
+   waits until a new seating has.
 3. `month_totals` reads a missing month file as vouched for (nothing is booked and nothing is missing, so a
    card-only run can book its first call of a month), a file that cannot be read or decoded as unvouched, and a
-   line that is not a booking as counting for nothing and unvouched. A booking is a JSON object with a string
-   `member` and an `est_usd` that is a finite number of at least zero. A blank line is not a line. A clean read
+   line that is not a booking as counting for nothing and unvouched. A booking is a JSON object with a `member`
+   that is a non-empty string and an `est_usd` that is a JSON number, finite and at least zero: a string of
+   digits and `true` are not numbers here, though `float()` reads both. A blank line is not a line. A clean read
    clears the verdict of an earlier bad one.
 4. A failed append holds the month for the process for good. The sibling runtime lifts its hold when its next write
    lands, because it republishes its whole month with every write and the later write makes its file whole; here a
    row is appended once and not tried again, so a later write that lands leaves the file short of it.
 5. An unpriced booking holds that account for the rest of the month, in the process that made it and in every
-   process that reads its row. `PoolRuntime.record` also books a call that reported no tokens and no cost as
-   unpriced, because it is not one that cost nothing. The sibling runtime books a model with no rate row at a
-   fallback rate and never at zero; this runtime does not, because `Usage` deliberately never guesses a price, and
-   a guessed rate would put a made-up figure into the cap.
+   process that reads its row. `PoolRuntime.record` books a call as unpriced when litellm could not price it, when
+   it reported no tokens and no cost (it is not one that cost nothing), and when its cost is not a finite number
+   of at least zero. A NaN counted into the month makes the account's figure NaN, which no cap is ever reached by,
+   and the row written for it is a line decision 3 refuses, so the cost is booked at zero and the row says why.
+   The sibling runtime books a model with no rate row at a fallback rate and never at zero; this runtime does
+   not, because `Usage` deliberately never guesses a price, and a guessed rate would put a made-up figure into the
+   cap.
 6. The per-user default ledger directory (`anthropic_pool_ledger_dir` unset) does not vouch. It is the policy's
    "no shared directory" case: a run on a fresh home, a CI runner or a new box starts the month at zero whatever the
    other runs on the same keys have spent, and `runtime_for` always builds a ledger, so the no-ledger hold of
@@ -26628,19 +26636,30 @@ Decision.
    every run on the keys writes there.
 7. A session seated on a card-billed account, at its start or by a move, is logged as a WARNING that names the
    account, its slot, the month's spend so far and the cap, and never a key.
+8. The row is written with the pool's lock held. `PoolRuntime.record` counts the call and writes its row in one
+   hold of the lock that every seating takes, so a session seated next sees what the call booked: a call booked
+   unpriced, or a row that could not be written. Were the row written after the lock was let go, a seating could
+   fall between the two and put a new session on the card that the call should have held. The ledger keeps no lock
+   of its own.
+9. A blank `ZAKCODE_ANTHROPIC_POOL_LEDGER_DIR` is no directory. `Settings` reads an empty or whitespace-only value
+   as unset: a bare `VAR=` line would otherwise be a `Path` of the working directory, and a directory counts as
+   named for sharing by being named.
 
 Alternatives rejected. Lifting the failed-write hold at the next write that lands (decision 4). Booking an unpriced
 call at a fallback rate (decision 5). Withholding the card after any call that failed on this side: a timeout or a
 broken stream does not say whether the provider billed the call, the sibling policy accepts the same under-count
 in its own limits, and one dropped connection would then take the card out of service until the month ended.
 Re-reading the ledger when a refusal moves a live session: the move goes by the last read's figures and verdict, as
-the documentation of the cap has said since PR 877, and changing that is a decision of its own.
+the documentation of the cap has said since PR 877, and changing that is a decision of its own. Letting a month
+this process has not read vouch because it counted its own spend (decision 2): that count is a floor.
 
 Consequences. A `prod` run that reaches the card with a ledger that cannot be vouched for ends its turn before any
 request, with a message that names the account and the reason, and a promo account goes on serving. A run that never
 named a ledger directory never reaches the card, and its error says which setting to name. A month file holding
 bytes that are not UTF-8 no longer stops every seating: it withholds the card only. One unpriced call or one failed
-write takes the card out of that process's seating for the month, which costs the last account in rank.
+write takes the card out of that process's seating for the month, which costs the last account in rank. A session
+that outlives its month stays off the card, when a refusal moves it on the first day of the next one, until a new
+seating has read that month's file; it ends its turn if no other account is open.
 
 Not claimed. That the month's figure is complete: a call the provider billed and this side never booked (its answer
 failed to parse, its stream broke, or it timed out) is not in it, `est_usd` is litellm's price and not a bill, and a
@@ -26654,24 +26673,37 @@ nothing unbooked there today; a litellm that answers without usage would book a 
 first call: every call is then unpriced, so the first one holds the card, and a session already seated carries on, as
 a session on the card does past the cap. That a move onto the card sees a month that went bad after the session
 was seated. That a hold outlasts the process: a failed write is remembered only in memory, and an unpriced row is
-read back from the file.
+read back from the file. That a ledger which blocks is survived: a read or a write that does not return (a FIFO in
+the file's place, or a network mount that has gone away) holds the pool's lock with it, and every other session's
+request waits behind it. The read is taken under that lock when a session is seated, and the row is now written
+under it too (decision 8). That litellm's price is made safe where it is read: `_coerce_cost` in the LiteLLM
+provider still returns a NaN or an infinite price as it found it, and this change refuses one where the pool books
+the call.
 
-The proof. `tests/test_anthropic_pool_ring.py` pins: twelve shapes of a line that is not a booking (not JSON, not an
-object, a bare number, no member, no `est_usd`, a member that is not a name, a spend that is not a number, negative,
-NaN, infinite, too large to be a number, nested too deep to read) counting for nothing, withholding the card and clearing on a clean read; bytes that are not UTF-8 and a
-directory in the file's place withholding the card while the file reads as nothing; a month with no file, and one
-with a blank line, vouched for; an unpriced booking holding that account and no other, in the process that wrote it
-and in one that reads the file, and clean next month; a failed write holding the month whatever is written after,
-saying so once; a runtime with no ledger refusing the card and serving a promo account; a model with no price and an
-answer that reports nothing booked unpriced and holding the card for a new session here and in another process,
-while the session that made the call keeps its seat; a priced call leaving the card available; through the provider,
-the card withheld for five shapes of a bad month with the reason in the error and no request sent, a promo account
-serving on a bad month, a move onto the card allowed on a good month and refused on a bad one, and a buffered
-answer of zero tokens booked unpriced; the WARNING once per seating and on a move and not for a promo account;
-the per-user default directory withholding the card, a named one seating it, and a promo account still seated and
-counted in the default; `add_spend` and `raise_spend_to` taking the larger of the process's count and the
-ledger's, with no ledger; and a process steering new sessions off a promo account by its own count with no ledger
-and with one that cannot be written. Twenty-five sabotages, one at a time (each decision above, each clause of what
-makes a line a booking and each exception a line may raise, the verdict kept per read, the hold kept per account, both WARNING sites, the named-directory
-flag at its two ends, both spend primitives, and the non-UTF-8 handler), each turned a test red and left the
-file restored byte for byte and the tests green.
+The proof. `tests/test_anthropic_pool_ring.py` pins: fifteen shapes of a line that is not a booking (not JSON, not
+an object, a bare number, no member, no `est_usd`, a member that is not a name, a member with no name, a spend that
+is not a number, one written as a string of digits, one that is `true`, negative, NaN, infinite, too large to be a
+number, nested too deep to read) counting for nothing, withholding the card and clearing on a clean read; bytes that
+are not UTF-8 and a directory in the file's place withholding the card while the file reads as nothing; a month with
+no file, and one with a blank line, vouched for; a month this process has not read not vouched for, and not by a read
+of another month; the reason given for a withheld card being the first cause that holds, in the order of decision 2,
+and the vouching named before the cap; an unpriced booking holding that account and no other, in the process that
+wrote it and in one that reads the file, and clean next month; a failed write holding the month whatever is written
+after, saying so once; a move after a month rolled waiting for a seating's read of the new month's file; a call's
+booking and its row both made with the pool's lock held; a runtime with no ledger refusing the card and serving a
+promo account; a model with no price, an answer that reports nothing, and a cost that is NaN, infinite or negative
+booked unpriced and holding the card for a new session here and in another process, while the session that made the
+call keeps its seat, and a call that reported only one of the three token counts not read as a call without usage; a
+priced call leaving the card available; through the provider, the card withheld for five shapes of a bad month with
+the reason in the error and no request sent, a promo account serving on a bad month, a move onto the card allowed on
+a good month and refused on a bad one, and a buffered answer of zero tokens booked unpriced; the WARNING once per
+seating and on a move and not for a promo account; the per-user default directory withholding the card, a named one
+seating it, and a promo account still seated and counted in the default; a blank `ZAKCODE_ANTHROPIC_POOL_LEDGER_DIR`
+read as unset; `add_spend` and `raise_spend_to` taking the larger of the process's count and the ledger's, with no
+ledger; and a process steering new sessions off a promo account by its own count with no ledger and with one that
+cannot be written. Forty-one sabotages, one at a time (each decision above; each clause of what makes a line a
+booking and each exception a line may raise; the verdict kept per read, the hold kept per account, and a read
+remembered; the order of the reasons given; the cost clauses of an unpriced booking and each of the three token
+counts; both WARNING sites; the named-directory flag at its two ends and the blank directory; both spend primitives;
+the non-UTF-8 handler; the unread-month rule; and the row written under the pool's lock), each turned a test red and
+left the file restored byte for byte and the tests green.
