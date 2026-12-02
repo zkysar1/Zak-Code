@@ -26670,13 +26670,14 @@ Decision.
 12. A call that could not be booked holds the month. `PoolRuntime.record` counts a call and writes its row. A step of
    it that raises is logged, `PoolLedger.lose` holds the month for the process as a row that could not be written does
    (decision 4), and the call goes on: it already happened and was billed, and what it cost is not in the month's
-   figure. So nothing in the booking raises out of `record` (it reads the clock before the handler, and the clock is
-   `datetime.now`), and a booking made in a stream's cleanup, on a close, a cancellation or a collection, cannot
-   replace what ended the stream or surface from a task nobody awaits. The handler is in `record` and not in the
-   stream's cleanup, because a finished stream and a buffered call reach the ledger through `record` too, and the hold
-   is made there. No input was found that makes a step of it raise, and the handler is for the one not found: without
-   it a failed booking left the month vouched, because only the write of a row held a month. The reason a refused call
-   carries is the one for a row that could not be written, since the file lacks the call's row either way.
+   figure. So no Exception raises out of `record` (it reads the clock before the handler, and the clock is
+   `datetime.now`; a BaseException such as KeyboardInterrupt is not caught), and a booking made in a stream's cleanup,
+   on a close, a cancellation or a collection, cannot replace what ended the stream or surface from a task nobody
+   awaits. The handler is in `record` and not in the stream's cleanup, because a finished stream and a buffered call
+   reach the ledger through `record` too, and the hold is made there. No input was found that makes a step of it
+   raise, and the handler is for the one not found: without it a failed booking left the month vouched, because only
+   the write of a row held a month. The reason a refused call carries is the one for a row that could not be written,
+   since the file lacks the call's row either way.
 
 Alternatives rejected. Lifting the failed-write hold at the next write that lands (decision 4). Booking an unpriced
 call at a fallback rate (decision 5), or an unfinished stream as the sibling policy does, at an output of 1 (decision
@@ -26691,7 +26692,10 @@ verdict of its seating, which the documentation of the cap said from PR 877 on a
 session can be hours old (decision 10). Refusing every move onto the card once the last read is older than some bound:
 a session whose promo account ran out would end its turn though the month is fine, and a fresh read answers what an
 age only guesses at. Letting a month this process has not read vouch because it counted its own spend (decision 2):
-that count is a floor.
+that count is a floor. Writing a stand-in row for a lost booking, so that every process on the directory withholds the
+card: an unpriced row holds the account it names and no other, so a lost booking on a promo account would leave the
+card open elsewhere, and holding the card from every process takes a month-level marker in the file, a new kind of row
+for every reader to learn. It is the change to make if a booking is ever found to fail (decision 12).
 
 Consequences. A `prod` run that reaches the card with a ledger that cannot be vouched for ends its turn before any
 request, with a message that names the account and the reason, and a promo account goes on serving. A run that never
@@ -26712,30 +26716,30 @@ live session now costs one read of the month's file, under the pool's lock. A se
 the new month's file when it is moved, and reaches the card only if that file vouches.
 
 Not claimed. That the month's figure is complete: a call the provider billed and this side never booked (a buffered
-answer that failed to parse, never arrived or arrived after its timeout, a booking that failed (decision 12), or a
-stream that failed before litellm's first chunk, which can come after the provider has acknowledged the request) is
-not in it, a stream that did not finish is in it at zero dollars (decision 11), `est_usd` is litellm's price and not a
-bill, and a run on another directory or machine is not counted, so the spend limit on the card-billed account at the
-provider is the hard bound, which this repository neither sets nor checks. That the spend gate counts a stream that
-did not finish: it counts one after its last chunk, as before. That an answer with no usage is booked on every route:
-litellm 1.86.2, called through a stub that answered without a `usage` field (probed 2026-12-02), raised
-`APIConnectionError: 'usage'` on a buffered call and `MidStreamFallbackError` naming `'usage'` on a streamed one. The
-buffered call never reaches the booking. The streamed one failed after its first chunk, so it is booked unpriced
-(decision 11). A litellm that answered without usage and without raising would have a buffered answer booked as
-unpriced (decision 5) and a streamed one that ended normally not booked at all. That a pool whose models litellm has
-no price for is held before its first call: every call is then unpriced, so the first one holds the card, and a
-session already seated carries on, as a session on the card does past the cap. That a seat is checked again once it is
-made: a session on the card stays there past the cap and past a month that goes bad, as in the sibling policy (its
-Rule 3), and only a move is decided on the month as it is. That a hold outlasts the process: a failed write, or a call
-that could not be booked, is remembered only in memory, and an unpriced row is read back from the file. That a ledger
-which blocks is survived: a read or a write that does not return (a FIFO in the file's place, or a network mount that
-has gone away) holds the pool's lock with it, and every other session's request waits behind it, so a stall holds back
-every call and spends nothing. Opening the file without blocking and refusing what is not a regular file would end the
-FIFO case, and the mount case cannot be bounded without a worker thread and a timeout; neither is done, because
-nothing in this repository makes a FIFO. The read is taken under that lock when a session is seated and when a refusal
-moves one (decision 10), and the row is now written under it too (decision 8). That litellm's price is made safe where
-it is read: `_coerce_cost` in the LiteLLM provider still returns a NaN or an infinite price as it found it, and this
-change refuses one where the pool books the call.
+answer that failed to parse, never arrived or arrived after its timeout, a booking that failed (decision 12), a
+process that ended while it streamed, or a stream that failed before litellm's first chunk, which can come after the
+provider has acknowledged the request) is not in it, a stream that did not finish is in it at zero dollars (decision
+11), `est_usd` is litellm's price and not a bill, and a run on another directory or machine is not counted, so the
+spend limit on the card-billed account at the provider is the hard bound, which this repository neither sets nor
+checks. That the spend gate counts a stream that did not finish: it counts one after its last chunk, as before. That
+an answer with no usage is booked on every route: litellm 1.86.2, called through a stub that answered without a
+`usage` field (probed 2026-12-02), raised `APIConnectionError: 'usage'` on a buffered call and
+`MidStreamFallbackError` naming `'usage'` on a streamed one. The buffered call never reaches the booking. The streamed
+one failed after its first chunk, so it is booked unpriced (decision 11). A litellm that answered without usage and
+without raising would have a buffered answer booked as unpriced (decision 5) and a streamed one that ended normally
+not booked at all. That a pool whose models litellm has no price for is held before its first call: every call is then
+unpriced, so the first one holds the card, and a session already seated carries on, as a session on the card does past
+the cap. That a seat is checked again once it is made: a session on the card stays there past the cap and past a month
+that goes bad, as in the sibling policy (its Rule 3), and only a move is decided on the month as it is. That a hold
+outlasts the process: a failed write, or a call that could not be booked, is remembered only in memory, and an
+unpriced row is read back from the file. That a ledger which blocks is survived: a read or a write that does not
+return (a FIFO in the file's place, or a network mount that has gone away) holds the pool's lock with it, and every
+other session's request waits behind it, so a stall holds back every call and spends nothing. Opening the file without
+blocking and refusing what is not a regular file would end the FIFO case, and the mount case cannot be bounded without
+a worker thread and a timeout; neither is done, because nothing in this repository makes a FIFO. The read is taken
+under that lock when a session is seated and when a refusal moves one (decision 10), and the row is now written under
+it too (decision 8). That litellm's price is made safe where it is read: `_coerce_cost` in the LiteLLM provider still
+returns a NaN or an infinite price as it found it, and this change refuses one where the pool books the call.
 
 The proof. `tests/test_anthropic_pool_ring.py` pins: fifteen shapes of a line that is not a booking (not JSON, not an
 object, a bare number, no member, no `est_usd`, a member that is not a name, a member with no name, a spend that is
