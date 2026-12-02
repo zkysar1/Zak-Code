@@ -10762,11 +10762,12 @@ class AgentLoop:
             # some of them, is the same loop (ADR-0391).
             if signature == last_signature or is_lookup_repeat(signature, last_signature):
                 if last_autoadvanced:
-                    # The previous identical batch was answered with a harness plan advance —
-                    # deterministic progress, not a stall. Reset the counter (consume the signal;
-                    # the next execution re-sets it) so the frontier walk to completion is not
-                    # killed by the exact-repeat guard. (ADR-0168 lever N; an advance is the only
-                    # path that sets last_autoadvanced, so an ordinary repeat still counts.)
+                    # The previous identical batch was answered with a harness plan advance, or
+                    # with the one ask before it (ADR-0168 amended) — deterministic progress, not
+                    # a stall. Reset the counter (consume the signal; the next execution re-sets
+                    # it) so the frontier walk to completion is not killed by the exact-repeat
+                    # guard. (ADR-0168 lever N; only an advance or its ask sets last_autoadvanced,
+                    # so an ordinary repeat still counts.)
                     repeat_count = 1
                     last_autoadvanced = False
                 elif last_waited:
@@ -10911,9 +10912,13 @@ class AgentLoop:
                     result.tool_calls, ctx, restrict_to=restrict_now
                 )
             turn_tool_results.extend(result_blocks)
-            # ADR-0168 lever N: remember if the harness advanced the plan on this batch, so an
-            # identical resend next iteration reads as progress (not a stall) at the guard.
-            last_autoadvanced = any((b.data or {}).get("autoadvanced") for b in result_blocks)
+            # ADR-0168 lever N: remember if the harness advanced the plan on this batch, or asked
+            # once before advancing it (ADR-0168 amended), so an identical resend next iteration
+            # reads as progress (not a stall) at the guard.
+            last_autoadvanced = any(
+                (b.data or {}).get("autoadvanced") or (b.data or {}).get("advance_offered")
+                for b in result_blocks
+            )
             # ADR-0410: remember a batch made only of whole waits on running tasks, so the same
             # wait sent again reads as the wait going on (not a stall) at the guard.
             last_waited = bool(result_blocks) and all(
@@ -12841,8 +12846,9 @@ class AgentLoop:
                 signature = batch_signature(tool_calls)
                 if signature == last_signature or is_lookup_repeat(signature, last_signature):
                     if last_autoadvanced:
-                        # Previous identical batch drew a harness plan advance — progress, not a
-                        # stall; don't count it (ADR-0168 lever N; same rule as the buffered path).
+                        # Previous identical batch drew a harness plan advance or the one ask
+                        # before it — progress, not a stall; don't count it (ADR-0168 lever N;
+                        # same rule as the buffered path).
                         repeat_count = 1
                         last_autoadvanced = False
                     elif last_waited:
@@ -13011,7 +13017,10 @@ class AgentLoop:
                 if self._batch_did_no_work(result_blocks):
                     self._refund_iteration()
                 # ADR-0168 lever N: remember a harness plan advance for the next guard check.
-                last_autoadvanced = any((b.data or {}).get("autoadvanced") for b in result_blocks)
+                last_autoadvanced = any(
+                    (b.data or {}).get("autoadvanced") or (b.data or {}).get("advance_offered")
+                    for b in result_blocks
+                )
                 # ADR-0410: a batch of whole waits on running tasks, for the next guard check.
                 last_waited = bool(result_blocks) and all(
                     not b.is_error and (b.data or {}).get(WAITED_ON_RUNNING) for b in result_blocks
