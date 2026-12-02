@@ -10746,11 +10746,12 @@ class AgentLoop:
             # some of them, is the same loop (ADR-0391).
             if signature == last_signature or is_lookup_repeat(signature, last_signature):
                 if last_autoadvanced:
-                    # The previous identical batch was answered with a harness plan advance —
-                    # deterministic progress, not a stall. Reset the counter (consume the signal;
-                    # the next execution re-sets it) so the frontier walk to completion is not
-                    # killed by the exact-repeat guard. (ADR-0168 lever N; an advance is the only
-                    # path that sets last_autoadvanced, so an ordinary repeat still counts.)
+                    # The previous identical batch was answered with a harness plan advance, or
+                    # with the one ask before it (ADR-0168 amended) — deterministic progress, not
+                    # a stall. Reset the counter (consume the signal; the next execution re-sets
+                    # it) so the frontier walk to completion is not killed by the exact-repeat
+                    # guard. (ADR-0168 lever N; only an advance or its ask sets last_autoadvanced,
+                    # so an ordinary repeat still counts.)
                     repeat_count = 1
                     last_autoadvanced = False
                 elif last_waited:
@@ -12828,8 +12829,9 @@ class AgentLoop:
                 signature = batch_signature(tool_calls)
                 if signature == last_signature or is_lookup_repeat(signature, last_signature):
                     if last_autoadvanced:
-                        # Previous identical batch drew a harness plan advance — progress, not a
-                        # stall; don't count it (ADR-0168 lever N; same rule as the buffered path).
+                        # Previous identical batch drew a harness plan advance or the one ask
+                        # before it — progress, not a stall; don't count it (ADR-0168 lever N;
+                        # same rule as the buffered path).
                         repeat_count = 1
                         last_autoadvanced = False
                     elif last_waited:

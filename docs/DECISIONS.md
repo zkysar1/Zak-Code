@@ -9646,21 +9646,23 @@ injected observation; in the other, a compound step had real evidence for its fi
 **Why not a better evidence rule.** Dropping the observation-answering call from the evidence leaves
 the second case, where the call was real work. Requiring the closed step's own evidence (not any
 step's) removes the walk that gets a model out of the arm M loop: after step 1 closes, step 2 has no
-evidence of its own, and three tests that pin the walk fail. "Has evidence" cannot mean "done" for
+evidence of its own, and four plan tests that pin the walk fail. "Has evidence" cannot mean "done" for
 any choice of which evidence counts.
 
 **Decision.** The evidence trigger is unchanged. The first unchanged resend that meets it gets the
 unchanged receipt, which asks the model to close the step or do it (receipt data
 `advance_offered`). A second unchanged resend while the same step is current advances it, as
-before. A changed plan clears the question. The two repeat bounds treat the ask as progress on its
+before. A changed plan clears the question; a new turn does not, so the second resend may come in
+the turn after the ask. The two repeat bounds treat the ask as progress on its
 way: the doom-loop guard does not count the resend that follows it, and the plan-only bound
 (ADR-0364) neither lengthens nor ends its run on it.
 
 **Cost.** A model that only ever resends now takes two responses per step instead of one. A model
 that restates its plan once after a call no longer loses an unfinished step. A model that resends
 twice with the step unfinished still has it closed: the rule narrows the misfire, it does not
-remove it. Not measured on a served model; to be read from `plan_unchanged` and
-`plan_autoadvance` notes after it ships.
+remove it. Not measured on a served model. The ask is noted as `plan_unchanged` and the advance
+after it as `plan_autoadvance`, so a served run that walks a worked step shows the pair; by its note
+alone an ask cannot be told from a resend of a plan nobody worked on.
 
 ## ADR-0169: a cut guide says so — the fold's per-file cap ends with an omission note, built from the 14o cliff
 
