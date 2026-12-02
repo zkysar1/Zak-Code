@@ -698,11 +698,12 @@ class UpdatePlanTool(Tool):
             f"{clip(current.title, 80)}. Nothing was updated — this is the plan already in force."
         )
         # No "you recorded an outcome but left the status" prefix here any more: since ADR-0202
-        # made the advance unconditional, a current step carrying an outcome is ADVANCED rather
-        # than answered with this rail. ``current()`` only ever returns a pending or in_progress
-        # leaf, which is exactly the set the advance fires on, so that branch became unreachable.
-        # What reaches this rail is a plan nobody has worked on yet, or a worked step's one ask
-        # before the advance (ADR-0168 amended) — hence one hint, not two.
+        # made the advance unconditional, a current step carrying an outcome is ADVANCED (on its
+        # second unchanged resend, after one ask: ADR-0168 amended) rather than answered with a
+        # prefix naming it. ``current()`` only ever returns a pending or in_progress leaf, which
+        # is exactly the set the advance fires on, so that branch became unreachable. What reaches
+        # this rail is a plan nobody has worked on yet, or a worked step's one ask before the
+        # advance — hence one hint, not two.
         return ToolResult.ok(output, data=data, hint=_UNCHANGED_HINT.format(id=current.id))
 
     @staticmethod

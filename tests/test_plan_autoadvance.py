@@ -89,6 +89,24 @@ async def test_a_changed_plan_clears_the_question() -> None:
     assert net.tasks[0].status != "done"
 
 
+async def test_a_new_turn_does_not_clear_the_question() -> None:
+    # The question is kept until the plan changes or the step closes (ADR-0168 amended). The
+    # turn-start reset leaves an unfinished plan alone, so an ask in one turn is answered by the
+    # same step's next unchanged resend in the following one.
+    from tests.test_loop_planning import _done, _loop, _Scripted
+
+    loop, session = _loop(_Scripted([_done()]))
+    net = session.task_network
+    ctx = ToolContext(workspace_root=Path("/tmp"), task_network=net)
+    await _lay_out_and_work(ctx, net)
+    asked = await UpdatePlanTool().execute({"tasks": PLAN}, ctx)
+    assert asked.data is not None and asked.data["advance_offered"] is True
+    loop._reset_stale_or_completed_plan()  # the next turn starts
+    assert net.advance_offered_step == "1"
+    again = await UpdatePlanTool().execute({"tasks": PLAN}, ctx)
+    assert again.data is not None and again.data["autoadvanced"] is True
+
+
 async def test_a_worked_step_resent_unchanged_is_advanced_for_the_model() -> None:
     ctx, net = _ctx()
     await _lay_out_and_work(ctx, net)
@@ -203,19 +221,21 @@ async def test_the_doom_guard_lets_the_harness_walk_a_resent_plan_to_completion(
     streaming: bool,
 ) -> None:
     # Fix (b), ADR-0168 lever N: the doom-loop guard keys on the model's identical tool-call batch,
-    # so a model that resends the same plan trips it. But the harness ADVANCES the plan on each
-    # resend — progress, not a stall — so the guard resets its counter on a harness advance and the
-    # frontier walks to completion instead of dying mid-walk. Measured (arm N ON b3 r3): the
-    # advance fired but the run still doom-looped. Loop-level regression: if the reset regresses,
-    # the walk dies partway and is_complete() is False, which is exactly what this asserts.
+    # so a model that resends the same plan trips it. But the harness answers a resend with the ask
+    # and the next with an advance (ADR-0168 amended) — progress, not a stall — so the guard resets
+    # its counter on an advance or its ask and the frontier walks to completion instead of dying
+    # mid-walk. Measured (arm N ON b3 r3): the advance fired but the run still doom-looped.
+    # Loop-level regression: if the reset regresses, the walk dies partway and is_complete() is
+    # False, which is exactly what this asserts.
     from tests.test_loop_planning import _judge_ok, _plan_call, _Scripted
     from zakcode.agent.loop import AgentLoop
     from zakcode.config import Settings
     from zakcode.session import Session
     from zakcode.tools import default_registry
 
-    # Every step carries an outcome but says pending: each identical resend advances the current
-    # step (the doom-loop shape where the model does the work but won't emit ``status: done``).
+    # Every step carries an outcome but says pending: the second identical resend advances the
+    # current step, after one ask (the doom-loop shape where the model does the work but won't
+    # emit ``status: done``).
     # The pending is explicit: sent with no status at all, an outcome-bearing step closes in the
     # call that carries it (ADR-0254) and there would be no walk to test.
     plan = [
