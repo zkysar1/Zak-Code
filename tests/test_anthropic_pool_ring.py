@@ -31,6 +31,9 @@ What is pinned:
   it;
 * a session seated on a card-billed account, at its start or by a move, is logged as a warning
   with the month's spend and the cap;
+* a streamed call that had sent a first chunk and did not finish, because its reader stopped or the
+  connection broke, is booked unpriced and holds a card-billed account, and one that sent no chunk
+  is not booked;
 * the pool is off unless asked for, and never under ``hipaa_mode``, behind a gateway, or for a
   model the registry does not name.
 """
@@ -69,10 +72,12 @@ from zakcode.providers.anthropic_pool import (
     ring_for,
 )
 from zakcode.providers.base import (
+    ProviderError,
     ProviderUnavailable,
     QuotaExhausted,
     RateLimited,
     StreamTextDelta,
+    StreamUsage,
 )
 from zakcode.providers.litellm_provider import LiteLLMProvider
 from zakcode.usage import Usage
@@ -133,21 +138,30 @@ def _handler(server: _Anthropic) -> type[BaseHTTPRequestHandler]:
             behaviour = server.answers.get(key, "revoked")
             if behaviour == "ok":
                 self._ok(key, stream=bool(body.get("stream")))
+            elif behaviour.startswith("cut:"):
+                self._ok(key, stream=True, cut=int(behaviour.removeprefix("cut:")))
             else:
                 self._error(
                     *_ERRORS[behaviour], retry_after="7" if behaviour == "throttled" else None
                 )
 
         def _send(
-            self, status: int, payload: bytes, content_type: str, extra: dict[str, str]
+            self,
+            status: int,
+            payload: bytes,
+            content_type: str,
+            extra: dict[str, str],
+            declared: int | None = None,
         ) -> None:
             self.send_response(status)
             self.send_header("content-type", content_type)
-            self.send_header("content-length", str(len(payload)))
+            self.send_header("content-length", str(len(payload) if declared is None else declared))
             for name, value in extra.items():
                 self.send_header(name, value)
             self.end_headers()
             self.wfile.write(payload)
+            if declared is not None:
+                self.close_connection = True  # the body is shorter than it said: end it there
 
         def _error(self, status: int, kind: str, message: str, retry_after: str | None) -> None:
             payload = json.dumps(
@@ -156,7 +170,7 @@ def _handler(server: _Anthropic) -> type[BaseHTTPRequestHandler]:
             extra = {"retry-after": retry_after} if retry_after else {}
             self._send(status, payload, "application/json", extra)
 
-        def _ok(self, key: str, *, stream: bool) -> None:
+        def _ok(self, key: str, *, stream: bool, cut: int | None = None) -> None:
             usage = {
                 "input_tokens": 10,
                 "output_tokens": 2,
@@ -219,10 +233,18 @@ def _handler(server: _Anthropic) -> type[BaseHTTPRequestHandler]:
                 ),
                 ("message_stop", {"type": "message_stop"}),
             ]
-            payload = "".join(
-                f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events
-            ).encode()
-            self._send(200, payload, "text/event-stream", {})
+
+            def sse(items: list[tuple[str, Any]]) -> bytes:
+                return "".join(
+                    f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in items
+                ).encode()
+
+            payload = sse(events)
+            if cut is None:
+                self._send(200, payload, "text/event-stream", {})
+            else:
+                # The first `cut` events, under a length that promises them all.
+                self._send(200, sse(events[:cut]), "text/event-stream", {}, declared=len(payload))
 
         def log_message(self, *args: object) -> None:
             pass
@@ -1221,6 +1243,98 @@ async def test_an_answer_that_reports_no_tokens_is_booked_unpriced_and_holds_the
         await _text(later, "buffered")
     assert f"acct-00 (slot 00): {_VOUCH}: {_UNPRICED}" in str(raised.value)
     assert anthropic.keys_seen() == ["key-00", "key-00"]
+
+
+async def _stop_at_the_first(provider: LiteLLMProvider, kind: type) -> None:
+    """Read a streamed call as a caller that has had enough: to its first event of ``kind``, then
+    close it."""
+    stream: Any = provider.astream([Message.user("hi")])
+    async for event in stream:
+        if isinstance(event, kind):
+            break
+    await stream.aclose()
+
+
+@pytest.mark.parametrize("ending", ["its reader stops at the first text", "the connection breaks"])
+async def test_a_stream_that_began_and_did_not_finish_is_booked_unpriced_and_holds_the_card(
+    tmp_path: Path, anthropic: _Anthropic, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """A stream that had started is booked whatever ended it. No usage came, so it is booked at
+    zero and flagged, as a call that could not be priced is: the account may have been billed."""
+    _prod_keys(monkeypatch, "00")
+    broke = ending == "the connection breaks"
+    anthropic.answers = {"key-00": "cut:3" if broke else "ok"}
+    seated = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+
+    if broke:
+        with pytest.raises(ProviderError):
+            await _text(seated, "streamed")
+    else:
+        await _stop_at_the_first(seated, StreamTextDelta)
+
+    [row] = _ledger_rows(tmp_path / "ledger")
+    assert (row["member"], row["est_usd"], row["unpriced"]) == ("acct-00", 0.0, True)
+    sent = anthropic.keys_seen()
+    later = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+    with pytest.raises(QuotaExhausted) as raised:
+        await _text(later, "buffered")
+    assert f"acct-00 (slot 00): {_VOUCH}: {_UNPRICED}" in str(raised.value)
+    assert anthropic.keys_seen() == sent
+
+
+async def test_a_stream_closed_once_its_usage_came_is_booked_at_that_usage(
+    tmp_path: Path, anthropic: _Anthropic, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What a stream had reported when it was closed is what it is booked at, and a booking with a
+    price leaves the card account available."""
+    _prod_keys(monkeypatch, "00")
+    anthropic.answers = {"key-00": "ok"}
+    seated = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+
+    await _stop_at_the_first(seated, StreamUsage)
+
+    [row] = _ledger_rows(tmp_path / "ledger")
+    assert row["member"] == "acct-00"
+    assert isinstance(row["est_usd"], float)
+    assert 0 < row["est_usd"] < 0.01
+    assert "unpriced" not in row
+    later = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+    assert await _text(later, "buffered") == "ok"
+
+
+async def test_a_stream_that_sent_no_chunk_is_not_booked(
+    tmp_path: Path, anthropic: _Anthropic, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stream that failed before its first chunk leaves the ledger as it was, and the card
+    account is still seated for the next session."""
+    _prod_keys(monkeypatch, "00")
+    anthropic.answers = {"key-00": "cut:0"}
+    seated = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+
+    with pytest.raises(ProviderError):
+        await _text(seated, "streamed")
+
+    assert _ledger_rows(tmp_path / "ledger") == []
+    anthropic.answers = {"key-00": "ok"}
+    later = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+    assert await _text(later, "buffered") == "ok"
+
+
+async def test_a_stream_closed_early_with_the_pool_off_is_closed_quietly(
+    tmp_path: Path, anthropic: _Anthropic, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no pool there is no account to book on, and a reader that stops early is not
+    disturbed by it."""
+    anthropic.answers = {"key-xx": "ok"}
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "key-xx")
+    monkeypatch.setenv("ANTHROPIC_API_BASE", anthropic.base_url)
+    provider = _provider(tmp_path, anthropic, pool=False)
+    assert provider._ring is None
+
+    await _stop_at_the_first(provider, StreamTextDelta)
+
+    assert anthropic.keys_seen() == ["key-xx"]
+    assert _ledger_rows(tmp_path / "ledger") == []
 
 
 async def test_a_session_seated_on_the_card_account_says_so_with_the_months_spend(
