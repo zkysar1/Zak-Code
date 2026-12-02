@@ -28,6 +28,11 @@ The policy, in the order a call meets it:
 * **401 / 403**: the account is invalid until restart, an alert is logged, the session moves.
 * **529 / 5xx**: backoff on the same account. Another org does not cure a provider-wide fault.
 * **ledger**: one row per call, which is what steers a new session off an account near its credit.
+* **vouching**: a card-billed account is seated only while the ledger can vouch for the month's
+  spend: its directory is one the operator named for sharing, its file reads, every row of it is a
+  booking, no call on the account was booked at zero for want of a price or of any usage figure,
+  and no row of this process has failed to be written this month. A figure that may be short
+  fails closed, as a missing cap does. A promo account is not held by any of it.
 
 Three layers: :class:`Pool` is the decision engine (state and rules, no I/O and no clock of its
 own); :class:`PoolLedger` writes the rows; :class:`PoolRuntime` and :class:`AnthropicPoolRing` are
@@ -43,6 +48,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -184,6 +190,8 @@ class Pool:
         env_present: list[str] | set[str],
         state: Mapping[str, Any] | None = None,
         now: datetime | None = None,
+        *,
+        card_hold: Callable[[str, datetime], str | None] | None = None,
     ) -> None:
         state = state or {}
         runtime = state.get("members", {})
@@ -193,6 +201,9 @@ class Pool:
         self._reset_grace: Mapping[str, Any] = registry["reset_grace"]
         #: Slot numbers whose key variable is non-empty in the environment.
         self.env_present: set[str] = set(env_present)
+        #: Why a card-billed account's month figure is not to be trusted (given the account id and
+        #: the time), or None when it is. The wiring supplies it: this class does no I/O.
+        self.card_hold = card_hold
         self.members: dict[str, MemberState] = {
             m["id"]: MemberState(m, runtime.get(m["id"])) for m in registry["members"]
         }
@@ -251,6 +262,9 @@ class Pool:
             # Fail closed: real card money is never spent without a cap.
             if member.monthly_cap_usd is None:
                 return "card billing with no monthly cap set"
+            # Fail closed on a month figure nobody can vouch for, as on a missing cap.
+            if self.card_hold is not None and (held := self.card_hold(member.id, now)) is not None:
+                return f"card billing and the month's spend cannot be vouched for: {held}"
             if member.spend_mtd >= member.monthly_cap_usd:
                 return "card billing at its monthly cap"
         if (
@@ -432,18 +446,37 @@ class PoolLedger:
     deleted. Several processes on a machine append to the same file; the totals a new session is
     seated by are read back from it, which is how an account several processes are draining is seen
     to be near its credit by all of them.
+
+    :meth:`hold` says whether the totals can be trusted, and a card-billed account is seated only
+    when they can.
     """
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, *, shared: bool = True) -> None:
         self.directory = directory
+        #: False for the per-user default directory, which no other user's run writes to: the
+        #: month counted in it leaves out every run that has another. True when the caller named
+        #: the directory, which is the operator's word that every run on these keys writes there.
+        self.shared = shared
         self._warned = False
+        #: Months (``YYYY-MM``) in which a row could not be written. A row is not tried again, so
+        #: the file stays short of it whatever is written after.
+        self._unwritten: set[str] = set()
+        #: Month -> why its file could not be vouched for when it was last read.
+        self._unvouched: dict[str, str] = {}
+        #: Month -> the accounts with a call booked at zero because it could not be priced.
+        self._unpriced: dict[str, set[str]] = {}
 
     def path_for(self, moment: datetime) -> Path:
         return self.directory / f"anthropic-pool-ledger-{moment:%Y-%m}.jsonl"
 
     def append(self, row: Mapping[str, Any], moment: datetime) -> None:
         """Add one row. A ledger that cannot be written is said so ONCE, and the call goes on:
-        the call already happened and was billed, and refusing its result would not unbill it."""
+        the call already happened and was billed, and refusing its result would not unbill it.
+        What it could not record is remembered, and :meth:`hold` reports it."""
+        month = f"{moment:%Y-%m}"
+        member = row.get("member")
+        if row.get("unpriced") is True and isinstance(member, str):
+            self._unpriced.setdefault(month, set()).add(member)
         line = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
@@ -453,30 +486,78 @@ class PoolLedger:
             finally:
                 os.close(fd)
         except OSError as exc:
+            self._unwritten.add(month)
             if not self._warned:
                 self._warned = True
                 logger.warning(
                     "anthropic pool ledger %s was not written (%s); month-to-date spend "
-                    "will read low",
+                    "will read low, and no new session is seated on a card-billed account "
+                    "this month",
                     self.directory,
                     exc,
                 )
 
+    def hold(self, member_id: str, moment: datetime) -> str | None:
+        """Why the month's figure for ``member_id`` is not to be trusted, or None when it is.
+
+        Reads no file. It reports whether the directory was named for sharing, what the last
+        :meth:`month_totals` of the month found, and what :meth:`append` has recorded since: a row
+        that could not be written, or a call on this account booked at zero because it could not
+        be priced.
+        """
+        month = f"{moment:%Y-%m}"
+        if not self.shared:
+            return (
+                "the ledger directory is this user's own default, not one named for sharing "
+                "(set anthropic_pool_ledger_dir)"
+            )
+        if month in self._unwritten:
+            return "a row could not be written to the ledger this month"
+        if month in self._unvouched:
+            return self._unvouched[month]
+        if member_id in self._unpriced.get(month, ()):
+            return "a call on this account was booked at zero because it could not be priced"
+        return None
+
     def month_totals(self, moment: datetime) -> dict[str, float]:
-        """Estimated dollars per account over the month ``moment`` falls in. A row that is not
-        readable counts for nothing."""
+        """Estimated dollars per account over the month ``moment`` falls in.
+
+        A row that is not a booking counts for nothing: it is not valid JSON, it has no member or
+        no ``est_usd``, or its spend is not a finite number of at least zero. Like a file that
+        cannot be read, it leaves the month without a figure to trust, and this read records that
+        for :meth:`hold`. A month with no file yet has nothing booked and nothing missing.
+        """
+        month = f"{moment:%Y-%m}"
         totals: dict[str, float] = {}
+        unpriced: set[str] = set()
+        unvouched: str | None = None
         try:
             text = self.path_for(moment).read_text(encoding="utf-8")
-        except OSError:
-            return totals
+        except FileNotFoundError:
+            text = ""
+        except (OSError, ValueError):  # a byte that is not UTF-8 raises a ValueError
+            text = ""
+            unvouched = "the month's ledger file cannot be read"
         for line in text.splitlines():
+            if not line.strip():
+                continue
             try:
                 row = json.loads(line)
                 member = row["member"]
-                totals[member] = totals.get(member, 0.0) + float(row["est_usd"])
-            except (ValueError, KeyError, TypeError):
+                spend = float(row["est_usd"])
+            except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+                member, spend = None, math.nan  # a line that raises is not a booking
+            if not isinstance(member, str) or not math.isfinite(spend) or spend < 0:
+                unvouched = unvouched or "a row of the month's ledger file is not a booking"
                 continue
+            totals[member] = totals.get(member, 0.0) + spend
+            if row.get("unpriced") is True:
+                unpriced.add(member)
+        if unvouched is None:
+            self._unvouched.pop(month, None)
+        else:
+            self._unvouched[month] = unvouched
+        self._unpriced.setdefault(month, set()).update(unpriced)
         return totals
 
 
@@ -555,7 +636,7 @@ class PoolRuntime:
         self.env = env
         self.ledger = ledger
         self._clock = clock
-        self.pool = Pool(registry, self._slots_with_keys(), {}, clock())
+        self.pool = Pool(registry, self._slots_with_keys(), {}, clock(), card_hold=self._card_hold)
         #: The most account moves one call may make: each move marks an account spent or invalid,
         #: so a chain ends by itself, and this only bounds a chain nothing else would end.
         self.hop_limit = len(registry["members"]) + 1
@@ -577,6 +658,28 @@ class PoolRuntime:
     def now(self) -> datetime:
         return self._clock()
 
+    def _card_hold(self, member_id: str, now: datetime) -> str | None:
+        """Why the month's spend on a card-billed account is not to be trusted, or None."""
+        if self.ledger is None:
+            return "no ledger is kept, so the month is counted by this process alone"
+        return self.ledger.hold(member_id, now)
+
+    def _note_card_seat(self, member_id: str) -> None:
+        """Say so when a session is seated on a card-billed account, with the month's spend so far.
+
+        The cap stops new sessions only, so this figure is what a reader of the log has to go by.
+        """
+        member = self.pool.members[member_id]
+        if member.billing == "card-refill":
+            logger.warning(
+                "anthropic pool: a session was seated on %s (slot %s), which is billed to a card; "
+                "its spend this month is %.2f USD against a cap of %s USD",
+                member.id,
+                member.slot,
+                member.spend_mtd,
+                member.monthly_cap_usd,
+            )
+
     def credentials_for(self, ring: AnthropicPoolRing) -> PoolCredentials:
         """The account ``ring``'s session is on, seating it first when it has no seat."""
         with self.pool.lock:
@@ -592,6 +695,7 @@ class PoolRuntime:
                         f"no Anthropic pool account can serve use {ring.use!r}: "
                         f"{self.pool.unavailable(ring.use, now, new_session=True)}"
                     )
+                self._note_card_seat(seat)
             member = self.pool.members[seat]
             return PoolCredentials(
                 member=member.id,
@@ -644,6 +748,8 @@ class PoolRuntime:
                     facts.status,
                     decision.member,
                 )
+            if decision.moved and decision.member != NO_MEMBER:
+                self._note_card_seat(decision.member)
             return decision
 
     def record(self, ring: AnthropicPoolRing, used: str, usage: Usage, model: str) -> None:
@@ -652,7 +758,11 @@ class PoolRuntime:
             now = self._clock()
             if ring.member == used:
                 self.pool.handle_response(ring.session_id, 200, now)
-            cost = 0.0 if usage.cost_unpriced else usage.cost_usd
+            # A call that reported no tokens and no cost was not free: like a model with no price it
+            # is booked at zero and said to be unpriced, and that is what holds the card account.
+            reported = usage.prompt_tokens or usage.completion_tokens or usage.total_tokens
+            unpriced = usage.cost_unpriced or not (reported or usage.cost_usd)
+            cost = 0.0 if unpriced else usage.cost_usd
             self.pool.add_spend(used, cost, now)
         if self.ledger is not None:
             written = usage.cache_creation_tokens
@@ -667,7 +777,7 @@ class PoolRuntime:
                 "est_usd": cost,
                 "session": ring.session_id,
             }
-            if usage.cost_unpriced:
+            if unpriced:
                 row["unpriced"] = True
             self.ledger.append(row, now)
 
@@ -735,7 +845,7 @@ class AnthropicPoolRing:
 # One runtime per process
 # ---------------------------------------------------------------------------------------------
 
-_RUNTIMES: dict[tuple[str, str], PoolRuntime] = {}
+_RUNTIMES: dict[tuple[str, str, bool], PoolRuntime] = {}
 _RUNTIMES_LOCK = threading.Lock()
 
 
@@ -754,18 +864,19 @@ def runtime_for(settings: Any, env: Mapping[str, str] | None = None) -> PoolRunt
     from zakcode.config import zakcode_home  # lazy: config imports this package
 
     registry_path = getattr(settings, "anthropic_pool_registry", None) or DEFAULT_REGISTRY_PATH
-    ledger_dir = getattr(settings, "anthropic_pool_ledger_dir", None) or (
-        zakcode_home() / "anthropic-pool"
-    )
+    named = getattr(settings, "anthropic_pool_ledger_dir", None)
+    ledger_dir = named or (zakcode_home() / "anthropic-pool")
 
     def build(environment: Mapping[str, str]) -> PoolRuntime:
         return PoolRuntime(
-            load_registry(registry_path), env=environment, ledger=PoolLedger(Path(ledger_dir))
+            load_registry(registry_path),
+            env=environment,
+            ledger=PoolLedger(Path(ledger_dir), shared=bool(named)),
         )
 
     if env is not None:
         return build(env)
-    key = (str(registry_path), str(ledger_dir))
+    key = (str(registry_path), str(ledger_dir), bool(named))
     with _RUNTIMES_LOCK:
         if key not in _RUNTIMES:
             _RUNTIMES[key] = build(os.environ)
