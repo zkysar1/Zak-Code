@@ -9076,6 +9076,23 @@ class AgentLoop:
         if interrupted:
             self.session.keep_turn_end("interrupted")
 
+    def _message_waiting(self) -> bool:
+        """True while a message waits for this loop's next iteration boundary (ADR-0051).
+
+        Either a line typed at this session's own REPL (ADR-0078), or one in the workspace slot
+        when this loop consumes it and no other process serves the workspace (ADR-0320): the two
+        messages :meth:`_deliver_midturn_say` takes. A tool that blocks asks the same question
+        (``ToolContext.message_waiting``), so its wait ends when delivery can begin and never
+        for a message this loop leaves where it is (ADR-0433).
+        """
+        if self._typed_lines:
+            return True
+        return (
+            self._consume_say_inbox
+            and say_pending(say_path(self.workspace_root))
+            and not busy_elsewhere(served_path(self.workspace_root))
+        )
+
     async def _deliver_midturn_say(self) -> str | None:
         """Consume a pending say into the conversation at an iteration boundary (ADR-0051).
 
@@ -9101,9 +9118,7 @@ class AgentLoop:
         path = say_path(self.workspace_root)
         # ADR-0320: while another process serves the workspace, a say in the slot was written
         # for the chat that server has open, so a turn here leaves it there.
-        if not typed and (
-            not say_pending(path) or busy_elsewhere(served_path(self.workspace_root))
-        ):
+        if not self._message_waiting():
             self._say_waited = 0
             return None
         mid_step = (
@@ -9534,6 +9549,7 @@ class AgentLoop:
             loop_skill=lambda: self.session.loop_skill,  # update_plan's loop rail (ADR-0392)
             wakeup_slot=self.wakeup_slot,  # schedule_wakeup's seam (ADR-0094)
             background_tasks=self.background_tasks,  # Bash(run_in_background) seam (ADR-0191)
+            message_waiting=self._message_waiting,  # TaskOutput's wait ends on one (ADR-0433)
         )
         self._turn_read_failed.clear()  # anomaly rail (ADR-0020): per-turn memory
         self._turn_struggle = False  # struggle flag (ADR-0024): per-turn
@@ -11247,6 +11263,7 @@ class AgentLoop:
             loop_skill=lambda: self.session.loop_skill,  # update_plan's loop rail (ADR-0392)
             wakeup_slot=self.wakeup_slot,  # schedule_wakeup's seam (ADR-0094)
             background_tasks=self.background_tasks,  # Bash(run_in_background) seam (ADR-0191)
+            message_waiting=self._message_waiting,  # TaskOutput's wait ends on one (ADR-0433)
         )
         self._turn_read_failed.clear()  # anomaly rail (ADR-0020): per-turn memory
         self._turn_struggle = False  # struggle flag (ADR-0024): per-turn

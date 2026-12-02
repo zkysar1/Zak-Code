@@ -61,7 +61,9 @@ async def _answer(
     try:
         now[0] += age_s
 
-        async def whole_wait(_task: BackgroundTask, _timeout_s: float) -> tuple[str, int | None]:
+        async def whole_wait(
+            _task: BackgroundTask, _timeout_s: float, **_kw: Any
+        ) -> tuple[str, int | None]:
             return "running", None
 
         monkeypatch.setattr(tasks, "wait", whole_wait)
