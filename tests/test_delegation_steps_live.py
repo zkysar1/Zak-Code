@@ -7,8 +7,8 @@ link of the lane — the child loop tells its observer, the task tool labels and
 streamed turn relays the steps before the delegation's own result, the renderer draws them one
 level in, the wire round-trips the event and the watcher projection drops it — and one test
 drives the whole lane through the real facade into the real renderer. Three more stop that stream
-mid-delegation, by closing it, by cancelling its reader and by cancelling the scope a server reads
-it in, and the sub-agent stops with it.
+mid-delegation, by closing it, by cancelling its reader and by cancelling a cancel scope around its
+reader, and the sub-agent stops with it.
 """
 
 from __future__ import annotations
@@ -557,12 +557,12 @@ async def test_cancelling_the_reader_mid_delegation_cancels_the_sub_agent(
     assert not loop_mod._UNWINDING
 
 
-async def test_a_cancelled_server_scope_mid_delegation_cancels_the_sub_agent(
+async def test_a_cancelled_scope_around_the_reader_mid_delegation_cancels_the_sub_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A server stops the stream of a client that left by cancelling the scope it reads the stream
-    in, and that scope cancels again at every await, the stream's cleanup included: the cleanup
-    has to stop the delegation without awaiting anything."""
+    """A reader that iterates the stream inside a cancel scope (anyio's, as an ASGI server's task
+    group is) is cancelled again at every await once the scope is cancelled, the stream's cleanup
+    included: the cleanup has to stop the delegation without awaiting anything."""
     (tmp_path / "notes.txt").write_text("hello from the notes\n", encoding="utf-8")
     hang = _Hang()
     monkeypatch.setattr(llm_mod, "LiteLLMProvider", _child_hangs_after_reading(hang))

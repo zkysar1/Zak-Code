@@ -13092,9 +13092,10 @@ class AgentLoop:
                             ctx.progress = None
                             if not running.done():
                                 # The stream stopped: so does the delegation. Nothing is awaited
-                                # here, since a server's cancel scope re-raises at every await in a
-                                # stream's cleanup. The task unwinds on its own, the sub-agents'
-                                # cleanup included, and is held until it has.
+                                # here: a reader that iterates the stream inside a cancel scope
+                                # (anyio's, as an ASGI server's task group is) is cancelled again
+                                # at every await in the stream's cleanup. The task unwinds on its
+                                # own, the sub-agents' cleanup included, and is held until it has.
                                 running.cancel()
                                 _UNWINDING.add(running)
                                 running.add_done_callback(_UNWINDING.discard)

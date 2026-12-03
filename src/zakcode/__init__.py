@@ -2439,10 +2439,10 @@ class Agent:
         is the incremental counterpart to :meth:`run_turn` / :meth:`arun_turn`.
 
         A caller that stops reading before the turn ends should close the stream
-        (``await stream.aclose()``, or read it inside :func:`contextlib.aclosing`) or drop
-        it. Work the turn is waiting on, a compaction (ADR-0100) or a delegation
-        (ADR-0435), runs on while the stream is held open and unread; closing the stream,
-        or cancelling the task that reads it, cancels that work.
+        (``await stream.aclose()``, or read it inside :func:`contextlib.aclosing`). Work
+        the turn is waiting on, a compaction (ADR-0100) or a delegation (ADR-0435), runs
+        on while the stream is held open and unread; closing the stream, or cancelling
+        the task that reads it, cancels that work.
         """
         self.refresh_settings_hooks()  # ADR-0079: a hook registered since last turn fires now
         self._begin_skill_turn()  # new top-level turn: refill the skills budget, forget loads

@@ -26733,9 +26733,11 @@ Decision.
    `AgentToolProgress` the moment it lands, as `_statuses_until` relays a compaction's notices; then it
    clears the field and yields the call's own result, as before. A stream that stops mid-delegation,
    closed by its reader or with the task that reads it cancelled, cancels the delegation. Its cleanup
-   awaits nothing, since a server's cancel scope re-raises at every await in a stream's cleanup: the
-   cancelled task unwinds on its own, its sub-agents' cleanup included, and is held in a module-level
-   set until it has, because the event loop keeps a task only weakly. A stream held open and left
+   awaits nothing, since a reader that iterates the stream inside a cancel scope (anyio's, as an ASGI
+   server's task group is) is cancelled again at every await in the stream's cleanup; this server's
+   own routes run a turn in a task of its own and cancel it once, so for them it is a precaution.
+   The cancelled task unwinds on its own, its sub-agents' cleanup included, and is held in a
+   module-level set until it has, because the event loop keeps a task only weakly. A stream held open and left
    unread does not stop it: the delegation runs on within its own budget, as a compaction does
    (ADR-0100), and the facade's `astream_turn` says to close a stream its reader stops reading. The
    buffered turn sets nothing, and every other call runs as it did.
@@ -26792,7 +26794,7 @@ an observer that raises failing no call. The whole lane, through the real facade
 delegation whose sub-agent reads a file yields the read and its result between the delegation's call
 and its result, and the renderer draws them under the call line; the same stream stopped while the
 sub-agent waits on a model call, in three ways (closed by its reader, its reader's task cancelled, and
-the scope a server reads it in cancelled, which cancels again at every await): each time the
+a cancel scope around its reader cancelled, which cancels again at every await): each time the
 sub-agent's call is cancelled, and the delegation is held while it unwinds and let go once it has. The
 web chat, its own script run under node on the frames the server sends: each step drawn inside the
 delegation's card with its receipt and duration, a failed step's receipt marked, a step still running
