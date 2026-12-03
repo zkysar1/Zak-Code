@@ -161,6 +161,7 @@ from zakcode.events import (
     AgentTextDelta,
     AgentThinkingDelta,
     AgentToolCall,
+    AgentToolProgress,
     AgentToolResult,
     AgentUsage,
 )
@@ -2554,6 +2555,10 @@ _PLAN_TOOLS = PLAN_TOOL_NAMES  # one set, shared with the schema (ADR-0416)
 #: that only says it is waiting gets re-invoked to say it again.
 _AWAIT_USER_TOOLS = frozenset({"await_user", "ask_user", "wait_for_user"})
 
+#: The delegation tool under each of its spellings (ADR-0190). A streaming turn relays what its
+#: sub-agents do while it runs (ADR-0435).
+_DELEGATION_TOOLS = frozenset({"task", "Task", "Agent"})
+
 #: Argument keys, in preference order, whose value best says what a tool call touched — the one
 #: detail an evidence line carries beside the tool name and the outcome mark.
 _EVIDENCE_ARGS = ("path", "file_path", "command", "pattern", "query", "name", "url", "prompt")
@@ -2581,6 +2586,31 @@ def _evidence_line(call: ToolCall, block: ToolResultBlock) -> str:
     else:
         mark = "✓"
     return " ".join(part for part in (call.name, detail, mark) if part)
+
+
+async def _relay_until(
+    task: asyncio.Future[Any], steps: asyncio.Queue[AgentToolProgress]
+) -> AsyncIterator[AgentToolProgress]:
+    """Yield each step a running delegation reports while ``task`` runs, then any left over.
+
+    The relay :meth:`AgentLoop._statuses_until` runs for a compaction's retry notices, for a
+    delegation's steps (ADR-0435): the task returns a value and cannot yield, so what it
+    reports goes on a queue that this drains the moment each step lands. The caller reads
+    ``task.result()`` afterwards, and cancels a task still pending when the stream stops.
+    """
+    while not task.done():
+        getter: asyncio.Future[AgentToolProgress] = asyncio.ensure_future(steps.get())
+        try:
+            done, _ = await asyncio.wait({task, getter}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # Also when the stream is cancelled mid-wait: no getter is left pending on a
+            # queue nobody reads.
+            if not getter.done():
+                getter.cancel()
+        if getter in done:
+            yield getter.result()
+    while not steps.empty():
+        yield steps.get_nowait()
 
 
 logger = logging.getLogger(__name__)
@@ -3123,6 +3153,7 @@ class AgentLoop:
         consume_observation_inbox: bool = False,
         compose_skill: Callable[..., Any] | None = None,
         refresh_hooks: Callable[[], object] | None = None,
+        tool_observer: Callable[[AgentToolCall | AgentToolResult], None] | None = None,
     ) -> None:
         self.provider = provider
         # A loop cannot run on a model whose window nobody knows (ADR-0066): every
@@ -3214,6 +3245,10 @@ class AgentLoop:
         #: ``AgentStatus`` events as they happen. None outside such a window: the notice
         #: then goes to the logger only, exactly as before.
         self._status_sink: Callable[[str], None] | None = None
+        #: Told each tool call this loop runs and its result, as they happen (ADR-0435). A
+        #: sub-agent's loop gets one from its runner, so the parent's stream can show what the
+        #: sub-agent is doing while it does it; ``None`` (every other loop) tells no one.
+        self._tool_observer = tool_observer
         # Mid-turn say delivery (ADR-0051): when True — the MAIN loop only, wired by the
         # Agent — every iteration boundary polls the workspace say inbox and folds a
         # pending message into the conversation as a user message, so input reaches the
@@ -6890,6 +6925,7 @@ class AgentLoop:
         if call.name not in _PLAN_TOOLS:
             self._turn_did_work = True  # releases a command turn's perception hold (ADR-0273)
         _status_writer().set_tool_start(self.session.id, call.name)
+        self._tell_observer(AgentToolCall(id=call.id, name=call.name, arguments=call.arguments))
         plan_shape = (
             self.session.task_network.structure_signature() if call.name == "update_plan" else None
         )
@@ -7041,7 +7077,30 @@ class AgentLoop:
         # served (streamed) run's trace carried no tool ledger at all.
         self._note("tool", call.name, ok=not block.is_error)
         _status_writer().set_tool_end(self.session.id)
+        self._tell_observer(
+            AgentToolResult(
+                tool_use_id=block.tool_use_id,
+                output=block.output,
+                is_error=block.is_error,
+                data=block.data,
+                artifacts=block.artifacts,
+                name=call.name,
+            )
+        )
         return block
+
+    def _tell_observer(self, step: AgentToolCall | AgentToolResult) -> None:
+        """Hand one tool call or result of this loop to its observer (ADR-0435); never raises.
+
+        The observer only draws: a failure in it must not fail the call it reports, so it is
+        logged at debug level and the call goes on.
+        """
+        if self._tool_observer is None:
+            return
+        try:
+            self._tool_observer(step)
+        except Exception:  # noqa: BLE001 — a display relay must never fail a tool call
+            logger.debug("tool observer failed", exc_info=True)
 
     async def _apply_step_done(self, call: ToolCall, ctx: ToolContext) -> tuple[ToolCall, str]:
         """Close the plan's current step for a call that carries ``step_done`` (ADR-0416).
@@ -13002,6 +13061,33 @@ class AgentLoop:
                     yield AgentToolCall(id=call.id, name=call.name, arguments=call.arguments)
                     if plan_only_refused:
                         block = refusals[index]
+                    elif call.name in _DELEGATION_TOOLS:
+                        # ADR-0435: what the sub-agents do reaches the stream while they do it,
+                        # each step under this call; the call's own result still follows below.
+                        relayed_steps: asyncio.Queue[AgentToolProgress] = asyncio.Queue()
+
+                        def report(
+                            agent: str,
+                            step: AgentToolCall | AgentToolResult,
+                            _queue: asyncio.Queue[AgentToolProgress] = relayed_steps,
+                            _call_id: str = call.id,
+                        ) -> None:
+                            _queue.put_nowait(
+                                AgentToolProgress(tool_use_id=_call_id, agent=agent, step=step)
+                            )
+
+                        ctx.progress = report
+                        running = asyncio.ensure_future(
+                            self._execute_tool_call(call, ctx, restrict_to=restrict_now)
+                        )
+                        try:
+                            async for relayed in _relay_until(running, relayed_steps):
+                                yield relayed
+                        finally:
+                            ctx.progress = None
+                            if not running.done():
+                                running.cancel()  # the stream stopped: so does the delegation
+                        block = running.result()
                     else:
                         block = await self._execute_tool_call(call, ctx, restrict_to=restrict_now)
                     result_blocks.append(block)

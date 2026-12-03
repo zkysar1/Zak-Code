@@ -55,6 +55,7 @@ from zakcode.events import (
     AgentTextDelta,
     AgentThinkingDelta,
     AgentToolCall,
+    AgentToolProgress,
     AgentToolResult,
     AgentUsage,
 )
@@ -330,6 +331,12 @@ class StreamRenderer:
         #: id of the most recently printed call line — only its own result may bind
         #: contiguously beneath it; any other result detaches and names its tool.
         self._last_call_id: str | None = None
+        #: A running delegation's steps (ADR-0435), keyed by the sub-agent's own tool_use_id:
+        #: the call's display name and clock() at its line, and the sub-agent call printed
+        #: last, which alone binds its result beneath it (the same rule, one level in).
+        self._sub_names: dict[str, str] = {}
+        self._sub_started: dict[str, float] = {}
+        self._last_sub_call_id: str | None = None
         self._turn_start = 0.0
         #: Whether this turn's footer says how long it took (``render(timed=...)``).
         self._timed = True
@@ -341,7 +348,7 @@ class StreamRenderer:
         self._thinking_marked = False
         #: was the last physical line written blank (gaps coalesce through _gap).
         self._at_blank = False
-        #: None | "prose" | "code" | "tool_call" | "tool" | "status".
+        #: None | "prose" | "code" | "tool_call" | "tool_progress" | "tool" | "status".
         self._last_block: str | None = None
         #: The most recent turn's terminal event (set by render()); the REPL reads it for
         #: post-turn signals like the zakpick advisory. None before the first turn.
@@ -376,6 +383,8 @@ class StreamRenderer:
                 self._on_tool_call(event)
             elif isinstance(event, AgentToolResult):
                 self._on_tool_result(event)
+            elif isinstance(event, AgentToolProgress):
+                self._on_tool_progress(event)
             elif isinstance(event, AgentTaskUpdate):
                 self._on_task_update(event)
             elif isinstance(event, AgentStatus):
@@ -503,8 +512,12 @@ class StreamRenderer:
 
     def _on_tool_result(self, event: AgentToolResult) -> None:
         # Group binding: a result stays contiguous only under its OWN call line —
-        # an interleaved/out-of-order result detaches and names its tool instead.
-        attached = self._last_block == "tool_call" and event.tool_use_id == self._last_call_id
+        # an interleaved/out-of-order result detaches and names its tool instead. The steps
+        # a delegation drew under its call line keep that binding (ADR-0435).
+        attached = (
+            self._last_block in ("tool_call", "tool_progress")
+            and event.tool_use_id == self._last_call_id
+        )
         if not attached:
             self._gap()
         self._last_call_id = None
@@ -539,6 +552,65 @@ class StreamRenderer:
             bar_style = "tool.bar.err" if event.is_error else "tool.bar"
             self._out(rail(self.console, rows, bar_style=bar_style))
         self._last_block = "tool"
+
+    def _on_tool_progress(self, event: AgentToolProgress) -> None:
+        """Draw one step of a running delegation under its call line (ADR-0435).
+
+        The block grammar one level in: a sub-agent's call is a ``●`` line at col 4 and its
+        result a ``└`` receipt at col 6 beneath it, so the call line of a delegation fills
+        with what its sub-agents do instead of standing alone until the summary returns. No
+        rail rows: the receipt says what happened, and the delegation's own result still
+        closes the block. In a batch each line names its sub-agent (``task 2 · Read(…)``).
+        """
+        step = event.step
+        g = self._g
+        label = Text(f"{event.agent} {g['dot']} ", style="result.summary") if event.agent else None
+        if isinstance(step, AgentToolCall):
+            self._sub_names[step.id] = _display_name(step.name)
+            self._sub_started[step.id] = self._clock()
+            self._last_sub_call_id = step.id
+            head = display_call(step.name, step.arguments, glyphs=g)
+            if label is not None:
+                head = Text.assemble(label, head)
+            self._out(
+                block(
+                    self.console,
+                    head,
+                    marker=g["marker_tool"],
+                    marker_style="result.connector",
+                    indent=4,
+                )
+            )
+        else:
+            attached = (
+                self._last_block == "tool_progress" and step.tool_use_id == self._last_sub_call_id
+            )
+            self._last_sub_call_id = None
+            name = self._sub_names.pop(step.tool_use_id, "") or _display_name(step.name)
+            started = self._sub_started.pop(step.tool_use_id, None)
+            lines = str(step.output).splitlines()
+            summary, _rows = self._synthesize_result(name or "Tool", lines, is_error=step.is_error)
+            if not attached and step.is_error:
+                # As at the top level: a detached failure still says whose it is.
+                head = Text.assemble((g["fail"] + " ", "err"), (name or "Tool", "err"))
+                head.append(f" {g['dot']} ", style="result.summary")
+                head.append_text(summary[2:])
+                summary = head
+            if not attached and label is not None:
+                summary = Text.assemble(label, summary)
+            if started is not None:
+                took = _fmt_duration(self._clock() - started)
+                summary.append(f" {g['dot']} {took}", style="result.summary")
+            self._out(
+                block(
+                    self.console,
+                    summary,
+                    marker=g["elbow"],
+                    marker_style="result.connector",
+                    indent=6,
+                )
+            )
+        self._last_block = "tool_progress"
 
     def _on_task_update(self, event: AgentTaskUpdate) -> None:
         """Draw a plan the HARNESS changed (ADR-0112).

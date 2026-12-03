@@ -1,0 +1,509 @@
+"""A delegation's sub-agent steps reach the stream while they run (ADR-0435).
+
+The task tool's sub-agents ran on a buffered loop of their own, so their tool calls never
+reached the parent's stream: the terminal showed the delegation's call line and then only the
+sub-agents' model calls, one bare row each, until the summary came back. These tests pin each
+link of the lane — the child loop tells its observer, the task tool labels and forwards, a
+streamed turn relays the steps before the delegation's own result, the renderer draws them one
+level in, the wire round-trips the event and the watcher projection drops it — and one test
+drives the whole lane through the real facade into the real renderer.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from rich.console import Console
+
+import zakcode.providers.litellm_provider as llm_mod
+from tests.test_webclient_turn_clock import _NODE, _PRELUDE, _T0, _page_script
+from zakcode import Agent
+from zakcode.agent.loop import AgentLoop
+from zakcode.agent.subagent import SubAgentResult
+from zakcode.cli._theme import ZAK_THEME
+from zakcode.cli.render import StreamRenderer
+from zakcode.config import Settings
+from zakcode.events import (
+    AgentDone,
+    AgentEvent,
+    AgentToolCall,
+    AgentToolProgress,
+    AgentToolResult,
+)
+from zakcode.messages import Message
+from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
+from zakcode.server.safe_projection import SafeEventProjection
+from zakcode.server.wire import event_from_dict, event_to_dict
+from zakcode.session.store import Session
+from zakcode.tools.base import Tool, ToolContext, ToolRegistry, ToolResult, ToolSpec
+from zakcode.tools.builtins.task import TaskTool
+from zakcode.usage import Usage
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.t = 0.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _renderer(clock: _Clock | None = None) -> tuple[StreamRenderer, io.StringIO]:
+    buffer = io.StringIO()
+    console = Console(file=buffer, force_terminal=False, width=100, no_color=True, theme=ZAK_THEME)
+    return StreamRenderer(console=console, clock=clock or _Clock()), buffer
+
+
+async def _astream(events: list[AgentEvent]) -> AsyncIterator[AgentEvent]:
+    for event in events:
+        yield event
+
+
+# ── the renderer ──────────────────────────────────────────────────────────────
+
+
+async def test_steps_draw_one_level_in_under_the_delegation_call() -> None:
+    clock = _Clock()
+    renderer, buffer = _renderer(clock)
+
+    async def stream() -> AsyncIterator[AgentEvent]:
+        yield AgentToolCall(id="d1", name="task", arguments={"tasks": [{"prompt": "go"}]})
+        yield AgentToolProgress(
+            tool_use_id="d1",
+            step=AgentToolCall(id="s1", name="Read", arguments={"path": "src/parser.py"}),
+        )
+        clock.t += 0.2
+        yield AgentToolProgress(
+            tool_use_id="d1",
+            step=AgentToolResult(tool_use_id="s1", output="a\nb\nc", name="Read"),
+        )
+        yield AgentToolProgress(
+            tool_use_id="d1",
+            step=AgentToolCall(id="s2", name="Bash", arguments={"command": "pytest -q"}),
+        )
+        clock.t += 3.0
+        yield AgentToolProgress(
+            tool_use_id="d1",
+            step=AgentToolResult(
+                tool_use_id="s2", output="exited with code 1", is_error=True, name="Bash"
+            ),
+        )
+        clock.t += 1.0
+        yield AgentToolResult(tool_use_id="d1", output="[task 1] general-purpose:\ndone")
+        yield AgentDone(stop_reason="completed", iterations=1)
+
+    await renderer.render(stream())
+    lines = [ln.rstrip() for ln in buffer.getvalue().splitlines()]
+    top = next(i for i, ln in enumerate(lines) if ln.startswith("  ● Task("))
+    # Every step hangs under the call line, the block grammar one level in, with no gap.
+    assert lines[top + 1 : top + 5] == [
+        "    ● Read(src/parser.py)",
+        "      └ ✓ Read 3 lines · 0.2s",
+        "    ● Run($ pytest -q)",
+        "      └ ✗ exited with code 1 · 3.0s",
+    ]
+    # The delegation's own receipt still closes the block, bound beneath its steps.
+    assert lines[top + 5].startswith("    └ ✓ ")
+    assert lines[top + 5].endswith("· 4.2s")
+
+
+async def test_a_batch_names_each_sub_agent_and_a_detached_receipt_says_whose() -> None:
+    renderer, buffer = _renderer()
+    events: list[AgentEvent] = [
+        AgentToolCall(id="d1", name="task", arguments={}),
+        AgentToolProgress(
+            tool_use_id="d1",
+            agent="task 2",
+            step=AgentToolCall(id="s1", name="Grep", arguments={"pattern": "TODO"}),
+        ),
+        AgentToolProgress(
+            tool_use_id="d1",
+            agent="task 1",
+            step=AgentToolCall(id="s2", name="Read", arguments={"path": "a.py"}),
+        ),
+        AgentToolProgress(
+            tool_use_id="d1",
+            agent="task 2",
+            step=AgentToolResult(tool_use_id="s1", output="a.py:1: TODO", name="Grep"),
+        ),
+        AgentToolResult(tool_use_id="d1", output="ok"),
+        AgentDone(stop_reason="completed", iterations=1),
+    ]
+    await renderer.render(_astream(events))
+    out = buffer.getvalue()
+    assert "    ● task 2 · Search(TODO)" in out
+    assert "    ● task 1 · Read(a.py)" in out
+    # s1's receipt does not follow its own call line, so it names its sub-agent.
+    assert "      └ task 2 · ✓ " in out
+
+
+async def test_a_turn_with_no_delegation_draws_as_before() -> None:
+    renderer, buffer = _renderer()
+    events: list[AgentEvent] = [
+        AgentToolCall(id="t1", name="Read", arguments={"path": "a.txt"}),
+        AgentToolResult(tool_use_id="t1", output="x", name="Read"),
+        AgentDone(stop_reason="completed", iterations=1),
+    ]
+    await renderer.render(_astream(events))
+    lines = [ln.rstrip() for ln in buffer.getvalue().splitlines() if ln.strip()]
+    assert lines[0] == "  ● Read(a.txt)"
+    assert lines[1].startswith("    └ ✓ Read 1 line")
+
+
+# ── the event on the wire ───────────────────────────────────────────────────────
+
+
+def test_the_event_round_trips_the_wire_with_its_step_kind() -> None:
+    call = AgentToolProgress(
+        tool_use_id="d1",
+        agent="task 2",
+        step=AgentToolCall(id="s1", name="Read", arguments={"path": "a.py"}),
+    )
+    result = AgentToolProgress(
+        tool_use_id="d1", step=AgentToolResult(tool_use_id="s1", output="x", is_error=True)
+    )
+    for event in (call, result):
+        back = event_from_dict(event_to_dict(event))
+        assert back == event
+        assert isinstance(back, AgentToolProgress)
+        assert type(back.step) is type(event.step)
+
+
+def test_the_watcher_projection_drops_the_event() -> None:
+    # A sub-agent's raw arguments and output never reach a watcher: the projection has no
+    # branch for the kind, so it drops it, like every kind it does not list.
+    event = AgentToolProgress(
+        tool_use_id="d1",
+        step=AgentToolResult(tool_use_id="s1", output="SECRET-LOOKING OUTPUT"),
+    )
+    assert SafeEventProjection(env={}).project(event) is None
+
+
+# ── the task tool ───────────────────────────────────────────────────────────────
+
+
+class _RecordingSpawner:
+    def __init__(self) -> None:
+        self.progress: list[Any] = []
+
+    async def spawn(self, *, type_name: str, prompt: str, progress: Any = None) -> SubAgentResult:
+        self.progress.append(progress)
+        if progress is not None:
+            progress(AgentToolCall(id=f"{prompt}-1", name="Read", arguments={}))
+        return SubAgentResult(name=type_name, summary=prompt, stop_reason="completed")
+
+    def available_types(self) -> list[str]:
+        return ["general-purpose"]
+
+    def default_type(self) -> str:
+        return "general-purpose"
+
+
+async def test_the_task_tool_labels_each_child_of_a_batch(tmp_path: Path) -> None:
+    spawner = _RecordingSpawner()
+    reported: list[tuple[str, str]] = []
+    ctx = ToolContext(
+        workspace_root=tmp_path,
+        spawner=spawner,
+        progress=lambda agent, step: reported.append((agent, step.id)),
+    )
+    result = await TaskTool().execute({"tasks": [{"prompt": "A"}, {"prompt": "B"}]}, ctx)
+    assert not result.is_error
+    assert sorted(reported) == [("task 1", "A-1"), ("task 2", "B-1")]
+
+
+async def test_a_lone_child_is_unlabelled(tmp_path: Path) -> None:
+    reported: list[tuple[str, str]] = []
+    ctx = ToolContext(
+        workspace_root=tmp_path,
+        spawner=_RecordingSpawner(),
+        progress=lambda agent, step: reported.append((agent, step.id)),
+    )
+    await TaskTool().execute({"tasks": [{"prompt": "A"}]}, ctx)
+    assert reported == [("", "A-1")]
+
+
+class _PlainSpawner:
+    """A spawner written to the protocol before ``progress`` existed."""
+
+    async def spawn(self, *, type_name: str, prompt: str) -> SubAgentResult:
+        return SubAgentResult(name=type_name, summary=prompt, stop_reason="completed")
+
+    def available_types(self) -> list[str]:
+        return ["general-purpose"]
+
+    def default_type(self) -> str:
+        return "general-purpose"
+
+
+class _ForwardingSpawner:
+    """A wrapper that hands whatever keywords it is given to the spawner it wraps."""
+
+    def __init__(self) -> None:
+        self.inner = _RecordingSpawner()
+
+    async def spawn(self, **kwargs: Any) -> SubAgentResult:
+        return await self.inner.spawn(**kwargs)
+
+    def available_types(self) -> list[str]:
+        return self.inner.available_types()
+
+    def default_type(self) -> str:
+        return self.inner.default_type()
+
+
+async def test_a_spawner_that_takes_no_progress_is_called_as_before(tmp_path: Path) -> None:
+    """A streamed turn's context carries a reporter for every delegation; a spawner written
+    before ``progress`` existed still runs its child, called exactly as it was."""
+    reported: list[tuple[str, str]] = []
+
+    def report(agent: str, step: Any) -> None:
+        reported.append((agent, step.id))
+
+    for progress in (None, report):
+        ctx = ToolContext(workspace_root=tmp_path, spawner=_PlainSpawner(), progress=progress)
+        result = await TaskTool().execute({"tasks": [{"prompt": "A"}]}, ctx)
+        assert not result.is_error, result.output
+        assert "[task 1] general-purpose:\nA" in result.output
+    # One that takes any keyword, as a wrapper does, is handed the reporter to pass on.
+    ctx = ToolContext(workspace_root=tmp_path, spawner=_ForwardingSpawner(), progress=report)
+    await TaskTool().execute({"tasks": [{"prompt": "A"}]}, ctx)
+    assert reported == [("", "A-1")]
+
+
+# ── the child loop's observer ───────────────────────────────────────────────────
+
+
+class _Echo(Tool):
+    spec = ToolSpec(name="echo", description="echoes its text")
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        return ToolResult.ok(str(args.get("text", "")))
+
+
+class _CallsEchoOnce(Provider):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def acomplete(
+        self, messages: list[Message], *, tools: list | None = None, system: str | None = None, **kw
+    ) -> LLMResult:
+        self.calls += 1
+        if self.calls == 1:
+            return LLMResult(
+                tool_calls=[ToolCall(id="e1", name="echo", arguments={"text": "hi"})],
+                usage=Usage(total_tokens=1),
+            )
+        return LLMResult(text="done", usage=Usage(total_tokens=1))
+
+    def count_tokens(self, messages: list[Message], *, system: str | None = None) -> int:
+        return 0
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities(context_window=8192)
+
+
+def _echo_loop(tmp_path: Path, observer: Any) -> AgentLoop:
+    registry = ToolRegistry()
+    registry.register(_Echo())
+    return AgentLoop(
+        _CallsEchoOnce(),
+        registry,
+        Session(cwd=str(tmp_path), model="scripted/test"),
+        settings=Settings(
+            default_model="scripted/test", context_window=8192, workspace_root=tmp_path
+        ),
+        workspace_root=tmp_path,
+        tool_observer=observer,
+    )
+
+
+async def test_the_loop_tells_its_observer_each_call_and_result(tmp_path: Path) -> None:
+    seen: list[AgentToolCall | AgentToolResult] = []
+    result = await _echo_loop(tmp_path, seen.append).arun_turn("go")
+    assert result.stop_reason == "completed"
+    assert [type(s).__name__ for s in seen] == ["AgentToolCall", "AgentToolResult"]
+    call, done = seen
+    assert isinstance(call, AgentToolCall) and isinstance(done, AgentToolResult)
+    assert (call.id, call.name, call.arguments) == ("e1", "echo", {"text": "hi"})
+    assert (done.tool_use_id, done.output, done.is_error, done.name) == ("e1", "hi", False, "echo")
+
+
+async def test_an_observer_that_raises_fails_no_tool_call(tmp_path: Path) -> None:
+    def broken(_step: AgentToolCall | AgentToolResult) -> None:
+        raise RuntimeError("display broke")
+
+    result = await _echo_loop(tmp_path, broken).arun_turn("go")
+    assert result.stop_reason == "completed"
+    assert [tr.output for tr in result.tool_results] == ["hi"]
+    assert not any(tr.is_error for tr in result.tool_results)
+
+
+# ── the whole lane: facade → streamed turn → task → child → renderer ────────────
+
+
+def _first_user_text(messages: list[Message]) -> str:
+    return next((m.text for m in messages if m.role == "user"), "")
+
+
+class _DelegatesAndChildReads(Provider):
+    """Serves the parent and the child, keyed on each loop's first user message: the parent
+    delegates once; the child reads a file, then answers."""
+
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        pass
+
+    async def acomplete(
+        self, messages: list[Message], *, tools: list | None = None, system: str | None = None, **kw
+    ) -> LLMResult:
+        answered = any(m.role == "tool" for m in messages)
+        if _first_user_text(messages) == "DELEGATE":
+            if answered:
+                return LLMResult(text="PARENT-SYNTHESIS", usage=Usage(total_tokens=1))
+            return LLMResult(
+                tool_calls=[
+                    ToolCall(id="task1", name="task", arguments={"tasks": [{"prompt": "SUBTASK"}]})
+                ],
+                usage=Usage(total_tokens=1),
+            )
+        if answered:
+            return LLMResult(text="CHILD-RESULT", usage=Usage(total_tokens=1))
+        return LLMResult(
+            tool_calls=[ToolCall(id="r1", name="Read", arguments={"path": "notes.txt"})],
+            usage=Usage(total_tokens=1),
+        )
+
+    def count_tokens(self, messages: list[Message], *, system: str | None = None) -> int:
+        return 0
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities(context_window=8192)
+
+
+async def test_a_streamed_delegation_shows_its_child_reading_before_the_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "notes.txt").write_text("hello from the notes\n", encoding="utf-8")
+    monkeypatch.setattr(llm_mod, "LiteLLMProvider", _DelegatesAndChildReads)
+    agent = Agent(
+        settings=Settings(
+            default_model="scripted/test",
+            context_window=8192,
+            workspace_root=tmp_path,
+            permission_mode="allow",
+        ),
+        enable_subagents=True,
+    )
+    events = [event async for event in agent.astream_turn("DELEGATE")]
+
+    i_call = next(
+        i for i, e in enumerate(events) if isinstance(e, AgentToolCall) and e.id == "task1"
+    )
+    i_result = next(
+        i
+        for i, e in enumerate(events)
+        if isinstance(e, AgentToolResult) and e.tool_use_id == "task1"
+    )
+    steps = [e for e in events[i_call + 1 : i_result] if isinstance(e, AgentToolProgress)]
+    assert [type(s.step).__name__ for s in steps] == ["AgentToolCall", "AgentToolResult"]
+    assert all(s.tool_use_id == "task1" and s.agent == "" for s in steps)
+    read_call, read_result = steps[0].step, steps[1].step
+    assert isinstance(read_call, AgentToolCall) and read_call.arguments == {"path": "notes.txt"}
+    assert isinstance(read_result, AgentToolResult) and not read_result.is_error
+    assert "hello from the notes" in read_result.output
+    assert not any(isinstance(e, AgentToolProgress) for e in events[i_result:])
+    assert "CHILD-RESULT" in events[i_result].output  # type: ignore[union-attr]
+
+    # And the operator's terminal draws the child's read under the delegation's call line.
+    renderer, buffer = _renderer()
+    await renderer.render(_astream(events))
+    lines = [ln.rstrip() for ln in buffer.getvalue().splitlines()]
+    top = next(i for i, ln in enumerate(lines) if ln.startswith("  ● Task("))
+    assert lines[top + 1] == "    ● Read(notes.txt)"
+    assert lines[top + 2].startswith("      └ ✓ Read 1 line")
+    assert lines[top + 3].startswith("    └ ✓ ")
+
+
+# ── the web chat ────────────────────────────────────────────────────────────────
+
+#: Runs after the page's script, once node has nothing left to do: prints, on a line of its
+#: own, each step line the page drew inside a delegation's card, and whether its receipt
+#: reads as an error.
+_STEP_LINES = """
+process.once("beforeExit", () => {
+  const boxes = __created.filter((n) => n.parent !== null && n.classes.has("sub-steps"));
+  const lines = boxes.map((box) => box.children.map((line) => ({
+    text: line.textContent,
+    err: line.children[line.children.length - 1].classes.has("err"),
+  })));
+  process.stdout.write("\\n" + JSON.stringify(lines));
+});
+"""
+
+
+def _web_step_lines(
+    events: list[tuple[float, AgentEvent]], tmp_path: Path
+) -> tuple[list[list[dict[str, Any]]], list[str]]:
+    """Serve ``events`` as one watch connection to the page's own script under node (the
+    harness of test_webclient_turn_clock.py); return the step lines it drew, card by card,
+    and every error card."""
+    assert _NODE is not None
+    script = tmp_path / "page.js"
+    script.write_text(_PRELUDE + _page_script() + _STEP_LINES, encoding="utf-8")
+    frames = [
+        (str(n), {**event_to_dict(event), "at": _T0 + at})
+        for n, (at, event) in enumerate(events, start=1)
+    ]
+    proc = subprocess.run(
+        [_NODE, str(script), json.dumps({"null": frames})],
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+    drawn, steps = proc.stdout.decode("utf-8").split("\n", 1)
+    return json.loads(steps), json.loads(drawn)["errors"]
+
+
+@pytest.mark.skipif(_NODE is None, reason="needs node on PATH (CI runners carry it)")
+def test_the_web_chat_draws_the_steps_inside_the_delegation_card(tmp_path: Path) -> None:
+    def step(
+        at: float, inner: AgentToolCall | AgentToolResult, agent: str = "", under: str = "d1"
+    ) -> tuple[float, AgentEvent]:
+        return (at, AgentToolProgress(tool_use_id=under, agent=agent, step=inner))
+
+    events: list[tuple[float, AgentEvent]] = [
+        (0.0, AgentToolCall(id="d1", name="task", arguments={"tasks": [{"prompt": "go"}]})),
+        step(1.0, AgentToolCall(id="s1", name="Read", arguments={"path": "src/parser.py"})),
+        step(1.2, AgentToolResult(tool_use_id="s1", output="a\nb\nc", name="Read")),
+        step(
+            2.0, AgentToolCall(id="s2", name="Bash", arguments={"command": "pytest -q"}), "task 2"
+        ),
+        step(
+            5.0,
+            AgentToolResult(tool_use_id="s2", output="exited 1", is_error=True, name="Bash"),
+            "task 2",
+        ),
+        step(5.5, AgentToolCall(id="s3", name="Read", arguments={"path": "b.py"})),
+        # A step whose card the page never drew (a replay that joined late) is dropped.
+        step(5.6, AgentToolCall(id="s4", name="Read", arguments={"path": "c.py"}), under="gone"),
+        (6.0, AgentToolResult(tool_use_id="d1", output="[task 1] general-purpose:\ndone")),
+        (7.0, AgentDone(stop_reason="completed", iterations=1)),
+    ]
+    boxes, errors = _web_step_lines(events, tmp_path)
+    # An event kind the page has no case for is drawn as an error card: none here.
+    assert errors == []
+    [lines] = boxes
+    texts = [line["text"] for line in lines]
+    assert len(texts) == 3, texts
+    assert texts[0].startswith("Read(src/parser.py) — ") and texts[0].endswith(" · 0.2s")
+    assert texts[1].startswith("task 2 · Run($ pytest -q) — ") and texts[1].endswith(" · 3.0s")
+    # The step still running when the turn ends stops waiting, as its card does.
+    assert texts[2] == "Read(b.py) — interrupted"
+    assert [line["err"] for line in lines] == [False, True, False]
