@@ -9,9 +9,10 @@ What is pinned:
 
 * a session is seated on the lowest-ranked account with a key, and every request carries that
   account's key and workspace;
-* a credit refusal (a 400 that says the balance is too low, and a 402 ``billing_error``) moves the
-  session to the next account, the call is re-issued there and succeeds, and the session STAYS
-  there on later calls, buffered and streamed;
+* a credit refusal (a 400 that says the balance is too low, a 400 that says usage reached a spend
+  limit the account's owner set, and a 402 ``billing_error``) moves the session to the next
+  account, the call is re-issued there and succeeds, and the session STAYS there on later calls,
+  buffered and streamed;
 * when every account is spent the turn ends on ``QuotaExhausted`` naming the accounts and why, and
   no key appears in the text;
 * a 429 stays on its account and keeps its ``retry-after``; a 5xx stays; a refused key (401 or
@@ -61,10 +62,24 @@ _SPENT = (
     "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing "
     "to upgrade or purchase credits."
 )
+# The 400 the API returns when usage reaches a spend limit the account's owner set: the page
+# (https://platform.claude.com/docs/en/api/rate-limits, "Setting your own spend limit") documents
+# the opening of the message in an organization form and a workspace form, and says the message
+# states when access resumes. The sentence after the opening is the shared vectors' own.
+_SPEND_LIMIT = (
+    "You have reached your specified API usage limits. You will regain access on 2026-11-01 at "
+    "00:00 UTC."
+)
+_WORKSPACE_SPEND_LIMIT = (
+    "You have reached your specified workspace API usage limits. You will regain access on "
+    "2026-11-01 at 00:00 UTC."
+)
 _ERRORS: dict[str, tuple[int, str, str]] = {
     # behaviour -> (status, Anthropic error type, message)
     "spent_400": (400, "invalid_request_error", _SPENT),
     "spent_402": (402, "billing_error", "Your account has a billing problem."),
+    "spend_limit_400": (400, "invalid_request_error", _SPEND_LIMIT),
+    "workspace_spend_limit_400": (400, "invalid_request_error", _WORKSPACE_SPEND_LIMIT),
     "revoked": (401, "authentication_error", "invalid x-api-key"),
     "forbidden": (403, "permission_error", "Your API key does not have permission to use this."),
     "throttled": (429, "rate_limit_error", "This request would exceed your rate limit."),
@@ -319,7 +334,9 @@ async def test_a_request_carries_the_seated_accounts_key_and_workspace(
 
 
 @MODES
-@pytest.mark.parametrize("refusal", ["spent_400", "spent_402"])
+@pytest.mark.parametrize(
+    "refusal", ["spent_400", "spent_402", "spend_limit_400", "workspace_spend_limit_400"]
+)
 async def test_a_credit_refusal_moves_the_session_once_and_it_stays(
     tmp_path: Path, anthropic: _Anthropic, accounts: None, mode: str, refusal: str
 ) -> None:

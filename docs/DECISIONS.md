@@ -9636,6 +9636,34 @@ risk direction is favourable but INFERRED (a more capable model ticks `status` m
 resends → the lever fires even less), NOT measured. The opt-out (`plan_autoadvance=False` /
 `ZAKCODE_PLAN_AUTOADVANCE=0`) ships for any harmed caller — the first candidate being a >35B model.
 
+### ADR-0168 amended 2026-11-27: the advance comes on the second unchanged resend
+
+**Problem.** Lever N's trigger is "the current step has work recorded on it", and every non-plan call
+made while a step is current counts as work. Two served-session misfires closed a step that was not
+done on the first unchanged resend: in one, the only call since the plan was a line that answered an
+injected observation; in the other, a compound step had real evidence for its first half only.
+
+**Why not a better evidence rule.** Dropping the observation-answering call from the evidence leaves
+the second case, where the call was real work. Requiring the closed step's own evidence (not any
+step's) removes the walk that gets a model out of the arm M loop: after step 1 closes, step 2 has no
+evidence of its own, and four plan tests that pin the walk fail. "Has evidence" cannot mean "done" for
+any choice of which evidence counts.
+
+**Decision.** The evidence trigger is unchanged. The first unchanged resend that meets it gets the
+unchanged receipt, which asks the model to close the step or do it (receipt data
+`advance_offered`). A second unchanged resend while the same step is current advances it, as
+before. A changed plan clears the question; a new turn does not, so the second resend may come in
+the turn after the ask. The two repeat bounds treat the ask as progress on its
+way: the doom-loop guard does not count the resend that follows it, and the plan-only bound
+(ADR-0364) neither lengthens nor ends its run on it.
+
+**Cost.** A model that only ever resends now takes two responses per step instead of one. A model
+that restates its plan once after a call no longer loses an unfinished step. A model that resends
+twice with the step unfinished still has it closed: the rule narrows the misfire, it does not
+remove it. Not measured on a served model. The ask is noted as `plan_unchanged` and the advance
+after it as `plan_autoadvance`, so a served run that walks a worked step shows the pair; by its note
+alone an ask cannot be told from a resend of a plan nobody worked on.
+
 ## ADR-0169: a cut guide says so — the fold's per-file cap ends with an omission note, built from the 14o cliff
 
 **Date:** 2026-09-14 · **Status:** accepted (ships default-on; re-measure pre-registered) · **Instrument:**
@@ -20270,6 +20298,29 @@ card-billed account at the provider before a `prod` run uses the pool. `tests/te
 gains a test that a `dev`, `test` or `demo` run with only the card-billed account's key is refused before any
 request, by the account's use.
 
+**Addendum (2026-12-02, the copies refreshed from the source's dev branch at 60455d71).** The vectors number 34. A
+credit refusal is also a 400 whose lower-cased message holds both "reached your specified" and "api usage limit": the
+answer the API documents for usage that reaches a spend limit the account's owner set, a message that starts "You have
+reached your specified API usage limits" for an organization limit and "You have reached your specified workspace API
+usage limits" for a workspace limit (https://platform.claude.com/docs/en/api/rate-limits, "Setting your own spend
+limit"). That wording is documented and not yet measured on a live response, and the loopback tests prove the path a
+refusal takes through the provider, not what the API sends. Before, the pool left the session on that account and did not
+re-issue the call: the two new vectors `console_spend_limit_400_same_as_402` and
+`console_workspace_spend_limit_400_same_as_402` failed on the previous module with the seat on `acct-02` where the policy
+puts it on `acct-03`. A 400 that holds only one of the two phrases still moves nothing
+(`usage_limit_wording_without_the_spend_limit_phrase_no_action`), and the same text on another status is not a refusal.
+The rule is a test of two substrings on the whole error text, in either order and across lines, and it does not read the
+error type, so a request-specific 400 that quotes both phrases moves the session too: a wrong refusal costs one refused
+request, a cold prompt cache on the next account and the account skipped until next month. The tier's own monthly cap is
+another response, an HTTP 429 `rate_limit_error` with no `retry-after` header and a message that opens "You have reached
+your API usage limits" (the same page, "Reaching your spend cap"). It is not a credit refusal here: it takes the 429 rule,
+the session stays on the account, and the page says retrying fails until access resumes. The text of a spend-limit
+refusal still reads "out of credit until" the first of the next month, where the owner's remedy is to raise the limit.
+`tests/test_anthropic_pool_credit_refusal.py` pins the clause one atom at a time, because the vectors do not: dropping
+the status test, dropping the second phrase, lengthening the stem `api usage limit` to `api usage limits`, and cutting
+the first phrase to `reached your` each left every vector green. `tests/test_anthropic_pool_ring.py` also runs its
+credit-refusal test, buffered and streamed, on both spend-limit messages.
+
 ## ADR-0324: look-alike tools confuse small models, so the readers also load on request, confusable descriptions say when NOT to use them, and recovery names the tool to switch to
 
 Status: accepted. 2026-10-22. Supersedes in part ADR-0228 (the document readers no longer stay unconditionally exposed).
@@ -26130,6 +26181,180 @@ and an elided copy sent again. `tests/test_rule_reask.py` pins a pinned rule's f
 marked and its second answered by the pointer, and `tests/test_lookup_only_bound.py` the second
 refresh among `would_point`'s states and the refresh at the bound answered by the marked copy.
 
+## ADR-0414: a degenerated end that nothing will continue leaves the loop's stall net behind it
+
+Status: accepted. 2026-11-27. Extends ADR-0090's continuation with ADR-0187's stall net.
+
+Context. `degenerated` is the one collapse no turn-end hook may veto (ADR-0018), so a framework
+whose Stop hook keeps a perpetual loop alive never hears of it. The REPL continues an unattended
+session once after a collapse with plan steps open (ADR-0090). A second collapse in a row, or a
+collapse with no open plan, ended at the prompt "for the operator to see", and nothing else brought
+the session back: no wake-up was held, because the model that degenerated had not armed one.
+Measured 2026-11-27 on one worker session, twice in one night: a degenerated end, its continuation,
+a second degenerated end, and then the session sat at its prompt for 72 and then 118 minutes, until
+an operator's note arrived.
+
+Decision.
+- When an unattended session's turn ends `degenerated` and the REPL will not continue it (its one
+  continuation is spent, or there is no open plan), the REPL asks the loop for its stall net,
+  `AgentLoop.arm_collapse_net`: the sentinel a `veto_stall` leaves (ADR-0187), due in
+  `DEFAULT_DELAY_SECONDS` (600). When it fires, the loop's skill re-enters on a compacted context:
+  a sentinel turn compacts after a `degenerated` end, whoever armed the sentinel, as it does after
+  a `veto_stall`.
+- At most `MAX_COLLAPSE_NETS` (2) such nets are armed in any `COLLAPSE_NET_WINDOW_SECONDS` (six
+  hours). The session keeps the time each was armed (`Session.collapse_nets_at`, persisted, so a
+  restart into a new build keeps them), and a time ages out of the window on its own. A net
+  counts whether or not its turn recovers, so a third within six hours of two is refused.
+- The bound is a rate, and no turn end resets it. A count of nets in a row, reset by every other
+  end, is unbounded: degenerated ends alternate with `stuck`, `provider_error` or `veto_stall`
+  ends, and each of those would reset it. Reset only by `completed`, it sticks shut, because a
+  worker session's turn runs for hours and seldom ends `completed`. The repeat guard's verdict
+  (ADR-0216) is no bound either: it is an exact match on a turn's last words, which a turn that
+  does some work before it degenerates never repeats. A rate needs no reset path to get wrong.
+  The nets themselves add at most two sentinel turns per session in six hours; each can go on
+  through a wake-up its own turn re-arms, as the next two bullets and Not done describe.
+- A wake-up already held is kept and not counted, whoever armed it, and re-enters as it did
+  before: the loop's own net, a hook's prompt, or the one a net's own turn re-arms, as the line a
+  fired sentinel opens with tells it to. Counting held wake-ups and cancelling them at the bound
+  was tried: it cut the net of a loop that re-arms every turn at its third degenerated end in six
+  hours.
+- So a session the net has brought back re-enters through its own wake-up after each later
+  degenerated end, as a loop that keeps its own net always has. A turn that re-arms the sentinel
+  and degenerates with nothing done ends as the last one did, so the repeat guard cancels the
+  sentinel (ADR-0216), and the net takes its place and counts: such a session is left at its
+  prompt after four wake-up turns in six hours. The repeat guard never cancels a free-text
+  wake-up, as before.
+- No net without the loop's skill (`Session.loop_skill`, set when a turn-end hook names it).
+  Without one the sentinel fires as the prose line (ADR-0094) on the context that degenerated,
+  uncompacted, so such a session is left at its prompt as before.
+- Every other collapse is unchanged. `doom_loop`, `stuck` and `gave_up` reach the turn-end hooks,
+  which own the re-entry, and an attended session is its operator's.
+
+Not done.
+- A session that does some work, in new words, before every collapse keeps re-entering: through
+  its own wake-up, or through the two nets in six hours. Nothing here tells that work from
+  progress; the turn-end hooks and the framework that runs the loop own that judgment.
+- The continuation stays once in a row, immediate and on the same context. A second immediate
+  continuation is what ADR-0018 rules out; the net differs in its delay and its compacted context.
+- The net is armed after the turn has ended, so that turn's trace does not record it. The REPL
+  prints one line, and the live status file shows the wake-up as due.
+- A session no hook has named the loop's skill for yet gets no net. Measured 2026-11-27: 10 of 11
+  worker sessions had one; the eleventh was in its first turn, eight hours long, with no stop yet.
+- The window runs on the wall clock: a clock set back keeps the times counted until it catches
+  up, and the bound shut for that long.
+- A typed turn does not cancel a held net, as with the `veto_stall` net: a net armed before an
+  operator's turn still fires after it.
+- The server door (`server/app.py`) continues no collapse at all, ADR-0090's continuation
+  included, and is unchanged.
+
+Proof. `tests/test_self_restart.py`: the REPL arms the net after a spent continuation and after a
+collapse with no open plan, and never after a vetoable collapse or in an attended session; the
+sentinel turn compacts after a `degenerated` end. `tests/test_wake_repeat_guard.py`, through the
+real loop: the net is the sentinel at the default delay; a held wake-up of either kind is kept and
+not counted, at the bound too; no net without the loop's skill; wake-up turns that work and then
+degenerate, each ending in new words, get two nets and no third; a loop that re-arms keeps its own
+net through every degenerated end, the bound spent; turns that re-arm the sentinel and degenerate
+with nothing done stop after four, between the repeat guard and the net's rate; all three buffered
+and streaming; a turn that finished gives no spent net back, and the window running out does; the
+bound is two nets in any six hours, to the second; the nets' times, the net and the loop's skill are
+on disk, and a resumed process's first collapse finds the nets counted; the REPL arms the real
+loop's net and prints its line, and at the bound arms nothing and prints nothing. Twenty-one
+single-site mutations each fail their own test: no bound, a bound of three, a one-hour window, the
+window's edge moved by one, a net left unrecorded or recorded after the arm, a turn end clearing the
+times, no loop-skill gate, a held wake-up replaced, cancelled, counted, or cancelled once the bound
+is spent, the bound lifted for turns that do nothing, the method renamed from under the REPL, the
+REPL speaking when refused, and one for each REPL and sentinel case above.
+
+## ADR-0416: a plan step closes inside the next call (`step_done`)
+
+Status: accepted. 2026-11-27. Builds on ADR-0237 (the pairing request), ADR-0371 (the plan line) and
+ADR-0388 (`advance`).
+
+Context. ADR-0237 asked the model to send the plan update in the same response as the next step's first
+call, and ADR-0388 made the update short. Measured 2026-11-27, 14:35 to 17:10 UTC, from each session's
+transcript, on eleven unattended worker sessions sharing one local 27B model behind one inference pod:
+
+- 811 model responses. 109 of them (13.4 percent) called update_plan and nothing else.
+- Those 109 took 14,425 of the 81,457 seconds of model-response time: 17.7 percent. On some sessions their
+  median latency was several times a work call's (226 s against 32 s; 86 s against 11 s).
+- 61 of the 109 used `advance`; 47 resent the whole plan.
+- Not one update_plan call shared a response with another call (0 of 108). Responses with two or more calls
+  of any kind are rare: 0 to 33 percent per session.
+
+The model makes one call per response, so asking it to pair two calls does not work. The close has to ride
+inside a call it was going to make anyway.
+
+Decision.
+
+1. Any tool call except the plan tools may carry an optional string argument `step_done`: what the finished
+   step produced. The plan tools are `update_plan`, `plan`, `todo`, `plan_recall` and `plan_history`
+   (`PLAN_TOOL_NAMES`, defined once in the plan tool and shared with the loop).
+2. The wire schema declares it. When `update_plan` is among the tools offered, `ToolRegistry.definitions()`
+   adds one optional `step_done` property, with a one-sentence description, to every other tool's
+   parameters. It works on deep copies, so no `ToolSpec` changes, and the output is identical on every call,
+   so the cached prompt prefix does not move (ADR-0268). A backend that builds its tool-call grammar from the
+   schema can only emit what the schema declares, so the property has to be there.
+3. The loop applies it first. In `_execute_tool_call`, before anything else about the call, the harness closes
+   the plan's current step with that outcome and starts the next through `update_plan`'s `advance` (ADR-0388),
+   the one writer of the plan's statuses. It then strips `step_done` from a copy of the call and runs the call
+   as usual. The model's own call is left as it sent it, so the transcript keeps the argument. The evidence
+   owner is read after the close, so the call's evidence is credited to the step it starts (ADR-0110,
+   ADR-0237).
+4. One line goes ahead of the call's output: `[plan] Step 3 done ('...'); step 4 ('...') is current.` The
+   `advance` receipt's notes follow it when it has any, and when the close finished the plan so does the
+   receipt's verdict rail (ADR-0108, the loop's own once a hook has named one, ADR-0392); the receipt's other
+   rails and its nudge stay out. When the close does not hold, because `update_plan` reopened the step
+   (ADR-0116's null-close challenge), the line is `[plan] step_done not applied: step 3 ('...') did not stay
+   done.` with the receipt's notes and rail, which say why and what to do first: that receipt is the
+   challenge's one nudge. The same path serves the buffered batch, the streamed path and harness-made calls.
+5. Five cases are not applied, and the call still runs, with `[plan] step_done not applied: <reason>.`:
+   - no plan of the model's (empty, or only the request anchor);
+   - an earlier call of the same model response already carried a `step_done` that was applied (`an earlier
+     call of this response already carried step_done, and one response closes one step at most`). Every call
+     of a response is written before any result comes back, so a second close would rest on work the model
+     has not read. The rule is the same on the buffered path, which runs a batch of read-only calls
+     concurrently and any other batch in order, and on the streamed path, which runs every batch in order.
+     The response is the assistant message that holds the call, compared by identity, not by call ids: a
+     text-protocol backend numbers its calls afresh in each response;
+   - the current step itself has no evidence and no outcome (`step 3 has no work recorded on it yet`), so the
+     argument cannot invent progress. Only that step counts, not ADR-0168 lever N's plan-wide trigger: right
+     after a stand-alone `advance`, the step it started has nothing on it while the step before it does;
+   - the current step is a section of a paged skill (ADR-0067): the next section arrives only in the reply to
+     `update_plan`, so the model is told to call it alone;
+   - an empty or whitespace value is stripped and ignored, with no line.
+   The traces carry `kind="plan_step_done"` for a close and `kind="plan_step_done_refused"` for the
+   not-applied cases, a close that did not hold among them.
+6. The wording leads with `step_done` on every surface that says how the plan moves: `PLAN_ADVANCE` (tool
+   description, system prompt, the plan line the loop re-shows) and the receipt's rail. `advance` and the
+   whole plan stay valid: a re-plan still needs `update_plan`, a paged section still needs it alone, and
+   `PLAN_SHORT_FORM` now says it is for a response with no other call to make.
+
+Alternatives rejected.
+
+- Keep asking for the pairing in one response. Measured not to happen: 0 of 108.
+- Close the step automatically, with no word from the model. The harness cannot tell that a step is done; it
+  would invent progress. The close stays the model's statement, now made inside a call.
+- A harness-side tool that closes the step. It is the same extra response.
+
+Consequences. Each declared tool schema grows by one short optional property whenever `update_plan` is on
+offer. A model that never uses `step_done` pays only that. A close inside a call is refused for a step with
+nothing recorded on it, for a second close in one response and for a paged section, and the model learns so
+from the line, as it does when `update_plan` reopens the step it closed. The close runs before the carrying
+call's own gates and goes to `update_plan` directly, so it stands when that call is then refused (a stuck
+step's restriction, a permission denial, a hook's veto), and no PreToolUse or PostToolUse hook on
+`update_plan` sees it. To measure after the roll: the plan-only responses' share of model-response time (17.7
+percent before), `plan_step_done` uses, and `plan_step_done_refused` counts by reason.
+
+Amendment, the same day, after a trial on two worker sessions from 17:47 to 18:25 UTC. On one, plan-only
+responses went from 7 of 73 to 0 of 36, and `step_done` closed a step. The other never used it: twice it sent
+`advance` in a response of its own just before a call that could have carried the close. Its receipt and plan
+line showed both the `step_done` wording and the advance call, and its context held dozens of its own earlier
+advance calls. A small model copies the call it is shown (ADR-0388), so the rails now show only `step_done`:
+the plan line and the receipt after an update no longer name the advance call, which the tool description and
+the system prompt still give for a response with no other call to make. The receipt of an `advance` adds one
+line (`STEP_DONE_NUDGE`): a response that only closes a step costs a whole model call, so put `step_done` on
+the next step's first call.
+
 ## ADR-0425: the narration names the others near the mind from the census's summaries, never the slice's field names
 
 Status: accepted. 2026-11-28. Narrows how the observation narration reads the unit slice, as
@@ -26410,3 +26635,83 @@ writer, set to the wrong kind, dropped on the way to the document or to the rout
 by one of them: each sabotage was applied to the source with the tests green before it, turned them
 red, was restored byte for byte and left them green. The stand-in agents and loop stubs of six other
 test files take the new keyword.
+
+
+## ADR-0433: a message waiting for the loop ends a TaskOutput wait
+
+Status: accepted. 2026-12-02. Builds on ADR-0051 (a say reaches a running turn at an iteration
+boundary), ADR-0078 (a line typed at the session's own REPL), ADR-0191 and ADR-0236 (background
+commands, and waiting on them with `TaskOutput`), ADR-0264 (a run's ending is a line in the
+say inbox) and ADR-0320 (a say a server owns). Amends ADR-0410 (which waits are marked).
+
+Context. A served run's session can be one turn, so a message written to the say inbox reaches the
+model only at an iteration boundary (ADR-0051), and the boundary comes only after every tool call
+of the iteration before it has returned. `TaskOutput` with `block` returns when the command exits or its timeout runs
+out, and the timeout runs to `MAX_BLOCK_MS`, ten minutes. A message written while the model sat in such a
+wait was read when the wait ended, up to ten minutes after it was written. The run's ending line
+(`run_stop_message`, ADR-0264) is such a message, and the stop it asks for runs inside the window the
+ending opens (`run_consolidation_reserve`, which bounds every turn in it).
+
+Measured on a served run on 2026-12-01, from its transcript and its serve log (counts, times and
+tool names only). The model's last three tool calls before the ending were `TaskOutput` waits, each with
+`timeout=600000` on a command that was still running, and each ran its whole timeout (598.5, 600.5 and
+600.7 s from call to result). The ending line was queued 26.8 s into the third, and the log read
+`run ending: taken after 574.6s`. The graceful stop's first call came 593.9 s after the ending opened, and
+the run ended 600.7 s after it opened, 6.8 s into the stop, before the stop had finished. The stop
+had the 26 s that were left after the line was read, and nothing the model could have done in the
+574 s before that would have helped: it was inside the wait.
+
+Decision.
+1. `BackgroundTasks.wait` takes `stop_when`, a callable asked on every poll (0.2 s). The wait returns the
+   task's current status the first time it reads True. The order of the checks is unchanged: a
+   command that has exited is reported as exited, then the timeout, then `stop_when`.
+2. `ToolContext.message_waiting` carries that callable to a tool. The loop sets it to
+   `AgentLoop._message_waiting` on both turn paths. That method is the question
+   `_deliver_midturn_say` asks at the boundary, which now asks it through the same function: a line typed
+   at this session's REPL (ADR-0078), or a say in the workspace slot when this loop consumes the
+   inbox and no other process serves the workspace (ADR-0320). One question in one place, so a wait
+   never ends for a message the boundary would leave where it is: a sub-agent's loop does not
+   consume the inbox, and a served workspace's slot belongs to the server.
+3. `TaskOutput` passes it to the wait. When a blocking wait on a task still running ends with a
+   message waiting, the answer carries one more line, "the wait ended early: a message is waiting
+   for you", and `wait_cut_short: "message"` in its data, and it is not marked `waited_on_running`: ADR-0410
+   marks a whole wait going on, and this one did not. A look (`block=false`), the answer about a
+   command that exited, and a context with no loop behind it read as before.
+4. The tool's description says a waiting message ends the wait early.
+
+Consequences. The ending line is read within one poll of arriving and one model call, not when the
+wait ends. The whole-path test queues the ending 0.5 s into a ten-minute wait: the model's next
+call holds it and the stop's last file effect lands about 0.6 s after the turn began, on both turn
+paths. On the code before this change the same turn is still inside the wait when the test's
+ten-second bound ends it.
+
+A message the loop holds at the boundary (the step-seam hold of ADR-0052: at most three boundaries
+or 120 s, and an operator-only slash line such as the ending is exempt) leaves the wait ending at
+once on each re-ask until the hold ends, so a model gets up to three quick answers where it got one
+long one. The hold's bounds are unchanged.
+
+Left as they were, each for its own change: a foreground shell command (up to 600 s) and a delegated
+sub-agent's run still hold a message until they return. They are the same class, but ending them
+early costs differently: a command would have to move to the background, as ADR-0236 does at its
+timeout.
+
+Tests. `tests/test_wait_ends_on_message.py` holds twelve. The tool: a wait with nothing waiting runs its
+whole timeout, a message that arrives mid-wait ends it within a poll and leaves it unmarked, one
+already waiting ends it at the first poll, an exited command still reads completed, a look is never
+cut short, and a bare context waits as it did. The question: a say in the slot the loop consumes, a
+loop that does not consume, a say another process serves, and a typed line. The whole path, on the
+buffered and the streamed turn. Twelve sabotages are each caught, one per mechanism: the wait given
+no `stop_when`, a wait that always returns at once, each of the two turn paths passing none, each term
+of the question (the served marker, the consume flag, the typed line, the slot), the mark kept on
+a cut-short wait, the line removed from the answer, and the look and the exited command read as cut
+short. Each was applied to the source with the tests green before it, turned them red, was restored
+byte for byte and left them green. Eight of the twelve tests fail on the code before this change;
+the four that pass there are the controls that must (a wait with nothing waiting, an exited
+command, a look, a bare context).
+
+Alternatives rejected. Lowering `MAX_BLOCK_MS` under the window: every legitimate long wait pays for it
+with a model call per wait, and a cap only shortens the delay, it does not end it. Interrupting the
+turn through the interrupt file when the ending opens: that stops the work the way Ctrl-C does and
+the ending would run as a later turn, where a message read at a boundary arrives inside the
+conversation that has the context for the stop. Reading the say slot inside `TaskOutput`: a second copy
+of the question the boundary asks, which would drift from it.

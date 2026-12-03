@@ -266,7 +266,12 @@ from zakcode.tools.base import (
     ToolSpec,
 )
 from zakcode.tools.builtins.read_rule import rule_text, would_point
-from zakcode.tools.builtins.update_plan import PLAN_ADVANCE, PLAN_ADVANCE_CALL, authors_a_plan
+from zakcode.tools.builtins.update_plan import (
+    PLAN_ADVANCE,
+    PLAN_TOOL_NAMES,
+    STEP_DONE_ARG,
+    authors_a_plan,
+)
 from zakcode.usage import Usage
 from zakcode.wakeup import (
     DEFAULT_DELAY_SECONDS,
@@ -302,6 +307,16 @@ DEFAULT_MAX_ITERATIONS = 0  # 0 = unlimited (the doom-loop + cost budget are the
 #: repeating the exact same call is making no progress, so we stop early rather
 #: than spend the whole iteration budget on it.
 DOOM_LOOP_THRESHOLD = 3
+
+#: How many stall nets :meth:`AgentLoop.arm_collapse_net` leaves behind ``degenerated`` turn
+#: ends in any :data:`COLLAPSE_NET_WINDOW_SECONDS` (ADR-0414). Each net is one more turn nobody
+#: watches, ten minutes on. A session that degenerates on every re-entry and re-arms nothing is
+#: tried this many times and then left at its prompt; a wake-up its turn re-arms is held, and
+#: re-enters it uncounted, as any held wake-up does.
+MAX_COLLAPSE_NETS = 2
+
+#: The window :data:`MAX_COLLAPSE_NETS` is counted over: six hours.
+COLLAPSE_NET_WINDOW_SECONDS = 6 * 3600
 
 #: How many times per turn the loop tries to UNSTICK an exact-repeat doom loop with a targeted
 #: recovery nudge before giving up. A capable-but-confidently-wrong model (e.g. re-writing valid
@@ -2532,7 +2547,7 @@ _MAX_PLAN_FIRST_NUDGES = 2
 #: Tool names that edit or read the plan itself: their calls are never recorded as a step's
 #: evidence (ADR-0110 / ADR-0111) — the plan's own bookkeeping is not work the step did, and
 #: reading the record must leave no trace in it.
-_PLAN_TOOLS = frozenset({"update_plan", "plan", "todo", "plan_recall", "plan_history"})
+_PLAN_TOOLS = PLAN_TOOL_NAMES  # one set, shared with the schema (ADR-0416)
 
 #: Waiting for the operator is a turn-ENDING state (ADR-0121): a call to any of these names
 #: that SUCCEEDS ends the turn with the plan untouched. Prose cannot stop a loop — a model
@@ -3285,6 +3300,11 @@ class AgentLoop:
         # the operator's control input, so no fresh-eyes review may reopen its finished plan.
         self._turn_operator_command = False
         self._turn_plan_judged = False
+        # The model response the last applied ``step_done`` came from (ADR-0416). Every call of a
+        # response is written before any result comes back, so a response closes one step at
+        # most, whether its batch runs concurrently or in order. Compared by identity: a later
+        # response is a new message even when its backend numbers its calls afresh.
+        self._step_done_response: Message | None = None
         # Dropped-section restores per paged skill this turn (ADR-0075): bounded by
         # ``_MAX_SECTION_RESTORES``, after which a drop is the model's decision. Per-turn.
         self._turn_section_restores: dict[str, int] = {}
@@ -5213,9 +5233,8 @@ class AgentLoop:
             _PLAN_JUST_UPDATED
             if just_updated
             else (
-                f"[plan] Harness-tracked plan for the current goal. When {step} is done, call "
-                f"update_plan with {PLAN_ADVANCE_CALL}: it marks that step done and starts the "
-                f"next. Send it {PLAN_ADVANCE}. Send the whole plan only to add, split, drop or "
+                f"[plan] Harness-tracked plan for the current goal. When {step} is done, close "
+                f"it {PLAN_ADVANCE}. Send the whole plan only to add, split, drop or "
                 "reorder steps; decompose any step that turns out to be several actions.\n\n"
             )
         )
@@ -6863,6 +6882,11 @@ class AgentLoop:
         error block through here, so the blocker-without-evidence guard sees ONE truth: did
         anything the model tried actually fail this turn.
         """
+        step_done_line = ""
+        if call.name not in _PLAN_TOOLS and STEP_DONE_ARG in call.arguments:
+            # ADR-0416: the plan's close rides inside this call. Applied first, so the evidence
+            # owner below is the step the call starts; the call itself runs without it.
+            call, step_done_line = await self._apply_step_done(call, ctx)
         if call.name not in _PLAN_TOOLS:
             self._turn_did_work = True  # releases a command turn's perception hold (ADR-0273)
         _status_writer().set_tool_start(self.session.id, call.name)
@@ -6875,6 +6899,8 @@ class AgentLoop:
         network = self.session.task_network
         owner = None if call.name in _PLAN_TOOLS or network.is_empty() else network.current()
         block = await self._execute_tool_call_gated(call, ctx, restrict_to=restrict_to)
+        if step_done_line:
+            block.output = f"{step_done_line}\n{block.output}"
         # ADR-0116: credential-shaped tokens never reach the model, the transcript, or the
         # session file through a tool output (GUARDRAILS §6). Provider-prefixed token SHAPES,
         # plus (ADR-0125) credential-SHAPED values after a secret key — a credential file
@@ -7016,6 +7042,125 @@ class AgentLoop:
         self._note("tool", call.name, ok=not block.is_error)
         _status_writer().set_tool_end(self.session.id)
         return block
+
+    async def _apply_step_done(self, call: ToolCall, ctx: ToolContext) -> tuple[ToolCall, str]:
+        """Close the plan's current step for a call that carries ``step_done`` (ADR-0416).
+
+        Returns the call stripped of the argument (the model's own call object is left as it
+        sent it, for the transcript) and the line that goes ahead of its output. The close goes
+        through update_plan's ``advance`` (ADR-0388), the one writer of the plan's statuses. It
+        is not applied, and the call still runs, when there is no plan of the model's, when an
+        earlier call of the same response already carried an applied ``step_done`` (one close
+        per response), when the current step itself has no evidence and no outcome (the
+        argument cannot invent progress), when the step belongs to a paged skill (the next
+        section arrives only in the reply to update_plan, ADR-0067), or when the value is empty
+        (stripped and ignored, with no line). A close update_plan reopens (ADR-0116's null-close
+        challenge) is reported as not applied, with the receipt's notes and rail; a close that
+        holds carries the receipt's notes, and its verdict rail when it finished the plan.
+        """
+        arguments = dict(call.arguments)
+        outcome = arguments.pop(STEP_DONE_ARG)
+        stripped = call.model_copy(update={"arguments": arguments})
+        text = outcome.strip() if isinstance(outcome, str) else ""
+        if not text:
+            return stripped, ""
+        network = self.session.task_network
+        current = network.current()
+        # The response this call came from: the newest assistant message that holds its id.
+        response = next(
+            (
+                message
+                for message in reversed(self.session.messages)
+                if message.role == "assistant"
+                and any(isinstance(b, ToolUseBlock) and b.id == call.id for b in message.blocks)
+            ),
+            None,
+        )
+        refusal = ""
+        if network.is_anchor_only():
+            refusal = "there is no plan of yours; lay one out with update_plan first"
+        elif response is not None and response is self._step_done_response:
+            refusal = (
+                "an earlier call of this response already carried step_done, and one response "
+                "closes one step at most"
+            )
+        elif current is None:
+            refusal = "no step is current"
+        elif not (current.evidence or current.outcome):
+            refusal = f"step {current.id} has no work recorded on it yet"
+        elif self._step_is_paged(current):
+            refusal = (
+                f"step {current.id} is a section of a paged skill: call update_plan alone to "
+                "close it, because the next section arrives in its reply"
+            )
+        if refusal:
+            self._note(
+                "intervention",
+                f"step_done not applied: {refusal}",
+                kind="plan_step_done_refused",
+            )
+            return stripped, f"[plan] step_done not applied: {refusal}."
+        assert current is not None
+        closed_id, closed_title = current.id, current.title
+        result = await self.registry.execute("update_plan", {"advance": {"outcome": text}}, ctx)
+        if result.is_error:
+            self._note(
+                "intervention",
+                f"step_done not applied: {result.output}",
+                kind="plan_step_done_refused",
+            )
+            return stripped, f"[plan] step_done not applied: {result.output}"
+        self._step_done_response = response
+        data = result.data or {}
+        notes = "".join(f"\n- {a}" for a in data.get("advisories") or [] if isinstance(a, str))
+        notes = f"\nNotes:{notes}" if notes else ""
+        closed = network.get(closed_id)
+        if closed is None or closed.status != "done":
+            # The advance ran and the step did not stay closed: update_plan reopened it (ADR-0116's
+            # null-close challenge spends its one nudge on this receipt). The receipt's notes say
+            # why and its rail says what to do first, so the line carries both.
+            self._note(
+                "intervention",
+                f"step_done not applied: step {closed_id} did not stay done",
+                kind="plan_step_done_refused",
+            )
+            line = (
+                f"[plan] step_done not applied: step {closed_id} ({clip(closed_title, 60)!r}) "
+                f"did not stay done.{notes}"
+            )
+            return stripped, _append_rail(line, hint=result.hint, fix=None)
+        self._note(
+            "intervention",
+            f"plan step {closed_id} closed inside {call.name}",
+            kind="plan_step_done",
+        )
+        following = network.current()
+        tail = (
+            f"step {following.id} ({clip(following.title, 60)!r}) is current."
+            if following is not None
+            else "the plan is complete."
+        )
+        line = f"[plan] Step {closed_id} done ({clip(closed_title, 60)!r}); {tail}{notes}"
+        if data.get("complete"):
+            # The receipt's verdict rail (ADR-0108), the loop's own once a hook has named one
+            # (ADR-0392). Its other rails stay out: the line names the current step, and the
+            # advance's nudge is for a response that only closed a step.
+            line = _append_rail(line, hint=result.hint, fix=None)
+        return stripped, line
+
+    def _step_is_paged(self, step: Task) -> bool:
+        """Whether ``step`` is a section of a skill delivered a page at a time (ADR-0067)."""
+        for name in self._paged_skills_in_plan():
+            pages = self._ensure_skill_pages(name)
+            if pages is None:
+                continue
+            if any(
+                _holds(candidate, step)
+                for _, matched in self._page_steps(name, pages)
+                for candidate in matched
+            ):
+                return True
+        return False
 
     async def _execute_tool_call_gated(
         self, call: ToolCall, ctx: ToolContext, *, restrict_to: set[str] | None = None
@@ -8786,6 +8931,43 @@ class AgentLoop:
             kind="veto_stall_net",
         )
 
+    def arm_collapse_net(self, *, now: float | None = None) -> bool:
+        """Leave the stall net behind a ``degenerated`` turn end that nothing else will
+        continue (ADR-0414); ``True`` when a net was armed.
+
+        ``degenerated`` is the one collapse no turn-end hook may veto (ADR-0018), so a
+        framework whose Stop hook keeps a perpetual loop alive never hears of it, and the REPL
+        continues the session once (ADR-0090). When that continuation degenerated too, or
+        there was no open plan to continue, the session sat at its prompt until someone
+        typed: measured 2026-11-27 on a worker session, 72 and then 118 minutes. The REPL
+        calls this then. The net is the one a ``veto_stall`` leaves (:meth:`_arm_stall_net`):
+        the sentinel fires in ten minutes and re-enters the loop's skill on a compacted
+        context.
+
+        Each net is a turn nobody watches, so three things refuse one. No hook has named the
+        loop's skill (``Session.loop_skill``, ADR-0187): the sentinel would fire as the prose
+        line on the very context that degenerated, with no skill to re-enter. A wake-up is held:
+        it is kept and not counted, as there, whoever armed it, so it re-enters as it did before
+        this net existed. That includes the one a net's own turn re-arms, as its line tells it
+        to: counting or cancelling held wake-ups would cut the net of every loop that keeps its
+        own. Or :data:`MAX_COLLAPSE_NETS` were armed in the last
+        :data:`COLLAPSE_NET_WINDOW_SECONDS` (``Session.collapse_nets_at``). That bound is a rate,
+        and no turn end resets it: degenerated ends could alternate with whatever end reset it.
+        Nor is it the repeat guard's verdict (ADR-0216), an exact match on a turn's last words,
+        which a turn that does some work before it degenerates never repeats.
+        """
+        session = self.session
+        if not session.loop_skill or self.wakeup_slot.pending() is not None:
+            return False
+        now = time.time() if now is None else now
+        recent = [t for t in session.collapse_nets_at if now - t < COLLAPSE_NET_WINDOW_SECONDS]
+        if len(recent) >= MAX_COLLAPSE_NETS:
+            return False
+        session.collapse_nets_at = [*recent, now]  # before the arm, so the arm's write carries it
+        self.wakeup_slot.arm(LOOP_SENTINEL, DEFAULT_DELAY_SECONDS)
+        logger.info("degenerated turn end left at the prompt: armed the loop sentinel (ADR-0414)")
+        return True
+
     def _apply_hook_wakeup(self, result: TurnEndResult) -> None:
         """Arm or cancel the session's wake-up on a TURN_END hook's say-so (ADR-0102).
 
@@ -8894,6 +9076,23 @@ class AgentLoop:
         if interrupted:
             self.session.keep_turn_end("interrupted")
 
+    def _message_waiting(self) -> bool:
+        """True while a message waits for this loop's next iteration boundary (ADR-0051).
+
+        Either a line typed at this session's own REPL (ADR-0078), or one in the workspace slot
+        when this loop consumes it and no other process serves the workspace (ADR-0320): the two
+        messages :meth:`_deliver_midturn_say` takes. A tool that blocks asks the same question
+        (``ToolContext.message_waiting``), so its wait ends when delivery can begin and never
+        for a message this loop leaves where it is (ADR-0433).
+        """
+        if self._typed_lines:
+            return True
+        return (
+            self._consume_say_inbox
+            and say_pending(say_path(self.workspace_root))
+            and not busy_elsewhere(served_path(self.workspace_root))
+        )
+
     async def _deliver_midturn_say(self) -> str | None:
         """Consume a pending say into the conversation at an iteration boundary (ADR-0051).
 
@@ -8919,9 +9118,7 @@ class AgentLoop:
         path = say_path(self.workspace_root)
         # ADR-0320: while another process serves the workspace, a say in the slot was written
         # for the chat that server has open, so a turn here leaves it there.
-        if not typed and (
-            not say_pending(path) or busy_elsewhere(served_path(self.workspace_root))
-        ):
+        if not self._message_waiting():
             self._say_waited = 0
             return None
         mid_step = (
@@ -9352,6 +9549,7 @@ class AgentLoop:
             loop_skill=lambda: self.session.loop_skill,  # update_plan's loop rail (ADR-0392)
             wakeup_slot=self.wakeup_slot,  # schedule_wakeup's seam (ADR-0094)
             background_tasks=self.background_tasks,  # Bash(run_in_background) seam (ADR-0191)
+            message_waiting=self._message_waiting,  # TaskOutput's wait ends on one (ADR-0433)
         )
         self._turn_read_failed.clear()  # anomaly rail (ADR-0020): per-turn memory
         self._turn_struggle = False  # struggle flag (ADR-0024): per-turn
@@ -10564,11 +10762,12 @@ class AgentLoop:
             # some of them, is the same loop (ADR-0391).
             if signature == last_signature or is_lookup_repeat(signature, last_signature):
                 if last_autoadvanced:
-                    # The previous identical batch was answered with a harness plan advance —
-                    # deterministic progress, not a stall. Reset the counter (consume the signal;
-                    # the next execution re-sets it) so the frontier walk to completion is not
-                    # killed by the exact-repeat guard. (ADR-0168 lever N; an advance is the only
-                    # path that sets last_autoadvanced, so an ordinary repeat still counts.)
+                    # The previous identical batch was answered with a harness plan advance, or
+                    # with the one ask before it (ADR-0168 amended) — deterministic progress, not
+                    # a stall. Reset the counter (consume the signal; the next execution re-sets
+                    # it) so the frontier walk to completion is not killed by the exact-repeat
+                    # guard. (ADR-0168 lever N; only an advance or its ask sets last_autoadvanced,
+                    # so an ordinary repeat still counts.)
                     repeat_count = 1
                     last_autoadvanced = False
                 elif last_waited:
@@ -10713,9 +10912,13 @@ class AgentLoop:
                     result.tool_calls, ctx, restrict_to=restrict_now
                 )
             turn_tool_results.extend(result_blocks)
-            # ADR-0168 lever N: remember if the harness advanced the plan on this batch, so an
-            # identical resend next iteration reads as progress (not a stall) at the guard.
-            last_autoadvanced = any((b.data or {}).get("autoadvanced") for b in result_blocks)
+            # ADR-0168 lever N: remember if the harness advanced the plan on this batch, or asked
+            # once before advancing it (ADR-0168 amended), so an identical resend next iteration
+            # reads as progress (not a stall) at the guard.
+            last_autoadvanced = any(
+                (b.data or {}).get("autoadvanced") or (b.data or {}).get("advance_offered")
+                for b in result_blocks
+            )
             # ADR-0410: remember a batch made only of whole waits on running tasks, so the same
             # wait sent again reads as the wait going on (not a stall) at the guard.
             last_waited = bool(result_blocks) and all(
@@ -11075,6 +11278,7 @@ class AgentLoop:
                 loop_skill=lambda: self.session.loop_skill,  # update_plan's loop rail (ADR-0392)
                 wakeup_slot=self.wakeup_slot,  # schedule_wakeup's seam (ADR-0094)
                 background_tasks=self.background_tasks,  # Bash(run_in_background) seam (ADR-0191)
+                message_waiting=self._message_waiting,  # TaskOutput's wait ends on one (ADR-0433)
             )
             self._turn_read_failed.clear()  # anomaly rail (ADR-0020): per-turn memory
             self._turn_struggle = False  # struggle flag (ADR-0024): per-turn
@@ -12655,8 +12859,9 @@ class AgentLoop:
                 signature = batch_signature(tool_calls)
                 if signature == last_signature or is_lookup_repeat(signature, last_signature):
                     if last_autoadvanced:
-                        # Previous identical batch drew a harness plan advance — progress, not a
-                        # stall; don't count it (ADR-0168 lever N; same rule as the buffered path).
+                        # Previous identical batch drew a harness plan advance or the one ask
+                        # before it — progress, not a stall; don't count it (ADR-0168 lever N;
+                        # same rule as the buffered path).
                         repeat_count = 1
                         last_autoadvanced = False
                     elif last_waited:
@@ -12825,7 +13030,10 @@ class AgentLoop:
                 if self._batch_did_no_work(result_blocks):
                     self._refund_iteration()
                 # ADR-0168 lever N: remember a harness plan advance for the next guard check.
-                last_autoadvanced = any((b.data or {}).get("autoadvanced") for b in result_blocks)
+                last_autoadvanced = any(
+                    (b.data or {}).get("autoadvanced") or (b.data or {}).get("advance_offered")
+                    for b in result_blocks
+                )
                 # ADR-0410: a batch of whole waits on running tasks, for the next guard check.
                 last_waited = bool(result_blocks) and all(
                     not b.is_error and (b.data or {}).get(WAITED_ON_RUNNING) for b in result_blocks
