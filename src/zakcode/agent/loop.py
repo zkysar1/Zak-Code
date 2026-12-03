@@ -9076,6 +9076,23 @@ class AgentLoop:
         if interrupted:
             self.session.keep_turn_end("interrupted")
 
+    def _message_waiting(self) -> bool:
+        """True while a message waits for this loop's next iteration boundary (ADR-0051).
+
+        Either a line typed at this session's own REPL (ADR-0078), or one in the workspace slot
+        when this loop consumes it and no other process serves the workspace (ADR-0320): the two
+        messages :meth:`_deliver_midturn_say` takes. A tool that blocks asks the same question
+        (``ToolContext.message_waiting``), so its wait ends when delivery can begin and never
+        for a message this loop leaves where it is (ADR-0433).
+        """
+        if self._typed_lines:
+            return True
+        return (
+            self._consume_say_inbox
+            and say_pending(say_path(self.workspace_root))
+            and not busy_elsewhere(served_path(self.workspace_root))
+        )
+
     async def _deliver_midturn_say(self) -> str | None:
         """Consume a pending say into the conversation at an iteration boundary (ADR-0051).
 
@@ -9101,9 +9118,7 @@ class AgentLoop:
         path = say_path(self.workspace_root)
         # ADR-0320: while another process serves the workspace, a say in the slot was written
         # for the chat that server has open, so a turn here leaves it there.
-        if not typed and (
-            not say_pending(path) or busy_elsewhere(served_path(self.workspace_root))
-        ):
+        if not self._message_waiting():
             self._say_waited = 0
             return None
         mid_step = (
@@ -9534,6 +9549,7 @@ class AgentLoop:
             loop_skill=lambda: self.session.loop_skill,  # update_plan's loop rail (ADR-0392)
             wakeup_slot=self.wakeup_slot,  # schedule_wakeup's seam (ADR-0094)
             background_tasks=self.background_tasks,  # Bash(run_in_background) seam (ADR-0191)
+            message_waiting=self._message_waiting,  # TaskOutput's wait ends on one (ADR-0433)
         )
         self._turn_read_failed.clear()  # anomaly rail (ADR-0020): per-turn memory
         self._turn_struggle = False  # struggle flag (ADR-0024): per-turn
@@ -10746,11 +10762,12 @@ class AgentLoop:
             # some of them, is the same loop (ADR-0391).
             if signature == last_signature or is_lookup_repeat(signature, last_signature):
                 if last_autoadvanced:
-                    # The previous identical batch was answered with a harness plan advance —
-                    # deterministic progress, not a stall. Reset the counter (consume the signal;
-                    # the next execution re-sets it) so the frontier walk to completion is not
-                    # killed by the exact-repeat guard. (ADR-0168 lever N; an advance is the only
-                    # path that sets last_autoadvanced, so an ordinary repeat still counts.)
+                    # The previous identical batch was answered with a harness plan advance, or
+                    # with the one ask before it (ADR-0168 amended) — deterministic progress, not
+                    # a stall. Reset the counter (consume the signal; the next execution re-sets
+                    # it) so the frontier walk to completion is not killed by the exact-repeat
+                    # guard. (ADR-0168 lever N; only an advance or its ask sets last_autoadvanced,
+                    # so an ordinary repeat still counts.)
                     repeat_count = 1
                     last_autoadvanced = False
                 elif last_waited:
@@ -10895,9 +10912,13 @@ class AgentLoop:
                     result.tool_calls, ctx, restrict_to=restrict_now
                 )
             turn_tool_results.extend(result_blocks)
-            # ADR-0168 lever N: remember if the harness advanced the plan on this batch, so an
-            # identical resend next iteration reads as progress (not a stall) at the guard.
-            last_autoadvanced = any((b.data or {}).get("autoadvanced") for b in result_blocks)
+            # ADR-0168 lever N: remember if the harness advanced the plan on this batch, or asked
+            # once before advancing it (ADR-0168 amended), so an identical resend next iteration
+            # reads as progress (not a stall) at the guard.
+            last_autoadvanced = any(
+                (b.data or {}).get("autoadvanced") or (b.data or {}).get("advance_offered")
+                for b in result_blocks
+            )
             # ADR-0410: remember a batch made only of whole waits on running tasks, so the same
             # wait sent again reads as the wait going on (not a stall) at the guard.
             last_waited = bool(result_blocks) and all(
@@ -11247,6 +11268,7 @@ class AgentLoop:
             loop_skill=lambda: self.session.loop_skill,  # update_plan's loop rail (ADR-0392)
             wakeup_slot=self.wakeup_slot,  # schedule_wakeup's seam (ADR-0094)
             background_tasks=self.background_tasks,  # Bash(run_in_background) seam (ADR-0191)
+            message_waiting=self._message_waiting,  # TaskOutput's wait ends on one (ADR-0433)
         )
         self._turn_read_failed.clear()  # anomaly rail (ADR-0020): per-turn memory
         self._turn_struggle = False  # struggle flag (ADR-0024): per-turn
@@ -12824,8 +12846,9 @@ class AgentLoop:
                 signature = batch_signature(tool_calls)
                 if signature == last_signature or is_lookup_repeat(signature, last_signature):
                     if last_autoadvanced:
-                        # Previous identical batch drew a harness plan advance — progress, not a
-                        # stall; don't count it (ADR-0168 lever N; same rule as the buffered path).
+                        # Previous identical batch drew a harness plan advance or the one ask
+                        # before it — progress, not a stall; don't count it (ADR-0168 lever N;
+                        # same rule as the buffered path).
                         repeat_count = 1
                         last_autoadvanced = False
                     elif last_waited:
@@ -12994,7 +13017,10 @@ class AgentLoop:
                 if self._batch_did_no_work(result_blocks):
                     self._refund_iteration()
                 # ADR-0168 lever N: remember a harness plan advance for the next guard check.
-                last_autoadvanced = any((b.data or {}).get("autoadvanced") for b in result_blocks)
+                last_autoadvanced = any(
+                    (b.data or {}).get("autoadvanced") or (b.data or {}).get("advance_offered")
+                    for b in result_blocks
+                )
                 # ADR-0410: a batch of whole waits on running tasks, for the next guard check.
                 last_waited = bool(result_blocks) and all(
                     not b.is_error and (b.data or {}).get(WAITED_ON_RUNNING) for b in result_blocks
