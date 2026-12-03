@@ -20287,6 +20287,29 @@ card-billed account at the provider before a `prod` run uses the pool. `tests/te
 gains a test that a `dev`, `test` or `demo` run with only the card-billed account's key is refused before any
 request, by the account's use.
 
+**Addendum (2026-12-02, the copies refreshed from the source's dev branch at 60455d71).** The vectors number 34. A
+credit refusal is also a 400 whose lower-cased message holds both "reached your specified" and "api usage limit": the
+answer the API documents for usage that reaches a spend limit the account's owner set, a message that starts "You have
+reached your specified API usage limits" for an organization limit and "You have reached your specified workspace API
+usage limits" for a workspace limit (https://platform.claude.com/docs/en/api/rate-limits, "Setting your own spend
+limit"). That wording is documented and not yet measured on a live response, and the loopback tests prove the path a
+refusal takes through the provider, not what the API sends. Before, the pool left the session on that account and did not
+re-issue the call: the two new vectors `console_spend_limit_400_same_as_402` and
+`console_workspace_spend_limit_400_same_as_402` failed on the previous module with the seat on `acct-02` where the policy
+puts it on `acct-03`. A 400 that holds only one of the two phrases still moves nothing
+(`usage_limit_wording_without_the_spend_limit_phrase_no_action`), and the same text on another status is not a refusal.
+The rule is a test of two substrings on the whole error text, in either order and across lines, and it does not read the
+error type, so a request-specific 400 that quotes both phrases moves the session too: a wrong refusal costs one refused
+request, a cold prompt cache on the next account and the account skipped until next month. The tier's own monthly cap is
+another response, an HTTP 429 `rate_limit_error` with no `retry-after` header and a message that opens "You have reached
+your API usage limits" (the same page, "Reaching your spend cap"). It is not a credit refusal here: it takes the 429 rule,
+the session stays on the account, and the page says retrying fails until access resumes. The text of a spend-limit
+refusal still reads "out of credit until" the first of the next month, where the owner's remedy is to raise the limit.
+`tests/test_anthropic_pool_credit_refusal.py` pins the clause one atom at a time, because the vectors do not: dropping
+the status test, dropping the second phrase, lengthening the stem `api usage limit` to `api usage limits`, and cutting
+the first phrase to `reached your` each left every vector green. `tests/test_anthropic_pool_ring.py` also runs its
+credit-refusal test, buffered and streamed, on both spend-limit messages.
+
 ## ADR-0324: look-alike tools confuse small models, so the readers also load on request, confusable descriptions say when NOT to use them, and recovery names the tool to switch to
 
 Status: accepted. 2026-10-22. Supersedes in part ADR-0228 (the document readers no longer stay unconditionally exposed).
