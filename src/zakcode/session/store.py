@@ -39,7 +39,7 @@ import ntpath
 import os
 import shutil
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -377,21 +377,25 @@ class Session(BaseModel):
         )
         self.turn_ends = [*self.turn_ends, end][-TURN_ENDS_KEPT:]
 
-    def shift_turn_ends(self, before: int, *, summarized: bool, head: int = 1) -> None:
+    def shift_turn_ends(
+        self, before: int, *, summarized: bool, head: int = 1, dropped: Sequence[int] = ()
+    ) -> None:
         """Put each turn end back in its place after ``messages`` was compacted from ``before``.
 
         A compaction that summarizes puts one summary in place of the old region and keeps the
         tail; one that only elides keeps every message where it was. An end that falls at or
         before the summary belongs to a turn now told only in it, and goes (ADR-0361). ``head``
         is how many harness messages lead the kept tail: the summary, and the rules carried
-        after it when there are any (ADR-0386).
+        after it when there are any (ADR-0386). ``dropped`` is where, among the ``before``, the
+        messages the compaction dropped stood (ADR-0423): an end first moves back by those that
+        came before it, then with the messages left.
         """
-        shift = len(self.messages) - before
+        shift = len(self.messages) - (before - len(dropped))
         floor = head + 1 if summarized else 0  # 0 is before the summary, 1 just after it
         self.turn_ends = [
-            end.model_copy(update={"after": end.after + shift})
+            end.model_copy(update={"after": after})
             for end in self.turn_ends
-            if end.after + shift >= floor
+            if (after := end.after - sum(i < end.after for i in dropped) + shift) >= floor
         ]
 
     def resume_notice(self, *, running_build: str | None) -> str | None:
