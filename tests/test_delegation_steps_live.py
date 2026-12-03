@@ -6,21 +6,27 @@ sub-agents' model calls, one bare row each, until the summary came back. These t
 link of the lane — the child loop tells its observer, the task tool labels and forwards, a
 streamed turn relays the steps before the delegation's own result, the renderer draws them one
 level in, the wire round-trips the event and the watcher projection drops it — and one test
-drives the whole lane through the real facade into the real renderer.
+drives the whole lane through the real facade into the real renderer. Three more stop that stream
+mid-delegation, by closing it, by cancelling its reader and by cancelling the scope a server reads
+it in, and the sub-agent stops with it.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import io
 import json
 import subprocess
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 from rich.console import Console
 
+import zakcode.agent.loop as loop_mod
 import zakcode.providers.litellm_provider as llm_mod
 from tests.test_webclient_turn_clock import _NODE, _PRELUDE, _T0, _page_script
 from zakcode import Agent
@@ -141,6 +147,38 @@ async def test_a_batch_names_each_sub_agent_and_a_detached_receipt_says_whose() 
     assert "    ● task 1 · Read(a.py)" in out
     # s1's receipt does not follow its own call line, so it names its sub-agent.
     assert "      └ task 2 · ✓ " in out
+
+
+async def test_sub_agents_that_mint_the_same_id_each_get_their_own_receipt() -> None:
+    clock = _Clock()
+    renderer, buffer = _renderer(clock)
+
+    def step(agent: str, inner: AgentToolCall | AgentToolResult) -> AgentToolProgress:
+        return AgentToolProgress(tool_use_id="d1", agent=agent, step=inner)
+
+    async def stream() -> AsyncIterator[AgentEvent]:
+        yield AgentToolCall(id="d1", name="task", arguments={})
+        # Each sub-agent's loop numbers its own calls, so two of a batch both start at call_0.
+        yield step("task 1", AgentToolCall(id="call_0", name="Read", arguments={"path": "a.py"}))
+        clock.t += 1.0
+        yield step("task 2", AgentToolCall(id="call_0", name="Bash", arguments={"command": "make"}))
+        clock.t += 0.5
+        yield step("task 1", AgentToolResult(tool_use_id="call_0", output="x\ny", name="Read"))
+        clock.t += 2.0
+        yield step(
+            "task 2",
+            AgentToolResult(tool_use_id="call_0", output="exited 2", is_error=True, name="Bash"),
+        )
+        yield AgentToolResult(tool_use_id="d1", output="ok")
+        yield AgentDone(stop_reason="completed", iterations=1)
+
+    await renderer.render(stream())
+    receipts = [ln.rstrip() for ln in buffer.getvalue().splitlines() if ln.startswith("      └ ")]
+    # Each receipt names its own sub-agent and tool, and times its own call.
+    assert len(receipts) == 2, receipts
+    assert receipts[0] == "      └ task 1 · ✓ Read 2 lines · 1.5s"
+    assert receipts[1].startswith("      └ task 2 · ✗ Run · ")
+    assert receipts[1].endswith(" · 2.5s")
 
 
 async def test_a_turn_with_no_delegation_draws_as_before() -> None:
@@ -386,12 +424,8 @@ class _DelegatesAndChildReads(Provider):
         return Capabilities(context_window=8192)
 
 
-async def test_a_streamed_delegation_shows_its_child_reading_before_the_summary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "notes.txt").write_text("hello from the notes\n", encoding="utf-8")
-    monkeypatch.setattr(llm_mod, "LiteLLMProvider", _DelegatesAndChildReads)
-    agent = Agent(
+def _delegating_agent(tmp_path: Path) -> Agent:
+    return Agent(
         settings=Settings(
             default_model="scripted/test",
             context_window=8192,
@@ -400,6 +434,14 @@ async def test_a_streamed_delegation_shows_its_child_reading_before_the_summary(
         ),
         enable_subagents=True,
     )
+
+
+async def test_a_streamed_delegation_shows_its_child_reading_before_the_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "notes.txt").write_text("hello from the notes\n", encoding="utf-8")
+    monkeypatch.setattr(llm_mod, "LiteLLMProvider", _DelegatesAndChildReads)
+    agent = _delegating_agent(tmp_path)
     events = [event async for event in agent.astream_turn("DELEGATE")]
 
     i_call = next(
@@ -428,6 +470,121 @@ async def test_a_streamed_delegation_shows_its_child_reading_before_the_summary(
     assert lines[top + 1] == "    ● Read(notes.txt)"
     assert lines[top + 2].startswith("      └ ✓ Read 1 line")
     assert lines[top + 3].startswith("    └ ✓ ")
+
+
+class _Hang:
+    """Where the child's hanging model call is: started, cancelled, and let finish unwinding."""
+
+    def __init__(self) -> None:
+        self.waiting = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.release = asyncio.Event()
+
+
+def _child_hangs_after_reading(hang: _Hang) -> type[Provider]:
+    """The lane's provider, except that the child's call after its read never answers. Once
+    cancelled, the call takes until ``hang.release`` to unwind, as a sub-agent closing its
+    connection does, or five seconds if nothing releases it."""
+
+    class _ChildHangs(_DelegatesAndChildReads):
+        async def acomplete(
+            self,
+            messages: list[Message],
+            *,
+            tools: list | None = None,
+            system: str | None = None,
+            **kw: Any,
+        ) -> LLMResult:
+            child = _first_user_text(messages) != "DELEGATE"
+            if child and any(m.role == "tool" for m in messages):
+                hang.waiting.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    hang.cancelled.set()
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(hang.release.wait(), timeout=5)
+                    raise
+            return await super().acomplete(messages, tools=tools, system=system, **kw)
+
+    return _ChildHangs
+
+
+async def test_closing_the_stream_mid_delegation_cancels_the_sub_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "notes.txt").write_text("hello from the notes\n", encoding="utf-8")
+    hang = _Hang()
+    monkeypatch.setattr(llm_mod, "LiteLLMProvider", _child_hangs_after_reading(hang))
+    stream = _delegating_agent(tmp_path).astream_turn("DELEGATE")
+    assert isinstance(stream, AsyncGenerator)  # a stream its reader can close
+    async for event in stream:
+        if isinstance(event, AgentToolProgress) and isinstance(event.step, AgentToolResult):
+            break  # the child has read: its reader stops here, the child goes on to think
+    await asyncio.wait_for(hang.waiting.wait(), timeout=5)
+    await stream.aclose()
+    # The close cancelled the child, and holds it while it unwinds: nothing was awaited.
+    await asyncio.wait_for(hang.cancelled.wait(), timeout=5)
+    assert len(loop_mod._UNWINDING) == 1
+    [running] = loop_mod._UNWINDING
+    hang.release.set()
+    await asyncio.wait({running}, timeout=5)
+    assert running.done()
+    assert not loop_mod._UNWINDING
+
+
+async def test_cancelling_the_reader_mid_delegation_cancels_the_sub_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "notes.txt").write_text("hello from the notes\n", encoding="utf-8")
+    hang = _Hang()
+    monkeypatch.setattr(llm_mod, "LiteLLMProvider", _child_hangs_after_reading(hang))
+    agent = _delegating_agent(tmp_path)
+
+    async def read() -> None:
+        async for _event in agent.astream_turn("DELEGATE"):
+            pass
+
+    reader = asyncio.ensure_future(read())
+    await asyncio.wait_for(hang.waiting.wait(), timeout=5)
+    reader.cancel()
+    await asyncio.wait_for(hang.cancelled.wait(), timeout=5)
+    [running] = loop_mod._UNWINDING
+    hang.release.set()
+    await asyncio.wait({reader, running}, timeout=5)
+    assert reader.cancelled()
+    assert running.done()
+    assert not loop_mod._UNWINDING
+
+
+async def test_a_cancelled_server_scope_mid_delegation_cancels_the_sub_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A server stops the stream of a client that left by cancelling the scope it reads the stream
+    in, and that scope cancels again at every await, the stream's cleanup included: the cleanup
+    has to stop the delegation without awaiting anything."""
+    (tmp_path / "notes.txt").write_text("hello from the notes\n", encoding="utf-8")
+    hang = _Hang()
+    monkeypatch.setattr(llm_mod, "LiteLLMProvider", _child_hangs_after_reading(hang))
+    agent = _delegating_agent(tmp_path)
+    scopes: list[anyio.CancelScope] = []
+
+    async def read() -> None:
+        with anyio.CancelScope() as scope:
+            scopes.append(scope)
+            async for _event in agent.astream_turn("DELEGATE"):
+                pass
+
+    reader = asyncio.ensure_future(read())
+    await asyncio.wait_for(hang.waiting.wait(), timeout=5)
+    scopes[0].cancel()
+    await asyncio.wait_for(hang.cancelled.wait(), timeout=5)
+    [running] = loop_mod._UNWINDING
+    hang.release.set()
+    await asyncio.wait({reader, running}, timeout=5)
+    assert reader.done()
+    assert running.done()
+    assert not loop_mod._UNWINDING
 
 
 # ── the web chat ────────────────────────────────────────────────────────────────
@@ -507,3 +664,35 @@ def test_the_web_chat_draws_the_steps_inside_the_delegation_card(tmp_path: Path)
     # The step still running when the turn ends stops waiting, as its card does.
     assert texts[2] == "Read(b.py) — interrupted"
     assert [line["err"] for line in lines] == [False, True, False]
+
+
+@pytest.mark.skipif(_NODE is None, reason="needs node on PATH (CI runners carry it)")
+def test_the_web_chat_keeps_apart_sub_agents_that_mint_the_same_id(tmp_path: Path) -> None:
+    def step(
+        at: float, agent: str, inner: AgentToolCall | AgentToolResult
+    ) -> tuple[float, AgentEvent]:
+        return (at, AgentToolProgress(tool_use_id="d1", agent=agent, step=inner))
+
+    events: list[tuple[float, AgentEvent]] = [
+        (0.0, AgentToolCall(id="d1", name="task", arguments={"tasks": [{"prompt": "go"}]})),
+        # Each sub-agent's loop numbers its own calls, so two of a batch both start at call_0.
+        step(1.0, "task 1", AgentToolCall(id="call_0", name="Read", arguments={"path": "a.py"})),
+        step(2.0, "task 2", AgentToolCall(id="call_0", name="Bash", arguments={"command": "make"})),
+        step(2.5, "task 1", AgentToolResult(tool_use_id="call_0", output="x\ny", name="Read")),
+        step(
+            4.5,
+            "task 2",
+            AgentToolResult(tool_use_id="call_0", output="exited 2", is_error=True, name="Bash"),
+        ),
+        (5.0, AgentToolResult(tool_use_id="d1", output="[task 1] general-purpose:\ndone")),
+        (6.0, AgentDone(stop_reason="completed", iterations=1)),
+    ]
+    boxes, errors = _web_step_lines(events, tmp_path)
+    assert errors == []
+    [lines] = boxes
+    texts = [line["text"] for line in lines]
+    assert len(texts) == 2, texts
+    # Each line gets its own receipt, timed from its own call.
+    assert texts[0].startswith("task 1 · Read(a.py) — ") and texts[0].endswith(" · 1.5s")
+    assert texts[1].startswith("task 2 · Run($ make) — ") and texts[1].endswith(" · 2.5s")
+    assert [line["err"] for line in lines] == [False, True]

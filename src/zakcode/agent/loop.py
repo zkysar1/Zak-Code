@@ -2613,6 +2613,11 @@ async def _relay_until(
         yield steps.get_nowait()
 
 
+#: Delegations cancelled because their stream stopped, each held here until it has unwound
+#: (ADR-0435): the stream's cleanup awaits nothing, and the event loop keeps a task only weakly.
+_UNWINDING: set[asyncio.Future[Any]] = set()
+
+
 logger = logging.getLogger(__name__)
 
 #: Fence wrapping ``PRE_LLM_CALL``-injected context. The body is untrusted by design
@@ -13086,7 +13091,13 @@ class AgentLoop:
                         finally:
                             ctx.progress = None
                             if not running.done():
-                                running.cancel()  # the stream stopped: so does the delegation
+                                # The stream stopped: so does the delegation. Nothing is awaited
+                                # here, since a server's cancel scope re-raises at every await in a
+                                # stream's cleanup. The task unwinds on its own, the sub-agents'
+                                # cleanup included, and is held until it has.
+                                running.cancel()
+                                _UNWINDING.add(running)
+                                running.add_done_callback(_UNWINDING.discard)
                         block = running.result()
                     else:
                         block = await self._execute_tool_call(call, ctx, restrict_to=restrict_now)

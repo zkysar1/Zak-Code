@@ -331,12 +331,14 @@ class StreamRenderer:
         #: id of the most recently printed call line — only its own result may bind
         #: contiguously beneath it; any other result detaches and names its tool.
         self._last_call_id: str | None = None
-        #: A running delegation's steps (ADR-0435), keyed by the sub-agent's own tool_use_id:
-        #: the call's display name and clock() at its line, and the sub-agent call printed
-        #: last, which alone binds its result beneath it (the same rule, one level in).
-        self._sub_names: dict[str, str] = {}
-        self._sub_started: dict[str, float] = {}
-        self._last_sub_call_id: str | None = None
+        #: A running delegation's steps (ADR-0435), keyed by the delegation's call id, the
+        #: sub-agent's label and the sub-agent's own tool_use_id, since the sub-agents of one
+        #: batch can mint the same ids: the call's display name and clock() at its line, and the
+        #: sub-agent call printed last, which alone binds its result beneath it (the same rule,
+        #: one level in).
+        self._sub_names: dict[tuple[str, str, str], str] = {}
+        self._sub_started: dict[tuple[str, str, str], float] = {}
+        self._last_sub_call: tuple[str, str, str] | None = None
         self._turn_start = 0.0
         #: Whether this turn's footer says how long it took (``render(timed=...)``).
         self._timed = True
@@ -566,9 +568,10 @@ class StreamRenderer:
         g = self._g
         label = Text(f"{event.agent} {g['dot']} ", style="result.summary") if event.agent else None
         if isinstance(step, AgentToolCall):
-            self._sub_names[step.id] = _display_name(step.name)
-            self._sub_started[step.id] = self._clock()
-            self._last_sub_call_id = step.id
+            key = (event.tool_use_id, event.agent, step.id)
+            self._sub_names[key] = _display_name(step.name)
+            self._sub_started[key] = self._clock()
+            self._last_sub_call = key
             head = display_call(step.name, step.arguments, glyphs=g)
             if label is not None:
                 head = Text.assemble(label, head)
@@ -582,12 +585,11 @@ class StreamRenderer:
                 )
             )
         else:
-            attached = (
-                self._last_block == "tool_progress" and step.tool_use_id == self._last_sub_call_id
-            )
-            self._last_sub_call_id = None
-            name = self._sub_names.pop(step.tool_use_id, "") or _display_name(step.name)
-            started = self._sub_started.pop(step.tool_use_id, None)
+            key = (event.tool_use_id, event.agent, step.tool_use_id)
+            attached = self._last_block == "tool_progress" and key == self._last_sub_call
+            self._last_sub_call = None
+            name = self._sub_names.pop(key, "") or _display_name(step.name)
+            started = self._sub_started.pop(key, None)
             lines = str(step.output).splitlines()
             summary, _rows = self._synthesize_result(name or "Tool", lines, is_error=step.is_error)
             if not attached and step.is_error:

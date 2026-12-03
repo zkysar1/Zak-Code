@@ -679,7 +679,7 @@
   let assistantBody = null;  // current prose group (re-anchors after tool cards/status)
   let assistantText = "";    // its accumulated raw text (re-rendered on each delta)
   const toolCards = new Map();  // pending tool cards keyed by tool_call id
-  const subSteps = new Map();   // a delegation's pending steps, keyed by the sub-agent's call id
+  const subSteps = new Map();   // a delegation's pending steps (see onToolProgress for the key)
   let approvedTool = "";     // display name for the consent receipt
   let stick = true;          // stick-to-bottom while within 40px of the bottom
   const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
@@ -1362,10 +1362,13 @@
 
   // ── a running delegation's steps (ADR-0435): inside its card, under the call, as the
   //    terminal draws them one level in — each sub-agent call, then its receipt when it
-  //    returns. A step whose card is gone (a replay that joined late) is dropped. ──
+  //    returns. A step whose card is gone (a replay that joined late) is dropped. A step is
+  //    keyed by its delegation, its sub-agent and its own id: the sub-agents of one batch
+  //    can mint the same ids. ──
   function onToolProgress(ev) {
     const entry = toolCards.get(ev.tool_use_id);
     const step = ev.step || {};
+    const key = (id) => JSON.stringify([ev.tool_use_id, ev.agent || "", id]);
     if (!entry) return;
     if (step.event === "tool_call") {
       if (!entry.steps) entry.steps = entry.card.appendChild(el("div", "sub-steps"));
@@ -1374,13 +1377,13 @@
       const line = el("div", "", who + name + "(" + condenseArgs(step.arguments) + ")");
       const receipt = line.appendChild(el("span", "", " …"));
       entry.steps.appendChild(line);
-      subSteps.set(step.id, { receipt, name, at: ev.at });
+      subSteps.set(key(step.id), { receipt, name, at: ev.at });
       follow();
       return;
     }
-    const sub = subSteps.get(step.tool_use_id);
+    const sub = subSteps.get(key(step.tool_use_id));
     if (!sub) return;
-    subSteps.delete(step.tool_use_id);
+    subSteps.delete(key(step.tool_use_id));
     const took = between(sub.at, ev.at);
     const view = toolView(sub.name, String(step.output || ""), !!step.is_error);
     sub.receipt.textContent = " — " + view.receipt + (took === null ? "" : " · " + fmtDur(took));
