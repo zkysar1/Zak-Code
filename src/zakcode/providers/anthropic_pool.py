@@ -20,9 +20,13 @@ The policy, in the order a call meets it:
   not invalid, exhausted or cooling down, a card account has a monthly cap it is under, and a promo
   account is under the steer-off fraction of its credit (new sessions only).
 * **sticky**: a live session never moves because of the steer-off line.
-* **credit refusal** (HTTP 402 ``billing_error``, or a 400 saying the balance is too low): the
-  account is spent until the next month, the session moves to the next eligible account and the
-  request is sent once more there. A refused call costs nothing, so reactive failover is cheap.
+* **credit refusal** (HTTP 402 ``billing_error``, a 400 saying the balance is too low, or the 400
+  the API returns when usage reaches a spend limit the account's owner set, whose message starts
+  "You have reached your specified API usage limits" or, for a workspace limit, "You have reached
+  your specified workspace API usage limits", per
+  https://platform.claude.com/docs/en/api/rate-limits): the account is spent until the next month,
+  the session moves to the next eligible account and the request is sent once more there. A refused
+  call costs nothing, so reactive failover is cheap.
 * **429**: the same account, after ``retry-after``. Three 429s inside a minute cool the account
   down for NEW sessions only.
 * **401 / 403**: the account is invalid until restart, an alert is logged, the session moves.
@@ -286,11 +290,23 @@ class Pool:
 
     @staticmethod
     def is_credit_refusal(status: int, error_type: str | None, message: str | None) -> bool:
-        """Rule 4: a 402 ``billing_error``, or a 400 whose text says the balance is too low."""
+        """Rule 4: a 402 ``billing_error``; or a 400 whose text says the balance is too low, or
+        that usage reached a spend limit the account's owner set.
+
+        The spend-limit message holds "reached your specified" and "api usage limit" once
+        lower-cased, in the organization form and the workspace form alike
+        (https://platform.claude.com/docs/en/api/rate-limits, "Setting your own spend limit"). A 400
+        that holds only one of the two phrases is an ordinary request error and moves nothing. The
+        tier's own monthly cap answers with a 429 and another message (the same page, "Reaching
+        your spend cap"); it is not a credit refusal here.
+        """
         if status == _STATUS_CREDIT_JSON and error_type == "billing_error":
             return True
-        return (
-            status == 400 and bool(message) and "credit balance is too low" in str(message).lower()
+        if status != 400 or not message:
+            return False
+        text = str(message).lower()
+        return "credit balance is too low" in text or (
+            "reached your specified" in text and "api usage limit" in text
         )
 
     # -- the API ----------------------------------------------------------------------------
