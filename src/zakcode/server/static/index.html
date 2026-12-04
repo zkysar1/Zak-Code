@@ -281,6 +281,13 @@
       display: block; padding-left: calc(8px + .55rem); color: var(--muted); font-size: 12px;
       white-space: pre-wrap; overflow-wrap: anywhere;
     }
+    /* a delegation's steps (ADR-0435): one muted line per sub-agent call under the call line,
+       its receipt after a dash once it returns — the terminal's col-4 lines */
+    .tool .sub-steps {
+      padding: 0 .75rem .5rem calc(.75rem + 8px + .55rem); color: var(--muted); font-size: 12px;
+      white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .tool .sub-steps .err { color: var(--err); }
     .tool .tool-out {
       margin: 0 .75rem .6rem; padding: .5rem .8rem; max-height: 40vh; overflow: auto;
       background: var(--inset); border: 1px solid var(--line-soft); border-radius: 6px;
@@ -592,7 +599,7 @@
 
   // The exact AgentEvent discriminator values this renderer handles. Kept in sync
   // with the server's GET /schema/events (the contract test asserts they match).
-  const EVENT_TYPES = ["done", "status", "task_update", "text", "thinking", "tool_call", "tool_result", "usage"];
+  const EVENT_TYPES = ["done", "status", "task_update", "text", "thinking", "tool_call", "tool_progress", "tool_result", "usage"];
 
   // The terminal renderer's display names (render.py _DISPLAY_NAME — the contract test holds
   // every one of its rows here), then the office tools only this page draws. The first row
@@ -672,6 +679,7 @@
   let assistantBody = null;  // current prose group (re-anchors after tool cards/status)
   let assistantText = "";    // its accumulated raw text (re-rendered on each delta)
   const toolCards = new Map();  // pending tool cards keyed by tool_call id
+  const subSteps = new Map();   // a delegation's pending steps (see onToolProgress for the key)
   let approvedTool = "";     // display name for the consent receipt
   let stick = true;          // stick-to-bottom while within 40px of the bottom
   const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
@@ -1352,6 +1360,36 @@
     follow();
   }
 
+  // ── a running delegation's steps (ADR-0435): inside its card, under the call, as the
+  //    terminal draws them one level in — each sub-agent call, then its receipt when it
+  //    returns. A step whose card is gone (a replay that joined late) is dropped. A step is
+  //    keyed by its delegation, its sub-agent and its own id: the sub-agents of one batch
+  //    can mint the same ids. ──
+  function onToolProgress(ev) {
+    const entry = toolCards.get(ev.tool_use_id);
+    const step = ev.step || {};
+    const key = (id) => JSON.stringify([ev.tool_use_id, ev.agent || "", id]);
+    if (!entry) return;
+    if (step.event === "tool_call") {
+      if (!entry.steps) entry.steps = entry.card.appendChild(el("div", "sub-steps"));
+      const name = displayName(step.name);
+      const who = ev.agent ? ev.agent + " · " : "";
+      const line = el("div", "", who + name + "(" + condenseArgs(step.arguments) + ")");
+      const receipt = line.appendChild(el("span", "", " …"));
+      entry.steps.appendChild(line);
+      subSteps.set(key(step.id), { receipt, name, at: ev.at });
+      follow();
+      return;
+    }
+    const sub = subSteps.get(key(step.tool_use_id));
+    if (!sub) return;
+    subSteps.delete(key(step.tool_use_id));
+    const took = between(sub.at, ev.at);
+    const view = toolView(sub.name, String(step.output || ""), !!step.is_error);
+    sub.receipt.textContent = " — " + view.receipt + (took === null ? "" : " · " + fmtDur(took));
+    if (step.is_error) sub.receipt.className = "err";
+  }
+
   // On done / error-frame / interrupt / starting over: nothing may pulse forever. Not on a dropped
   // watch connection: its resume brings the call's result (ADR-0325).
   function abandonPending() {
@@ -1360,6 +1398,8 @@
       entry.receipt.textContent = "interrupted";
     }
     toolCards.clear();
+    for (const sub of subSteps.values()) sub.receipt.textContent = " — interrupted";
+    subSteps.clear();
   }
 
   // ── turn receipt: state-colored dot + the terminal's footer line ──
@@ -1433,6 +1473,9 @@
         return;
       case "tool_result":
         onToolResult(ev);
+        return;
+      case "tool_progress":
+        onToolProgress(ev);
         return;
       case "status":
         assistantBody = null;
