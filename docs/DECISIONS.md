@@ -26751,13 +26751,14 @@ Decision.
    The cancelled task unwinds on its own, its sub-agents' cleanup included, and is held in a
    module-level set until it has, because the event loop keeps a task only weakly. A stream held open
    and left unread does not stop it: the delegation runs on, as a compaction does (ADR-0100), and the
-   steps it reports queue, with no cap, until the reader pulls again. A compaction's rate-limit
-   retries end at a 900 s horizon; a delegation has no bound of its own by default: no iteration
-   ceiling unless the embedder passes `max_iterations`, no cost or token ceiling unless
-   `max_cost_usd` or `max_tokens` is set, and no time limit. Each model call keeps its own
-   timeout, and the doom-loop detector stops a sub-agent that repeats a call. No limit on how long a
-   step may wait to be read was added, since such a limit cannot tell a reader that has gone from one
-   that is slow. The facade's `astream_turn` says to close a stream its reader stops reading, which
+   steps it reports queue, with no cap, until the reader pulls again. By default a delegation has no
+   ceiling of its own: no iteration ceiling unless the embedder passes `max_iterations` or `budget`,
+   no cost or token ceiling unless `max_cost_usd` or `max_tokens` is set, and no time limit. What can
+   end it early is what ends any turn: each model call keeps its own timeout and its 900 s rate-limit
+   retry horizon, and the loop's stuck ladder, the doom-loop detector included, stops a sub-agent that
+   stops making progress; one that keeps making progress runs until it finishes. No limit on how long
+   a step may wait to be read was added, since such a limit cannot tell a reader that has gone from
+   one that is slow. The facade's `astream_turn` says to close a stream its reader stops reading, which
    cancels the delegation. The buffered turn sets nothing, and every other call runs as it did.
 4. The task tool hands each child a reporter labelled for it, through `SubAgentSpawner.spawn(progress=)`,
    when the context carries one and the spawner's `spawn` declares `progress` or takes any keyword. A
@@ -26842,8 +26843,8 @@ calls for the parent's.
 
 Amended, 2026-12-04, after an independent review of the change. Decisions 2 and 6 first said a step is
 told and carried after the credential redaction, which covers only a result's output. Decision 3
-first said an unread stream's delegation runs on within its own budget, which by default is no bound
-at all. And two lines no test held are pinned: the delegation set's `Task` and `Agent`, which a
+first said an unread stream's delegation runs on within its own budget, which by default sets no
+ceiling. And two lines no test held are pinned: the delegation set's `Task` and `Agent`, which a
 streamed turn reaches only through a registry that registers its delegator under that name (a
 registry's aliases are renamed to `task` first), and the relay's cancel of its pending wait on the
 queue, without which a finished or cancelled relay leaves a task waiting that asyncio reports as
