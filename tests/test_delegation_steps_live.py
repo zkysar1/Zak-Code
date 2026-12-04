@@ -8,7 +8,9 @@ streamed turn relays the steps before the delegation's own result, the renderer 
 level in, the wire round-trips the event and the watcher projection drops it — and one test
 drives the whole lane through the real facade into the real renderer. Three more stop that stream
 mid-delegation, by closing it, by cancelling its reader and by cancelling a cancel scope around its
-reader, and the sub-agent stops with it.
+reader, and the sub-agent stops with it. Others hold two of the relay's own lines: it leaves no task
+of its own waiting on its queue, whether the delegation ends or its reader is cancelled, and it
+relays a delegator registered as ``Task`` or ``Agent``.
 """
 
 from __future__ import annotations
@@ -326,8 +328,9 @@ class _Echo(Tool):
 
 
 class _CallsEchoOnce(Provider):
-    def __init__(self) -> None:
+    def __init__(self, tool: str = "echo") -> None:
         self.calls = 0
+        self.tool = tool
 
     async def acomplete(
         self, messages: list[Message], *, tools: list | None = None, system: str | None = None, **kw
@@ -335,7 +338,7 @@ class _CallsEchoOnce(Provider):
         self.calls += 1
         if self.calls == 1:
             return LLMResult(
-                tool_calls=[ToolCall(id="e1", name="echo", arguments={"text": "hi"})],
+                tool_calls=[ToolCall(id="e1", name=self.tool, arguments={"text": "hi"})],
                 usage=Usage(total_tokens=1),
             )
         return LLMResult(text="done", usage=Usage(total_tokens=1))
@@ -381,6 +384,41 @@ async def test_an_observer_that_raises_fails_no_tool_call(tmp_path: Path) -> Non
     assert result.stop_reason == "completed"
     assert [tr.output for tr in result.tool_results] == ["hi"]
     assert not any(tr.is_error for tr in result.tool_results)
+
+
+class _Delegates(Tool):
+    """A host's own delegator, registered under a Claude Code spelling rather than as an alias."""
+
+    def __init__(self, name: str) -> None:
+        self.spec = ToolSpec(name=name, description="delegates")
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        if ctx.progress is not None:
+            ctx.progress("", AgentToolCall(id="c1", name="Read", arguments={}))
+        return ToolResult.ok("summary")
+
+
+@pytest.mark.parametrize("spelling", ["Task", "Agent"])
+async def test_a_delegator_registered_as_claude_code_spells_it_is_relayed(
+    tmp_path: Path, spelling: str
+) -> None:
+    """A registry's ``Task`` and ``Agent`` aliases are renamed to ``task`` before the streamed
+    turn looks, so those two spellings reach it only from a registry that registers its
+    delegator under one of them."""
+    registry = ToolRegistry()
+    registry.register(_Delegates(spelling))
+    loop = AgentLoop(
+        _CallsEchoOnce(spelling),
+        registry,
+        Session(cwd=str(tmp_path), model="scripted/test"),
+        settings=Settings(
+            default_model="scripted/test", context_window=8192, workspace_root=tmp_path
+        ),
+        workspace_root=tmp_path,
+    )
+    events = [event async for event in loop.astream_turn("go")]
+    steps = [e for e in events if isinstance(e, AgentToolProgress)]
+    assert [(s.tool_use_id, type(s.step).__name__) for s in steps] == [("e1", "AgentToolCall")]
 
 
 # ── the whole lane: facade → streamed turn → task → child → renderer ────────────
@@ -472,6 +510,54 @@ async def test_a_streamed_delegation_shows_its_child_reading_before_the_summary(
     assert lines[top + 3].startswith("    └ ✓ ")
 
 
+class _ChildThinksAfterReading(_DelegatesAndChildReads):
+    """The child's answer after its read takes a moment, as a model call does, so the relay is
+    waiting on its queue when the delegation ends."""
+
+    async def acomplete(
+        self, messages: list[Message], *, tools: list | None = None, system: str | None = None, **kw
+    ) -> LLMResult:
+        if _first_user_text(messages) != "DELEGATE" and any(m.role == "tool" for m in messages):
+            await asyncio.sleep(0.05)
+        return await super().acomplete(messages, tools=tools, system=system, **kw)
+
+
+def _relay_waits(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.Task[Any]]:
+    """The tasks the relay waits on its queue with, each recorded as it starts and held here, so
+    that a pending one is not collected out of sight."""
+    waits: list[asyncio.Task[Any]] = []
+    relay = loop_mod._relay_until
+
+    def spying(
+        task: asyncio.Future[Any], steps: asyncio.Queue[AgentToolProgress]
+    ) -> AsyncIterator[AgentToolProgress]:
+        get = steps.get
+
+        async def recorded() -> AgentToolProgress:
+            current = asyncio.current_task()
+            assert current is not None
+            waits.append(current)
+            return await get()
+
+        steps.get = recorded  # type: ignore[method-assign]
+        return relay(task, steps)
+
+    monkeypatch.setattr(loop_mod, "_relay_until", spying)
+    return waits
+
+
+async def test_a_finished_delegation_leaves_no_task_waiting_on_its_relay_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "notes.txt").write_text("hello from the notes\n", encoding="utf-8")
+    monkeypatch.setattr(llm_mod, "LiteLLMProvider", _ChildThinksAfterReading)
+    waits = _relay_waits(monkeypatch)
+    events = [event async for event in _delegating_agent(tmp_path).astream_turn("DELEGATE")]
+    assert any(isinstance(e, AgentToolResult) and e.tool_use_id == "task1" for e in events)
+    assert waits and all(t.done() for t in waits)
+    assert waits[-1].cancelled()  # it was still waiting when the delegation ended
+
+
 class _Hang:
     """Where the child's hanging model call is: started, cancelled, and let finish unwinding."""
 
@@ -555,6 +641,35 @@ async def test_cancelling_the_reader_mid_delegation_cancels_the_sub_agent(
     assert reader.cancelled()
     assert running.done()
     assert not loop_mod._UNWINDING
+
+
+async def test_cancelling_a_reader_the_relay_is_waiting_for_leaves_no_task_on_its_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "notes.txt").write_text("hello from the notes\n", encoding="utf-8")
+    hang = _Hang()
+    monkeypatch.setattr(llm_mod, "LiteLLMProvider", _child_hangs_after_reading(hang))
+    waits = _relay_waits(monkeypatch)
+    agent = _delegating_agent(tmp_path)
+    read_relayed = asyncio.Event()
+
+    async def read() -> None:
+        async for event in agent.astream_turn("DELEGATE"):
+            if isinstance(event, AgentToolProgress) and isinstance(event.step, AgentToolResult):
+                read_relayed.set()
+
+    reader = asyncio.ensure_future(read())
+    await asyncio.wait_for(read_relayed.wait(), timeout=5)
+    await asyncio.wait_for(hang.waiting.wait(), timeout=5)
+    await asyncio.sleep(0.05)  # the reader has asked for the next step: the relay waits for it
+    assert waits and not waits[-1].done()
+    reader.cancel()
+    await asyncio.wait_for(hang.cancelled.wait(), timeout=5)
+    [running] = loop_mod._UNWINDING
+    hang.release.set()
+    await asyncio.wait({reader, running}, timeout=5)
+    assert reader.cancelled()
+    assert waits[-1].cancelled() and all(t.done() for t in waits)
 
 
 async def test_a_cancelled_scope_around_the_reader_mid_delegation_cancels_the_sub_agent(
