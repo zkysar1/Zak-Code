@@ -325,6 +325,7 @@
     /* ── status / consent / turn-receipt rows ── */
     .row.status > .g, .row.consent > .g { color: var(--muted); font-family: var(--font-mono); }
     .row.status > .body { font: italic 12px/1.5 var(--font-mono); color: var(--muted); }
+    .row.status .err { color: var(--err); }
     /* A plan the harness changed (ADR-0112): the terminal's one line, progress and the step
        in hand; the checklist, headed by the request it serves, opens beneath it. */
     .row.plan > .g { color: var(--muted); font-family: var(--font-mono); }
@@ -417,6 +418,7 @@
     }
     #stream-status.show { opacity: 1; }
     #stream-status .spark { color: var(--brand); }
+    #status-wait { opacity: .7; }
     #jump {
       position: absolute; bottom: calc(100% + 2.2rem); left: 50%; transform: translateX(-50%);
       font: 12px/1.5 var(--font-mono); color: var(--fg);
@@ -559,7 +561,7 @@
   </main>
 
   <div class="dock">
-    <div id="stream-status" aria-hidden="true"><span class="spark">✦</span> <span id="status-text"></span></div>
+    <div id="stream-status" aria-hidden="true"><span class="spark">✦</span> <span id="status-text"></span><span id="status-wait"></span></div>
     <button type="button" id="jump">↓ latest</button>
     <div id="approval" role="alertdialog" aria-label="permission required" aria-describedby="approval-detail" hidden>
       <div class="ap-title"><span>Permission</span><span class="ap-tool" id="approval-tool"></span></div>
@@ -623,6 +625,15 @@
     deny_once: "denied",
   };
 
+  // How far a call that asks permission can reach, in the terminal's words (cli/__init__.py _TIER_LABEL,
+  // keyed by the PermissionTier names the action_required frame carries). A tier with no words here
+  // reads as its own name, as the terminal reads it, so the operator is never shown no reach at all.
+  const TIER_LABELS = {
+    READ_ONLY: "read-only",
+    WORKSPACE_WRITE: "writes inside the workspace",
+    DANGER_FULL_ACCESS: "full access — touches paths outside the workspace",
+  };
+
   const main = document.getElementById("main");
   const log = document.getElementById("log");
   const emptyState = document.getElementById("empty");  // the start screen; add() removes it
@@ -642,6 +653,7 @@
   const jump = document.getElementById("jump");
   const statusEl = document.getElementById("stream-status");
   const statusText = document.getElementById("status-text");
+  const statusWait = document.getElementById("status-wait");
   const approval = document.getElementById("approval");
   const approvalTool = document.getElementById("approval-tool");
   const approvalDetail = document.getElementById("approval-detail");
@@ -675,6 +687,8 @@
   let turnUsage = emptyUsage();                 // per-turn accumulator, reset on send and at turn end
   let turnSeq = 0;           // counts turn starts and ends; what a Stop does later is for the turn it stopped
   const STOP_CHECK_MS = 5000;  // how long a stopped turn may still show running before it is asked after (ADR-0336)
+  const WAIT_LABELS = new Set(["thinking…", "writing…", "using tools…"]);  // the status line of a turn running through its wait
+  let clockGap = null;       // the page's clock minus the server's, in seconds: the smallest difference seen (see noteClock)
   let lastPlanKey = "";      // checklist rows of the last plan drawn (ADR-0112 dedup)
   let assistantBody = null;  // current prose group (re-anchors after tool cards/status)
   let assistantText = "";    // its accumulated raw text (re-rendered on each delta)
@@ -761,8 +775,39 @@
   jump.onclick = () => { stick = true; main.scrollTop = main.scrollHeight; updateJump(); };
 
   // ── stream-status overlay: pinned above the composer, never reflows ──
-  function setStatus(label) { statusText.textContent = label; statusEl.classList.add("show"); }
+  function setStatus(label) { statusText.textContent = label; statusEl.classList.add("show"); tickWait(); }
   function hideStatus() { statusEl.classList.remove("show"); }
+
+  // The terminal's wait line, `{spinner} {verb}… (ctrl-c to interrupt · 12s)`, says how to interrupt the turn
+  // and how long it has run, so a call that goes quiet for a minute reads as working, not hung. The
+  // status line says the same under the page's own control, the Stop button, while the turn thinks,
+  // writes or runs tools: not while it waits on a permission, where the terminal pauses its line too.
+  // Whole seconds, as the terminal prints them.
+  //
+  // The seconds are read off the SERVER's clock from the turn's own start stamp, the clock its footer is
+  // timed on, because a browser's clock can be seconds or minutes from it. All the page knows of that
+  // clock is each frame's publish stamp and each watch response's `Date`, set against its own clock when
+  // they arrived. That difference is the two clocks' offset plus what the arrival took (a replayed frame
+  // adds its age), so the smallest one seen is the best reading of the offset, and a turn reads shorter
+  // than it ran, not longer. A turn whose start the page never saw (one joined after the bus evicted it)
+  // says how to interrupt it, and no seconds.
+  function noteClock(serverSeconds) {
+    if (typeof serverSeconds !== "number" || !isFinite(serverSeconds)) return;
+    const gap = Date.now() / 1000 - serverSeconds;
+    if (clockGap === null || gap < clockGap) clockGap = gap;
+  }
+  function tickWait() {
+    let hint = "";
+    if (turnActive && WAIT_LABELS.has(statusText.textContent)) {
+      hint = " (■ to interrupt";
+      if (turnAt !== null && clockGap !== null) {
+        hint += " · " + Math.floor(Math.max(0, Date.now() / 1000 - clockGap - turnAt)) + "s";
+      }
+      hint += ")";
+    }
+    statusWait.textContent = hint;
+  }
+  setInterval(tickWait, 1000);
 
   // ── the terminal's grammar, ported line for line ────────────────────────────────
   // One contract, two renderers (docs/UX.md rules 8-13, ADR-0219): every constant and branch
@@ -1010,8 +1055,20 @@
     return { total_tokens: 0, cost_usd: 0, prompt_tokens: 0, cache_read_tokens: 0, cache_unsplit_tokens: 0, cost_unpriced: false };
   }
 
+  // The terminal's word for a tool it has no word for (some_tool is SomeTool): each part between the
+  // underscores through Python's str.title(), the parts joined with nothing. A letter after a non-letter
+  // is upper-cased and every other letter lower-cased, so web3_fetch is Web3Fetch.
   function titleCase(name) {
-    return String(name).replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+    return String(name).split("_").map((part) => {
+      let afterLetter = false;
+      let out = "";
+      for (const ch of part) {
+        const cased = ch.toLowerCase() !== ch.toUpperCase();
+        out += cased ? (afterLetter ? ch.toLowerCase() : ch.toUpperCase()) : ch;
+        afterLetter = cased;
+      }
+      return out;
+    }).join("");
   }
 
   function displayName(name) { return DISPLAY_NAMES[name] || titleCase(name); }
@@ -1362,30 +1419,45 @@
 
   // ── a running delegation's steps (ADR-0435): inside its card, under the call, as the
   //    terminal draws them one level in — each sub-agent call, then its receipt when it
-  //    returns. A step whose card is gone (a replay that joined late) is dropped. A step is
-  //    keyed by its delegation, its sub-agent and its own id: the sub-agents of one batch
-  //    can mint the same ids. ──
-  function onToolProgress(ev) {
+  //    returns. A delegation whose card the page never drew (a replay that joined after its
+  //    call) has no card to hold them, and the terminal draws such a step all the same, so each
+  //    is a muted row of its own. A step is keyed by its delegation, its sub-agent and its own
+  //    id: the sub-agents of one batch can mint the same ids. ──
+  function stepLine(ev, text) {
     const entry = toolCards.get(ev.tool_use_id);
+    const line = el("div", "", text);
+    if (!entry) { add(row("status", el("span", "", "·"), line)); return line; }
+    if (!entry.steps) entry.steps = entry.card.appendChild(el("div", "sub-steps"));
+    entry.steps.appendChild(line);
+    return line;
+  }
+
+  function onToolProgress(ev) {
     const step = ev.step || {};
     const key = (id) => JSON.stringify([ev.tool_use_id, ev.agent || "", id]);
-    if (!entry) return;
+    const who = ev.agent ? ev.agent + " · " : "";
     if (step.event === "tool_call") {
-      if (!entry.steps) entry.steps = entry.card.appendChild(el("div", "sub-steps"));
       const name = displayName(step.name);
-      const who = ev.agent ? ev.agent + " · " : "";
-      const line = el("div", "", who + name + "(" + condenseArgs(step.arguments) + ")");
+      const line = stepLine(ev, who + name + "(" + condenseArgs(step.arguments) + ")");
       const receipt = line.appendChild(el("span", "", " …"));
-      entry.steps.appendChild(line);
       subSteps.set(key(step.id), { receipt, name, at: ev.at });
       follow();
       return;
     }
     const sub = subSteps.get(key(step.tool_use_id));
-    if (!sub) return;
+    const name = sub ? sub.name : displayName(step.name) || "Tool";
+    const view = toolView(name, String(step.output || ""), !!step.is_error);
+    if (!sub) {
+      // A result whose call this page never saw: the terminal's detached receipt, which names its
+      // tool when it failed, since a failure's first line does not.
+      const text = step.is_error ? "✗ " + name + " · " + view.receipt.slice(2) : view.receipt;
+      const line = stepLine(ev, who + text);
+      if (step.is_error) line.classList.add("err");
+      follow();
+      return;
+    }
     subSteps.delete(key(step.tool_use_id));
     const took = between(sub.at, ev.at);
-    const view = toolView(sub.name, String(step.output || ""), !!step.is_error);
     sub.receipt.textContent = " — " + view.receipt + (took === null ? "" : " · " + fmtDur(took));
     if (step.is_error) sub.receipt.className = "err";
   }
@@ -1545,6 +1617,7 @@
   // Server → client frames are either an AgentEvent ({event:...}) or a control frame
   // ({type:...}: action_required / error / status).
   function onFrame(frame) {
+    if (frame && typeof frame.at === "number") noteClock(frame.at);
     if (frame && typeof frame.event === "string") {
       // Any event after action_required means the prompt resolved server-side
       // (e.g. the 120s fail-closed deny) — dismiss a stale card so a late click
@@ -1576,6 +1649,9 @@
     approvedTool = displayName(frame.tool_name);
     approvalTool.textContent = approvedTool;
     approvalDetail.textContent = "";
+    if (frame.tier) {
+      approvalDetail.appendChild(el("div", "", TIER_LABELS[frame.tier] || String(frame.tier).toLowerCase().replace(/_/g, " ")));
+    }
     const args = frame.arguments || {};
     if (typeof args.command === "string" && args.command) {
       approvalDetail.appendChild(el("div", "", "$ " + args.command));
@@ -2086,6 +2162,9 @@
         }
         if (!resp.ok) throw new Error("watch " + resp.status);
         setConn("open", "connected");
+        // The server's Date (whole seconds) is a reading of its clock ahead of any frame: a page that joins
+        // a turn already running learns how long it has run from it (see noteClock).
+        noteClock(Date.parse(resp.headers.get("Date") || "") / 1000);
         if (reloadIfStale(resp.headers.get("X-Page-Digest"))) return;  // on its way to the server's page
         // A server that names no bus (an older one) never differs, so it never resets the page.
         const epoch = resp.headers.get("X-Bus-Epoch");

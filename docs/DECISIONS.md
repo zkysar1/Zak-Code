@@ -26829,3 +26829,96 @@ so the child would behave differently in order to be drawn. A sub-agent's calls 
 `tool_call` and `tool_result` events with a parent id: every consumer that counts or pairs tool calls
 (the wait line, the bench scripts, the watcher's receipts, which carry no id) would take the child's
 calls for the parent's.
+
+## ADR-0436: the web chat draws every event the terminal draws, and counts the wait the terminal counts
+
+Status: accepted. 2026-12-04. Amends ADR-0435, whose web chat dropped a step whose delegation's card it
+never drew. Builds on ADR-0185 (the block grammar and its receipts) and ADR-0219 (the web chat's tool
+cards and footer).
+
+Context. The terminal's `StreamRenderer` and the web chat's page read one stream: nine event classes
+(`text`, `thinking`, `tool_call`, `tool_result`, `tool_progress`, `status`, `task_update`, `usage`,
+`done`), the watch markers only the page reads (`user_message`, `session_rotated`) and its control
+frames (`action_required`, `error`, `status`). The page's grammar block was ported from the renderer
+line for line (ADR-0219) and `tests/test_webclient_parity.py` pins its receipts, rows and footer against
+the terminal's, but nothing gave both renderers the same event and read what each drew, so what lives
+outside that block went unchecked. Walked through both, class by class, the page carried the
+terminal's information for every class except in four places:
+
+1. The wait line. The terminal's `{spinner} {verb}… (ctrl-c to interrupt · 12s)` says how to stop the
+   turn and how long it has run. The page's status line said `thinking…` and no more, so a model call
+   or a delegation that went quiet for a minute read as a page that had hung.
+2. The permission panel's reach. The terminal names how far a call reaches (`read-only`, `writes inside
+   the workspace`, `full access — touches paths outside the workspace`) above the exact arguments. The
+   approval card showed the tool, the arguments and the reason, and not that line, the one that says
+   how much is being asked for.
+3. A delegation step with no card. ADR-0435 had the page drop a step whose delegation's card it never
+   drew, and the terminal draws it. A page that joined a turn after a delegation's call (a reload, a
+   second tab, a chat opened from the list while its turn ran) showed nothing of work the terminal
+   showed.
+4. A tool with no display name. The terminal draws `some_new_tool` as `SomeNewTool`; the page drew
+   `Some New Tool`.
+
+Decision.
+1. The status line carries the wait line's hint while the turn thinks, writes or runs tools:
+   ` (■ to interrupt · 12s)`, `■` being the face the Send button takes while a turn runs. The seconds
+   are whole and truncated, as the terminal prints them. While the turn waits on a permission, as the
+   terminal pauses its line for one, and once the turn ends, there is no hint. The hint is set with the
+   label and counted on by a timer of one second.
+2. The seconds are the turn's own, from its `user_message` stamp, read against the SERVER's clock: the
+   clock its footer is timed on, where a browser's can sit seconds or minutes off. All the page knows
+   of that clock is each frame's publish stamp and the `Date` of its watch response, set against its
+   own clock as they arrive. Each difference is the two clocks' offset plus what the arrival took (a
+   replayed frame adds its age), so the page keeps the smallest it has seen. The figure then agrees
+   with the footer's elapsed time on any page whatever that page's clock says, and can read short of
+   the truth, never long. The `Date` is what tells a page that joins a turn already under way how long
+   it has run. A clock that steps back mid-turn reads `0s`. A turn whose start the page never saw (the
+   bus no longer holds it) says how to interrupt it and carries no seconds.
+3. The approval card's detail opens with how far the call reaches, in the terminal's words, then the
+   exact arguments and the reason. A tier with no words reads as its lower-cased name with spaces, as
+   the terminal's does.
+4. A delegation step whose card the page never drew is a muted `·` row of its own, in the terminal's
+   words: a call as `task 2 · Search(x)` with its receipt after a dash and its duration when it
+   returns; a result whose call the page never saw as the terminal's detached receipt, which names its
+   tool when it failed (`task 2 · ✗ Read · exited with code 1`, in the error colour); and a step still
+   running when the turn ends marked `interrupted`. A step whose card is drawn goes in the card, as
+   ADR-0435 has it. This replaces ADR-0435's "dropped".
+5. A tool with no display name of its own is titled as the terminal titles it: each part between the
+   underscores through `str.title()`, the parts joined with nothing.
+6. docs/UX.md gains "Event parity: terminal ↔ web": what each surface draws for each event and for the
+   surfaces around the stream, and which fields neither draws, with a reason on every row that is not
+   a plain match.
+
+Consequences. For every class on the stream the page carries what the terminal carries, in the page's
+own look, and the table says so in one place. A page that joined late shows the delegation steps the
+terminal shows, one row each in a transcript that did not have them before. The status line gains a
+second element for the hint. Nothing on the server or the wire changes.
+
+Tests. `tests/test_webclient_event_parity.py` holds twenty-eight, each the page's own script run under
+node on the frames the server sends. The parity table: one case per class the wire names (a class
+added to the stream without a case fails) that gives the terminal's `StreamRenderer` and the page the
+same events and asserts both carry the same words. The wait line: the seconds right by the server's
+clock whether the page's reads the same as it, an hour ahead or ninety seconds behind; a clock stepped
+back reading `0s`; the hint set with the label and not a tick later; the hint through thinking,
+writing and tools; a page that joins a running turn reading its seconds off the `Date`, and one that
+never saw the turn begin carrying none; no hint while a permission waits, and none after the turn
+ends. The permission card: the three tiers' words and an unknown tier's. A delegation's steps with no
+card: each drawn as the terminal draws it, the failed one with its tool named and in the error colour
+on a row that keeps the row's look. Tools with no display name: the terminal's own named tools and
+eleven spellings it has no name for, each titled as the terminal titles it. Eighteen sabotages are
+each caught, one per link: the hint never set, no timer, seconds with no turn start, seconds rounded
+and not truncated, no clamp at zero, the largest difference kept and not the smallest, no frame
+stamps, no `Date`, a hint while a permission waits, a hint after the turn ends, a label set with no
+hint, no tier line, an unknown tier left raw, a step dropped, its receipt unnamed, its failure losing
+the row's class, its failure left uncoloured, and a name cased by spaces. Each was applied with the
+file green before it, turned at least one test red, was restored byte for byte and left the file
+green. Against the page as it stood on main, eighteen of the twenty-eight fail; the ten that pass are
+the coverage test and the nine cases for classes the page already drew, which is what the table is
+there to hold.
+
+Alternatives rejected. The seconds from the page's own clock, counted from when the page sees the turn
+begin: a page that joins late would start from zero mid-turn, a reload would restart it, and a browser
+clock off the server's would put the page and the footer on two figures for one turn. The server
+sending the seconds: a frame a second per turn onto a ring that holds five thousand events, for a
+figure the page can read. Keeping ADR-0435's drop: it hides from a page that joined late what the
+terminal shows to one that did not.
