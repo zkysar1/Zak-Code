@@ -26926,18 +26926,19 @@ its mark, the failed one with its tool named and in the error colour on a row th
 look. A result with no card marked as the terminal marks it, and the prose after a row with no card
 opening below it, for a step and for a result. A status message of several lines keeping its breaks.
 Tools with no display name: the terminal's own named tools and eleven spellings it has no name for,
-each titled as the terminal titles it. Twenty-five sabotages are each caught, one per link: the hint
+each titled as the terminal titles it. Twenty-eight sabotages are each caught, one per link: the hint
 never set, no timer, seconds with no turn start, seconds rounded and not truncated, no clamp at zero,
 the largest difference kept and not the smallest, no frame stamps, no `Date`, a hint while a
 permission waits, a hint after the turn ends, a label set with no hint, no tier line, an unknown tier
 left raw, a step dropped, its receipt unnamed, its failure losing the row's class, its failure left
 uncoloured, a name cased by spaces, a card-less success with no mark, a card-less success left blank,
 a card-less step on a row of another kind, the prose not re-opened after a card-less step or after a
-card-less result, a card-less result left unmarked, and a status row folding its lines. Each was
-applied with the file green before it, turned at least one test red, was restored byte for byte and
-left the file green. Against the page as it stood on main, twenty-two of the thirty-two fail; the ten
-that pass are the coverage test and the nine cases for classes the page already drew, which is what
-the table is there to hold.
+card-less result, a card-less result left unmarked, a card-less result on a row of another kind, a
+card-less result with another dot, a status row folding its lines, and a later declaration undoing
+its line breaks. Each was applied with the file green before it, turned at least one test red, was
+restored byte for byte and left the file green. Against the page as it stood on main, twenty-two of
+the thirty-two fail; the ten that pass are the coverage test and the nine cases for classes the page
+already drew, which is what the table is there to hold.
 
 Alternatives rejected. The seconds from the page's own clock, counted from when the page sees the turn
 begin: a page that joins late would start from zero mid-turn, a reload would restart it, and a browser
