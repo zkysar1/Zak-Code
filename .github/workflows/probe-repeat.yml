@@ -42,17 +42,18 @@ jobs:
           PROBE_N: "300"
         run: |
           fail=0
-          for mode in plain plain plain watch watch watch; do
+          for mode in watch watch plain; do
             if [ "$mode" = watch ]; then export PROBE_WATCH=1; else unset PROBE_WATCH; fi
             echo "=== $mode $(date -u +%H:%M:%S)"
             log="$RUNNER_TEMP/probe-$mode-$RANDOM.log"
-            uv run --no-sync pytest -q -p no:cacheprovider --basetemp "$RUNNER_TEMP/zak code tmp $RANDOM" tests/test_000_probe_repeat.py > "$log" 2>&1
-            rc=$?
+            rc=0
+            uv run --no-sync pytest -q -p no:cacheprovider -x --basetemp "$RUNNER_TEMP/zak code tmp $RANDOM" tests/test_000_probe_repeat.py > "$log" 2>&1 || rc=$?
             echo "mode=$mode rc=$rc"
             tail -n 4 "$log"
             if [ $rc -ne 0 ]; then
               fail=1
-              grep -n -E "PENDING|coro=|Timeout|FAILED|Stack of|test_000_probe_repeat.py::" "$log" | head -60
+              grep -n -E "PENDING|Timeout|FAILED|Stack of|test_000_probe_repeat.py::" "$log" | head -20
+              grep -n -A70 "PENDING" "$log" | head -160
             fi
           done
           exit $fail
