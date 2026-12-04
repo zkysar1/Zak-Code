@@ -26992,8 +26992,8 @@ directory with its own `.env`: the value in use for `ZAKCODE_FALLBACK_MODEL` was
 the directory's, and `env_source` named it `env`, the real environment. litellm is imported before
 `load_settings()` runs, and `load_settings()` never overrides what is already set
 (`src/zakcode/config.py`), so the checkout's file outranked both files Zak Code documents and was
-reported as something the operator had exported. ADR-0333's take-back covers only what `load_settings()` exported, so a re-exec'd process
-kept those values too.
+reported as something the operator had exported. ADR-0333's take-back covers only what
+`load_settings()` exported, so a re-exec'd process kept those values too.
 
 Decision.
 1. `zakcode.providers.litellm_provider`, the module that imports litellm first on every route that
@@ -27022,9 +27022,17 @@ or HIPAA mode written only in such a file no longer reaches a run started elsewh
 settings belong in `~/.zakcode/.env`, the directory's own `.env` or the real environment, and
 `LITELLM_MODE=DEV` restores the old load. From the checkout itself, its `.env` still reaches what
 `load_settings()` reads, but no longer litellm's own import-time variables (the choice of its
-bundled price map among them), nor the names Zak Code reads from the environment without or before
-`load_settings()`: `ZAKCODE_TRUSTED_PLUGINS`, `ZAKCODE_AUTH_TOKEN` for `cli --server` and
-`say --url`, `ZAKCODE_LOG_LEVEL` and `ZAKCODE_ASCII`. A provider built from `Settings()` without
+bundled price map among them), nor what Zak Code reads from the environment without or before
+`load_settings()`, among it `ZAKCODE_HOME` (`load_settings()` finds the user file before it exports
+this directory's, so that run reads the default home's `.env`, and a session store opened before it
+sits in the default home while later lookups use the named one), `ZAKCODE_TRUSTED_PLUGINS`,
+`ZAKCODE_AUTH_TOKEN` for `cli --server` and `say --url`, `ZAKCODE_NO_SPINNER` and
+`ZAKCODE_INPUT_FRAME` under `cli --server`, `ZAKCODE_LOG_LEVEL`, `ZAKCODE_ASCII` for the glyphs
+chosen at import, and `ZAKCODE_SPEND_LEDGER` in a process that builds `Settings()` without
+`load_settings()` (`src/zakcode/config.py`, `src/zakcode/cli/__init__.py`,
+`src/zakcode/cli/_layout.py`, `src/zakcode/providers/spend_gate.py`). The opt-in live tests read
+`LIVE_TESTS` and `ZAKCODE_LIVE_MODEL` before any settings load, so a model named only in a checkout
+`.env` gives way to the metered default. A provider built from `Settings()` without
 `load_settings()` still gets the `ZAKCODE_*` values `Settings` reads from the working directory's
 `.env`, but no key under a provider's own name (`OPENAI_API_KEY` and the like), which only the
 export put in the environment (`bench/veto_door.py probe` now calls `load_settings()`).

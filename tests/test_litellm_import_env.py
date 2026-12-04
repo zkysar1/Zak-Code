@@ -1,8 +1,9 @@
 """Zak Code imports litellm without litellm's own ``.env`` load (ADR-0437).
 
-Every case runs in a fresh interpreter whose environment names no ``LITELLM_MODE`` unless the case
-sets one: the suite's own environment may name one, and a child that inherited it would prove
-nothing. The child counts the calls made to ``dotenv.load_dotenv`` while the module is imported.
+The import cases run in a fresh interpreter, given only the environment names it needs: no
+``LITELLM_MODE`` unless the case sets one, since a child that inherited one would prove nothing, and
+no key, since a failing case can print what the child was given. The child counts the calls made to
+``dotenv.load_dotenv`` while the module is imported. The other cases enter the context in process.
 """
 
 from __future__ import annotations
@@ -33,21 +34,54 @@ print(json.dumps({"litellm_imported": "litellm" in sys.modules, "dotenv_loads": 
 """
 
 
-def _import_in_fresh_interpreter(module: str, **extra: str) -> Any:
-    env = {k: v for k, v in os.environ.items() if k != "LITELLM_MODE"}
+#: The names a fresh interpreter needs from this environment, and no others: a failing assertion
+#: or a timed-out child can print the frames that hold what the child was given.
+_CHILD_NEEDS = (
+    "APPDATA",
+    "COMSPEC",
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LD_LIBRARY_PATH",
+    "LOCALAPPDATA",
+    "PATH",
+    "PATHEXT",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "USERPROFILE",
+    "WINDIR",
+    "ZAKCODE_HOME",
+)
+
+
+def _child_env(mode: str | None) -> dict[str, str]:
+    env = {name: os.environ[name] for name in _CHILD_NEEDS if name in os.environ}
     env.update(
         PYTHONPATH=str(_ROOT / "src"),
         PYTHONDONTWRITEBYTECODE="1",
         LITELLM_LOG="ERROR",
         LITELLM_LOCAL_MODEL_COST_MAP="True",
-        **extra,
     )
+    if mode is not None:
+        env["LITELLM_MODE"] = mode
+    return env
+
+
+# No ``**kwargs`` here: pytest 9.0.3 prints the locals after one as arguments, the child's
+# environment among them.
+def _import_in_fresh_interpreter(module: str, mode: str | None = None) -> Any:
     result = subprocess.run(
         [sys.executable, "-c", _PROBE, module],
         capture_output=True,
         text=True,
         timeout=100,
-        env=env,
+        env=_child_env(mode),
         check=False,
     )
     assert result.returncode == 0, result.stderr
@@ -62,7 +96,7 @@ def test_importing_zakcode_runs_no_dotenv_load_and_leaves_no_mode_behind(module:
 
 def test_a_mode_the_environment_names_is_kept() -> None:
     # Also the control on the count: in DEV, litellm's own calls are seen.
-    seen = _import_in_fresh_interpreter("zakcode.providers", LITELLM_MODE="DEV")
+    seen = _import_in_fresh_interpreter("zakcode.providers", "DEV")
     assert seen["mode_after"] == "DEV"
     assert seen["dotenv_loads"] >= 1
 
