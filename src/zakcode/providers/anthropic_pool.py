@@ -807,8 +807,11 @@ class PoolRuntime:
         this call booked: a call booked unpriced, or a row that could not be written. A booking
         that fails at any step is logged and the call goes on, as a row that cannot be written
         does: the call already happened and was billed, so what it cost is not in the month's
-        figure, and the month is held. No Exception raises out of it, so a failed booking cannot
-        replace what ended a stream. Two things pass through: the clock it reads first, whose
+        figure, and the month is held. A failed booking does not raise out of it, and so cannot
+        replace what ended a stream, with one exception: a logging handler whose ``emit`` raises
+        lets its error out, because a failed booking is logged here before the month is held, and
+        that failure then leaves the card unheld (a row the ledger itself could not write is held
+        before it is logged). Two other things pass through: the clock it reads first, whose
         default is ``datetime.now``, and a BaseException such as KeyboardInterrupt.
         """
         with self.pool.lock:

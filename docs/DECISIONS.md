@@ -26812,14 +26812,17 @@ Decision.
 12. A call that could not be booked holds the month. `PoolRuntime.record` counts a call and writes its row. A step of
    it that raises is logged, `PoolLedger.lose` holds the month for the process as a row that could not be written does
    (decision 4), and the call goes on: it already happened and was billed, and what it cost is not in the month's
-   figure. So no Exception raises out of `record` (it reads the clock before the handler, and the clock is
-   `datetime.now`; a BaseException such as KeyboardInterrupt is not caught), and a booking made in a stream's cleanup,
-   on a close, a cancellation or a collection, cannot replace what ended the stream or surface from a task nobody
-   awaits. The handler is in `record` and not in the stream's cleanup, because a finished stream and a buffered call
-   reach the ledger through `record` too, and the hold is made there. No input was found that makes a step of it
-   raise, and the handler is for the one not found: without it a failed booking left the month vouched, because only
-   the write of a row held a month. The reason a refused call carries is the one for a row that could not be written,
-   since the file lacks the call's row either way.
+   figure. So a failed booking raises no Exception out of `record`, and a booking made in a stream's cleanup, on a
+   close, a cancellation or a collection, cannot replace what ended the stream or surface from a task nobody awaits,
+   with one exception: a logging handler whose `emit` raises lets its error out, because `record` logs a failed
+   booking before it holds the month, so that failure then leaves the card unheld (a row the ledger itself could not
+   write is held before it is logged; Not claimed). Two other things pass through: an error of the clock, which
+   `record` reads before the handler and which is `datetime.now`, and a BaseException such as KeyboardInterrupt, which
+   is not caught. The handler is in `record` and not in the stream's cleanup, because a finished stream and a buffered
+   call reach the ledger through `record` too, and the hold is made there. Apart from such a logging handler, nothing
+   was found that makes a step of it raise, and the handler in `record` is for what was not found: without it a failed
+   booking left the month vouched, because only the write of a row held a month. The reason a refused call carries is
+   the one for a row that could not be written, since the file lacks the call's row either way.
 
 Alternatives rejected. Lifting the failed-write hold at the next write that lands (decision 4). Booking an unpriced
 call at a fallback rate (decision 5), or an unfinished stream as the sibling policy does, at an output of 1 (decision
@@ -26874,7 +26877,16 @@ unpriced, so the first one holds the card, and a session already seated carries 
 the cap. That a seat is checked again once it is made: a session on the card stays there past the cap and past a month
 that goes bad, as in the sibling policy (its Rule 3), and only a move is decided on the month as it is. That a hold
 outlasts the process: a failed write, or a call that could not be booked, is remembered only in memory, and an
-unpriced row is read back from the file. That a ledger which blocks is survived: a read or a write that does not
+unpriced row is read back from the file. That `record` never raises: besides the clock and a BaseException, a logging
+handler whose `emit` raises lets its error out of it, and a booking that fails in `record` is logged before the month
+is held, so that failure leaves the card unheld; holding the month first and keeping the handler's error in would end
+that, and neither is done. That a named ledger directory has to exist to vouch for the month: one that does not exist
+counts as a month with nothing booked, and the first booking makes it (decision 9: a directory counts as named for
+sharing by being named), so a run whose share is not mounted, or whose path is mistyped, starts a ledger of its own
+and vouches for it. Creating only the per-user default directory, and withholding the card for a named directory that
+is absent, would end that; it is left for its own change, and should be settled, with the provider-side spend limit
+above, before the card-billed account serves a `prod` run.
+That a ledger which blocks is survived: a read or a write that does not
 return (a FIFO in the file's place, or a network mount that has gone away) holds the pool's lock with it, and every
 other session's request waits behind it, so a stall holds back every call and spends nothing. Opening the file without
 blocking and refusing what is not a regular file would end the FIFO case, and the mount case cannot be bounded without
