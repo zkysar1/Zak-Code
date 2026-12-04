@@ -850,11 +850,35 @@ def test_startup_keeps_a_different_say(tmp_path: Path) -> None:
         agent_for=lambda session: _TimedAgent(session, seen, [], [0.0]),
     )
 
+    import io
+    import threading
+
+    diagnostics: list[threading.Timer] = []
+
     async def scenario() -> None:
         await app.state.start_consumer()
         await _until(lambda: len(seen) >= 1, timeout=3)
+        loop = asyncio.get_running_loop()
 
-    asyncio.run(scenario())
+        def show_pending_tasks() -> None:
+            out = io.StringIO()
+            for task in asyncio.all_tasks(loop):
+                out.write(f"PENDING {task.get_name()} cancelling={task.cancelling()}\n")
+                out.write(f"  coro={task.get_coro()!r}\n")
+                task.print_stack(file=out)
+            print(out.getvalue())
+            loop.stop()
+
+        timer = threading.Timer(25.0, lambda: loop.call_soon_threadsafe(show_pending_tasks))
+        timer.daemon = True
+        timer.start()
+        diagnostics.append(timer)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        for timer in diagnostics:
+            timer.cancel()
     assert "operator typed this" in seen, (
         f"the non-matching say was dropped by startup instead of being delivered: {seen}"
     )
