@@ -10,8 +10,10 @@ default is guaranteed to land in time. ``setdefault`` so an operator's explicit
 ``LITELLM_LOG`` always wins. (D20 rider; the CLI keeps a harmless backstop.)
 
 litellm also loads a ``.env`` of its own while it is imported, found by walking up from
-its install folder, unless ``LITELLM_MODE`` says otherwise (ADR-0437;
-https://raw.githubusercontent.com/BerriAI/litellm/v1.86.2/litellm/__init__.py). The
+its install folder (from the working directory under ``python -c`` or ``python -m``), unless
+``LITELLM_MODE`` says otherwise (ADR-0437;
+https://raw.githubusercontent.com/BerriAI/litellm/v1.86.2/litellm/__init__.py and
+https://raw.githubusercontent.com/theskumar/python-dotenv/v1.2.2/src/dotenv/main.py). The
 provider therefore imports litellm inside :func:`litellm_import_mode`.
 """
 

@@ -71,17 +71,20 @@ def test_a_mode_the_environment_names_is_kept() -> None:
 def test_the_context_leaves_a_named_mode_alone(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LITELLM_MODE", mode)
     with _env.litellm_import_mode():
-        assert os.environ["LITELLM_MODE"] == mode
-    assert os.environ["LITELLM_MODE"] == mode
+        inside = os.environ.get("LITELLM_MODE")
+    # Locals first: a failing assert that reads ``os.environ`` can print the environment.
+    after = os.environ.get("LITELLM_MODE")
+    assert (inside, after) == (mode, mode)
 
 
 def test_the_context_takes_its_mode_back_when_the_import_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("LITELLM_MODE", raising=False)
+    inside = None
     with pytest.raises(ImportError), _env.litellm_import_mode():
-        assert os.environ["LITELLM_MODE"] == "PRODUCTION"
+        inside = os.environ.get("LITELLM_MODE")
         raise ImportError("litellm could not be imported")
-    # Read into a local first: a bare ``in`` assert would print the environment when it fails.
     present = "LITELLM_MODE" in os.environ
+    assert inside == "PRODUCTION"
     assert not present
