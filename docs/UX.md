@@ -707,7 +707,7 @@ here.
 | `tool_result` | `└` receipt with its duration, then the rows at their caps (rules 8–11); a result with no call is a detached receipt | the card's receipt and rows; a result with no card is a muted row marked `✓` or `✗` as the terminal marks it (ADR-0436) |
 | `tool_progress` | a sub-agent's step one level in under its delegation's call line, `task N ·` naming the sub-agent in a batch; a step with no call line to sit under is drawn all the same, its failure naming its tool | a muted line in the delegation's card, its receipt after a dash; a step with no card is a muted `·` row of its own, in the same words and with its mark (ADR-0436) |
 | `status` | `·` row; each line of the message on a line of its own | `·` row; the message's line breaks kept (ADR-0436) |
-| `task_update` | the one plan line, once per plan | the same line in a `☰` row; a click opens the checklist |
+| `task_update` | the one plan line, once per plan | the same line in a `☰` row; a click opens the checklist, headed by the request it serves |
 | `usage` | adds into the turn's footer | adds into the turn's footer |
 | `done` | state-colored footer (rule 13): the stop's label and its suffixes, iterations, tokens, cost, elapsed, `HH:MM` | the same words in the state-colored turn-receipt row |
 
@@ -721,17 +721,20 @@ here.
 | a chat switch (`session_rotated`, a watch marker) | none: the terminal holds one session | the page follows the workspace's active chat |
 
 **Terminal only, by design.** What the REPL owns around the stream: the zakpick advisory (a
-one-time tip, counted across turns from `done.routed_category`, that sends the operator to `/cost`,
-a slash command the page does not have), the status line a workspace configures (a command's first
-line, printed after a turn), the continuation the REPL queues for an unattended session at an idle
-prompt, and a cockpit pane's notice that a web app serves the workspace or has stopped. None is an
-event on the stream, so the page never receives one, and each is about the terminal itself: a slash
-command, a prompt, a pane.
+one-time tip, counted across turns from `done.routed_category` and `.routed_escalated`, that sends
+the operator to `/cost`, a slash command the page does not have), the status line a workspace
+configures (a command's first line, printed after a turn), the continuation the REPL queues for an
+unattended session at an idle prompt, and a cockpit pane's notice that a web app serves the
+workspace or has stopped. None is an event on the stream, so the page never receives one, and each
+is about the terminal itself: a slash command, a prompt, a pane.
 
 **Web only.** Artifact links under a tool card (`tool_result.artifacts`), the reasoning text in a
-`thinking` card, and an error card for a frame the page has no case for (none on the stream today).
+`thinking` card, the request a plan serves (`task_update.request`) as the checklist's first line,
+and an error card for a frame the page has no case for (none on the stream today).
 
 **Neither draws**, though the stream carries them for a client that wants them: `tool_result.data`,
-`task_update.tasks`, `.finished`, `.total`, `.complete` and `.quality`, `done.trace`,
-`.routed_category` and `.routed_escalated`, and the `data` and `artifacts` of a delegation's step
-(`tool_progress.step`), whose artifacts the page leaves out though it draws a top-level result's.
+`task_update.tasks`, `.finished`, `.total`, `.complete` and `.quality`, `done.trace`, and the `data`
+and `artifacts` of a delegation's step (`tool_progress.step`), whose artifacts the page leaves out
+though it draws a top-level result's. What hangs off a record a surface does draw is not listed
+field by field: a usage record's `cache_creation_tokens` and `reasoning_tokens`, an artifact's
+`mime_type` and `sha256`.
