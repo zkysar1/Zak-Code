@@ -28,6 +28,17 @@ import pytest
 # Set before the imports below, which import litellm; the subprocesses a test starts inherit it.
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
+# Nor may litellm load a developer's .env into every test process. While it is imported, it calls
+# load_dotenv() unless LITELLM_MODE is set to something other than DEV, and that search walks up
+# from litellm's own folder, not the working directory, so a virtual environment inside a checkout
+# reaches the checkout's .env: a developer's settings turned tests red while CI, whose checkout has
+# no .env, stayed green. Set before the imports below; the subprocesses a test starts inherit it.
+# Sources, at the versions uv.lock pins:
+# https://raw.githubusercontent.com/BerriAI/litellm/v1.86.2/litellm/__init__.py
+# https://raw.githubusercontent.com/theskumar/python-dotenv/v1.2.2/src/dotenv/main.py
+os.environ["LITELLM_MODE"] = "PRODUCTION"
+
+from zakcode.config import drop_dotenv_exports  # noqa: E402
 from zakcode.messages import Message  # noqa: E402
 from zakcode.providers.base import Capabilities, LLMResult, Provider  # noqa: E402
 
@@ -52,6 +63,24 @@ def _register_test_model_entries() -> None:
 
 
 _register_test_model_entries()
+
+
+@pytest.fixture(autouse=True)
+def _restore_environment() -> Iterator[None]:
+    """Put the environment back after every test, so one test's exports never reach the next.
+
+    ``load_settings()`` exports the working directory's ``.env`` into ``os.environ``, where it
+    stays for the life of the process. pytest runs from the checkout root, so a test that loads
+    settings from there reads the developer's own ``.env`` and every later test ran on it: with
+    the import-time load above already closed, a full run on such a box still failed the two
+    HIPAA startup-gate tests on a ``fallback_model`` an earlier test had exported.
+    """
+    saved = dict(os.environ)
+    yield
+    drop_dotenv_exports()
+    for name in set(os.environ) - set(saved):
+        del os.environ[name]
+    os.environ.update(saved)
 
 
 @pytest.fixture(autouse=True)
