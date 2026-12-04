@@ -26737,9 +26737,10 @@ Decision.
    the summary numbers them) and `step`, the sub-agent's own `AgentToolCall` or `AgentToolResult`.
 2. `AgentLoop` takes `tool_observer`. `_execute_tool_call`, the one path every tool call runs through,
    tells it each call at the start, its arguments unredacted, and each result at the end, its output
-   after the credential redaction; the redaction covers the output only, so a result's `data` and
-   `artifacts` are told as the tool returned them. An observer that raises is logged at debug level and
-   the call goes on. Only a sub-agent's loop gets one; every other loop tells no one.
+   after the credential redaction. The redaction covers the output as it stands when it runs and
+   nothing else: a result's `data` and `artifacts` are not redacted, and text the loop adds to an
+   output afterwards is not scanned again. An observer that raises is logged at debug level and the
+   call goes on. Only a sub-agent's loop gets one; every other loop tells no one.
 3. `ToolContext.progress` carries a reporter to the tool. A streamed turn sets it for a delegation call
    (`task`, `Task`, `Agent`), runs that call as a task, and yields each step reported as an
    `AgentToolProgress` the moment it lands, as `_statuses_until` relays a compaction's notices; then it
@@ -26751,14 +26752,17 @@ Decision.
    The cancelled task unwinds on its own, its sub-agents' cleanup included, and is held in a
    module-level set until it has, because the event loop keeps a task only weakly. A stream held open
    and left unread does not stop it: the delegation runs on, as a compaction does (ADR-0100), and the
-   steps it reports queue, with no cap, until the reader pulls again. By default a delegation has no
-   ceiling of its own: no iteration ceiling unless the embedder passes `max_iterations` or `budget`,
-   no cost or token ceiling unless `max_cost_usd` or `max_tokens` is set, and no time limit. What can
-   end it early is what ends any turn: each model call keeps its own timeout and its 900 s rate-limit
-   retry horizon, and the loop's stuck ladder, the doom-loop detector included, stops a sub-agent that
-   stops making progress; one that keeps making progress runs until it finishes. No limit on how long
-   a step may wait to be read was added, since such a limit cannot tell a reader that has gone from
-   one that is slow. The facade's `astream_turn` says to close a stream its reader stops reading, which
+   steps it reports queue, with no cap, until the reader pulls again. By default nothing limits how
+   long a delegation runs: no iteration ceiling unless `max_iterations` is passed, no cost or token
+   ceiling unless `max_cost_usd` or `max_tokens` is set, and no time limit unless a served run sets
+   `run_max_duration`. The first three bound it through the turn's shared budget, so an embedder that
+   passes its own `budget=` bounds it by that budget's ceilings instead. A budget also caps how many
+   sub-agents one turn may start, 32 unless an embedder's own says otherwise. What can end a sub-agent
+   early is what ends any turn: a model call that fails for good (each keeps its own timeout and its
+   900 s rate-limit retry horizon), and the loop's stuck ladder, the doom-loop detector included,
+   which stops a sub-agent that stops making progress; one whose calls succeed and that keeps making
+   progress runs until it finishes. No limit on how long a step may wait to be read was added, since
+   such a limit cannot tell a reader that has gone from one that is slow. The facade's `astream_turn` says to close a stream its reader stops reading, which
    cancels the delegation. The buffered turn sets nothing, and every other call runs as it did.
 4. The task tool hands each child a reporter labelled for it, through `SubAgentSpawner.spawn(progress=)`,
    when the context carries one and the spawner's `spawn` declares `progress` or takes any keyword. A
