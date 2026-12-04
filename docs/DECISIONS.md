@@ -26967,3 +26967,59 @@ clock off the server's would put the page and the footer on two figures for one 
 sending the seconds: a frame a second per turn onto a ring that holds five thousand events, for a
 figure the page can read. Keeping ADR-0435's drop: it hides from a page that joined late what the
 terminal shows to one that did not.
+
+## ADR-0437: litellm's import-time `.env` load is off
+
+Status: accepted. 2026-12-04. Builds on D20 (the per-user config home) and ADR-0333 (a re-exec takes
+back what a `.env` exported).
+
+Context. Zak Code reads two `.env` files on purpose: the one in the invocation directory and the
+user's, `~/.zakcode/.env` (D20). litellm read a third. While it is imported it calls
+`load_dotenv()` unless `LITELLM_MODE` is set to something other than `DEV`
+(https://raw.githubusercontent.com/BerriAI/litellm/v1.86.2/litellm/__init__.py), and
+`python-dotenv` searches upward from the importing file's folder, starting from the working
+directory only in an interactive interpreter, under a trace function or in a frozen build
+(https://raw.githubusercontent.com/theskumar/python-dotenv/v1.2.2/src/dotenv/main.py). For an install
+whose virtual environment sits inside a checkout, that search reaches the checkout's `.env` from any
+directory.
+
+Measured on 2026-12-04 with litellm 1.86.2 and python-dotenv 1.2.2 on such an install, from a
+directory with its own `.env`: the value in use for `ZAKCODE_FALLBACK_MODEL` was the checkout's, not
+the directory's, and `env_source` named it `env`, the real environment. litellm is imported before
+`load_settings()` runs, and `load_settings()` never overrides what is already set, so the checkout's
+file outranked both files Zak Code documents and was reported as something the operator had
+exported. ADR-0333's take-back covers only what `load_settings()` exported, so a re-exec'd process
+kept those values too.
+
+Decision.
+1. `zakcode.providers.litellm_provider`, the module that imports litellm first on every route,
+   imports it inside `_env.litellm_import_mode()`: when the environment names no mode,
+   `LITELLM_MODE=PRODUCTION` is set for that import and removed as soon as it returns. In litellm
+   1.86.2 nothing else reads it outside the proxy's own command line, which Zak Code does not
+   run. It is removed because a program the agent starts inherits the process environment, and
+   that program's own litellm would otherwise stop loading its own `.env`.
+2. A `LITELLM_MODE` set in the real environment is left as it is, so `LITELLM_MODE=DEV` brings the
+   load back. A mode written in a `.env` file does not: those files are read after litellm is
+   imported.
+
+Consequences. What an install gains: the resolution order in `docs/CONFIG.md` holds, `zakcode info`
+names real sources, and a run no longer takes settings and keys from a file that neither its
+directory nor the user's config home points at. The same upward search reaches any `.env` above an
+installed copy, one in the home directory included, so this holds for a tool install too. What it
+loses: a developer who ran Zak Code from a subdirectory of the checkout, or from another project, and
+counted on the checkout's `.env` for keys no longer gets them. Keys belong in `~/.zakcode/.env` or
+the real environment, the `.env` of the directory a run starts in still applies, and
+`LITELLM_MODE=DEV` restores the old load. A program that imports litellm before Zak Code keeps
+litellm's own behaviour, since the load has already run by then.
+
+Tests. `tests/test_litellm_import_env.py` imports in a fresh interpreter whose environment names no
+mode, with `dotenv.load_dotenv` counted: importing `zakcode`, `zakcode.providers` or `zakcode.cli`
+calls it not at all and leaves no `LITELLM_MODE` behind, and with `LITELLM_MODE=DEV` the count sees
+litellm's call and the variable stays. Importing outside the context, not setting the mode in it,
+or leaving the mode behind afterwards each fail the three route cases, and ignoring a mode the
+environment names fails the fourth.
+
+Alternatives rejected. Leaving the load on: the file it finds outranks both documented ones and is
+reported as the operator's own. Setting the variable and leaving it, as with `LITELLM_LOG`: it would
+change which `.env` other programs load, not only Zak Code's. Setting it only in the test suite: the
+suite would then agree with CI while every dev install kept the third file.

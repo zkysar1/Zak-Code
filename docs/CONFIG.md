@@ -14,6 +14,10 @@ Lowest → highest precedence; closer to the invocation wins, explicit env alway
 | process environment | real env vars | always wins over both files |
 | explicit overrides | `load_settings(**kw)` / CLI flags | always wins |
 
+litellm would load a further `.env` of its own while it is imported, found by walking up from its
+install folder; Zak Code turns that off for its own import (ADR-0437), and `LITELLM_MODE=DEV` set in
+the real environment turns it back on.
+
 The user config home is `~/.zakcode` (`%USERPROFILE%\.zakcode` on Windows); the
 `ZAKCODE_HOME` env var overrides the directory (tests / portable installs). It is a
 **config home only** — it is never treated as a workspace root. Contents: `.env`, and the

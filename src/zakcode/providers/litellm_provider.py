@@ -28,8 +28,6 @@ from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from typing import Any
 
 import httpx
-import litellm
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 from zakcode.config import Settings
 from zakcode.messages import (
@@ -39,6 +37,7 @@ from zakcode.messages import (
     ToolResultBlock,
     ToolUseBlock,
 )
+from zakcode.providers import _env
 from zakcode.providers.anthropic_pool import NO_MEMBER, AnthropicPoolRing, PoolEmpty, ring_for
 from zakcode.providers.base import (
     AuthError,
@@ -101,6 +100,10 @@ from zakcode.providers.thinking import (
 )
 from zakcode.secrets import redact_secrets
 from zakcode.usage import Usage
+
+with _env.litellm_import_mode():
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 # Drop kwargs unsupported by a given backend (e.g. temperature on some models)
 # rather than raising. Set once at import time. ``setattr`` avoids a spurious
