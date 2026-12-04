@@ -763,7 +763,8 @@ def test_the_web_chat_draws_the_steps_inside_the_delegation_card(tmp_path: Path)
             "task 2",
         ),
         step(5.5, AgentToolCall(id="s3", name="Read", arguments={"path": "b.py"})),
-        # A step whose card the page never drew (a replay that joined late) is dropped.
+        # A step whose card the page never drew (a replay that joined late) has no box to join: the
+        # page draws it as a row of its own, which no card's list counts.
         step(5.6, AgentToolCall(id="s4", name="Read", arguments={"path": "c.py"}), under="gone"),
         (6.0, AgentToolResult(tool_use_id="d1", output="[task 1] general-purpose:\ndone")),
         (7.0, AgentDone(stop_reason="completed", iterations=1)),
