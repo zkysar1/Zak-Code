@@ -589,8 +589,8 @@ See the handoff brief. Status:
 
 ## Constraints
 
-`.env` (gitignored) holds the real `OPENAI_API_KEY` + `GROQ_API_KEY`; `load_settings()`
-exports the one in the directory you run from (or `~/.zakcode/.env`), and litellm reads the
-keys from the environment (ADR-0437). **Never commit/print keys.** You need your own keys for
+`.env` (gitignored) holds the real `OPENAI_API_KEY` + `GROQ_API_KEY`; a script that calls
+`load_settings()` exports the one in the directory you run from (or `~/.zakcode/.env`), the
+others read the keys from the real environment, and litellm reads them there (ADR-0437). **Never commit/print keys.** You need your own keys for
 whatever providers you test. Local model option is `llama.cpp`'s `llama-server` (source
 `local`), not Ollama.

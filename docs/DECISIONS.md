@@ -27008,6 +27008,9 @@ Decision.
    file, since those files are read after litellm is imported; `load_settings()` exports it,
    though, so a program Zak Code starts, and the terminal client's own restart into a new build,
    inherit it.
+3. The chat opens its session store after `load_settings()`, so a `ZAKCODE_HOME` that a
+   directory's `.env` names holds the transcript, and the terminal client's restart into a new
+   build, which inherits it, resumes there.
 
 Consequences. What an install gains: the resolution order in `docs/CONFIG.md` holds, `zakcode info`
 names real sources, and a run no longer takes settings and keys from a file that neither its
@@ -27019,18 +27022,23 @@ project, and counted on the checkout's `.env` gets none of it there, and nothing
 `python -m zakcode`, where the old search started at the working directory, the same holds for a
 `.env` in any folder above it. That includes safety settings: `ZAKCODE_LOCAL_ONLY`, a cost ceiling
 or HIPAA mode written only in such a file no longer reaches a run started elsewhere. Keys and
-settings belong in `~/.zakcode/.env`, the directory's own `.env` or the real environment, and
-`LITELLM_MODE=DEV` restores the old load. From the checkout itself, its `.env` still reaches what
+settings belong in `~/.zakcode/.env`, the directory's own `.env` or the real environment;
+`ZAKCODE_AUTH_TOKEN` for `cli --server` and `say --url`, and `ZAKCODE_TRUSTED_PLUGINS` at
+startup, are read from the real environment alone. `LITELLM_MODE=DEV` restores the old load. From the checkout itself, its `.env` still reaches what
 `load_settings()` reads, but no longer litellm's own import-time variables (the choice of its
 bundled price map among them), nor what Zak Code reads from the environment without or before
-`load_settings()`, among it `ZAKCODE_HOME` (`load_settings()` finds the user file before it exports
-this directory's, so that run reads the default home's `.env`, and a session store opened before it
-sits in the default home while later lookups use the named one), `ZAKCODE_TRUSTED_PLUGINS`,
+`load_settings()`, among it `ZAKCODE_HOME` (the first load of a run finds the user file before it
+exports this directory's, so it reads the default home's `.env`; what looks up the home after that
+load, the chat's session store included, uses the named one, a later load reads the named home's
+`.env`, and `zakcode status`, which loads no settings, looks in the default home),
+`ZAKCODE_TRUSTED_PLUGINS`,
 `ZAKCODE_AUTH_TOKEN` for `cli --server` and `say --url`, `ZAKCODE_NO_SPINNER` and
 `ZAKCODE_INPUT_FRAME` under `cli --server`, `ZAKCODE_LOG_LEVEL`, `ZAKCODE_ASCII` for the glyphs
 chosen at import, and `ZAKCODE_SPEND_LEDGER` in a process that builds `Settings()` without
 `load_settings()` (`src/zakcode/config.py`, `src/zakcode/cli/__init__.py`,
-`src/zakcode/cli/_layout.py`, `src/zakcode/providers/spend_gate.py`). The opt-in live tests read
+`src/zakcode/cli/_layout.py`, `src/zakcode/providers/spend_gate.py`). Bare `zakcode`, when the
+cockpit starts a new tmux server for it, is the exception: the chat inherits what the launcher's
+`load_settings()` exported. The opt-in live tests read
 `LIVE_TESTS` and `ZAKCODE_LIVE_MODEL` before any settings load, so a model named only in a checkout
 `.env` gives way to the metered default. A provider built from `Settings()` without
 `load_settings()` still gets the `ZAKCODE_*` values `Settings` reads from the working directory's
