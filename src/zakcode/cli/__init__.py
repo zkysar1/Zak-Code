@@ -3443,13 +3443,15 @@ def _build_chat_agent(
     trusted = [
         n.strip() for n in os.environ.get("ZAKCODE_TRUSTED_PLUGINS", "").split(",") if n.strip()
     ]
-    # The transcript store (~/.zakcode/sessions): persists every turn so -s can resume it later.
-    store = SessionStore()
-    session = store.load(session_id) if session_id else None
     settings = load_settings(**overrides)
     # The transcript handler is installed before any settings load, so it learns this session's
     # labels here, before the Agent logs its startup model while it is built (ADR-0314).
     set_provider_labels(settings.provider_labels)
+    # The transcript store (~/.zakcode/sessions): persists every turn so -s can resume it later.
+    # Opened after the load, so a ZAKCODE_HOME that a .env names holds the transcript, and a
+    # restart into a new build, which inherits it, finds the session there (ADR-0437).
+    store = SessionStore()
+    session = store.load(session_id) if session_id else None
     return Agent(
         settings=settings,
         prompter=prompter,

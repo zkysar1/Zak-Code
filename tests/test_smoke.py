@@ -18,12 +18,12 @@ def test_version_string() -> None:
 
 
 def test_settings_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    # Hermetic on purpose: importing litellm ANYWHERE in the suite exports the
-    # workspace .env into os.environ at import time (dotenv's find_dotenv walks
-    # up from site-packages — inside this repo — to the repo root; probed
-    # 2026-08-28). Without this scrub, the "defaults" test asserts whatever the
-    # developer's .env says, on every box with a populated .env, while CI stays
-    # green because its checkout has none.
+    # Hermetic on purpose: a load_settings() call anywhere earlier in the suite exports
+    # the .env of the directory it runs in into os.environ (src/zakcode/config.py).
+    # Without this scrub, the "defaults" test asserts whatever the developer's .env
+    # says, on every box with a populated .env, while CI stays green because its
+    # checkout has none. litellm's own import-time load, which did the same, is off
+    # (ADR-0437).
     for k in [k for k in os.environ if k.startswith("ZAKCODE_")]:
         monkeypatch.delenv(k, raising=False)
     monkeypatch.chdir(tmp_path)  # Settings(env_file=".env") is CWD-relative
