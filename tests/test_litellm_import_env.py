@@ -16,6 +16,8 @@ from typing import Any
 
 import pytest
 
+from zakcode.providers import _env
+
 _ROOT = Path(__file__).resolve().parent.parent
 
 _PROBE = """
@@ -59,7 +61,25 @@ def test_importing_zakcode_runs_no_dotenv_load_and_leaves_no_mode_behind(module:
 
 
 def test_a_mode_the_environment_names_is_kept() -> None:
-    # Also the control on the count: in DEV, litellm's own call is seen.
+    # Also the control on the count: in DEV, litellm's own calls are seen.
     seen = _import_in_fresh_interpreter("zakcode.providers", LITELLM_MODE="DEV")
     assert seen["mode_after"] == "DEV"
     assert seen["dotenv_loads"] >= 1
+
+
+@pytest.mark.parametrize("mode", ["DEV", "PRODUCTION", ""])
+def test_the_context_leaves_a_named_mode_alone(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_MODE", mode)
+    with _env.litellm_import_mode():
+        assert os.environ["LITELLM_MODE"] == mode
+    assert os.environ["LITELLM_MODE"] == mode
+
+
+def test_the_context_takes_its_mode_back_when_the_import_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LITELLM_MODE", raising=False)
+    with pytest.raises(ImportError), _env.litellm_import_mode():
+        assert os.environ["LITELLM_MODE"] == "PRODUCTION"
+        raise ImportError("litellm could not be imported")
+    assert "LITELLM_MODE" not in os.environ

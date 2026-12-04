@@ -16,7 +16,8 @@ Lowest → highest precedence; closer to the invocation wins, explicit env alway
 
 litellm would load a further `.env` of its own while it is imported, found by walking up from its
 install folder; Zak Code turns that off for its own import (ADR-0437), and `LITELLM_MODE=DEV` set in
-the real environment turns it back on.
+the real environment turns it back on. Keys and safety settings belong in one of the two files above
+or in the real environment.
 
 The user config home is `~/.zakcode` (`%USERPROFILE%\.zakcode` on Windows); the
 `ZAKCODE_HOME` env var overrides the directory (tests / portable installs). It is a

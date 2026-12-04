@@ -26975,13 +26975,15 @@ back what a `.env` exported).
 
 Context. Zak Code reads two `.env` files on purpose: the one in the invocation directory and the
 user's, `~/.zakcode/.env` (D20). litellm read a third. While it is imported it calls
-`load_dotenv()` unless `LITELLM_MODE` is set to something other than `DEV`
-(https://raw.githubusercontent.com/BerriAI/litellm/v1.86.2/litellm/__init__.py), and
-`python-dotenv` searches upward from the importing file's folder, starting from the working
-directory only in an interactive interpreter, under a trace function or in a frozen build
-(https://raw.githubusercontent.com/theskumar/python-dotenv/v1.2.2/src/dotenv/main.py). For an install
-whose virtual environment sits inside a checkout, that search reaches the checkout's `.env` from any
-directory.
+`load_dotenv()` twice, from its `__init__` and from its proxy command-line module, which
+`__init__` imports, each unless `LITELLM_MODE` is set to something other than `DEV`
+(https://raw.githubusercontent.com/BerriAI/litellm/v1.86.2/litellm/__init__.py,
+https://raw.githubusercontent.com/BerriAI/litellm/v1.86.2/litellm/proxy/proxy_cli.py), and
+`python-dotenv` searches upward from the calling file's folder, starting from the working directory
+only in an interactive interpreter (`python -c` among them), under a trace function or in a frozen
+build (https://raw.githubusercontent.com/theskumar/python-dotenv/v1.2.2/src/dotenv/main.py). For an
+install whose virtual environment sits inside a checkout, that search reaches the checkout's `.env`
+from any directory.
 
 Measured on 2026-12-04 with litellm 1.86.2 and python-dotenv 1.2.2 on such an install, from a
 directory with its own `.env`: the value in use for `ZAKCODE_FALLBACK_MODEL` was the checkout's, not
@@ -26992,32 +26994,45 @@ exported. ADR-0333's take-back covers only what `load_settings()` exported, so a
 kept those values too.
 
 Decision.
-1. `zakcode.providers.litellm_provider`, the module that imports litellm first on every route,
-   imports it inside `_env.litellm_import_mode()`: when the environment names no mode,
-   `LITELLM_MODE=PRODUCTION` is set for that import and removed as soon as it returns. In litellm
-   1.86.2 nothing else reads it outside the proxy's own command line, which Zak Code does not
-   run. It is removed because a program the agent starts inherits the process environment, and
-   that program's own litellm would otherwise stop loading its own `.env`.
+1. `zakcode.providers.litellm_provider`, the module that imports litellm first on every route that
+   imports Zak Code, imports it inside `_env.litellm_import_mode()`: when the environment names no
+   mode, `LITELLM_MODE=PRODUCTION` is set for that import, which covers both loads, and removed as
+   soon as it returns. The only other use litellm 1.86.2 makes of it is the attribute
+   `litellm.litellm_mode`, which nothing reads. It is removed because a program the agent starts
+   inherits the process environment, and that program's own litellm would otherwise stop loading
+   its own `.env`.
 2. A `LITELLM_MODE` set in the real environment is left as it is, so `LITELLM_MODE=DEV` brings the
-   load back. A mode written in a `.env` file does not: those files are read after litellm is
-   imported.
+   load back. A mode written in a `.env` file does not bring it back in the process that reads the
+   file, since those files are read after litellm is imported; `load_settings()` exports it,
+   though, so a program Zak Code starts, and the terminal client's own restart into a new build,
+   inherit it.
 
 Consequences. What an install gains: the resolution order in `docs/CONFIG.md` holds, `zakcode info`
 names real sources, and a run no longer takes settings and keys from a file that neither its
 directory nor the user's config home points at. The same upward search reaches any `.env` above an
-installed copy, one in the home directory included, so this holds for a tool install too. What it
-loses: a developer who ran Zak Code from a subdirectory of the checkout, or from another project, and
-counted on the checkout's `.env` for keys no longer gets them. Keys belong in `~/.zakcode/.env` or
-the real environment, the `.env` of the directory a run starts in still applies, and
-`LITELLM_MODE=DEV` restores the old load. A program that imports litellm before Zak Code keeps
-litellm's own behaviour, since the load has already run by then.
+installed copy, one in the home directory included, so this holds for a tool install too.
+
+What it loses: a developer who ran Zak Code from a subdirectory of the checkout, or from another
+project, and counted on the checkout's `.env` gets none of it there, and nothing warns. That
+includes safety settings: `ZAKCODE_LOCAL_ONLY`, a cost ceiling or HIPAA mode written only in that
+file no longer reaches a run started elsewhere. Keys and settings belong in `~/.zakcode/.env`, the
+directory's own `.env` or the real environment, and `LITELLM_MODE=DEV` restores the old load. From
+the checkout itself, its `.env` still reaches what `load_settings()` reads, but no longer
+litellm's own import-time variables (the choice of its bundled price map among them), and code that
+builds a provider without calling `load_settings()` gets nothing from a file
+(`bench/veto_door.py probe` now calls it). `bench/probe_provider_determinism.py --replay-wire` and
+`scripts/refresh_litellm_model_entries.py` import litellm without Zak Code and keep the old load,
+as does any program that imports litellm before Zak Code. While litellm is being imported, another
+thread of the same process can see the temporary variable.
 
 Tests. `tests/test_litellm_import_env.py` imports in a fresh interpreter whose environment names no
 mode, with `dotenv.load_dotenv` counted: importing `zakcode`, `zakcode.providers` or `zakcode.cli`
 calls it not at all and leaves no `LITELLM_MODE` behind, and with `LITELLM_MODE=DEV` the count sees
-litellm's call and the variable stays. Importing outside the context, not setting the mode in it,
-or leaving the mode behind afterwards each fail the three route cases, and ignoring a mode the
-environment names fails the fourth.
+litellm's calls and the variable stays. Importing outside the context, not setting the mode in it,
+or leaving the mode behind afterwards each fail the three route cases. In process, the context
+leaves a named mode alone (`DEV`, `PRODUCTION` or empty) and takes its own back when the import
+raises: dropping the `finally`, keeping only `DEV`, treating an empty value as unset or writing
+over a named mode each fail one of these.
 
 Alternatives rejected. Leaving the load on: the file it finds outranks both documented ones and is
 reported as the operator's own. Setting the variable and leaving it, as with `LITELLM_LOG`: it would
