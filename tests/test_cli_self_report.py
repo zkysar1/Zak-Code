@@ -65,17 +65,9 @@ class TestRequestShapingRows:
         assert "abc" not in rendered
 
     def test_absent_when_unset(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # "Unset" has to mean unset, and a bare Settings() reads the AMBIENT process
-        # environment — which any earlier test that called load_settings() has already
-        # polluted. load_settings does `load_dotenv(user_env, override=False)`
-        # (config.py:806), so a developer whose ~/.zakcode/.env carries
-        # ZAKCODE_EXTRA_HEADERS gets it exported into os.environ for the rest of the
-        # process, and every later Settings() reports it. That made this test pass
-        # solo, pass in CI (clean runner, no user .env), and FAIL in the full suite on
-        # a real developer box — the worst shape, because a red that only appears
-        # locally trains everyone to wave past local suite failures.
-        # _clean_provenance (below) does NOT cover this: it clears the provenance
-        # dicts, not os.environ.
+        # "Unset" has to mean unset: a bare Settings() reads the process environment, so names
+        # the developer's shell sets are removed first. What an earlier test exported does not
+        # reach here, because tests/conftest.py puts the environment back after every test.
         monkeypatch.delenv("ZAKCODE_EXTRA_HEADERS", raising=False)
         monkeypatch.delenv("ZAKCODE_EXTRA_BODY", raising=False)
         rows = _rows(Settings())
@@ -88,10 +80,10 @@ def _clean_provenance(monkeypatch: pytest.MonkeyPatch, tmp_path) -> object:
     """Reset zakcode's PROCESS-GLOBAL provenance cache between tests, and read no checkout ``.env``.
 
     ``config.env_source`` is documented as best-effort within one process: dotenv exports
-    stick in ``os.environ`` and their source is remembered in a module-level dict. That is
-    fine for a CLI process (one load), but across tests a name exported by an earlier case
-    is still reported as ".env"-sourced in a later one. The working directory is the test's own
-    empty one, so a developer's ``.env`` in the checkout cannot outrank the files a test writes.
+    stick in ``os.environ`` and their source is remembered in a module-level dict. The suite
+    puts both back after every test (``tests/conftest.py``); this starts each case here from
+    empty records, whatever collection loaded. The working directory is the test's own empty
+    one, so a developer's ``.env`` in the checkout cannot outrank the files a test writes.
     """
     import zakcode.config as cfg
 
