@@ -1434,7 +1434,7 @@
     const entry = toolCards.get(ev.tool_use_id);
     const line = el("div", "", text);
     if (!entry) {
-      assistantBody = null;  // re-anchor, as every row added to the log does: later prose opens below this one
+      assistantBody = null;  // re-anchor: later prose opens below this row
       add(row("status", el("span", "", "·"), line));
       return line;
     }

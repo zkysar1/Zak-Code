@@ -26895,7 +26895,7 @@ Decision.
    ADR-0435 has it. This replaces ADR-0435's "dropped".
 5. A result with no card at all is the muted row it was, now marked as the terminal marks it
    (`tool result · ✓ 3 lines`, `tool result · ✗ boom`). A row with no card, of either kind, closes the
-   prose group above it, as every row the page adds does, so the words that follow open below it.
+   prose group above it, so the words that follow open below it.
 6. A status row keeps its message's line breaks (`white-space: pre-wrap`), as the terminal prints each
    line on a line of its own.
 7. A tool with no display name of its own is titled as the terminal titles it: each part between the

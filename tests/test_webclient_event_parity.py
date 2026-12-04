@@ -464,8 +464,14 @@ def test_a_result_with_no_card_carries_its_mark_as_the_terminal_does(tmp_path: P
     terminal = _terminal(frames)
     for word in ("✓ Tool · 3 lines", "✗ Tool · boom"):
         assert word in terminal, (word, terminal)
-    rows = [row for row in _rows(_drawn(frames, tmp_path)) if row.startswith("tool result")]
+    drawn = _drawn(frames, tmp_path)
+    rows = [row for row in _rows(drawn) if row.startswith("tool result")]
     assert rows == ["tool result · ✓ 3 lines", "tool result · ✗ boom"]
+    # Each is a muted row with the quiet dot in its gutter.
+    log = [node for node in drawn["log"] if "row" in node["cls"].split()]
+    muted = [node for node in log if _text(node["kids"][1]).startswith("tool result")]
+    kinds = [("consent" in node["cls"].split(), _text(node["kids"][0])) for node in muted]
+    assert kinds == [(True, "·")] * len(rows)
 
 
 @pytest.mark.parametrize(
@@ -510,7 +516,9 @@ def test_a_status_message_keeps_its_line_breaks(tmp_path: Path) -> None:
     assert "· context compacted" in lines and "kept the last 6 turns" in lines
     assert message in _rows(_drawn(frames, tmp_path))
     rule = re.search(r"\.row\.status\s*>\s*\.body\s*\{([^}]*)\}", _INDEX.read_text("utf-8"))
-    assert rule is not None and "white-space: pre-wrap" in rule.group(1)
+    assert rule is not None
+    # Of a property declared twice in a rule, the last applies.
+    assert re.findall(r"white-space:\s*([\w-]+)", rule.group(1))[-1:] == ["pre-wrap"]
 
 
 # ── the name a tool is drawn under ───────────────────────────────────────────────────────────────
