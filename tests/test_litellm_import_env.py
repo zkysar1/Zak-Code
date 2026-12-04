@@ -82,4 +82,6 @@ def test_the_context_takes_its_mode_back_when_the_import_raises(
     with pytest.raises(ImportError), _env.litellm_import_mode():
         assert os.environ["LITELLM_MODE"] == "PRODUCTION"
         raise ImportError("litellm could not be imported")
-    assert "LITELLM_MODE" not in os.environ
+    # Read into a local first: a bare ``in`` assert would print the environment when it fails.
+    present = "LITELLM_MODE" in os.environ
+    assert not present
