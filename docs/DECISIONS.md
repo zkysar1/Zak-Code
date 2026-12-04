@@ -26924,3 +26924,117 @@ did not finish: never, for a stream with no chunk, a second time at its end, wit
 with no usage, ignoring the usage it had reported, with no pool, and only once text had been delivered; the cause
 named in the reason a refused call carries; and a failed booking raising again, and not holding the month), each
 turned a test red and left the file restored byte for byte and the tests green.
+
+## ADR-0435: a delegation's sub-agent steps reach the stream while they run
+
+Status: accepted. 2026-12-03. Builds on ADR-0185 (the block grammar and its receipts), ADR-0186 (a
+log record becomes a quiet `·` row), ADR-0190 (the delegation tool's spellings) and ADR-0100 (a
+streamed turn relays what a task it awaits reports).
+
+Context. The `task` tool runs each sub-agent on a loop of its own, through `arun_turn`, and hands the
+parent only the summary. Nothing the sub-agent did reached the parent's stream: the terminal drew the
+delegation's call line, then one `· call <model> · <provider>` row for each model call the sub-agent
+made (litellm's record, ADR-0186), and nothing else until the summary came back. Its reads, searches
+and commands, and whether they worked, were invisible. Observed on 2026-12-03 on a long-running
+session on a pod model: a sub-agent's model calls came minutes apart, and the pane held a column of
+identical `· call` rows. Its operator read it as a session printing empty repeated calls, when the
+sub-agent was working. The web chat showed the same: the delegation's card stayed pending and empty.
+
+Decision.
+1. A new event, `AgentToolProgress` (`tool_progress`): `tool_use_id` (the running call the step belongs
+   under), `agent` (the sub-agent's label: empty for a lone sub-agent, `task N` in a batch, numbered as
+   the summary numbers them) and `step`, the sub-agent's own `AgentToolCall` or `AgentToolResult`.
+2. `AgentLoop` takes `tool_observer`. `_execute_tool_call`, the one path every tool call runs through,
+   tells it each call at the start and each result at the end, after the credential redaction, so the
+   observer sees what the model sees. An observer that raises is logged at debug level and the call
+   goes on. Only a sub-agent's loop gets one; every other loop tells no one.
+3. `ToolContext.progress` carries a reporter to the tool. A streamed turn sets it for a delegation call
+   (`task`, `Task`, `Agent`), runs that call as a task, and yields each step reported as an
+   `AgentToolProgress` the moment it lands, as `_statuses_until` relays a compaction's notices; then it
+   clears the field and yields the call's own result, as before. A stream that stops mid-delegation,
+   closed by its reader or with the task that reads it cancelled, cancels the delegation. Its cleanup
+   awaits nothing, since a reader that iterates the stream inside a cancel scope (anyio's, as an ASGI
+   server's task group is) is cancelled again at every await in the stream's cleanup; this server's
+   own routes run a turn in a task of its own and cancel it once, so for them it is a precaution.
+   The cancelled task unwinds on its own, its sub-agents' cleanup included, and is held in a
+   module-level set until it has, because the event loop keeps a task only weakly. A stream held open and left
+   unread does not stop it: the delegation runs on within its own budget, as a compaction does
+   (ADR-0100), and the facade's `astream_turn` says to close a stream its reader stops reading. The
+   buffered turn sets nothing, and every other call runs as it did.
+4. The task tool hands each child a reporter labelled for it, through `SubAgentSpawner.spawn(progress=)`,
+   when the context carries one and the spawner's `spawn` declares `progress` or takes any keyword. A
+   spawner written before `progress` existed is called exactly as before, in either turn, and its
+   sub-agents run unreported: a streamed turn's context carries a reporter for every delegation, so
+   passing it unasked would fail such a spawner's every call with a `TypeError`.
+   `SubAgentRunner.run(progress=)` gives it to the child loop as its `tool_observer`.
+5. The terminal draws a step one level in: the sub-agent's call as a `●` line at col 4 and its result as
+   the receipt the top level synthesizes (ADR-0185), a `└` at col 6 under it, with no rail rows. A receipt
+   that does not follow its own call line names its tool when it failed, and its sub-agent in a batch.
+   The delegation's own receipt still binds beneath its steps. The web chat draws the steps inside the
+   delegation's card, one muted line each, its receipt after a dash once it returns. Both match a
+   result to its call by the delegation's call id, the sub-agent's label and the sub-agent's own call
+   id together: the sub-agents of a batch number their calls on their own, so two of them can mint the
+   same id.
+6. The watcher projection (`SafeEventProjection`) has no branch for the kind and drops it, as it drops
+   every kind it does not list, so a sub-agent's raw arguments and output never reach a watcher. The
+   operator's own streams do carry them: `/chat/stream` and the full watch stream (`?full=1`, which the
+   web chat reads) send each step with the sub-agent's arguments and its output as the model sees it,
+   after the credential redaction, as they send a top-level call's.
+
+Consequences. A delegation's call line fills with what its sub-agents run while they run it:
+
+```
+  ● Task()
+    · call zds-qwen3.8-27b · openai
+    ● Read(src/parser.py)
+      └ ✓ Read 3 lines · 0.2s
+    · call zds-qwen3.8-27b · openai
+    ● Run($ pytest -q)
+      └ ✗ exited with code 1 · 3.0s
+    └ ✓ …
+```
+
+The `· call` rows are unchanged; between them the rows now say what each call led to. A model call that
+ends in text and no tool call still has its row alone. A step's event carries the whole output, as the
+top-level result event does, and none of it enters the parent's conversation, which still receives the
+summary only. The served watch ring holds 5,000 events per session; two per sub-agent call is small
+beside the text deltas it already holds. A cockpit on an older build skips the unknown kind (its
+`_agent_event` returns `None` for it) and draws what it drew before; the web chat ships with the server
+that sends it.
+
+Tests. `tests/test_delegation_steps_live.py` holds seventeen. The renderer: the steps under the call line,
+the block grammar one level in with durations, and the delegation's receipt bound beneath them; a batch
+naming each sub-agent, and a detached receipt naming its own; two sub-agents of a batch that mint the
+same call id, each receipt naming its own sub-agent and tool and timed from its own call; a turn with
+no delegation drawing exactly as before. The wire: the event round-trips with its step's kind. The watcher projection drops it. The
+task tool: each child of a batch labelled `task N`, a lone child unlabelled, a spawner whose `spawn`
+takes no `progress` called exactly as before with a reporter on the context or without one, and one
+that takes any keyword handed the reporter. The loop: the observer told the call and its result, and
+an observer that raises failing no call. The whole lane, through the real facade: a streamed
+delegation whose sub-agent reads a file yields the read and its result between the delegation's call
+and its result, and the renderer draws them under the call line; the same stream stopped while the
+sub-agent waits on a model call, in three ways (closed by its reader, its reader's task cancelled, and
+a cancel scope around its reader cancelled, which cancels again at every await): each time the
+sub-agent's call is cancelled, and the delegation is held while it unwinds and let go once it has. The
+web chat, its own script run under node on the frames the server sends: each step drawn inside the
+delegation's card with its receipt and duration, a failed step's receipt marked, a step still running
+when the turn ends marked interrupted, a step whose card is gone dropped, two sub-agents that mint the
+same call id each given their own receipt, and no frame drawn as an unknown event. Fourteen sabotages
+are each caught, one per link: the streamed turn not relaying, the loop not telling its observer, the
+renderer not drawing the event, the delegation's receipt not binding beneath its steps, a batch's
+children unlabelled, the web chat not dispatching the event, the web chat not binding a step's result
+to its line, the task tool passing `progress` to every spawner, the task tool withholding it from one
+that takes any keyword, a stopped stream not cancelling the delegation, the cancelled delegation not
+held while it unwinds, an await in the stream's cleanup ahead of the cancel (which only the cancelled
+scope catches: a one-time cancel lets that await finish), and the terminal and the web chat each
+keying a step by its own id alone. Each was applied with the test green before it, turned it red, was
+restored byte for byte and left it green.
+
+Alternatives rejected. A log record per sub-agent step, which the transcript handler would print as a
+`·` row: smaller, but only the terminal would see it, as a line of text where the event is a call and
+its result, and the web chat would still show an empty card. Running the child on the streamed turn
+and forwarding all of its events: the two turn paths differ (the streamed one runs calls one at a time),
+so the child would behave differently in order to be drawn. A sub-agent's calls as ordinary
+`tool_call` and `tool_result` events with a parent id: every consumer that counts or pairs tool calls
+(the wait line, the bench scripts, the watcher's receipts, which carry no id) would take the child's
+calls for the parent's.

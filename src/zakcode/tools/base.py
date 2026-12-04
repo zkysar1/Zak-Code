@@ -144,7 +144,14 @@ class SubAgentSpawner(Protocol):
     structural ``isinstance``.
     """
 
-    async def spawn(self, *, type_name: str, prompt: str) -> SubAgentResult: ...
+    async def spawn(
+        self, *, type_name: str, prompt: str, progress: Callable[[Any], None] | None = None
+    ) -> SubAgentResult:
+        """Run one sub-agent to its end. ``progress``, when given, is called with each of
+        the sub-agent's own tool calls and results as they happen (ADR-0435). The ``task``
+        tool passes it only to a ``spawn`` that declares it, so a spawner written without
+        it is called as before."""
+        ...
 
     def available_types(self) -> list[str]:
         """Names of the sub-agent types this spawner can launch."""
@@ -391,6 +398,12 @@ class ToolContext(BaseModel):
     #: message reaches the model when it arrives, not when the wait ends (ADR-0433). ``None``
     #: for a bare context: nothing is delivered there.
     message_waiting: Callable[[], bool] | None = None
+    #: Where the ``task`` tool reports what its sub-agents do while they run (ADR-0435): called
+    #: with the sub-agent's label (``""`` when the call runs one, ``"task 2"`` in a batch) and
+    #: the sub-agent's own ``AgentToolCall`` or ``AgentToolResult``. A streaming turn sets it
+    #: for the delegation it is running and clears it after; ``None`` otherwise, and the
+    #: sub-agents then run unreported, as before.
+    progress: Callable[[str, Any], None] | None = None
 
     @property
     def all_workspace_roots(self) -> list[Path]:
