@@ -26752,18 +26752,14 @@ Decision.
    The cancelled task unwinds on its own, its sub-agents' cleanup included, and is held in a
    module-level set until it has, because the event loop keeps a task only weakly. A stream held open
    and left unread does not stop it: the delegation runs on, as a compaction does (ADR-0100), and the
-   steps it reports queue, with no cap, until the reader pulls again. By default nothing limits how
-   long a delegation runs: no iteration ceiling unless `max_iterations` is passed, no cost or token
-   ceiling unless `max_cost_usd` or `max_tokens` is set, and no time limit unless a served run sets
-   `run_max_duration`. The first three bound it through the turn's shared budget, so an embedder that
-   passes its own `budget=` bounds it by that budget's ceilings instead. A budget also caps how many
-   sub-agents one turn may start, 32 unless an embedder's own says otherwise. What can end a sub-agent
-   early is what ends any turn: a model call that fails for good (each keeps its own timeout and its
-   900 s rate-limit retry horizon), and the loop's stuck ladder, the doom-loop detector included,
-   which stops a sub-agent that stops making progress; one whose calls succeed and that keeps making
-   progress runs until it finishes. No limit on how long a step may wait to be read was added, since
-   such a limit cannot tell a reader that has gone from one that is slow. The facade's `astream_turn` says to close a stream its reader stops reading, which
-   cancels the delegation. The buffered turn sets nothing, and every other call runs as it did.
+   steps it reports queue, with no cap, until the reader pulls again. Being unread adds no bound, and
+   by default no ceiling on iterations, cost, tokens or time stops a delegation: it runs until its
+   sub-agents end. They draw on the turn's shared budget, which is built from `max_iterations`,
+   `max_cost_usd` and `max_tokens` unless the embedder passes its own `budget=`, and which caps how
+   many sub-agents one turn starts, 32 by default. No limit on how long a step may wait to be read was
+   added, since such a limit cannot tell a reader that has gone from one that is slow. The facade's
+   `astream_turn` says to close a stream its reader stops reading, which cancels the delegation. The
+   buffered turn sets nothing, and every other call runs as it did.
 4. The task tool hands each child a reporter labelled for it, through `SubAgentSpawner.spawn(progress=)`,
    when the context carries one and the spawner's `spawn` declares `progress` or takes any keyword. A
    spawner written before `progress` existed is called exactly as before, in either turn, and its
@@ -26782,8 +26778,8 @@ Decision.
    every kind it does not list, so a sub-agent's raw arguments and output never reach a watcher. The
    operator's own streams do carry them: `/chat/stream` and the full watch stream (`?full=1`, which the
    web chat reads) send each step with the sub-agent's arguments unredacted, its output after the
-   credential redaction, and a result's `data` and `artifacts` as the tool returned them, as they send
-   a top-level call's.
+   credential redaction, and a result's `data` and `artifacts` unredacted, as they send a top-level
+   call's.
 
 Consequences. A delegation's call line fills with what its sub-agents run while they run it:
 
