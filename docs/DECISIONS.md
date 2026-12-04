@@ -10918,6 +10918,22 @@ closed, or its process killed while a tool batch runs can also leave calls unans
 session already saved in the old order is not repaired on load, so it stays refused until a
 compaction drops those messages.
 
+**Amendment (2026-12-04): a request pairs every tool call with a result, whatever the stored
+history holds.** The cases the amendment above leaves open (a turn cancelled, a stream closed or a
+process killed while a batch runs, and a session saved in the old order) are handled where a
+request is built. Before it translates a history, `LiteLLMProvider` puts each batch's results
+right after the message that made the calls, one per call and in the order of the calls, taking
+each from wherever it sits before the model's next response (calls that share an id take theirs
+in order, and of two results for one call the first is kept). A call with none gets a result
+saying that none was recorded. A result that answers no call of the assistant message before it
+is left out, since compaction can part an old-order batch and keep only its result
+(`_pair_tool_calls`, on the buffered and streamed paths; `BitNetProvider` has a translation of
+its own and is not changed). The stored history is not changed, so the record still shows what
+happened. Since these requests can no longer carry either shape, no special handling of those
+refusals is added; ADR-0181 already bounds the vetoes a provider error gets. Tests:
+`tests/test_unanswered_tool_calls.py`, against a gateway that refuses a mis-paired history,
+including a turn cancelled while its tool runs and a stream closed before it does.
+
 ## ADR-0188: function tools on the gpt-5.6 chat route ride with `reasoning_effort="none"`, a remedy the provider names is applied in place, and the sidecar signs the stop it raises
 
 **Status:** Accepted (2026-09-17)
