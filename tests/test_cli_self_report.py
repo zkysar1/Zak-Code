@@ -84,16 +84,18 @@ class TestRequestShapingRows:
 
 
 @pytest.fixture()
-def _clean_provenance() -> object:
-    """Reset zakcode's PROCESS-GLOBAL provenance cache between tests.
+def _clean_provenance(monkeypatch: pytest.MonkeyPatch, tmp_path) -> object:
+    """Reset zakcode's PROCESS-GLOBAL provenance cache between tests, and read no checkout ``.env``.
 
     ``config.env_source`` is documented as best-effort within one process: dotenv exports
     stick in ``os.environ`` and their source is remembered in a module-level dict. That is
     fine for a CLI process (one load), but across tests a name exported by an earlier case
-    is still reported as ".env"-sourced in a later one.
+    is still reported as ".env"-sourced in a later one. The working directory is the test's own
+    empty one, so a developer's ``.env`` in the checkout cannot outrank the files a test writes.
     """
     import zakcode.config as cfg
 
+    monkeypatch.chdir(tmp_path)
     cfg._DOTENV_EXPORTED.clear()
     cfg._ENV_SOURCES.clear()
     yield

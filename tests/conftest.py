@@ -19,6 +19,7 @@ import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 
@@ -29,16 +30,17 @@ import pytest
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
 # Nor may litellm load a developer's .env into every test process. While it is imported, it calls
-# load_dotenv() unless LITELLM_MODE is set to something other than DEV, and that search walks up
-# from litellm's own folder, not the working directory, so a virtual environment inside a checkout
-# reaches the checkout's .env: a developer's settings turned tests red while CI, whose checkout has
-# no .env, stayed green. Set before the imports below; the subprocesses a test starts inherit it.
+# load_dotenv() unless LITELLM_MODE is set to something other than DEV. In a plain run that search
+# walks up from litellm's own folder (from the working directory under python -c, a debugger or
+# coverage), so a virtual environment inside a checkout reaches the checkout's .env: a developer's
+# settings turned tests red while CI, whose checkout has no .env, stayed green. Set before the
+# imports below; the subprocesses a test starts inherit it.
 # Sources, at the versions uv.lock pins:
 # https://raw.githubusercontent.com/BerriAI/litellm/v1.86.2/litellm/__init__.py
 # https://raw.githubusercontent.com/theskumar/python-dotenv/v1.2.2/src/dotenv/main.py
 os.environ["LITELLM_MODE"] = "PRODUCTION"
 
-from zakcode.config import drop_dotenv_exports  # noqa: E402
+from zakcode import config  # noqa: E402
 from zakcode.messages import Message  # noqa: E402
 from zakcode.providers.base import Capabilities, LLMResult, Provider  # noqa: E402
 
@@ -73,14 +75,15 @@ def _restore_environment() -> Iterator[None]:
     stays for the life of the process. pytest runs from the checkout root, so a test that loads
     settings from there reads the developer's own ``.env`` and every later test ran on it: with
     the import-time load above already closed, a full run on such a box still failed the two
-    HIPAA startup-gate tests on a ``fallback_model`` an earlier test had exported.
+    HIPAA startup-gate tests on a ``fallback_model`` an earlier test had exported. The records of
+    where each name came from go back with it, so ``env_source()`` still agrees with the result.
     """
-    saved = dict(os.environ)
-    yield
-    drop_dotenv_exports()
-    for name in set(os.environ) - set(saved):
-        del os.environ[name]
-    os.environ.update(saved)
+    with (
+        mock.patch.dict(os.environ),
+        mock.patch.dict(config._ENV_SOURCES),
+        mock.patch.dict(config._DOTENV_EXPORTED),
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)
