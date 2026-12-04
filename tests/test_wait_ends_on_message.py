@@ -86,11 +86,16 @@ async def test_a_message_that_arrives_mid_wait_ends_it_within_a_poll(tmp_path: P
     try:
         ctx = _ctx(tmp_path, tasks, lambda: state["waiting"])
         res, waited = await _long_wait(task.id, ctx)
+        arrived = state["waiting"]  # read before the next await, where a pending timer could run
         still = tasks.status(task)[0]
     finally:
         await tasks.stop(task.id)
-    # Not before the message, and nowhere near the ten minutes the call asked for.
-    assert 0.4 <= waited < 3.0
+    # Not before the message, and nowhere near the ten minutes the call asked for. The first half
+    # reads the flag, not the clock: asyncio runs a timer that falls due within one clock tick
+    # (https://github.com/python/cpython/blob/3.11/Lib/asyncio/base_events.py), so on a coarse
+    # clock such as Windows' a 0.4 s lower bound on the elapsed time can read 0.39.
+    assert arrived
+    assert waited < 3.0
     assert still == "running"  # the wait ended; the command it waited on did not
     assert res.data is not None and res.data["status"] == "running"
     assert res.data["wait_cut_short"] == "message"
