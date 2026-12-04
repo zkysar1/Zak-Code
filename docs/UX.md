@@ -556,7 +556,8 @@ to action. Focus rings are `--focus` gold, as everywhere in the family.
   row, shows the full text in the preview's place (`max-height: 40vh`). Diff lines =
   full-width painted band divs; error cards add a 2px `--err` left border and full-`--fg`
   rows. Downloads (artifact links) stay below the rows, never behind the toggle. Orphan
-  results (no card for the id) render as a standalone muted row, never throw; on
+  results (no card for the id) render as a standalone muted row, marked as the terminal marks a
+  receipt (`tool result · ✓ 3 lines`, `tool result · ✗ boom`), and never throw; on
   `done`/`error` any still-pending card finalizes as `interrupted`. A tool with no display
   name of its own is titled as the terminal titles it: each part between the underscores
   capitalised, the parts joined (`some_new_tool` is `SomeNewTool`, ADR-0436). The receipts,
@@ -569,12 +570,13 @@ to action. Focus rings are `--focus` gold, as everywhere in the family.
   on a failure); a step still running when the turn ends reads `— interrupted`. A step whose
   delegation has no card on the page (a page that joined after the call) is a muted `·` row of
   its own in the same words, and a result whose call the page never saw is the terminal's
-  detached receipt, which names its tool when it failed (`task 2 · ✗ Read · exited with code 1`,
-  in `--err`) (ADR-0436).
+  detached receipt, which carries its mark and names its tool when it failed (`task 2 · ✓ Read 3
+  lines`; a failure, `task 2 · ✗ Read · exited with code 1`, in `--err`) (ADR-0436).
 - **Plan line** — a `task_update` renders as rule 11 says: the one collapsed line in a `☰`
   row, silent when its checklist repeats the last plan drawn (by an update or an
   `update_plan` card); a click opens the checklist, headed `Goal: <request>`.
-- **Status events** — gutter `·`, 12px mono italic `--muted`.
+- **Status events** — gutter `·`, 12px mono italic `--muted`, the message's line breaks kept, as the
+  terminal prints each line on a line of its own (ADR-0436).
 - **Stream-status overlay** — one pinned element above the composer,
   `pointer-events: none`, `aria-hidden`, never reflows. States: send → `✦ thinking…`;
   first delta → `✦ writing…`; outstanding tool_call → `✦ using tools…`; last
@@ -585,8 +587,9 @@ to action. Focus rings are `--focus` gold, as everywhere in the family.
   line for a permission. The seconds are the turn's own, whole and ticking once a second, from
   its `user_message` stamp, read against the SERVER's clock (the smallest gap between the page's
   clock and a frame's `at` or the watch response's `Date`), so they agree with the footer's
-  elapsed time whatever the page's clock says and can only read short. A turn whose start the
-  page never saw has the hint and no seconds (ADR-0436).
+  elapsed time whatever the page's clock says, and read short by what an arrival took (a clock
+  corrected forward mid-page reads long by the correction until the page reloads). A turn whose
+  start the page never saw has the hint and no seconds (ADR-0436).
 - **Turn receipt** — rule 13's footer, word for word (ADR-0219): the outcome-colored gutter
   dot (`--ok` for an un-degraded completion, `--err` for provider_error and
   skill_too_large, `--warn` otherwise), then 12px mono `{label} · {n} iterations · {tokens}
@@ -701,9 +704,9 @@ here.
 | `text` | prose after the teal `●`, markdown rendered; the marker comes back after a tool block | prose after an 8px `--brand` dot, markdown rendered; the dot comes back after a card |
 | `thinking` | one `thinking…` row for the phase; the reasoning itself is not printed | a collapsed `thinking…` card holding the reasoning; the status line reads `thinking…` |
 | `tool_call` | `●` call line: bold name, args condensed (rule 9) | tool card: dot, bold name, dim `(args)`; the receipt reads `…` until the result |
-| `tool_result` | `└` receipt with its duration, then the rows at their caps (rules 8–11); a result with no call is a detached receipt | the card's receipt and rows; a result with no card is a muted row |
-| `tool_progress` | a sub-agent's step one level in under its delegation's call line, `task N ·` naming the sub-agent in a batch; a step with no call line to sit under is drawn all the same, its failure naming its tool | a muted line in the delegation's card, its receipt after a dash; a step with no card is a muted `·` row of its own, in the same words (ADR-0436) |
-| `status` | `·` row | `·` row |
+| `tool_result` | `└` receipt with its duration, then the rows at their caps (rules 8–11); a result with no call is a detached receipt | the card's receipt and rows; a result with no card is a muted row marked `✓` or `✗` as the terminal marks it (ADR-0436) |
+| `tool_progress` | a sub-agent's step one level in under its delegation's call line, `task N ·` naming the sub-agent in a batch; a step with no call line to sit under is drawn all the same, its failure naming its tool | a muted line in the delegation's card, its receipt after a dash; a step with no card is a muted `·` row of its own, in the same words and with its mark (ADR-0436) |
+| `status` | `·` row; each line of the message on a line of its own | `·` row; the message's line breaks kept (ADR-0436) |
 | `task_update` | the one plan line, once per plan | the same line in a `☰` row; a click opens the checklist |
 | `usage` | adds into the turn's footer | adds into the turn's footer |
 | `done` | state-colored footer (rule 13): the stop's label and its suffixes, iterations, tokens, cost, elapsed, `HH:MM` | the same words in the state-colored turn-receipt row |

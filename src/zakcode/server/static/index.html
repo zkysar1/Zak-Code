@@ -324,7 +324,7 @@
 
     /* ── status / consent / turn-receipt rows ── */
     .row.status > .g, .row.consent > .g { color: var(--muted); font-family: var(--font-mono); }
-    .row.status > .body { font: italic 12px/1.5 var(--font-mono); color: var(--muted); }
+    .row.status > .body { font: italic 12px/1.5 var(--font-mono); color: var(--muted); white-space: pre-wrap; }
     .row.status .err { color: var(--err); }
     /* A plan the harness changed (ADR-0112): the terminal's one line, progress and the step
        in hand; the checklist, headed by the request it serves, opens beneath it. */
@@ -789,8 +789,10 @@
   // clock is each frame's publish stamp and each watch response's `Date`, set against its own clock when
   // they arrived. That difference is the two clocks' offset plus what the arrival took (a replayed frame
   // adds its age), so the smallest one seen is the best reading of the offset, and a turn reads shorter
-  // than it ran, not longer. A turn whose start the page never saw (one joined after the bus evicted it)
-  // says how to interrupt it, and no seconds.
+  // than it ran, not longer: unless the browser's clock is corrected forward after that reading, which
+  // makes it read long by the step until the page reloads (a correction back is a smaller difference,
+  // and the next frame takes it up). A turn whose start the page never saw (one joined after the bus
+  // evicted it) says how to interrupt it, and no seconds.
   function noteClock(serverSeconds) {
     if (typeof serverSeconds !== "number" || !isFinite(serverSeconds)) return;
     const gap = Date.now() / 1000 - serverSeconds;
@@ -1057,7 +1059,9 @@
 
   // The terminal's word for a tool it has no word for (some_tool is SomeTool): each part between the
   // underscores through Python's str.title(), the parts joined with nothing. A letter after a non-letter
-  // is upper-cased and every other letter lower-cased, so web3_fetch is Web3Fetch.
+  // is upper-cased and every other letter lower-cased, so web3_fetch is Web3Fetch. Written for ASCII
+  // names, which is what a tool is registered under: the special cases Python gives other scripts (ß
+  // is Ss, a titlecase digraph, a final sigma, a ligature) are not ported.
   function titleCase(name) {
     return String(name).split("_").map((part) => {
       let afterLetter = false;
@@ -1389,8 +1393,11 @@
     const output = String(ev.output || "");
     const artifacts = Array.isArray(ev.artifacts) ? ev.artifacts : [];
     if (!entry) {
-      // Reconnect/replay can deliver a result with no card: render it standalone, never throw.
-      const body = el("div", "meta", "tool result · " + toolView("", output, ev.is_error).receipt);
+      // Reconnect/replay can deliver a result with no card: render it standalone, never throw. With
+      // no card's dot to say how it went, the receipt carries the terminal's mark (a failure's does).
+      const receipt = toolView("", output, ev.is_error).receipt;
+      assistantBody = null;  // re-anchor: later prose opens below this row
+      const body = el("div", "meta", "tool result · " + (ev.is_error ? receipt : "✓ " + receipt));
       add(row("consent", el("span", "", "·"), body));
       if (artifacts.length) add(row("consent", el("span", "", "."), artifactList(artifacts)));
       return;
@@ -1426,7 +1433,11 @@
   function stepLine(ev, text) {
     const entry = toolCards.get(ev.tool_use_id);
     const line = el("div", "", text);
-    if (!entry) { add(row("status", el("span", "", "·"), line)); return line; }
+    if (!entry) {
+      assistantBody = null;  // re-anchor, as every row added to the log does: later prose opens below this one
+      add(row("status", el("span", "", "·"), line));
+      return line;
+    }
     if (!entry.steps) entry.steps = entry.card.appendChild(el("div", "sub-steps"));
     entry.steps.appendChild(line);
     return line;
@@ -1448,9 +1459,10 @@
     const name = sub ? sub.name : displayName(step.name) || "Tool";
     const view = toolView(name, String(step.output || ""), !!step.is_error);
     if (!sub) {
-      // A result whose call this page never saw: the terminal's detached receipt, which names its
-      // tool when it failed, since a failure's first line does not.
-      const text = step.is_error ? "✗ " + name + " · " + view.receipt.slice(2) : view.receipt;
+      // A result whose call this page never saw: the terminal's detached receipt, which carries its
+      // mark (a card's dot is the mark otherwise) and names its tool when it failed, since a
+      // failure's first line does not.
+      const text = step.is_error ? "✗ " + name + " · " + view.receipt.slice(2) : "✓ " + view.receipt;
       const line = stepLine(ev, who + text);
       if (step.is_error) line.classList.add("err");
       follow();

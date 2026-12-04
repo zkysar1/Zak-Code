@@ -26843,7 +26843,7 @@ frames (`action_required`, `error`, `status`). The page's grammar block was port
 line for line (ADR-0219) and `tests/test_webclient_parity.py` pins its receipts, rows and footer against
 the terminal's, but nothing gave both renderers the same event and read what each drew, so what lives
 outside that block went unchecked. Walked through both, class by class, the page carried the
-terminal's information for every class except in four places:
+terminal's information for every class except in six places:
 
 1. The wait line. The terminal's `{spinner} {verb}… (ctrl-c to interrupt · 12s)` says how to stop the
    turn and how long it has run. The page's status line said `thinking…` and no more, so a model call
@@ -26858,6 +26858,12 @@ terminal's information for every class except in four places:
    showed.
 4. A tool with no display name. The terminal draws `some_new_tool` as `SomeNewTool`; the page drew
    `Some New Tool`.
+5. A result with no card. A page that joins mid-turn can be handed a result whose call it never saw. The
+   terminal marks every receipt (`✓ Tool · 3 lines`, `✗ Tool · boom`); the page drew a failure with its
+   mark and a success with none, and left the prose group above the row open, so the words that came
+   next were drawn above the row and not below it.
+6. A status message of several lines. The terminal prints each line on a line of its own; the page set
+   the message whole and its stylesheet folded the breaks into one line.
 
 Decision.
 1. The status line carries the wait line's hint while the turn thinks, writes or runs tools:
@@ -26870,8 +26876,11 @@ Decision.
    of that clock is each frame's publish stamp and the `Date` of its watch response, set against its
    own clock as they arrive. Each difference is the two clocks' offset plus what the arrival took (a
    replayed frame adds its age), so the page keeps the smallest it has seen. The figure then agrees
-   with the footer's elapsed time on any page whatever that page's clock says, and can read short of
-   the truth, never long. The `Date` is what tells a page that joins a turn already under way how long
+   with the footer's elapsed time on any page whatever that page's clock says, and reads short of the
+   truth by what an arrival took, never long unless the browser's clock is corrected forward after
+   the smallest difference was seen: then it reads long by the correction until the page reloads (a
+   correction back is a smaller difference, and the next frame takes it up). The `Date` is what tells
+   a page that joins a turn already under way how long
    it has run. A clock that steps back mid-turn reads `0s`. A turn whose start the page never saw (the
    bus no longer holds it) says how to interrupt it and carries no seconds.
 3. The approval card's detail opens with how far the call reaches, in the terminal's words, then the
@@ -26879,22 +26888,31 @@ Decision.
    the terminal's does.
 4. A delegation step whose card the page never drew is a muted `·` row of its own, in the terminal's
    words: a call as `task 2 · Search(x)` with its receipt after a dash and its duration when it
-   returns; a result whose call the page never saw as the terminal's detached receipt, which names its
-   tool when it failed (`task 2 · ✗ Read · exited with code 1`, in the error colour); and a step still
+   returns; a result whose call the page never saw as the terminal's detached receipt, which carries its
+   mark and, when it failed, names its tool (`task 2 · ✓ Read 3 lines`; a failure, `task 2 · ✗ Read ·
+   exited with code 1`, in the error colour); and a step still
    running when the turn ends marked `interrupted`. A step whose card is drawn goes in the card, as
    ADR-0435 has it. This replaces ADR-0435's "dropped".
-5. A tool with no display name of its own is titled as the terminal titles it: each part between the
-   underscores through `str.title()`, the parts joined with nothing.
-6. docs/UX.md gains "Event parity: terminal ↔ web": what each surface draws for each event and for the
+5. A result with no card at all is the muted row it was, now marked as the terminal marks it
+   (`tool result · ✓ 3 lines`, `tool result · ✗ boom`). A row with no card, of either kind, closes the
+   prose group above it, as every row the page adds does, so the words that follow open below it.
+6. A status row keeps its message's line breaks (`white-space: pre-wrap`), as the terminal prints each
+   line on a line of its own.
+7. A tool with no display name of its own is titled as the terminal titles it: each part between the
+   underscores through `str.title()`, the parts joined with nothing. The page ports `str.title()` for
+   ASCII, which is what a tool is registered under; the special cases Python gives other scripts (`ß`
+   as `Ss`, a titlecase digraph, a final sigma, a ligature) are not ported.
+8. docs/UX.md gains "Event parity: terminal ↔ web": what each surface draws for each event and for the
    surfaces around the stream, and which fields neither draws, with a reason on every row that is not
    a plain match.
 
 Consequences. For every class on the stream the page carries what the terminal carries, in the page's
 own look, and the table says so in one place. A page that joined late shows the delegation steps the
-terminal shows, one row each in a transcript that did not have them before. The status line gains a
-second element for the hint. Nothing on the server or the wire changes.
+terminal shows, one row each in a transcript that did not have them before, and a result it has no
+card for marked as the terminal marks it. The status line gains a second element for the hint, and a
+status row keeps its line breaks. Nothing on the server or the wire changes.
 
-Tests. `tests/test_webclient_event_parity.py` holds twenty-eight, each the page's own script run under
+Tests. `tests/test_webclient_event_parity.py` holds thirty-two, each the page's own script run under
 node on the frames the server sends. The parity table: one case per class the wire names (a class
 added to the stream without a case fails) that gives the terminal's `StreamRenderer` and the page the
 same events and asserts both carry the same words. The wait line: the seconds right by the server's
@@ -26903,18 +26921,23 @@ back reading `0s`; the hint set with the label and not a tick later; the hint th
 writing and tools; a page that joins a running turn reading its seconds off the `Date`, and one that
 never saw the turn begin carrying none; no hint while a permission waits, and none after the turn
 ends. The permission card: the three tiers' words and an unknown tier's. A delegation's steps with no
-card: each drawn as the terminal draws it, the failed one with its tool named and in the error colour
-on a row that keeps the row's look. Tools with no display name: the terminal's own named tools and
-eleven spellings it has no name for, each titled as the terminal titles it. Eighteen sabotages are
-each caught, one per link: the hint never set, no timer, seconds with no turn start, seconds rounded
-and not truncated, no clamp at zero, the largest difference kept and not the smallest, no frame
-stamps, no `Date`, a hint while a permission waits, a hint after the turn ends, a label set with no
-hint, no tier line, an unknown tier left raw, a step dropped, its receipt unnamed, its failure losing
-the row's class, its failure left uncoloured, and a name cased by spaces. Each was applied with the
-file green before it, turned at least one test red, was restored byte for byte and left the file
-green. Against the page as it stood on main, eighteen of the twenty-eight fail; the ten that pass are
-the coverage test and the nine cases for classes the page already drew, which is what the table is
-there to hold.
+card: each drawn as the terminal draws it, on a muted status row with the quiet dot, a success with
+its mark, the failed one with its tool named and in the error colour on a row that keeps the row's
+look. A result with no card marked as the terminal marks it, and the prose after a row with no card
+opening below it, for a step and for a result. A status message of several lines keeping its breaks.
+Tools with no display name: the terminal's own named tools and eleven spellings it has no name for,
+each titled as the terminal titles it. Twenty-five sabotages are each caught, one per link: the hint
+never set, no timer, seconds with no turn start, seconds rounded and not truncated, no clamp at zero,
+the largest difference kept and not the smallest, no frame stamps, no `Date`, a hint while a
+permission waits, a hint after the turn ends, a label set with no hint, no tier line, an unknown tier
+left raw, a step dropped, its receipt unnamed, its failure losing the row's class, its failure left
+uncoloured, a name cased by spaces, a card-less success with no mark, a card-less success left blank,
+a card-less step on a row of another kind, the prose not re-opened after a card-less step or after a
+card-less result, a card-less result left unmarked, and a status row folding its lines. Each was
+applied with the file green before it, turned at least one test red, was restored byte for byte and
+left the file green. Against the page as it stood on main, twenty-two of the thirty-two fail; the ten
+that pass are the coverage test and the nine cases for classes the page already drew, which is what
+the table is there to hold.
 
 Alternatives rejected. The seconds from the page's own clock, counted from when the page sees the turn
 begin: a page that joins late would start from zero mid-turn, a reload would restart it, and a browser

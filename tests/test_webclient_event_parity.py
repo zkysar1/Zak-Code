@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
 import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -24,7 +25,7 @@ from typing import Any
 import pytest
 from rich.console import Console
 
-from tests.test_webclient_turn_clock import _NODE, _PRELUDE, _T0, _page_script
+from tests.test_webclient_turn_clock import _INDEX, _NODE, _PRELUDE, _T0, _page_script
 from zakcode.cli import _TIER_LABEL
 from zakcode.cli._theme import ZAK_THEME
 from zakcode.cli.render import _DISPLAY_NAME, StreamRenderer, _display_name
@@ -416,6 +417,7 @@ def test_a_delegations_steps_are_drawn_though_its_card_never_was(tmp_path: Path)
         _USER,
         _step("task 2", _call("s1", "Grep", pattern="x"), gone),
         _step("task 2", _result("s1", "Grep", "a\nb\nc"), gone),
+        _step("task 2", _result("s9", "Read", "a\nb\nc"), gone),
         _step("task 2", _result("s2", "Read", "exited with code 1", error=True), gone),
         _step("task 3", _call("s3", "Read", file_path="c.py"), gone),
         {"event": "done", "stop_reason": "completed", "iterations": 1, "usage": _USAGE},
@@ -425,20 +427,90 @@ def test_a_delegations_steps_are_drawn_though_its_card_never_was(tmp_path: Path)
     steps = [row for row in _rows(drawn) if row.startswith("task")]
     assert steps == [
         "task 2 · Search(x) — Found 3 matches · 1.0s",
+        "task 2 · ✓ Read 3 lines",
         "task 2 · ✗ Read · exited with code 1",
         "task 3 · Read(c.py) — interrupted",
     ]
-    for word in ("task 2 · Search(x)", "Found 3 matches", "task 2 · ✗ Read · exited with code 1"):
+    for word in (
+        "task 2 · Search(x)",
+        "Found 3 matches",
+        "task 2 · ✓ Read 3 lines",
+        "task 2 · ✗ Read · exited with code 1",
+    ):
         assert word in terminal, (word, terminal)
     assert "task 3 · Read(c.py)" in terminal
-    # The failed step's line keeps the row's own look and adds the error colour to it.
+    # Each step is a muted status row with the quiet dot in its gutter, as a status line is.
     rows = [node for node in drawn["log"] if "row" in node["cls"].split()]
+    step_rows = [node for node in rows if _text(node["kids"][1]).startswith("task")]
+    kinds = [("status" in node["cls"].split(), _text(node["kids"][0])) for node in step_rows]
+    assert kinds == [(True, "·")] * len(steps)
+    # The failed step's line keeps the row's own look and adds the error colour to it.
     [failed] = [
         node["kids"][1]
-        for node in rows
+        for node in step_rows
         if _text(node["kids"][1]) == "task 2 · ✗ Read · exited with code 1"
     ]
     assert sorted(failed["cls"].split()) == ["body", "err"]
+
+
+def test_a_result_with_no_card_carries_its_mark_as_the_terminal_does(tmp_path: Path) -> None:
+    """A page that joins mid-turn can be handed a result whose call it never saw. With no card's dot
+    to say how it went, the row carries the mark the terminal prints on every receipt."""
+    frames: list[Frame] = [
+        _USER,
+        _result("gone-1", "Read", "a\nb\nc"),
+        _result("gone-2", "Read", "boom", error=True),
+    ]
+    terminal = _terminal(frames)
+    for word in ("✓ Tool · 3 lines", "✗ Tool · boom"):
+        assert word in terminal, (word, terminal)
+    rows = [row for row in _rows(_drawn(frames, tmp_path)) if row.startswith("tool result")]
+    assert rows == ["tool result · ✓ 3 lines", "tool result · ✗ boom"]
+
+
+@pytest.mark.parametrize(
+    ("orphan", "drawn_as"),
+    [
+        (_step("task 2", _call("s1", "Read", file_path="c.py"), "gone"), "task 2 · Read(c.py)"),
+        (_result("gone", "Read", "a\nb\nc"), "tool result ·"),
+    ],
+    ids=["a delegation's step", "a tool's result"],
+)
+def test_prose_after_a_row_with_no_card_opens_below_it(
+    orphan: Frame, drawn_as: str, tmp_path: Path
+) -> None:
+    """Every row the page adds to its transcript closes the prose group above it, so the words that
+    follow are drawn below the row, in the order the terminal prints them."""
+    frames: list[Frame] = [
+        _USER,
+        {"event": "text", "text": "before the row\n"},
+        orphan,
+        {"event": "text", "text": "after the row\n"},
+    ]
+    terminal = _terminal(frames)
+    marker = "Tool · 3 lines" if orphan["event"] == "tool_result" else drawn_as
+    order = [terminal.index(word) for word in ("before the row", marker, "after the row")]
+    assert order == sorted(order)
+    rows = _rows(_drawn(frames, tmp_path))
+    [before] = [n for n, row in enumerate(rows) if "before the row" in row]
+    [between] = [n for n, row in enumerate(rows) if row.startswith(drawn_as)]
+    [after] = [n for n, row in enumerate(rows) if "after the row" in row]
+    assert before < between < after
+
+
+# ── a status message of several lines ───────────────────────────────────────────────────────────
+
+
+def test_a_status_message_keeps_its_line_breaks(tmp_path: Path) -> None:
+    """The terminal prints each line of a status message on a line of its own. The page's row holds
+    the message whole, and its stylesheet must keep the breaks, or a browser folds them into one."""
+    message = "context compacted\nkept the last 6 turns"
+    frames: list[Frame] = [_USER, {"event": "status", "message": message}]
+    lines = [line.strip() for line in _terminal(frames).splitlines()]
+    assert "· context compacted" in lines and "kept the last 6 turns" in lines
+    assert message in _rows(_drawn(frames, tmp_path))
+    rule = re.search(r"\.row\.status\s*>\s*\.body\s*\{([^}]*)\}", _INDEX.read_text("utf-8"))
+    assert rule is not None and "white-space: pre-wrap" in rule.group(1)
 
 
 # ── the name a tool is drawn under ───────────────────────────────────────────────────────────────
