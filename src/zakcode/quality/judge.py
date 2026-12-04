@@ -37,10 +37,16 @@ from zakcode.usage import Usage
 
 
 class BinaryVerdict(BaseModel):
-    """An approve/reject judgment; ``issues`` lists the unmet requirements when not approved."""
+    """An approve/reject judgment; ``issues`` lists the unmet requirements when not approved.
+
+    ``source`` is ``"model"`` when a judge answered and ``"error"`` when the call failed and
+    :func:`binary_judge` failed open to approved (ADR-0431), so a reader can tell a real approval
+    from a judge that never answered.
+    """
 
     approved: bool
     issues: str = ""
+    source: Literal["model", "error"] = "model"
 
 
 class PairwiseVerdict(BaseModel):
@@ -129,7 +135,7 @@ async def binary_judge(
         )
         return verdict, result.usage
     except Exception:  # noqa: BLE001 — fail-open: a judge failure must never trap the caller
-        return BinaryVerdict(approved=True), Usage()
+        return BinaryVerdict(approved=True, source="error"), Usage()
 
 
 async def pairwise_judge(
@@ -194,7 +200,11 @@ async def vote_binary(
     issues = "; ".join(
         dict.fromkeys(v.issues.strip() for v in verdicts if not v.approved and v.issues.strip())
     )
-    return BinaryVerdict(approved=approved, issues=issues), usage
+    # Every judge failed open: the vote's approval is no judge's answer either (ADR-0431).
+    source: Literal["model", "error"] = (
+        "error" if all(v.source == "error" for v in verdicts) else "model"
+    )
+    return BinaryVerdict(approved=approved, issues=issues, source=source), usage
 
 
 async def vote_pairwise(

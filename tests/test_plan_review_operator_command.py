@@ -133,7 +133,9 @@ def _loop(tmp_path: Path, say: str) -> tuple[AgentLoop, list[str]]:
     loop._user_only_skills = lambda: {"stop"}  # type: ignore[method-assign]
     reviewed: list[str] = []
 
-    async def critic(request: str, claimed_result: str, *, record: str = "") -> tuple[bool, str]:
+    async def critic(
+        request: str, claimed_result: str, *, record: str = "", gate: str = ""
+    ) -> tuple[bool, str]:
         reviewed.append(request)
         return True, ""
 
