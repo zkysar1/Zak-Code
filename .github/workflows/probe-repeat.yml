@@ -1,0 +1,58 @@
+name: probe-repeat
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-repeat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repeat:
+    name: repeat (py${{ matrix.python-version }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            python-version: "3.11"
+          - os: windows-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.11"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Sync (dev + server extras)
+        run: uv sync --extra dev --extra server --python ${{ matrix.python-version }}
+
+      - name: Repeat one test
+        shell: bash
+        env:
+          PYTHONFAULTHANDLER: "1"
+          PROBE_N: "300"
+        run: |
+          fail=0
+          for mode in plain plain plain watch watch watch; do
+            if [ "$mode" = watch ]; then export PROBE_WATCH=1; else unset PROBE_WATCH; fi
+            echo "=== $mode $(date -u +%H:%M:%S)"
+            log="$RUNNER_TEMP/probe-$mode-$RANDOM.log"
+            uv run --no-sync pytest -q -p no:cacheprovider --basetemp "$RUNNER_TEMP/zak code tmp $RANDOM" tests/test_000_probe_repeat.py > "$log" 2>&1
+            rc=$?
+            echo "mode=$mode rc=$rc"
+            tail -n 4 "$log"
+            if [ $rc -ne 0 ]; then
+              fail=1
+              grep -n -E "PENDING|coro=|Timeout|FAILED|Stack of|test_000_probe_repeat.py::" "$log" | head -60
+            fi
+          done
+          exit $fail
