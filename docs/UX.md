@@ -732,5 +732,6 @@ command, a prompt, a pane.
 `thinking` card, and an error card for a frame the page has no case for (none on the stream today).
 
 **Neither draws**, though the stream carries them for a client that wants them: `tool_result.data`,
-`task_update.tasks`, `.finished`, `.total`, `.complete` and `.quality`, and `done.trace`,
-`.routed_category` and `.routed_escalated`.
+`task_update.tasks`, `.finished`, `.total`, `.complete` and `.quality`, `done.trace`,
+`.routed_category` and `.routed_escalated`, and the `data` and `artifacts` of a delegation's step
+(`tool_progress.step`), whose artifacts the page leaves out though it draws a top-level result's.
