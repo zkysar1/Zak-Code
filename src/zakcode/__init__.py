@@ -2442,7 +2442,9 @@ class Agent:
         (``await stream.aclose()``, or read it inside :func:`contextlib.aclosing`). Work
         the turn is waiting on, a compaction (ADR-0100) or a delegation (ADR-0435), runs
         on while the stream is held open and unread; closing the stream, or cancelling
-        the task that reads it, cancels that work.
+        the task that reads it, cancels that work. A delegation has no bound of its own
+        by default: left unread, it runs until its sub-agents end, unless
+        ``max_iterations``, ``max_cost_usd`` or ``max_tokens`` stops it (ADR-0435).
         """
         self.refresh_settings_hooks()  # ADR-0079: a hook registered since last turn fires now
         self._begin_skill_turn()  # new top-level turn: refill the skills budget, forget loads
