@@ -27024,13 +27024,17 @@ project, and counted on the checkout's `.env` gets none of it there, and nothing
 or HIPAA mode written only in such a file no longer reaches a run started elsewhere. Keys and
 settings belong in `~/.zakcode/.env`, the directory's own `.env` or the real environment;
 `ZAKCODE_AUTH_TOKEN` for `cli --server` and `say --url`, and `ZAKCODE_TRUSTED_PLUGINS` at
-startup, are read from the real environment alone. `LITELLM_MODE=DEV` restores the old load. From the checkout itself, its `.env` still reaches what
+startup, are read from the real environment alone, but for the cockpit case below.
+`LITELLM_MODE=DEV` restores the old load. From the checkout itself, its `.env` still reaches what
 `load_settings()` reads, but no longer litellm's own import-time variables (the choice of its
 bundled price map among them), nor what Zak Code reads from the environment without or before
 `load_settings()`, among it `ZAKCODE_HOME` (the first load of a run finds the user file before it
 exports this directory's, so it reads the default home's `.env`; what looks up the home after that
-load, the chat's session store included, uses the named one, a later load reads the named home's
-`.env`, and `zakcode status`, which loads no settings, looks in the default home),
+load, the chat's session store included, uses the named one, and a later load reads the named
+home's `.env`; `zakcode status`, and the cockpit's banner when its server did not inherit the
+variable, load no settings and look in the default home; and where litellm's old search did not
+read that `.env`, a session saved before this change sits in the default home, where `-s` no longer
+looks),
 `ZAKCODE_TRUSTED_PLUGINS`,
 `ZAKCODE_AUTH_TOKEN` for `cli --server` and `say --url`, `ZAKCODE_NO_SPINNER` and
 `ZAKCODE_INPUT_FRAME` under `cli --server`, `ZAKCODE_LOG_LEVEL`, `ZAKCODE_ASCII` for the glyphs

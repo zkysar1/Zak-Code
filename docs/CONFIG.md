@@ -19,7 +19,8 @@ install folder (from the working directory in some launches, `python -c` and `py
 among them); Zak Code turns that off for its own import (ADR-0437), and `LITELLM_MODE=DEV` set in
 the real environment turns it back on. Keys and safety settings belong in one of the two files above
 or in the real environment; `ZAKCODE_AUTH_TOKEN` for `cli --server` and `say --url`, and the plugin
-trust list at startup (docs/GUARDRAILS.md), need the real environment.
+trust list at startup (docs/GUARDRAILS.md), need the real environment (bare `zakcode` starting a new
+cockpit is the exception: it passes on what the launching directory's `.env` names, ADR-0437).
 
 The user config home is `~/.zakcode` (`%USERPROFILE%\.zakcode` on Windows); the
 `ZAKCODE_HOME` env var overrides the directory (tests / portable installs). It is a

@@ -591,6 +591,7 @@ See the handoff brief. Status:
 
 `.env` (gitignored) holds the real `OPENAI_API_KEY` + `GROQ_API_KEY`; a script that calls
 `load_settings()` exports the one in the directory you run from (or `~/.zakcode/.env`), the
-others read the keys from the real environment, and litellm reads them there (ADR-0437). **Never commit/print keys.** You need your own keys for
+others take the keys from the real environment (`probe_provider_determinism.py --replay-wire`
+still gets litellm's own `.env` load), and litellm reads them from the environment (ADR-0437). **Never commit/print keys.** You need your own keys for
 whatever providers you test. Local model option is `llama.cpp`'s `llama-server` (source
 `local`), not Ollama.
