@@ -3086,6 +3086,7 @@ class LiteLLMProvider(Provider):
         chunks = 0
         delivered = False  # any text or tool-call fragment reached the caller
         streamed_usage: Usage | None = None  # summed as the loop sums it, for a filtered end
+        completed = False  # the chunk loop ran to its end, so the booking after it runs
         repairs = 0  # re-issues this call has spent, at most _MAX_REQUEST_REPAIRS (ADR-0303)
         chunk_stream: AsyncGenerator[Any, None] | None = None  # the response being read
         await self._pace()
@@ -3138,6 +3139,7 @@ class LiteLLMProvider(Provider):
                                     else streamed_usage + event.usage
                                 )
                             yield event
+                    completed = True
                     break
                 except ProviderError:
                     raise
@@ -3187,6 +3189,16 @@ class LiteLLMProvider(Provider):
             if chunk_stream is not None:
                 with contextlib.suppress(Exception):
                     await chunk_stream.aclose()
+            # A stream that has sent a first chunk is booked however it ended, whether its reader
+            # stopped early or the connection broke. Neither reaches the booking below, and the
+            # account may have been billed for it. It is booked at the usage it had reported, or
+            # unpriced, which holds a card-billed account for the month.
+            if not completed and chunks > 0 and self._ring is not None and used is not None:
+                self._ring.on_success(
+                    streamed_usage if streamed_usage is not None else Usage(),
+                    self.model,
+                    used=used,
+                )
 
         # The spend gate: the stream counts against this Mind's cap. A stream that reported no usage
         # is counted as unpriced, never guessed.
