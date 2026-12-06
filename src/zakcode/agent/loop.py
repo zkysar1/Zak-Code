@@ -11368,6 +11368,7 @@ class AgentLoop:
             # CONSECUTIVE hook-vetoed provider-error re-entries (ADR-0181)
             provider_error_vetoes = 0
             length_continuations = 0  # finish_reason="length" auto-continuations (parity #5)
+            answer_continued = False  # the next reply continues an answer cut off (ADR-0421)
             degen_retries = 0  # degenerate completions discarded + retried this turn (ADR-0018)
             turn_degraded = False  # rolled into AgentDone.degraded (e.g. a length recovery)
             # zakpick main-turn routing state (no-op when main_provider_for is None) —
