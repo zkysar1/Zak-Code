@@ -26448,7 +26448,9 @@ Decision.
   text-tool module).
 - The cut stands down when a turn ceiling (`max_cost_usd` or `max_tokens`, `meters_usage`) or an
   armed spend gate counts each call's usage, because a cut stream never receives the usage the
-  provider sends at its end.
+  provider sends at its end. A pool seat (ADR-0323) stands it down for the same reason: the pool
+  owns the billing of a seated call, and a cut call hands it no usage. The seat is read on every
+  attempt, so a model failover that replaces the provider replaces the answer with it.
 - Prose of that kind that reaches the output limit is not continued, on the buffered path as on the
   streaming one, and the turn is marked degraded as before.
 - A constant, not a setting (the no-knobs ruling).
@@ -26461,11 +26463,11 @@ every reply that follows a tool result: an answer to a person arrives after tool
 Consequences. Closing the stream is what frees the engine: the provider closes its response when the
 loop stops reading (ADR-0018's exit), and a server that aborts a generation whose client is gone
 stops decoding there. A cut call reports no usage, exactly like a call the degeneration probe cuts,
-so `/cost` and the usage notes do not count it; a ceiling or an armed gate keeps every stream whole
-for that reason. A false cut costs the call it would have made: the hook continues the turn and the
-model makes it again. That holds for a call written in the text protocol after more than the cap of
-prose too, since the native path salvages such a call only when its stream ends. Pinned in
-`tests/test_loop_prose_cap.py`: the cut (the stream left unread, the turn degraded, no
+so `/cost` and the usage notes do not count it; a ceiling, an armed gate or a pool seat keeps every
+stream whole for that reason. A false cut costs the call it would have made: the hook continues the
+turn and the model makes it again. That holds for a call written in the text protocol after more
+than the cap of prose too, since the native path salvages such a call only when its stream ends.
+Pinned in `tests/test_loop_prose_cap.py`: the cut (the stream left unread, the turn degraded, no
 continuation), a reply exactly at the cap kept whole, a call after too much prose cut with it; the
 first answer of a turn, a veto after silence, a silent end after a preface (streamed and
 buffered), a new turn after one the loop held (streamed and buffered), an answer after a person's
@@ -26474,9 +26476,10 @@ floor passed by the plan gate, streamed and buffered, with the continued first a
 and continued again, and not passed on a short preface the plan gate sent back, after a
 continuation that called a tool, or after a person spoke between a cut-off reply and its
 continuation, each streamed and buffered; a short preface before a call, text after a native call has
-started, thinking, a reply that arrived whole and a text tool call left whole; a turn ceiling and an
-armed spend gate keeping the stream; prose cut off at the output limit not continued, streamed and
-buffered, and a cut-off first answer still continued.
+started, thinking, a reply that arrived whole and a text tool call left whole; a turn ceiling, an
+armed spend gate and a pool seat keeping the stream (the seat found behind wrappers and read again
+after a failover, to a seat and away from one); prose cut off at the output limit not continued,
+streamed and buffered, and a cut-off first answer still continued.
 
 ## ADR-0425: the narration names the others near the mind from the census's summaries, never the slice's field names
 

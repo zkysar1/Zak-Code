@@ -8,14 +8,15 @@ preface. A streamed reply that writes more than the cap of prose with no tool ca
 where it passes the cap, and a reply of that kind that reaches the output limit is not continued.
 The first answer of a turn, an answer after a person's mid-task message, and any reply outside a
 loop session are never touched; nor is a stream whose usage a turn ceiling or the spend gate
-counts, since a cut stream reports none. Hermetic.
+counts, or one a pool seat books at its end, since a cut stream reports none and never reaches
+that booking. Hermetic.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from zakcode.providers.base import (
     LLMResult,
     Provider,
     ProviderStreamEvent,
+    RequestFailed,
     StreamDone,
     StreamTextDelta,
     StreamThinkingDelta,
@@ -38,6 +40,7 @@ from zakcode.providers.base import (
     ToolCall,
 )
 from zakcode.providers.spend_gate import SpendGate, reset_gate_for_tests
+from zakcode.providers.text_tools import TextToolCallingProvider
 from zakcode.session.say_inbox import say_path, write_say
 from zakcode.session.store import Session
 from zakcode.tasks import Task
@@ -641,6 +644,90 @@ def test_an_armed_spend_gate_keeps_the_stream(tmp_path: Path) -> None:
     loop = _loop(Scripted(_FIRST, Reply(text=text)), tmp_path)
     _stream(loop)
     assert _replies(loop)[-1].text == text
+
+
+# ── the pool seat ────────────────────────────────────────────────────────────
+
+#: What a model provider keeps on ``_ring`` when it holds a pool seat (ADR-0323).
+_SEAT = object()
+
+
+class Seated(Scripted):
+    """A provider that holds a pool seat; ``ring=None`` leaves it without one."""
+
+    def __init__(self, *script: Reply, ring: object | None = _SEAT) -> None:
+        super().__init__(*script)
+        self._ring = ring
+
+
+class FailsSecondCall(Seated):
+    """Streams its first reply, then fails the second call before any output, which hands the
+    call to the loop's model failover."""
+
+    async def astream(
+        self, messages, *, system=None, tools=None, **kw
+    ) -> AsyncIterator[ProviderStreamEvent]:
+        if self.calls == 1:
+            self.calls += 1
+            raise RequestFailed("provider down")
+        async for ev in super().astream(messages, system=system, tools=tools, **kw):
+            yield ev
+
+
+def _wrapped(provider: Provider, depth: int) -> Provider:
+    """``provider`` behind ``depth`` text-tool wrappers, which keep it on their ``inner``."""
+    for _ in range(depth):
+        provider = TextToolCallingProvider(provider)
+    return provider
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+def test_a_pool_seat_is_found_down_the_inner_chain(tmp_path: Path, depth: int) -> None:
+    assert _loop(_wrapped(Seated(_FIRST), depth), tmp_path)._pool_seated()
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        pytest.param(lambda: Scripted(_FIRST), id="bare"),
+        pytest.param(lambda: Seated(_FIRST, ring=None), id="empty-ring"),
+        pytest.param(lambda: _wrapped(Scripted(_FIRST), 1), id="wrapped"),
+    ],
+)
+def test_a_provider_without_a_pool_seat_is_not_seated(
+    tmp_path: Path, make: Callable[[], Provider]
+) -> None:
+    assert not _loop(make(), tmp_path)._pool_seated()
+
+
+@pytest.mark.parametrize("depth", [0, 1])
+def test_a_pool_seat_keeps_the_stream(tmp_path: Path, depth: int) -> None:
+    """The pool books a call at the end of its stream, and a cut call never reaches it."""
+    text = _prose(6000)
+    loop = _loop(_wrapped(Seated(_FIRST, Reply(text=text)), depth), tmp_path)
+    _stream(loop)
+    assert _replies(loop)[-1].text == text
+
+
+def test_a_failover_to_a_pool_seat_keeps_the_stream(tmp_path: Path) -> None:
+    """The seat that counts is the provider's in use, and a failover replaces it mid-call."""
+    text = _prose(6000)
+    second = Seated(Reply(text=text))
+    loop = _loop(FailsSecondCall(_FIRST, ring=None), tmp_path)
+    loop.model_failover = lambda exc: (second, "route-b")
+    _stream(loop)
+    assert loop.provider is second
+    assert _replies(loop)[-1].text == text
+
+
+def test_a_failover_away_from_a_pool_seat_puts_the_cut_back(tmp_path: Path) -> None:
+    second = Scripted(Reply(text=_prose(6000)))
+    loop = _loop(FailsSecondCall(_FIRST), tmp_path)
+    loop.model_failover = lambda exc: (second, "route-b")
+    _stream(loop)
+    assert loop.provider is second
+    assert _LOOP_PROSE_CAP < len(_replies(loop)[-1].text) <= _LOOP_PROSE_CAP + 50
+    assert second.finished[0] is False  # the reply's stream was left, not read to its end
 
 
 # ── the output limit ─────────────────────────────────────────────────────────

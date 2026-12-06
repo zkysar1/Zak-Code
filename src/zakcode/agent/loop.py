@@ -11661,11 +11661,10 @@ class AgentLoop:
                 # it down: a cut call never reaches the provider's end-of-stream charge
                 # and on_success, so it would never be booked on the pool's spend/ledger
                 # (R1, PR 962): the seat means the pool owns the call's billing, so the
-                # prose cap does not apply to it.
+                # prose cap does not apply to it. The seat is read per attempt, below.
                 prose_cap_on = prose_unread and not (
                     (self.budget is not None and self.budget.meters_usage)
                     or bool(get_gate().snapshot().get("armed"))
-                    or self._pool_seated()
                 )
                 while True:
                     text_parts: list[str] = []
@@ -11690,7 +11689,9 @@ class AgentLoop:
                     stream_text_len = 0
                     degen_next_check = _DEGEN_FIRST_CHECK
                     degen_unit: str | None = None
-                    prose_cap_armed = prose_cap_on  # the prose cap (ADR-0421), per attempt too
+                    # The prose cap (ADR-0421), per attempt too. The seat is the provider's in use:
+                    # a failover below replaces it, and with it the answer.
+                    prose_cap_armed = prose_cap_on and not self._pool_seated()
                     # A rejection retry resamples at a raised temperature (see the buffered
                     # twin); every other attempt uses the configured temperature.
                     call_kw: dict[str, Any] = (
