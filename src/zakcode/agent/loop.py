@@ -3643,6 +3643,24 @@ class AgentLoop:
             context_frac=round(context_frac, 4),
         )
 
+    def _pool_seated(self) -> bool:
+        """Whether the provider's chain reaches a pool seat (ADR-0323).
+
+        The loop holds usually a wrapper (``TextToolCallingProvider`` around the model
+        provider), so the seat is looked for down the ``inner`` chain, like
+        :meth:`_stream_sample` looks for the raw-delta sample. The model provider keeps
+        its seat on ``_ring`` (set from :func:`ring_for`); a provider without the
+        attribute, or one whose chain stops before a seat, is not seated.
+        """
+        provider: Any = self.provider
+        seen: set[int] = set()
+        while provider is not None and id(provider) not in seen:
+            seen.add(id(provider))
+            if getattr(provider, "_ring", None) is not None:
+                return True
+            provider = getattr(provider, "inner", None)
+        return False
+
     def _stream_sample(self) -> dict[str, Any] | None:
         """The provider's sample of the last stream's raw deltas, when it keeps one.
 
@@ -11637,10 +11655,15 @@ class AgentLoop:
                 refused_override: tuple[Provider, str] | None = None  # dropped last (ADR-0315)
                 prose_unread = self._prose_unread()  # ADR-0421
                 # A cut stream reports no usage, so the cap stands down where a turn ceiling or
-                # the spend gate counts every call's (ADR-0421).
+                # the spend gate counts every call's (ADR-0421). A pool seat also stands
+                # it down: a cut call never reaches the provider's end-of-stream charge
+                # and on_success, so it would never be booked on the pool's spend/ledger
+                # (R1, PR 962): the seat means the pool owns the call's billing, so the
+                # prose cap does not apply to it.
                 prose_cap_on = prose_unread and not (
                     (self.budget is not None and self.budget.meters_usage)
                     or bool(get_gate().snapshot().get("armed"))
+                    or self._pool_seated()
                 )
                 while True:
                     text_parts: list[str] = []
