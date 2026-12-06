@@ -11476,6 +11476,7 @@ class AgentLoop:
                 user_text
             )  # a ceremony plan is not judged (ADR-0059)
             self._turn_operator_command = False  # ADR-0265: per turn
+            self._loop_floor = False  # ADR-0421: per turn
             self._turn_plan_judged = False  # judged decomposition (ADR-0050): once per turn
             self._say_waited = 0  # task-boundary say hold (ADR-0052): per-turn
             # ADR-0052 seam baseline
