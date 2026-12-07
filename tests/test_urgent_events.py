@@ -818,18 +818,34 @@ async def test_the_bound_runs_across_turns_because_turns_are_what_it_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(loop_module, "_URGENT_INTERVAL_S", 0.3)
+    # A timer can fire up to one clock tick early, and the production stamp itself sits one
+    # render+persist after the sleep returns, so the floor carries two resolutions plus a
+    # margin for a loaded runner; a turn's own start does NOT (its work could legitimately
+    # outlast the bound, which is exactly the mis-measurement this replaces: on py3.11
+    # windows-latest, CI run 43953985063, the turn-start reading hit 0.0 s against a 0.2 s
+    # floor while the production bound was correctly already spent).
+    resolution = time.get_clock_info("monotonic").resolution
+    floor = loop_module._URGENT_INTERVAL_S - 2 * resolution - 0.05
     provider = _Timed([_DONE, _DONE])
     loop, session = _loop(provider, tmp_path)
     _stage(tmp_path, _event(1))
     await loop.arun_turn("begin")
     assert len(_perceived(session)) == 1, "control: the first turn took the event"
+    first_stamp = loop._urgent_delivered_at
+    assert first_stamp is not None, "control: the first turn stamped its delivery"
 
     _stage(tmp_path, _event(2))
-    began = time.monotonic()
     await loop.arun_turn("again")
 
     assert len(_perceived(session)) == 2
-    assert provider.at[1] - began >= 0.2, "a new turn started an urgent delivery inside the bound"
+    second_stamp = loop._urgent_delivered_at
+    assert second_stamp is not None, "the second turn stamped its delivery"
+    # The bound is measured between DELIVERY STAMPS, the two moments the production code
+    # actually bounds: the wait runs from the first stamp to the second delivery's start,
+    # and this gap is that wait plus the stamp's own render+persist tail.
+    assert second_stamp - first_stamp >= floor, (
+        "a new turn started an urgent delivery inside the bound"
+    )
 
 
 @pytest.mark.asyncio
