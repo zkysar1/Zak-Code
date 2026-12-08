@@ -144,6 +144,7 @@ from zakcode.agent.stuck import (
     StuckAction,
     StuckTracker,
     batch_signature,
+    call_signature,
     is_lookup_repeat,
     is_print_only,
     lookup_rules,
@@ -2352,8 +2353,16 @@ _SKILL_REENTRY_NEGATED_RE = re.compile(
     r"(?:\bnot|\bnever|\bno|\bwithout|instead\s+of)\s+(?:an?\s+)?$", re.IGNORECASE
 )
 
+#: How many successful work calls (ADR-0196's definition) a lap that ended in words must hold to
+#: be a lap of real work, and start the ADR-0187 fence over (ADR-0438); a call the turn had not
+#: made before makes a lap one at any size. Three: the spiral the fence was built for ran one
+#: ``echo`` and the same words a lap (measured at ``_VETO_STALL_THRESHOLD``), and the
+#: game-character laps it ended ran about nine calls each (ADR-0438).
+_VETO_LAP_WORK_CALLS = 3
+
 #: How many turn-end vetoes that NAME a skill re-entry the loop honours in a row while the
-#: model runs no skill at all, before the next such veto ends the turn as ``veto_stall``
+#: model runs no skill at all and no lap does real work (ADR-0438), before the next such veto
+#: ends the turn as ``veto_stall``
 #: (ADR-0187). Three: one delivery is the fix for a model that could not map the tool name,
 #: a second covers a body that landed mid-thought, a third is the spiral — measured
 #: 2026-09-17 (gemini-3.5-flash): productivity-check → ``echo`` → "Verdict: …" →
@@ -3492,6 +3501,12 @@ class AgentLoop:
         # plan, the skill tool and the wake-up. Never reset — the skill door compares two
         # readings of it, and only ever within one skill turn.
         self._work_calls = 0
+        # The lap under way, for the ADR-0187 fence (ADR-0438): the successful work calls made
+        # since the turn's last refused stop (or its start), how many of them were a call the
+        # turn had not made before, and the calls the turn has made (hashed). Per turn.
+        self._lap_work_calls = 0
+        self._lap_new_calls = 0
+        self._turn_calls_seen: set[int] = set()
         #: Whether the last completion answered and then asked only to print (ADR-0217, amended).
         #: Read by the ephemeral tail of the very next call, which hands the print's result back;
         #: recomputed from each completion and cleared at each turn start, so it is stale by
@@ -7040,6 +7055,12 @@ class AgentLoop:
             and call.name not in _SKILL_TOOLS
             and call.name not in _WAKEUP_TOOLS
         ):
+            # ADR-0438: what this call adds to the lap the turn-end fence will judge.
+            self._lap_work_calls += 1
+            call_seen = hash(call_signature(call))
+            if call_seen not in self._turn_calls_seen:
+                self._turn_calls_seen.add(call_seen)
+                self._lap_new_calls += 1
             # The model ACTED (ADR-0196). Keeping the plan, loading a skill and re-arming the
             # wake-up are not acts on a skill's instructions; anything else that ran is.
             self._work_calls += 1
@@ -8867,6 +8888,25 @@ class AgentLoop:
         )
         reason = result.continuation_prompt or "Continue."
         reentry = skill_reentry_in(reason)
+        if stop_reason == "completed" and (
+            self._lap_new_calls or self._lap_work_calls >= _VETO_LAP_WORK_CALLS
+        ):
+            # ADR-0438: the lap that has just ended did real work and the model ended it in
+            # words. That is not the spin the fence is for, so the fence starts over, as it
+            # does for the model's own skill call. A stop the guards raised (stuck, a doom
+            # loop, a provider error) is a spin by their own judgment: never a work lap.
+            if self._vetoes_without_skill:
+                self._note(
+                    "intervention",
+                    f"the lap that ended held {self._lap_work_calls} work calls, "
+                    f"{self._lap_new_calls} of them new to the turn — the turn-end fence "
+                    f"starts over (it had counted {self._vetoes_without_skill})",
+                    kind="veto_lap_work",
+                    calls=self._lap_work_calls,
+                    new=self._lap_new_calls,
+                    vetoes=self._vetoes_without_skill,
+                )
+            self._vetoes_without_skill = 0
         if reentry is not None and self._vetoes_without_skill >= _VETO_STALL_THRESHOLD:
             # The fence (ADR-0187): the hook asks for a skill re-entry AGAIN after that many
             # were honoured and the model ran no skill at all. Re-prompting is the spin
@@ -8881,12 +8921,15 @@ class AgentLoop:
             self._note(
                 "intervention",
                 f"turn-end hook vetoed {self._vetoes_without_skill} times running, asking for "
-                f"/{name} {args} each time, and no skill ran between them — ending the "
-                "turn (veto_stall) instead of re-prompting",
+                f"/{name} {args} each time, and no skill ran and no lap did real work between "
+                f"them (the last held {self._lap_work_calls} work calls, {self._lap_new_calls} "
+                "new to the turn) — ending the turn (veto_stall) instead of re-prompting",
                 kind="veto_stall",
                 skill=name,
                 args=args,
                 vetoes=self._vetoes_without_skill,
+                calls=self._lap_work_calls,
+                new=self._lap_new_calls,
             )
             self._arm_stall_net()
             return None
@@ -8898,6 +8941,9 @@ class AgentLoop:
         if self._turn_end_veto_reset is not None:
             self._turn_end_veto_reset()
         self._veto_delivered = None
+        # ADR-0438: this refusal ends the lap; the next one is counted from here.
+        self._lap_work_calls = 0
+        self._lap_new_calls = 0
         # ADR-0205: the stop is refused and the turn goes on. If it was taken on a FINISHED plan,
         # remember which, so that plan's "answer now" line stays silent (see
         # :meth:`_plan_reminder`) for as long as the board holds exactly it. Any refusal counts,
@@ -9609,6 +9655,9 @@ class AgentLoop:
         failed_over = False  # runtime model failover fires at most once per turn
         turn_end_vetoes = 0  # TURN_END vetoes consumed this turn (bounded by the budget)
         self._vetoes_without_skill = 0  # the ADR-0187 fence's count; a skill call resets it
+        self._lap_work_calls = 0  # ADR-0438: the fence's lap, and the calls the turn has made
+        self._lap_new_calls = 0
+        self._turn_calls_seen.clear()
         self._hook_governs_turn_end = False  # ADR-0208: every turn starts ungoverned
         self._veto_stall = False
         self._veto_stall_cause = ""
@@ -11361,6 +11410,9 @@ class AgentLoop:
             failed_over = False  # runtime model failover fires at most once per turn
             turn_end_vetoes = 0  # TURN_END vetoes consumed this turn (bounded by the budget)
             self._vetoes_without_skill = 0  # the ADR-0187 fence's count; a skill call resets it
+            self._lap_work_calls = 0  # ADR-0438: the fence's lap, and the turn's calls
+            self._lap_new_calls = 0
+            self._turn_calls_seen.clear()
             self._hook_governs_turn_end = False  # ADR-0208: every turn starts ungoverned
             self._veto_stall = False
             self._veto_stall_cause = ""
