@@ -26604,6 +26604,59 @@ newline, an escape and a line separator folded to one line, and a 500-character 
 nine shapes of census with no list of people saying nothing. Run against the source before this
 change, 20 of the file's 124 tests fail.
 
+## ADR-0426: a refresh answered by a pointer counts toward the lookup-only bound
+
+Status: accepted. 2026-11-28. Amends ADR-0399's count, on ADR-0413's pointer.
+
+Context. ADR-0399 bounds completions that only ask `read_rule` for rules the model holds: the third
+such completion in a row whose every answer would be a pointer is refused unexecuted and climbs the
+stuck ladder. It counted plain lookups only. A `refresh=true` ask was an ask on purpose, and then it
+was always answered by the text. ADR-0413 changed that answer: a refresh while the copy an earlier
+refresh sent is still in the conversation is answered by `REFRESHED`, a flagged pointer that sends
+nothing new. Its record names the gap this left: "a run of refreshes answered by `REFRESHED` does
+not climb ADR-0399's ladder and ADR-0391's lookup repeat test does not see it".
+
+What was measured. One worker session on one local model, from its transcripts only (tool names,
+times, rule names, the `refresh` flag, which fixed template opened each answer, result sizes),
+2026-11-28: one run of 212 `read_rule` asks in a row over 28 minutes, no other tool between them,
+five rules in turn. It ended when a compaction took the copies away. Of the 76 asks for two of
+those five rules from 16:30, 71 were `refresh=true` asks answered by `REFRESHED`, 3 plain asks
+answered by the pinned pointer, and 2 refreshes answered by the text. Nothing counted them: each
+completion named another rule than the one before it, so ADR-0391's test of adjacent batches never
+matched; ADR-0399's run skipped every refresh; and each answer's ask number made every outcome new.
+Over the same six hours on eleven worker sessions, `read_rule` was 728 of 3,708 tool calls, and
+runs of ten or more in a row held 263 calls, 212 of them that one run.
+
+Decision.
+- `lookup_rules` takes `refresh=True`, which reads a `refresh=true` ask as a lookup. The bound passes
+  it at all three places it reads a completion: the run counts a completion whose every answer is a
+  pointer, refreshes among them; a completion the bound refused counts on `SIG_LOOKUP_ONLY`; and
+  `lookup_only_due` is true for refreshes at the bound.
+- The loop still refuses only what `would_point` says the tool would answer with a pointer, the one
+  decision ADR-0413 kept. The first refresh of a held rule sends its text marked and ends the run, as
+  a first read does; a refresh after the rule's file changed, or after a compaction or an elision
+  took the copy away, sends the text again and is never refused.
+- The refusal's last sentence no longer offers `refresh=true` as the way back to the text, the very
+  ask it may be refusing: "refresh=true sends a rule's text again once, and while that copy is in
+  your context another refresh sends nothing new."
+- Every other reader of `lookup_rules` keeps plain lookups, the default: ADR-0391's repeat test and
+  the doom guard's recovery texts are unchanged.
+
+Not done, and not measured. A run like the measured one is now refused from its third pointer in a
+row, and the ladder stops the turn at the fifth refusal; what a session does after that stop, sent
+back by a turn-end hook for instance, is outside this change. An exact repeat of one refresh still
+meets the doom guard first, with its general recovery texts, as before. The trial reads the longest
+run of `read_rule` asks per session before and after.
+
+The proof. `tests/test_lookup_only_bound.py` pins a refresh answered by a pointer counted, and due
+at the bound, alone or beside a plain ask; a refresh answered by its text ending the run; a refused
+refresh counted as a lookup refusal; the refusal's sentence; and, on both turn paths, the measured
+shape (three held rules each refreshed once, then refreshed in turn) ended `stuck` after two pointers
+and five refusals, and refreshes between real steps never refused. A mutation run reverted each
+changed site in turn (the due test, the refusal count, the run count, the sentence, the parameter),
+plus two mutations that widen the bound past this decision (counting an answer that sent the text,
+never ending the run), and each turned its case red while a control case stayed green.
+
 ## ADR-0429: the difficulty verdict goes on the turn's trace, with where it came from
 
 Status: accepted. 2026-11-29. Adds one trace event; routing is unchanged.
