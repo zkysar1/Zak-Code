@@ -87,6 +87,7 @@ async def test_a_recorded_outcome_whose_status_never_moved_is_ADVANCED_not_raile
     ]
     ctx, _ = _ctx()
     await UpdatePlanTool().execute({"tasks": plan}, ctx)
+    await UpdatePlanTool().execute({"tasks": plan}, ctx)  # asks once (ADR-0168 amended)
     again = await UpdatePlanTool().execute({"tasks": plan}, ctx)
     assert again.output.startswith("Advanced step 1 ('Create utils/duration.py') to done")
     assert again.data is not None and again.data["autoadvanced"] is True
@@ -232,6 +233,7 @@ async def test_a_worked_step_resent_without_its_folded_history_is_advanced() -> 
     net = _folded_net(worked=True)
     ctx = ToolContext(workspace_root=Path("/tmp"), task_network=net)
     await UpdatePlanTool().execute({"tasks": OPEN_ONLY}, ctx)
+    await UpdatePlanTool().execute({"tasks": OPEN_ONLY}, ctx)  # asks once (ADR-0168 amended)
     again = await UpdatePlanTool().execute({"tasks": OPEN_ONLY}, ctx)
     assert again.output.startswith("Advanced step 4 ('d') to done"), again.output
     assert again.data is not None and again.data["autoadvanced"] is True

@@ -893,6 +893,66 @@ def _conversation_breakpoint(wire_messages: list[dict[str, Any]]) -> int | None:
     return None
 
 
+#: What a request answers a tool call with when the history holds no result for it.
+_NO_RESULT_RECORDED = (
+    "No result was recorded for this tool call, so whether it ran is unknown. "
+    "Check its effects before repeating it."
+)
+
+
+def _pair_tool_calls(messages: list[Message]) -> list[Message]:
+    """``messages`` as a request carries them: each assistant message's tool calls are followed
+    right away by one result each, and no result stands without its call.
+
+    A strict API refuses a history that breaks this pairing, and refuses it again on every later
+    request. A turn that is cancelled, a stream that is closed or a process that is killed while a
+    batch runs can leave calls with no result, and a session saved before the 2026-11-26 amendment
+    to ADR-0187 can hold the results after a user message, where compaction can part them from
+    their call. For a request only: the results of a batch are taken from wherever they sit before
+    the model's next response and put in the order of the calls (the first of two results for one
+    call is kept), a call with none gets a result saying so, and a result that answers no call of
+    the assistant message before it is left out. The stored history is not changed.
+    """
+    paired: list[Message] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        index += 1
+        if message.role == "tool":
+            continue  # every result a call is waiting for is taken below
+        paired.append(message)
+        calls = message.tool_uses if message.role == "assistant" else []
+        if not calls:
+            continue
+        # A list per id, taken in order: a stream that sends no id leaves it empty, so two calls
+        # of one batch can share it.
+        results: dict[str, list[ToolResultBlock]] = {}
+        between: list[Message] = []
+        while index < len(messages) and messages[index].role != "assistant":
+            later = messages[index]
+            index += 1
+            if later.role != "tool":
+                between.append(later)
+                continue
+            for block in later.blocks:
+                if isinstance(block, ToolResultBlock):
+                    results.setdefault(block.tool_use_id, []).append(block)
+        paired.append(
+            Message.tool_results(
+                [
+                    results[call.id].pop(0)
+                    if results.get(call.id)
+                    else ToolResultBlock(
+                        tool_use_id=call.id, output=_NO_RESULT_RECORDED, is_error=True
+                    )
+                    for call in calls
+                ]
+            )
+        )
+        paired.extend(between)
+    return paired
+
+
 def _max_stop_sequences(model: str) -> int | None:
     """The backend's max number of ``stop`` sequences, when known.
 
@@ -2588,7 +2648,7 @@ class LiteLLMProvider(Provider):
         prompt_cache_key: str | None = None,
         **kw: Any,
     ) -> LLMResult:
-        wire_messages = self._translate_messages(messages, system)
+        wire_messages = self._translate_messages(_pair_tool_calls(messages), system)
         call_kwargs = self._build_kwargs(
             wire_messages,
             tools,
@@ -2996,7 +3056,7 @@ class LiteLLMProvider(Provider):
         whether raised by the setup call or during async iteration — is mapped
         through the error taxonomy; a raw vendor exception never escapes.
         """
-        wire_messages = self._translate_messages(messages, system)
+        wire_messages = self._translate_messages(_pair_tool_calls(messages), system)
         # The first chunk waits out the prefill, so its bound is sized to the prompt
         # (ADR-0248). The rough count is the same one the rate was learned against.
         prompt_estimate = max(self._rough_token_estimate(wire_messages), 1)
@@ -3026,6 +3086,7 @@ class LiteLLMProvider(Provider):
         chunks = 0
         delivered = False  # any text or tool-call fragment reached the caller
         streamed_usage: Usage | None = None  # summed as the loop sums it, for a filtered end
+        completed = False  # the chunk loop ran to its end, so the booking after it runs
         repairs = 0  # re-issues this call has spent, at most _MAX_REQUEST_REPAIRS (ADR-0303)
         chunk_stream: AsyncGenerator[Any, None] | None = None  # the response being read
         await self._pace()
@@ -3078,6 +3139,7 @@ class LiteLLMProvider(Provider):
                                     else streamed_usage + event.usage
                                 )
                             yield event
+                    completed = True
                     break
                 except ProviderError:
                     raise
@@ -3127,6 +3189,16 @@ class LiteLLMProvider(Provider):
             if chunk_stream is not None:
                 with contextlib.suppress(Exception):
                     await chunk_stream.aclose()
+            # A stream that has sent a first chunk is booked however it ended, whether its reader
+            # stopped early or the connection broke. Neither reaches the booking below, and the
+            # account may have been billed for it. It is booked at the usage it had reported, or
+            # unpriced, which holds a card-billed account for the month.
+            if not completed and chunks > 0 and self._ring is not None and used is not None:
+                self._ring.on_success(
+                    streamed_usage if streamed_usage is not None else Usage(),
+                    self.model,
+                    used=used,
+                )
 
         # The spend gate: the stream counts against this Mind's cap. A stream that reported no usage
         # is counted as unpriced, never guessed.

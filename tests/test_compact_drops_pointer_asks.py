@@ -16,9 +16,15 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_compact_loop import _history, _loop, _SummarizerProvider
+from tests.test_compact_loop import (
+    _ExplodingProvider,
+    _history,
+    _loop,
+    _SummarizerProvider,
+    _tool_pair,
+)
 from tests.test_pointer_ask_hidden import _ask
-from zakcode.agent.compact import CompactionConfig, Compactor
+from zakcode.agent.compact import ELISION_MARKER, CompactionConfig, Compactor
 from zakcode.agent.loop import _drop_pointer_asks, _hide_pointer_asks
 from zakcode.messages import Message, ToolResultBlock, ToolUseBlock
 
@@ -125,8 +131,8 @@ def test_the_summarizer_never_reads_a_lookup_that_brought_back_nothing(tmp_path:
 
 
 def test_the_kept_tail_holds_no_such_lookup(tmp_path: Path) -> None:
-    """The lookup-loop fence (ADR-0422) compacts in the middle of a run of lookups: the window
-    after it opens on the work before the run, not on the run."""
+    """A compaction in the middle of a run of lookups, by size or on overflow: the window after it
+    opens on the work before the run, not on the run."""
     history = [*_history(4), *_work(1), *_work(2)]
     for n in range(1, 8):
         history += _ask(n, "a-rule")
@@ -140,3 +146,22 @@ def test_a_lookup_that_brought_something_back_is_summarized_as_before(tmp_path: 
     history = [*_history(3), *_ask(1, "a-rule", answers=["text"]), *_history(3)]
     transcript, _ = _compacted(tmp_path, history)
     assert "(called read_rule" in transcript and "# a-rule\nDo it." in transcript
+
+
+def test_the_elision_fallback_is_handed_the_history_without_such_lookups(tmp_path: Path) -> None:
+    """When the summarizer raises, the elision that stands in for it (ADR-0083) is handed the
+    same list: what it installs holds no such lookup, and the long output is still elided."""
+    provider = _ExplodingProvider([], tokens=100_000)
+    loop = _loop(provider, tmp_path, compactor=Compactor(CompactionConfig()))
+    loop.session.messages.extend(
+        [*_history(2), *_tool_pair("t1", "x" * 5000), *_ask(1, "a-rule"), *_history(3)]
+    )
+    assert asyncio.run(loop.compact_now(trigger="auto")) is True
+    assert "summarizer failed (RuntimeError: summarizer down)" in loop.last_compaction
+    assert (
+        "elided 1 long tool output(s) instead — compacted 14 → 12 messages" in loop.last_compaction
+    )
+    installed = list(loop.session.messages)
+    assert _rule_asks(installed) == []
+    outputs = [b.output for m in installed for b in m.blocks if isinstance(b, ToolResultBlock)]
+    assert len(outputs) == 1 and outputs[0].startswith(ELISION_MARKER)

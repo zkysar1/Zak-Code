@@ -2149,6 +2149,103 @@ class TestIntegrationUnwind:
         finally:
             rw._stop_event.set()
 
+    @pytest.mark.parametrize(
+        "step", ["_fire_session_start_once", "_maybe_compact", "_fire_user_prompt_submit"]
+    )
+    @pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "buffered"])
+    def test_a_turn_cancelled_before_its_first_step_leaves_the_file_idle_and_drops_the_marker(
+        self, tmp_path: Path, step: str, streamed: bool
+    ) -> None:
+        # A turn opens the file's turn and takes the busy marker (ADR-0060) before the
+        # session-start hook, the compaction and the prompt hooks run, and each of them can
+        # wait. An interrupt that lands there must still close the file's turn and drop the
+        # marker: a REPL back at its prompt with the file at "working" and the marker left
+        # behind reads from outside as a turn that never ends.
+        import asyncio
+        import contextlib
+
+        from zakcode.session.say_inbox import busy_path
+
+        loop = _answer_loop(tmp_path)
+        loop._consume_say_inbox = True  # a main loop, so the turn takes the busy marker
+        rw = _integration_writer(tmp_path, loop.session.id)
+        try:
+            with patch("zakcode.agent.loop._status_writer", return_value=rw):
+
+                async def run() -> None:
+                    entered = asyncio.Event()
+
+                    async def waits(*args: Any, **kwargs: Any) -> None:
+                        entered.set()
+                        await asyncio.Event().wait()  # never set: only the cancel ends it
+
+                    async def turn() -> None:
+                        if streamed:
+                            async for _ in loop.astream_turn("hello"):
+                                pass
+                        else:
+                            await loop.arun_turn("hello")
+
+                    with patch.object(loop, step, waits):
+                        task = asyncio.create_task(turn())
+                        await entered.wait()
+                        assert busy_path(tmp_path).exists()  # the turn holds the marker
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+
+                asyncio.run(run())
+            assert "leave_turn:interrupted" in rw.transitions
+            data = _read(rw)
+            assert data["state"] == "idle"
+            assert data["turn"] is None
+            assert data["last_turn"]["stop_reason"] == "interrupted"
+            assert not busy_path(tmp_path).exists()
+        finally:
+            rw._stop_event.set()
+
+    def test_a_stream_closed_before_its_first_step_leaves_the_file_idle_as_interrupted(
+        self, tmp_path: Path
+    ) -> None:
+        # The same unwind by GeneratorExit: the consumer stops reading on a notice the
+        # compaction relays (ADR-0100), before the turn's first step, and closes the stream.
+        import asyncio
+
+        from zakcode.events import AgentStatus
+        from zakcode.session.say_inbox import busy_path
+
+        loop = _answer_loop(tmp_path)
+        loop._consume_say_inbox = True  # a main loop, so the turn takes the busy marker
+        rw = _integration_writer(tmp_path, loop.session.id)
+
+        async def compacting() -> None:
+            assert loop._status_sink is not None
+            loop._status_sink("still compacting")
+            await asyncio.Event().wait()  # never set: only the closed stream ends it
+
+        try:
+            with (
+                patch("zakcode.agent.loop._status_writer", return_value=rw),
+                patch.object(loop, "_maybe_compact", compacting),
+            ):
+
+                async def run() -> None:
+                    stream = loop.astream_turn("hello")
+                    async for ev in stream:
+                        if isinstance(ev, AgentStatus) and ev.message == "still compacting":
+                            assert busy_path(tmp_path).exists()  # the turn holds the marker
+                            break
+                    await stream.aclose()
+
+                asyncio.run(run())
+            assert "leave_turn:interrupted" in rw.transitions
+            data = _read(rw)
+            assert data["state"] == "idle"
+            assert data["last_turn"]["stop_reason"] == "interrupted"
+            assert not busy_path(tmp_path).exists()
+        finally:
+            rw._stop_event.set()
+
 
 # ── the writer never raises into the loop; a failed call is over ─────────────
 

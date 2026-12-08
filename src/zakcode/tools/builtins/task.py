@@ -26,15 +26,24 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import re
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 from zakcode.agent.subagent import SubAgentResult
 from zakcode.background import BackgroundTask
 from zakcode.config import PermissionTier
-from zakcode.tools.base import ConcurrencyClass, Tool, ToolContext, ToolResult, ToolSpec
+from zakcode.tools.base import (
+    ConcurrencyClass,
+    SubAgentSpawner,
+    Tool,
+    ToolContext,
+    ToolResult,
+    ToolSpec,
+)
 
 #: The answer to a batch identical to one that already ran to its end in this turn, while that
 #: result is still in the conversation (ADR-0382). It names when the earlier run returned and
@@ -78,6 +87,16 @@ def _batch_key(prepared: list[tuple[str, str]]) -> str:
     resolved type, so a batch that names the default type and one that omits it are one batch;
     the prompt as the child is sent it, with any finished task's facts (ADR-0428)."""
     return hashlib.sha256(json.dumps(prepared, ensure_ascii=False).encode()).hexdigest()
+
+
+def _takes_progress(spawner: SubAgentSpawner) -> bool:
+    """Whether ``spawner.spawn`` takes ``progress`` (ADR-0435). A spawner written before it
+    existed does not, and is called exactly as before: its sub-agents run unreported."""
+    try:
+        parameters = inspect.signature(spawner.spawn).parameters.values()
+    except (TypeError, ValueError):  # no signature to read: call it as before
+        return False
+    return any(p.name == "progress" or p.kind is p.VAR_KEYWORD for p in parameters)
 
 
 #: What the tool's description says about a step the model can take itself (ADR-0415). A sub-agent
@@ -232,8 +251,19 @@ class TaskTool(Tool):
         # Run every subtask concurrently. return_exceptions=True so one child's
         # failure (e.g. the budget's child cap) is reported, not propagated as a
         # crash that would lose the other children's results.
+        # ADR-0435: while a streaming turn runs this call, each child reports its own tool
+        # calls and results through ctx.progress, labelled as the summary below numbers it
+        # when the batch holds more than one. With nothing to report to, or a spawner whose
+        # spawn takes no progress, the plain call.
+        report = ctx.progress if _takes_progress(spawner) else None
+        labels = [f"task {i + 1}" if len(prepared) > 1 else "" for i in range(len(prepared))]
         results = await asyncio.gather(
-            *(spawner.spawn(type_name=tn, prompt=p) for tn, p in prepared),
+            *(
+                spawner.spawn(type_name=tn, prompt=p)
+                if report is None
+                else spawner.spawn(type_name=tn, prompt=p, progress=partial(report, label))
+                for (tn, p), label in zip(prepared, labels, strict=True)
+            ),
             return_exceptions=True,
         )
 
