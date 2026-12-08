@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from zakcode.agent.loop import (
+    _VETO_LAP_RESET_CEILING,
     _VETO_LAP_WORK_CALLS,
     _VETO_STALL_THRESHOLD,
     AgentLoop,
@@ -353,3 +354,64 @@ async def test_a_call_made_in_an_earlier_turn_is_new_to_this_one(
     assert second == "veto_stall"
     # Two empty laps, the lap of work, three repeats: the work started the count over.
     assert len(hook.payloads) == 1 + 3 + _VETO_STALL_THRESHOLD
+
+
+# ── g-374-16998: ceiling on work-lap resets ──────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_ceiling_stops_a_model_that_resets_every_lap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exploit: a model that makes one new call per lap resets the fence every time. With
+    the ceiling, the fence trips after ``_VETO_LAP_RESET_CEILING`` resets even though every lap
+    held a new call. Without the ceiling this test would run forever."""
+    import zakcode.agent.loop as _mod
+    # Use a test-local ceiling so we can script a finite number of laps.
+    monkeypatch.setattr(_mod, "_VETO_LAP_RESET_CEILING", 3)
+    script: list[LLMResult] = []
+    # 10 laps, each with one new call (different text each time).
+    for i in range(10):
+        script += _lap(i, _call("echo", text=f"step {i}"))
+    hook = _Hook([_veto()] * 10)
+    loop = _loop(_Scripted(script), tmp_path)
+    loop.hook_manager.register_turn_end(hook)
+
+    result = await loop.arun_turn("start the loop")
+
+    # The turn ends as veto_stall once the ceiling is reached.
+    assert result.stop_reason == "veto_stall"
+    # The hook was consulted fewer than 10 times: the ceiling cut it short.
+    assert len(hook.payloads) < 10
+    # The stall note records the fence tripped.
+    (stalled,) = _notes(loop, "veto_stall")
+    assert stalled["vetoes"] >= _VETO_STALL_THRESHOLD
+
+
+@pytest.mark.asyncio
+async def test_lap_of_two_new_calls_still_resets_below_the_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lap of exactly two new calls still resets the fence, as long as the ceiling has not
+    been reached. This test runs only a few laps under a raised ceiling, so the reset fires
+    normally and the turn completes."""
+    import zakcode.agent.loop as _mod
+    monkeypatch.setattr(_mod, "_VETO_LAP_RESET_CEILING", 20)
+    script: list[LLMResult] = []
+    # 5 laps of 2 new calls each. The hook vetoes every time (5 vetoes).
+    # After the 5th veto the hook runs out, so we need one more lap for the turn to end.
+    for i in range(5):
+        script += _lap(i, _call("echo", text=f"a{i}"), _call("echo", text=f"b{i}"))
+    script += _lap(5)  # final lap: words only, hook has no more vetoes
+    hook = _Hook([_veto()] * 5 + [None])
+    loop = _loop(_Scripted(script), tmp_path)
+    loop.hook_manager.register_turn_end(hook)
+
+    result = await loop.arun_turn("start the loop")
+
+    # The turn completed (hook ran out of vetoes), not veto_stall: the resets fired.
+    assert result.stop_reason == "completed"
+    # Every lap after the first started the count over.
+    saw = _notes(loop, "veto_lap_work")
+    assert len(saw) == 4  # laps 1-4 each noted the reset
+    assert all(n["calls"] == 2 and n["new"] == 2 for n in saw)
