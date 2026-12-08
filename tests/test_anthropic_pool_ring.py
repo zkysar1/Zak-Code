@@ -27,9 +27,11 @@ What is pinned:
   file cannot be read, when a row of it is not a booking, when a row could not be written or a call
   could not be booked, when a call was booked at zero for want of a price, when this process has
   not read the month's file, nor when no ledger is kept or its directory is the per-user default
-  and not one named for sharing. Neither a new session nor a move onto the account gets past that,
-  a move being decided on the month's file as it is read when the refusal comes, and a promo
-  account is held by none of it;
+  and not one named for sharing, nor when a directory named for sharing does not hold the ledger's
+  marker file (it is not there, or its share is not mounted and an empty directory is left in its
+  place); the pool makes only the per-user default. Neither a new session nor a move onto the
+  account gets past that, a move being decided on the month's file as it is read when the refusal
+  comes, and a promo account is held by none of it;
 * a session seated on a card-billed account, at its start or by a move, is logged as a warning
   with the month's spend and the cap;
 * a streamed call that had sent a first chunk and did not finish, because its reader stopped, the
@@ -63,6 +65,7 @@ from zakcode.config import Settings
 from zakcode.messages import Message
 from zakcode.providers.anthropic_pool import (
     DEFAULT_REGISTRY_PATH,
+    LEDGER_MARKER,
     NO_MEMBER,
     AnthropicPoolRing,
     Pool,
@@ -370,6 +373,13 @@ def _pool_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(defaults, "clock", lambda: _NOW)
 
 
+@pytest.fixture(autouse=True)
+def _marked_tmp_path(tmp_path: Path) -> None:
+    """Most ledger tests name the test's own directory, so it holds the marker an operator puts
+    on a share."""
+    (tmp_path / LEDGER_MARKER).touch()
+
+
 @pytest.fixture
 def accounts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Three accounts hold keys and workspaces; no other slot does."""
@@ -389,9 +399,23 @@ def _registry(tmp_path: Path, base_url: str) -> Path:
     return path
 
 
+def _made(directory: Path) -> Path:
+    """A directory the operator has made and marked, as a named ledger directory must be."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / LEDGER_MARKER).touch()
+    return directory
+
+
 def _provider(
-    tmp_path: Path, stub: _Anthropic, *, pool: bool = True, **settings: object
+    tmp_path: Path,
+    stub: _Anthropic,
+    *,
+    pool: bool = True,
+    ledger: str = "marked",
+    **settings: object,
 ) -> LiteLLMProvider:
+    """A provider whose named ledger directory is made and marked, made and not marked
+    (``ledger="unmarked"``), or not made (``ledger="absent"``)."""
     values: dict[str, object] = {
         "default_model": f"anthropic/{_MODEL}",
         "anthropic_pool": pool,
@@ -399,6 +423,11 @@ def _provider(
         "anthropic_pool_ledger_dir": tmp_path / "ledger",
     }
     values.update(settings)
+    named = values["anthropic_pool_ledger_dir"]
+    if isinstance(named, Path) and ledger != "absent":
+        named.mkdir(parents=True, exist_ok=True)
+        if ledger == "marked":
+            _made(named)
     return LiteLLMProvider(Settings(**values), context_window=200_000)  # type: ignore[arg-type]
 
 
@@ -446,6 +475,16 @@ _UNREADABLE = ("bytes that are not UTF-8", "a directory in the file's place")
 _VOUCH = "card billing and the month's spend cannot be vouched for"
 _UNREAD = "the month's ledger file has not been read by this process"
 _UNWRITTEN = "a row could not be written to the ledger this month"
+
+
+def _no_marker(directory: Path) -> str:
+    return (
+        f"the ledger directory named for sharing, {directory}, holds no "
+        "anthropic-pool-ledger.marker (it is not there, its share is not mounted, or it was never "
+        "made the ledger: make that file once, on the share)"
+    )
+
+
 _NOT_A_BOOKING = "a row of the month's ledger file is not a booking"
 _UNPRICED = (
     "a call on this account was booked at zero because it could not be priced "
@@ -874,15 +913,169 @@ def test_a_month_with_no_file_yet_and_a_month_of_bookings_are_vouched_for(tmp_pa
     """A card-only deployment books its first call of a month on a month with no file, so no file
     is not a reason to refuse: nothing has been booked and nothing is missing. A blank line is not
     a row."""
-    ledger = PoolLedger(tmp_path / "not made yet")
+    ledger = PoolLedger(tmp_path)
     now = _NOW
     assert ledger.month_totals(now) == {}
     assert ledger.hold("acct-00", now) is None
 
-    ledger.path_for(now).parent.mkdir()
     ledger.path_for(now).write_text(_GOOD_ROW + "\n  \n" + _GOOD_ROW, encoding="utf-8")
     assert ledger.month_totals(now) == {"acct-00": 2.0}
     assert ledger.hold("acct-00", now) is None
+
+
+def test_a_directory_named_for_sharing_that_is_not_there_does_not_vouch_and_is_not_made(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A path that was mistyped, or a share that is not mounted under a directory made inside it,
+    leaves no directory. The first booking used to make one, and the ledger in it vouched for a
+    month that held none of what the other runs had booked."""
+    now = _NOW
+    directory = tmp_path / "share" / "ledger"
+    ledger = PoolLedger(directory)
+    assert ledger.month_totals(now) == {}
+    assert ledger.hold("acct-00", now) == _no_marker(directory)
+
+    with caplog.at_level("WARNING", logger="zakcode.providers.anthropic_pool"):
+        ledger.append({"member": "acct-06", "est_usd": 1.0}, now)
+    assert not (tmp_path / "share").exists()  # the pool made nothing
+    assert ledger.hold("acct-00", now) == _UNWRITTEN  # the row it could not write comes first
+    assert len([r for r in caplog.records if "was not written" in r.getMessage()]) == 1
+
+    # A process that starts once the operator has made and marked the directory vouches for it.
+    fresh = PoolLedger(_made(directory))
+    assert fresh.hold("acct-00", now) == _UNREAD
+    assert fresh.month_totals(now) == {}
+    assert fresh.hold("acct-00", now) is None
+
+
+def test_an_empty_directory_where_a_share_was_does_not_vouch_and_takes_no_row(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A share that is not mounted leaves an empty directory at its mount point, and an empty
+    directory is also what a new ledger looks like: only the marker the share holds tells them
+    apart. The row that would have gone to the local disk is a row the share does not have."""
+    now = _NOW
+    left_behind = tmp_path / "mount point"
+    left_behind.mkdir()
+    ledger = PoolLedger(left_behind)
+    assert ledger.month_totals(now) == {}
+    assert ledger.hold("acct-00", now) == _no_marker(left_behind)
+
+    with caplog.at_level("WARNING", logger="zakcode.providers.anthropic_pool"):
+        ledger.append({"member": "acct-06", "est_usd": 1.0}, now)
+    assert list(left_behind.iterdir()) == []  # nothing was written to the local disk
+    assert ledger.hold("acct-00", now) == _UNWRITTEN
+    assert len([r for r in caplog.records if "was not written" in r.getMessage()]) == 1
+
+    # The same path with its share mounted holds the marker, and vouches.
+    (left_behind / LEDGER_MARKER).touch()
+    mounted = PoolLedger(left_behind)
+    mounted.month_totals(now)
+    assert mounted.hold("acct-00", now) is None
+
+
+def test_a_directory_marked_after_a_read_found_it_unmarked_vouches_at_the_next_read(
+    tmp_path: Path,
+) -> None:
+    """The verdict is that of the last read, as it is for a file that was bad and is clean again."""
+    now = _NOW
+    ledger = PoolLedger(tmp_path / "ledger")
+    ledger.month_totals(now)
+    assert ledger.hold("acct-00", now) == _no_marker(tmp_path / "ledger")
+
+    _made(tmp_path / "ledger")
+    ledger.month_totals(now)
+    assert ledger.hold("acct-00", now) is None
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["a file in its place", "a name the system refuses", "a marker that is a directory"],
+)
+def test_a_named_directory_that_cannot_hold_the_marker_file_does_not_vouch(
+    tmp_path: Path, kind: str
+) -> None:
+    """The marker is named first among the causes: a file in the directory's place would otherwise
+    read as a month's file that cannot be read."""
+    named = tmp_path / "a\0b"
+    if kind == "a file in its place":
+        named = tmp_path / "in the way"
+        named.write_text("a file where the ledger's directory should be", encoding="utf-8")
+    elif kind == "a marker that is a directory":
+        named = tmp_path / "ledger"
+        (named / LEDGER_MARKER).mkdir(parents=True)
+    ledger = PoolLedger(named)
+
+    assert ledger.month_totals(_NOW) == {}
+    assert ledger.hold("acct-00", _NOW) == _no_marker(named)
+
+
+def test_the_marker_is_named_before_a_row_that_is_not_a_booking(tmp_path: Path) -> None:
+    directory = tmp_path / "ledger"
+    directory.mkdir()
+    ledger = PoolLedger(directory)
+    ledger.path_for(_NOW).write_text(_GOOD_ROW + "not json\n", encoding="utf-8")
+
+    assert ledger.month_totals(_NOW) == {"acct-00": 1.0}
+    assert ledger.hold("acct-00", _NOW) == _no_marker(directory)
+
+
+@pytest.mark.parametrize(
+    "share",
+    ["goes, with no file", "goes, over a month file left underneath", "comes"],
+)
+def test_a_share_that_goes_or_comes_while_the_file_is_read_does_not_vouch(
+    tmp_path: Path, share: str
+) -> None:
+    """The directory is looked at before the read and again after it: a share that goes or comes
+    in between would otherwise leave a new month, or a file that is not the share's, trusted."""
+
+    class _Moves(PoolLedger):
+        def path_for(self, moment: datetime) -> Path:
+            marker = self.directory / LEDGER_MARKER
+            if share == "comes":
+                marker.touch()
+            else:
+                marker.unlink(missing_ok=True)
+            return super().path_for(moment)
+
+    directory = tmp_path / "ledger"
+    directory.mkdir()
+    if share != "comes":
+        (directory / LEDGER_MARKER).touch()
+    if share != "goes, with no file":
+        PoolLedger(directory).path_for(_NOW).write_text(_GOOD_ROW, encoding="utf-8")
+    ledger = _Moves(directory)
+
+    ledger.month_totals(_NOW)
+    assert ledger.hold("acct-00", _NOW) == _no_marker(directory)
+
+
+def test_a_share_that_goes_while_a_row_is_written_loses_the_row(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The marker is there before the write and gone after it: the row landed where the share's
+    month does not have it, so it counts as a row that could not be written."""
+
+    class _Goes(PoolLedger):
+        def path_for(self, moment: datetime) -> Path:
+            (self.directory / LEDGER_MARKER).unlink(missing_ok=True)
+            return super().path_for(moment)
+
+    ledger = _Goes(tmp_path)  # the test's own directory, which holds the marker
+    with caplog.at_level("WARNING", logger="zakcode.providers.anthropic_pool"):
+        ledger.append({"member": "acct-00", "est_usd": 1.0}, _NOW)
+
+    assert ledger.hold("acct-00", _NOW) == _UNWRITTEN
+    assert len([r for r in caplog.records if "was not written" in r.getMessage()]) == 1
+
+
+def test_the_per_user_default_directory_is_the_one_the_pool_makes(tmp_path: Path) -> None:
+    ledger = PoolLedger(tmp_path / "home" / "anthropic-pool", shared=False)
+    ledger.append({"member": "acct-06", "est_usd": 1.0}, _NOW)
+
+    assert ledger.path_for(_NOW).is_file()
+    assert ledger.hold("acct-06", _NOW) == _UNSHARED
 
 
 def test_a_month_whose_file_this_process_has_not_read_does_not_vouch(tmp_path: Path) -> None:
@@ -912,8 +1105,7 @@ def test_the_reason_a_month_is_not_vouched_for_is_the_first_cause_that_holds(
     assert ledger.hold("acct-00", now) == _UNWRITTEN  # a lost row outranks a bad file and a price
 
     # A bad row outranks an unpriced call in the same file.
-    other = PoolLedger(tmp_path / "other")
-    other.path_for(now).parent.mkdir()
+    other = PoolLedger(_made(tmp_path / "other"))
     other.path_for(now).write_text(
         '{"member": "acct-00", "est_usd": 0.0, "unpriced": true}\nnot json\n', encoding="utf-8"
     )
@@ -922,7 +1114,7 @@ def test_the_reason_a_month_is_not_vouched_for_is_the_first_cause_that_holds(
 
     # A call booked unpriced is named before a month that has not been read, which is what the
     # other accounts are held for.
-    unread = PoolLedger(tmp_path / "unread")
+    unread = PoolLedger(_made(tmp_path / "unread"))
     unread.append({"member": "acct-00", "est_usd": 0.0, "unpriced": True}, now)
     assert unread.hold("acct-00", now) == _UNPRICED
     assert unread.hold("acct-06", now) == _UNREAD
@@ -975,10 +1167,9 @@ def test_a_row_that_could_not_be_written_holds_the_month_whatever_is_written_aft
 ) -> None:
     """The row is not tried again, so the file stays short of it: a later write that lands does
     not bring the month back."""
-    blocker = tmp_path / "blocker"
-    blocker.write_text("a file where the ledger's directory should be", encoding="utf-8")
-    ledger = PoolLedger(blocker / "ledger")
+    ledger = PoolLedger(_made(tmp_path / "ledger"))
     now = _NOW
+    ledger.path_for(now).mkdir()  # the disk refuses every row of the month
 
     with caplog.at_level("WARNING", logger="zakcode.providers.anthropic_pool"):
         ledger.append({"member": "acct-06", "est_usd": 1.0}, now)
@@ -988,7 +1179,7 @@ def test_a_row_that_could_not_be_written_holds_the_month_whatever_is_written_aft
     assert "no new session is seated on a card-billed account this month" in said[0]
     assert ledger.hold("acct-00", now) == "a row could not be written to the ledger this month"
 
-    blocker.unlink()
+    ledger.path_for(now).rmdir()  # the disk takes rows again
     ledger.append({"member": "acct-06", "est_usd": 1.0}, now)
     assert ledger.path_for(now).is_file()  # this row landed
     assert ledger.hold("acct-00", now) == "a row could not be written to the ledger this month"
@@ -1011,7 +1202,12 @@ def test_a_row_lost_for_any_reason_holds_the_month(
     """A disk that refuses the row is the usual way to lose one, not the only way: the call was
     counted and billed, and a raise out of the write would leave the month short of it and not
     held."""
-    ledger = PoolLedger(tmp_path / directory)
+
+    class _AsIfMarked(PoolLedger):
+        def _unmarked(self) -> str | None:
+            return None  # so a name that can hold no marker still reaches the file calls
+
+    ledger = _AsIfMarked(tmp_path / directory)
 
     with caplog.at_level("WARNING", logger="zakcode.providers.anthropic_pool"):
         ledger.append(row, _NOW)  # does not raise
@@ -1609,6 +1805,30 @@ async def test_the_card_account_waits_for_a_ledger_directory_that_is_named_for_s
     assert anthropic.keys_seen() == ["key-00"]
 
 
+@pytest.mark.parametrize("ledger", ["absent", "unmarked"])
+async def test_the_card_account_waits_for_the_named_ledger_directory_to_be_marked(
+    tmp_path: Path, anthropic: _Anthropic, monkeypatch: pytest.MonkeyPatch, ledger: str
+) -> None:
+    """A run whose share is not mounted, or whose path is mistyped, does not start a ledger of its
+    own: the card waits until the directory the run names is there and marked, and the same process
+    then seats it."""
+    monkeypatch.setenv("ZAKCODE_HOME", str(tmp_path / "home"))
+    _prod_keys(monkeypatch, "00")
+    anthropic.answers = {"key-00": "ok"}
+    waiting = _provider(tmp_path, anthropic, anthropic_pool_use="prod", ledger=ledger)
+    with pytest.raises(QuotaExhausted) as raised:
+        await _text(waiting, "buffered")
+    assert anthropic.keys_seen() == []
+    assert f"acct-00 (slot 00): {_VOUCH}: {_no_marker(tmp_path / 'ledger')}" in str(raised.value)
+    # The refused run made nothing in the directory it names.
+    assert not (tmp_path / "ledger").exists() or list((tmp_path / "ledger").iterdir()) == []
+
+    _made(tmp_path / "ledger")
+    there = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+    assert await _text(there, "buffered") == "ok"
+    assert anthropic.keys_seen() == ["key-00"]
+
+
 async def test_a_promo_account_is_seated_and_counted_in_the_per_user_default_directory(
     tmp_path: Path, anthropic: _Anthropic, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1650,9 +1870,10 @@ def test_a_process_counts_its_own_spend_and_takes_the_larger_of_that_and_the_led
 def test_a_process_steers_new_sessions_off_a_promo_account_by_its_own_count_when_no_row_is_kept(
     tmp_path: Path, kept: str
 ) -> None:
-    blocker = tmp_path / "blocker"
-    blocker.write_text("a file where the ledger's directory should be", encoding="utf-8")
-    ledger = None if kept == "no ledger" else PoolLedger(blocker / "ledger")
+    ledger = None
+    if kept != "no ledger":
+        ledger = PoolLedger(_made(tmp_path / "ledger"))
+        ledger.path_for(_NOW).mkdir()  # the disk refuses every row of the month
     runtime = _runtime(ledger, "06", "07")
     first = AnthropicPoolRing(runtime, "prod")
     assert first.apply({}) == "acct-06"
@@ -1660,6 +1881,8 @@ def test_a_process_steers_new_sessions_off_a_promo_account_by_its_own_count_when
     # 95 percent of the account's 200 USD of credit, the line new sessions are steered off at.
     spend = Usage(prompt_tokens=10, completion_tokens=2, total_tokens=12, cost_usd=190.0)
     first.on_success(spend, "claude-haiku-5-5", used="acct-06")
+    if ledger is not None:
+        assert ledger.hold("acct-00", _NOW) == _UNWRITTEN  # the row was refused
 
     assert AnthropicPoolRing(runtime, "prod").apply({}) == "acct-07"
     assert first.apply({}) == "acct-06"  # a live session is never moved for the steer-off line

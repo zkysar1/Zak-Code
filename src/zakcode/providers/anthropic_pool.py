@@ -33,10 +33,11 @@ The policy, in the order a call meets it:
 * **529 / 5xx**: backoff on the same account. Another org does not cure a provider-wide fault.
 * **ledger**: one row per call, which is what steers a new session off an account near its credit.
 * **vouching**: a card-billed account is seated only while the ledger can vouch for the month's
-  spend: its directory is one the operator named for sharing, this process has read the month's
-  file and it reads, every row of it is a booking, no call on the account was booked at zero for
-  want of a price, and no row of this process has failed to be written this month. A figure that
-  may be short fails closed, as a missing cap does. A promo account is not held by any of it.
+  spend: its directory is one the operator named for sharing and it holds the ledger's marker file,
+  this process has read the month's file and it reads, every row of it is a booking, no call on the
+  account was booked at zero for want of a price, and no row of this process has failed to be
+  written this month. A figure that may be short fails closed, as a missing cap does. A promo
+  account is not held by any of it. No row is written to a named directory without the marker.
 
 Three layers: :class:`Pool` is the decision engine (state and rules, no I/O and no clock of its
 own); :class:`PoolLedger` writes the rows; :class:`PoolRuntime` and :class:`AnthropicPoolRing` are
@@ -455,6 +456,12 @@ def load_registry(path: Path | str | None = None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------------------
 
 
+#: The file a directory named for sharing must hold before its ledger is trusted. The operator makes
+#: it once, on the share: a share that is not mounted leaves an empty directory behind, which this
+#: ledger could not tell from a new one, and that directory does not hold this file.
+LEDGER_MARKER = "anthropic-pool-ledger.marker"
+
+
 class PoolLedger:
     """One JSON row per call, in ``anthropic-pool-ledger-YYYY-MM.jsonl`` under ``directory``.
 
@@ -499,12 +506,15 @@ class PoolLedger:
             self._unpriced.setdefault(month, set()).add(member)
         try:
             line = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
-            self.directory.mkdir(parents=True, exist_ok=True)
+            if not self.shared:  # a directory the caller named is theirs to make
+                self.directory.mkdir(parents=True, exist_ok=True)
+            self._expect_marker()
             fd = os.open(self.path_for(moment), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
                 os.write(fd, line)
             finally:
                 os.close(fd)
+            self._expect_marker()  # the share may have gone while the row was written
         except Exception as exc:  # noqa: BLE001 — a lost row, whatever the cause, holds the month
             self._unwritten.add(month)
             if not self._warned:
@@ -557,20 +567,23 @@ class PoolLedger:
         A row that is not a booking counts for nothing: it is not valid JSON, its member is not a
         name or it has no ``est_usd``, or its spend is not a JSON number that is finite and at
         least zero. Like a file that cannot be read, it leaves the month without a figure to
-        trust, and this read records that for :meth:`hold`. A month with no file yet has nothing
-        booked and nothing missing.
+        trust, and this read records that for :meth:`hold`. So does a directory the caller named
+        that does not hold the marker (:meth:`_unmarked`). A month with no file yet, in a directory
+        that holds it, has nothing booked and nothing missing.
         """
         month = f"{moment:%Y-%m}"
         totals: dict[str, float] = {}
         unpriced: set[str] = set()
-        unvouched: str | None = None
+        unvouched: str | None = self._unmarked() if self.shared else None
         try:
             text = self.path_for(moment).read_text(encoding="utf-8")
         except FileNotFoundError:
             text = ""
         except (OSError, ValueError):  # a byte that is not UTF-8 raises a ValueError
             text = ""
-            unvouched = "the month's ledger file cannot be read"
+            unvouched = unvouched or "the month's ledger file cannot be read"
+        if self.shared:  # the share may have gone while the file was read
+            unvouched = self._unmarked() or unvouched
         for line in text.splitlines():
             if not line.strip():
                 continue
@@ -595,6 +608,28 @@ class PoolLedger:
         self._unpriced.setdefault(month, set()).update(unpriced)
         self._read.add(month)
         return totals
+
+    def _unmarked(self) -> str | None:
+        """Why a directory the caller named cannot vouch for the month, or None when it holds the
+        marker.
+
+        The pool never makes such a directory or its marker. A share that is not mounted leaves an
+        empty directory where it was, and an empty directory is also what a new ledger looks like,
+        so only a file the share itself holds can tell the two apart.
+        """
+        if os.path.isfile(self.directory / LEDGER_MARKER):
+            return None
+        return (
+            f"the ledger directory named for sharing, {self.directory}, holds no {LEDGER_MARKER} "
+            "(it is not there, its share is not mounted, or it was never made the ledger: make "
+            "that file once, on the share)"
+        )
+
+    def _expect_marker(self) -> None:
+        """Raise when a directory the caller named holds no marker: a row written there is a row
+        the share does not have."""
+        if self.shared and self._unmarked() is not None:
+            raise FileNotFoundError(f"{LEDGER_MARKER} is not there")
 
 
 # ---------------------------------------------------------------------------------------------
