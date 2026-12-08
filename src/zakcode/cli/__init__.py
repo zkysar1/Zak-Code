@@ -3973,6 +3973,10 @@ def chat(
             continue
         line = value or ""
         via_say = kind == "say"
+        # A line the harness composed (a due wake-up, a finished background command's report, a
+        # continuation kick) reaches this door as ("harness", line), and its turn is stored as the
+        # harness's own (ADR-0432). A typed or said line passes no keyword and stays "said".
+        turn_kw: dict[str, Any] = {"written_by": "harness"} if kind == "harness" else {}
         if line.strip() and (via_say or not framed):
             # Echo input that never appeared in a frame — an injected say (with
             # provenance), the harness's own continuation (ADR-0090), or a line typed
@@ -4255,7 +4259,7 @@ def chat(
         try:
             _run_streamed_turn(
                 console,
-                functools.partial(agent.astream_turn, stripped),
+                functools.partial(agent.astream_turn, stripped, **turn_kw),
                 renderer,
                 interrupt_file=interrupt_fp,
                 served_stop=mux.served_stop,

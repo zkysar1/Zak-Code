@@ -403,8 +403,8 @@ class Settings(BaseSettings):
             "What this run is, for choosing accounts (ZAKCODE_ANTHROPIC_POOL_USE): dev, test, "
             "demo or prod. An account serves only the uses its registry entry lists; a "
             "card-billed one also needs a monthly cap there, checked against the month's spend "
-            "when a session is seated. A ledger that cannot be written or read weakens that "
-            "check (docs/CONFIG.md). The hard bound is a spend limit on that account at the "
+            "when a session is seated, and only while the ledger can vouch for that spend "
+            "(docs/CONFIG.md). The hard bound is a spend limit on that account at the "
             "provider, which nothing here sets: set one before a prod run uses the pool."
         ),
     )
@@ -418,8 +418,10 @@ class Settings(BaseSettings):
     anthropic_pool_ledger_dir: Path | None = Field(
         default=None,
         description=(
-            "Where the pool writes one row per call (ZAKCODE_ANTHROPIC_POOL_LEDGER_DIR). Unset "
-            "uses anthropic-pool/ under the zakcode home."
+            "Where the pool writes one row per call (ZAKCODE_ANTHROPIC_POOL_LEDGER_DIR). Naming "
+            "it is the operator's word that every run on these keys writes there. Unset uses "
+            "anthropic-pool/ under the zakcode home, which no other user's run shares, and a "
+            "card-billed account is not seated from it."
         ),
     )
 
@@ -994,6 +996,15 @@ class Settings(BaseSettings):
                 f"unrecognized model_roles key(s): {unknown}; recognized roles are "
                 f"{sorted(recognized)}"
             )
+        return value
+
+    @field_validator("anthropic_pool_ledger_dir", mode="before")
+    @classmethod
+    def _blank_ledger_dir_is_unset(cls, value: object) -> object:
+        """A blank value is no value: ``ZAKCODE_ANTHROPIC_POOL_LEDGER_DIR=`` must not read as the
+        working directory, which would then count as a directory the operator named for sharing."""
+        if isinstance(value, str) and not value.strip():
+            return None
         return value
 
     @field_validator("reasoning_effort", mode="before")

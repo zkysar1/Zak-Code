@@ -559,7 +559,7 @@ async def test_budget_resets_on_a_new_turn(tmp_path: Path) -> None:
     agent._skill_invocations_this_turn = 3  # left over from a prior turn
     captured: list[int] = []
 
-    async def _stub(_text: str) -> Any:
+    async def _stub(_text: str, **_kw: Any) -> Any:
         captured.append(agent._skill_invocations_this_turn)
         return SimpleNamespace(stop_reason="completed")
 
@@ -571,7 +571,7 @@ async def test_budget_resets_on_a_new_turn(tmp_path: Path) -> None:
 def test_streaming_turn_also_resets_the_budget(tmp_path: Path) -> None:
     agent = _agent(tmp_path, enable_skills=True)
     agent._skill_invocations_this_turn = 7
-    agent.loop.astream_turn = lambda _text: iter(())  # type: ignore[assignment]
+    agent.loop.astream_turn = lambda _text, **_kw: iter(())  # type: ignore[assignment]
     agent.astream_turn("go")
     assert agent._skill_invocations_this_turn == 0
 

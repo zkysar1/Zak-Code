@@ -22,6 +22,18 @@ from zakcode.artifacts import ArtifactRef
 
 Role = Literal["system", "user", "assistant", "tool"]
 
+#: Who wrote a user-role message, as the loop knows it when it stores one (ADR-0432):
+#:
+#: * ``said``: it arrived through a door the loop reads (a typed line, a say, a request body), so
+#:   someone said it. A person can be the one and so can a client of the daemon, and the loop cannot
+#:   tell which, so this mark does not say.
+#: * ``harness``: the loop or the server wrote it: a rail or a nudge, a verify note, the files it
+#:   read back after a write, a skill it delivered for a turn-end hook, a wake-up it ran, a finished
+#:   background task it reported.
+#: * ``hook``: a SessionStart hook's words, handed to the model (ADR-0211).
+#: * ``perception``: the world reporting itself; the words in it were written by others.
+WrittenBy = Literal["said", "harness", "hook", "perception"]
+
 
 def _now_iso() -> str:
     """Current UTC time, ISO-8601 — the event-time stamp every new message carries."""
@@ -95,12 +107,19 @@ class Message(BaseModel):
     #: separately-constructed messages differs by this field, which is what event time
     #: means.
     created_at: str = Field(default_factory=_now_iso)
+    #: Who wrote this message (:data:`WrittenBy`), stamped when it is CREATED at the site that
+    #: knows, so a reader need not guess the writer from the words (ADR-0432). ``None`` is a
+    #: message stored before the mark existed, or one a host staged itself: its writer is not
+    #: known, and a reader falls back to the words. A plain ``str`` and not the Literal, so a
+    #: build that predates a later kind still loads a document that holds it. Schema v1 stays
+    #: append-only: an OLDER build drops the field and reads the words, as it did before.
+    written_by: str | None = None
 
     # ── ergonomic constructors ──────────────────────────────────────────────
     @classmethod
-    def user(cls, text: str) -> Message:
-        """A user message containing a single text block."""
-        return cls(role="user", blocks=[TextBlock(text=text)])
+    def user(cls, text: str, *, written_by: WrittenBy | None = None) -> Message:
+        """A user message containing a single text block, marked with who wrote it when known."""
+        return cls(role="user", blocks=[TextBlock(text=text)], written_by=written_by)
 
     @classmethod
     def system(cls, text: str) -> Message:
@@ -137,4 +156,5 @@ __all__ = [
     "ThinkingBlock",
     "ContentBlock",
     "Message",
+    "WrittenBy",
 ]
