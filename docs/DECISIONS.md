@@ -27314,3 +27314,102 @@ clock off the server's would put the page and the footer on two figures for one 
 sending the seconds: a frame a second per turn onto a ring that holds five thousand events, for a
 figure the page can read. Keeping ADR-0435's drop: it hides from a page that joined late what the
 terminal shows to one that did not.
+
+## ADR-0437: litellm's import-time `.env` load is off
+
+Status: accepted. 2026-12-04. Builds on D20 (the per-user config home) and ADR-0333 (a re-exec takes
+back what a `.env` exported).
+
+Context. Zak Code reads two `.env` files on purpose: the one in the invocation directory and the
+user's, `~/.zakcode/.env` (D20). litellm read a third. While it is imported it calls
+`load_dotenv()` twice, from its `__init__` and from its proxy command-line module, which
+`__init__` imports, each unless `LITELLM_MODE` is set to something other than `DEV`
+(https://raw.githubusercontent.com/BerriAI/litellm/v1.86.2/litellm/__init__.py and
+https://raw.githubusercontent.com/BerriAI/litellm/v1.86.2/litellm/proxy/proxy_cli.py), and
+`python-dotenv` searches upward from the calling file's folder, or from the working directory in an
+interactive interpreter, under a trace function or in a frozen build
+(https://raw.githubusercontent.com/theskumar/python-dotenv/v1.2.2/src/dotenv/main.py). It counts a
+run as interactive while `__main__` has no file, which holds under `python -c` and, while the
+package itself is being imported, under `python -m` (measured on 2026-12-04). For an install whose
+virtual environment sits inside a checkout, the search from litellm's folder reaches the checkout's
+`.env` from any directory.
+
+Measured on 2026-12-04 with litellm 1.86.2 and python-dotenv 1.2.2 on such an install, from a
+directory with its own `.env`: the value in use for `ZAKCODE_FALLBACK_MODEL` was the checkout's, not
+the directory's, and `env_source` named it `env`, the real environment. litellm is imported before
+`load_settings()` runs, and `load_settings()` never overrides what is already set
+(`src/zakcode/config.py`), so the checkout's file outranked both files Zak Code documents and was
+reported as something the operator had exported. ADR-0333's take-back covers only what
+`load_settings()` exported, so a re-exec'd process kept those values too.
+
+Decision.
+1. `zakcode.providers.litellm_provider`, the module that imports litellm first on every route that
+   imports Zak Code, imports it inside `_env.litellm_import_mode()`: when the environment names no
+   mode, `LITELLM_MODE=PRODUCTION` is set for that import, which covers both loads, and removed as
+   soon as it returns. The only other use litellm 1.86.2 makes of it is the attribute
+   `litellm.litellm_mode`, which nothing reads. It is removed because a program the agent starts
+   inherits the process environment, and that program's own litellm would otherwise stop loading
+   its own `.env`.
+2. A `LITELLM_MODE` set in the real environment is left as it is, so `LITELLM_MODE=DEV` brings the
+   load back. A mode written in a `.env` file does not bring it back in the process that reads the
+   file, since those files are read after litellm is imported; `load_settings()` exports it,
+   though, so a program Zak Code starts, and the terminal client's own restart into a new build,
+   inherit it.
+3. The chat opens its session store after `load_settings()`, so a `ZAKCODE_HOME` that a
+   directory's `.env` names holds the transcript, and the terminal client's restart into a new
+   build, which inherits it, resumes there.
+
+Consequences. What an install gains: the resolution order in `docs/CONFIG.md` holds, `zakcode info`
+names real sources, and a run no longer takes settings and keys from a file that neither its
+directory nor the user's config home points at. The same upward search reaches any `.env` above an
+installed copy, one in the home directory included, so this holds for a tool install too.
+
+What it loses: a developer who ran Zak Code from a subdirectory of the checkout, or from another
+project, and counted on the checkout's `.env` gets none of it there, and nothing warns. Under
+`python -m zakcode`, where the old search started at the working directory, the same holds for a
+`.env` in any folder above it. That includes safety settings: `ZAKCODE_LOCAL_ONLY`, a cost ceiling
+or HIPAA mode written only in such a file no longer reaches a run started elsewhere. Keys and
+settings belong in `~/.zakcode/.env`, the directory's own `.env` or the real environment;
+`ZAKCODE_AUTH_TOKEN` for `cli --server` and `say --url`, and `ZAKCODE_TRUSTED_PLUGINS` at
+startup, are read from the real environment alone, but for the cockpit case below.
+`LITELLM_MODE=DEV` restores the old load. From the checkout itself, its `.env` still reaches what
+`load_settings()` reads, but no longer litellm's own import-time variables (the choice of its
+bundled price map among them), nor what Zak Code reads from the environment without or before
+`load_settings()`, among it `ZAKCODE_HOME` (the first load of a run finds the user file before it
+exports this directory's, so it reads the default home's `.env`; what looks up the home after that
+load, the chat's session store included, uses the named one, and a later load reads the named
+home's `.env`; `zakcode status`, and the cockpit's banner when its server did not inherit the
+variable, load no settings and look in the default home; and where litellm's old search did not
+read that `.env`, a session saved before this change sits in the default home, where `-s` no longer
+looks),
+`ZAKCODE_TRUSTED_PLUGINS`,
+`ZAKCODE_AUTH_TOKEN` for `cli --server` and `say --url`, `ZAKCODE_NO_SPINNER` and
+`ZAKCODE_INPUT_FRAME` under `cli --server`, `ZAKCODE_LOG_LEVEL`, `ZAKCODE_ASCII` for the glyphs
+chosen at import, and `ZAKCODE_SPEND_LEDGER` in a process that builds `Settings()` without
+`load_settings()` (`src/zakcode/config.py`, `src/zakcode/cli/__init__.py`,
+`src/zakcode/cli/_layout.py`, `src/zakcode/providers/spend_gate.py`). Bare `zakcode`, when the
+cockpit starts a new tmux server for it, is the exception: the chat inherits what the launcher's
+`load_settings()` exported. The opt-in live tests read
+`LIVE_TESTS` and `ZAKCODE_LIVE_MODEL` before any settings load, so a model named only in a checkout
+`.env` gives way to the metered default. A provider built from `Settings()` without
+`load_settings()` still gets the `ZAKCODE_*` values `Settings` reads from the working directory's
+`.env`, but no key under a provider's own name (`OPENAI_API_KEY` and the like), which only the
+export put in the environment (`bench/veto_door.py probe` now calls `load_settings()`).
+`bench/probe_provider_determinism.py --replay-wire` and `scripts/refresh_litellm_model_entries.py`
+import litellm without Zak Code and keep the old load, as does any program that imports litellm
+before Zak Code. While litellm is being imported, another thread of the same process can see the
+temporary variable.
+
+Tests. `tests/test_litellm_import_env.py` imports in a fresh interpreter whose environment names no
+mode, with `dotenv.load_dotenv` counted: importing `zakcode`, `zakcode.providers` or `zakcode.cli`
+calls it not at all and leaves no `LITELLM_MODE` behind, and with `LITELLM_MODE=DEV` the count sees
+litellm's calls and the variable stays. Importing outside the context, not setting the mode in it,
+or leaving the mode behind afterwards each fail the three route cases. In process, the context
+leaves a named mode alone (`DEV`, `PRODUCTION` or empty) and takes its own back when the import
+raises: dropping the `finally`, keeping only `DEV`, treating an empty value as unset or writing
+over a named mode each fail one of these.
+
+Alternatives rejected. Leaving the load on: the file it finds outranks both documented ones and is
+reported as the operator's own. Setting the variable and leaving it, as with `LITELLM_LOG`: it would
+change which `.env` other programs load, not only Zak Code's. Setting it only in the test suite: the
+suite would then agree with CI while every dev install kept the third file.

@@ -80,6 +80,26 @@ def test_session_flag_resumes_a_saved_session(
     assert agent.store is not None  # and turns now persist
 
 
+def test_a_home_named_by_the_directory_env_holds_the_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ADR-0437: the store is opened after load_settings(), so a ZAKCODE_HOME that only the
+    # directory's .env names holds the transcript, where a restarted process looks for it.
+    from zakcode import config
+
+    named = tmp_path / "named"
+    (tmp_path / ".env").write_text(f"ZAKCODE_HOME={named.as_posix()}\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "user")
+    monkeypatch.setattr(config, "_ENV_SOURCES", {})
+    monkeypatch.setattr(config, "_DOTENV_EXPORTED", {})
+    monkeypatch.delenv("ZAKCODE_HOME")  # set for every test; teardown also drops the export below
+
+    agent = _build_chat_agent(ConsolePermissionPrompter(Console()), _overrides(tmp_path))
+    assert agent.store is not None
+    assert agent.store.base_dir == named / "sessions"
+
+
 def test_session_flag_unknown_id_raises_session_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
