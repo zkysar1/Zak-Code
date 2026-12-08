@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from zakcode.background import (
@@ -21,6 +22,10 @@ from zakcode.tools.base import (
     ToolResult,
     ToolSpec,
 )
+
+#: The shape of the ids this tool reads: ``BackgroundTasks`` makes each one as the first 9
+#: characters of a uuid4's hex digest.
+_TASK_ID = re.compile(r"[0-9a-f]{9}")
 
 
 class TaskOutputTool(Tool):
@@ -69,8 +74,18 @@ class TaskOutputTool(Tool):
         task = tasks.get(task_id) if task_id else None
         if task is None:
             known = ", ".join(t.id for t in tasks.records()) or "none"
+            # ADR-0428: where ids come from, so an id of another session or of another tool is
+            # recognised as one that no wait or retry here will find.
+            shape = (
+                "so an id of another shape was not made here"
+                if _TASK_ID.fullmatch(task_id)
+                else f"and {task_id!r} is not one, so it was not made here"
+            )
             return ToolResult.error(
-                f"no background task with id {task_id!r} (known: {known}).",
+                f"no background task with id {task_id!r} (known: {known}). A task id belongs to "
+                "the session that started it: a sub-agent and its parent do not share a task "
+                f"table. This tool's ids are 9 hex characters, {shape} and cannot be read with "
+                "TaskOutput.",
                 data={"task_id": task_id},
             )
         block = args.get("block")
