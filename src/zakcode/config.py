@@ -421,7 +421,10 @@ class Settings(BaseSettings):
             "Where the pool writes one row per call (ZAKCODE_ANTHROPIC_POOL_LEDGER_DIR). Naming "
             "it is the operator's word that every run on these keys writes there. Unset uses "
             "anthropic-pool/ under the zakcode home, which no other user's run shares, and a "
-            "card-billed account is not seated from it."
+            "card-billed account is not seated from it. A named directory must hold the file "
+            "anthropic-pool-ledger.marker, made once on the share: without it no row is written "
+            "there and a card-billed account is not seated. The pool makes only the default "
+            "directory, never a named one or its marker."
         ),
     )
 

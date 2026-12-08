@@ -27601,3 +27601,84 @@ are no work; a call an earlier turn made is new to the next. Eight sabotages are
 call counts, no novelty clause, no size clause, no `completed` clause, the next lap not counted from
 the refusal, the turn's calls not cleared on the buffered path or on the streaming path, failed calls
 counted. Against main's source with only the constant added so the file imports, all fourteen fail.
+
+## ADR-0439: a ledger directory named for sharing vouches only while it holds the ledger's marker file
+
+Status: accepted. 2026-12-08. Builds on ADR-0434, whose Not claimed section left this change for its
+own decision.
+
+Context. ADR-0434 reads a ledger directory that does not exist as a month with nothing booked, and the
+first booking made it (its decision 9: a directory counts as named for sharing by being named). A run
+whose share is not mounted, or whose path is mistyped, therefore started a ledger of its own and
+vouched for it, so a card-billed account could be seated against a month that held none of what the
+other runs on the same keys had booked. ADR-0434 named a remedy, which is to create only the per-user
+default directory and to withhold the card for a named directory that is absent. Absence is not
+enough. A share that is not mounted leaves an empty directory where it was mounted, and an empty
+directory is also what a new ledger looks like. A first form of this change therefore also refused a
+named directory that is itself a mount point (`os.path.ismount`). That is the wrong way round. Probed
+2026-12-08 on Linux 6.8 with a tmpfs mounted over a directory in a private mount namespace, the
+directory is a mount point while the share is mounted, and after the unmount it is still there, empty,
+and no longer one. That form refused the healthy state and seated the card in the broken one. A signal
+that the failure itself removes cannot be the guard; only something the share holds can.
+
+Decision.
+1. A directory named for sharing vouches only while it holds a file named
+   `anthropic-pool-ledger.marker`. The operator makes it once, on the share, while the share is
+   mounted. Its content is not read, and a directory of that name is not a marker.
+2. The pool makes only the per-user default directory (`shared` false). It never makes a named
+   directory, and never makes the marker.
+3. `PoolLedger.append` writes nothing to a named directory that does not hold the marker. The row is
+   one that could not be written: it holds the month for the process (ADR-0434 decision 4) and is
+   logged once, as before. A row written there would land on the local disk, where the share's month
+   does not have it. The marker is looked for again after the write, so a share that goes in between
+   leaves the row counted as lost, though the row stays where it landed.
+4. `month_totals` records a missing marker as the first cause among those a read can find, ahead of a
+   file that cannot be read and a line that is not a booking. It looks before the read and again after
+   it, so a share that goes or comes in between is not trusted, whether what was read is a new month
+   or a file left underneath. What it can read is still counted, an unpriced booking among it, which
+   holds that account for the month as ADR-0434 says. The verdict is that of the last read, so a
+   directory marked later vouches at the next seating, unless this process has already lost a row to
+   it (decision 3). `hold` is unchanged and reads no file.
+5. The per-user default directory is unchanged: its first booking makes it, and it never vouches
+   (ADR-0434 decision 6).
+
+Alternatives rejected. Withholding the card only for a directory that is absent: the directory a share
+leaves behind is present and empty. Refusing a mount point as well: the probe above. A marker whose
+content a setting names, so that a marker copied elsewhere does not count: it adds a setting and a
+second provisioning step, and the case this decision is about does not need it. Asking the provider
+for the month's spend and comparing it with the ledger: it needs a credential the pool does not hold
+and a network call in the seating path, and the provider's own spend limit is the bound ADR-0434
+already relies on. Refusing a directory while it is empty: a new share and a new month look the same.
+
+Consequences. Whoever sets up a shared ledger makes the directory and the marker once. A deployment
+that already names a directory must add the marker: until it does, its runs write no rows there and
+the card is not seated. Runs on a directory without the marker therefore do not see each other's
+spend, and a promo account is steered off by each run's own count, in `dev`, `test` and `demo` runs
+too. A `prod` run whose named directory holds no marker is refused the card: when the card would be
+its first seat, the turn ends naming the account and the directory; once a promo account has served,
+its rows have been refused, so the card's reason is the lost row, and the one warning logged at the
+first loss names the marker. Nothing changes for the per-user default or for a pool that is off.
+
+Not claimed. That the marker proves the directory is the share: a marker made on the local disk under
+the mount point before the share was mounted, or copied to another directory, vouches. That a
+read-only share is refused when a session is seated: it holds the marker and vouches, and the first
+booking then fails and holds the month for the process. That a directory this user cannot search is
+told apart from one with no marker: both read as no marker. That a share which goes and comes back
+within one read or one write is caught. That a share that has gone stale, or whose read does not
+return, is survived: the check can block as the read can (ADR-0434, Not claimed). That the month's
+figure is complete: it is a floor, and the spend limit at the provider is still the bound.
+
+The proof. `tests/test_anthropic_pool_ring.py` pins: a named directory that is not there not
+vouching and not being made, and a row lost to it holding the month; the empty directory a share
+leaves behind not vouching and taking no row, and vouching once it holds the marker; a directory
+marked after a read vouching at the next read; a file in the directory's place, a name the system
+refuses and a marker that is a directory not vouching; the marker named ahead of a line that is not a
+booking; a share that goes or comes while the file is read, and one that goes while a row is written;
+a write the disk refuses in a marked directory holding the month; the per-user default still made by
+its first booking; and a `prod` run refused the card while the named directory is absent or unmarked,
+then seated once it is marked. Twelve one-line sabotages of `PoolLedger`, a write dropped without a
+word among them, each turn one or more of these red.
+With the tests as they stood before this change, 63 of 114 fail against it: they name a directory with
+no marker, and they now make the marker, as an operator does. On the real mount of the probe above,
+this code vouches for the share while it is mounted, and while it is not, for neither the mount point
+nor a directory inside it; a booking made then writes nothing to the directory left behind.
