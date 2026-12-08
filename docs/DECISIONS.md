@@ -27314,3 +27314,83 @@ clock off the server's would put the page and the footer on two figures for one 
 sending the seconds: a frame a second per turn onto a ring that holds five thousand events, for a
 figure the page can read. Keeping ADR-0435's drop: it hides from a page that joined late what the
 terminal shows to one that did not.
+
+## ADR-0438: a lap that did real work is not a stall — the turn-end fence starts over on one
+
+Status: accepted. 2026-12-08. Amends ADR-0187's reset, and ADR-0196's rejection of starting the fence
+over on work. Builds on ADR-0209 (a lap that showed nothing new is no lap of work).
+
+Context. The ADR-0187 fence counts the stops a turn-end hook refused while naming a skill re-entry, and
+the fourth ends the turn `veto_stall`. Only the model's own skill call, or a new turn, starts the count
+over. Since ADR-0196 the harness delivers that skill itself and tells the model "Do not call the skill
+tool for it again and do not stop to summarize", so a model that does as it is told never calls one: the
+count only grows, and the fourth time it ends in words the turn ends however much it did in between,
+with a wake-up 600 s away (`wakeup.DEFAULT_DELAY_SECONDS`) and no model call until then. ADR-0196 had
+rejected starting the fence over on work because "the spin it was built for (2026-09-17) ran `echo`
+between refusals, which this counter calls work".
+
+Measured 2026-12-01 to 2026-12-08 03:49Z, from the `turn ended: stop_reason=` lines of 37 served
+loops' `serve.log` files on the shared disk: loops on a host framework's game-character profile ended 21
+turns, 10 of them `veto_stall`; loops on its fleet profile ended 46, none, because that profile's model
+calls the skill itself every iteration. One game character alone ended four so, each after 143 to 393 s
+of play, and its run of 2026-12-08 made 37 tool calls across its four laps. The fence counted refusals,
+not what happened between them, which an old run had already shown: a build on which every door resumes
+can still end its turns `veto_stall` (`bench/results/served-luna-preregistration.log`, sample 6).
+
+Decision. The count starts over when the lap that has just ended (the model's calls since the last
+refused stop, or since the turn began) did real work and the model ended it in words:
+
+1. Real work is successful work calls (ADR-0196's definition: the call did not fail and is not the plan,
+   the skill tool or the wake-up) in either of two amounts: `_VETO_LAP_WORK_CALLS` (three) of them in
+   the lap, or one the turn had not made before (the tool and its arguments, `stuck.call_signature`;
+   the turn is the scope, so a call an earlier turn made is new again).
+2. Only a lap the model ended itself (`stop_reason == "completed"`) can be one. A lap a guard ended
+   (`stuck`, `doom_loop`, `gave_up`, `recipe_stalled`, `provider_error`) is the spin by that guard's
+   own judgment, whatever its size.
+3. It starts over as the model's own skill call does: the count goes to 0, the refusal that ends the lap
+   is then counted (1), and three more laps with no work end the turn. The next lap is counted from that
+   refusal.
+4. The trace says what the fence saw: `veto_lap_work` (`calls`, `new`, `vetoes`) each time a lap starts a
+   non-zero count over, and the `veto_stall` note carries the last lap's `calls` and `new`.
+
+The threshold, the skill note, the stall net, the unbounded generic vetoes and the fence itself are
+untouched: a model that only talks is ended as it was.
+
+Which laps it keeps and which it ends. Kept (the fence still counts them, and the fourth refusal ends
+the turn): words only, a text a lap (`bench/results/served-luna-preregistration.log`, four refusals in a
+row, twice; `tests/test_turn_end_reentry.py`); the skill tool asked again and answered with the pointer
+(sample 5's control, three deliveries and three dedupes, ended at iteration 18: the skill tool is not
+work); one `echo` and the same words every lap (the 2026-09-17 spiral: new on the first lap, repeated
+after); any number of calls that failed; a lap a guard ended, of any size. Ended (the lap starts the count
+over): three or more successful calls in a lap, even all made earlier in the turn; a lap with one call the
+turn had not made, at any size. The game character's four laps (37 calls, nine on average) are in the
+second group when each held three or one new: the split per lap was not read, so the live run is the check.
+
+Alternatives rejected. Starting over on any successful work call (ADR-0196's rejection stands): a lap of
+one repeated `echo` is the spiral. Size alone: a lap that is one new action (a line said, a step taken)
+is progress. Novelty alone: a lap of the same three actions made before is work (a character striking
+ore three times a lap) that no argument can tell from a poll, and a ten-minute rest is the price of
+misreading it; the stuck ladder and the doom guard already bound loops of identical outcomes. The two
+together, because each covers what the other misses. Counting a lap's distinct calls for its size: the
+same repeated action. Reading the words of two laps: they differ by a number while the model does
+nothing, and the calls are what the harness ran. Reading the stuck tracker's per-lap newness (ADR-0209):
+it is a local of each turn function, not state `_fire_turn_end` can read, and it keys on outcomes, so
+a changing output (`date`) would make a lap new by itself. A longer threshold, or lifting the fence: it
+is what stops a model that only talks.
+
+Consequences. A model that works between its stops is no longer ended; the hook's refusals go on until
+the hook stands down, with the cost budget as the hard bound, as for any veto that names no skill. A
+model that varies a trivial call every lap (an `echo` with a counter in it) starts the count over each
+time and is not fenced; no recorded run does it. Not measured: a game character's run of fifteen
+minutes on this build; a live run is the check. Open PRs #937 and #971 add a second fence beside this
+one for rule-lookup loops (ADR-0422); the two count different stops and touch different state.
+
+Tests. `tests/test_veto_stall_work_lap.py`, fourteen cases, the buffered and the streaming path: a lap of
+three calls all made before, and a lap of one new call, never end a turn that is refused seven times;
+one repeated call a lap ends it at the fourth refusal with the lap's size in the note; two empty laps,
+a lap of work and three repeats end it six consultations in (main's source ends it at the fourth);
+only a lap the model ended in words starts the count over, for each of six stop reasons; failed calls
+are no work; a call an earlier turn made is new to the next. Eight sabotages are each caught: any one
+call counts, no novelty clause, no size clause, no `completed` clause, the next lap not counted from
+the refusal, the turn's calls not cleared on the buffered path or on the streaming path, failed calls
+counted. Against main's source with only the constant added so the file imports, all fourteen fail.
