@@ -62,6 +62,7 @@ def test_event_type_names(tmp_path: Path) -> None:
         "text",
         "thinking",
         "tool_call",
+        "tool_progress",
         "tool_result",
         "usage",
     ]

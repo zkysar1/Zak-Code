@@ -20,7 +20,10 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.test_compact_loop import _ExplodingProvider, _loop, _SummarizerProvider, _tool_pair
 from tests.test_loop_retry import FlakyProvider, FlakyStreamProvider, _make_loop
+from tests.test_pointer_ask_hidden import _ask
+from zakcode.agent.compact import CompactionConfig, Compactor
 from zakcode.config import Settings
 from zakcode.events import AgentDone, AgentEvent
 from zakcode.messages import Message, ToolResultBlock
@@ -180,6 +183,58 @@ def test_a_compaction_in_the_loop_moves_the_ends_kept_before_it() -> None:
     loop.session.turn_ends = _ends(3, 6)
     loop._adopt_compacted([Message.system("summary"), *loop.session.messages[3:]], summary="s")
     assert [e.after for e in loop.session.turn_ends] == [4]
+
+
+def _said(*names: str) -> list[Message]:
+    """One line per name: ``q…`` the user's, ``a…`` the assistant's reply."""
+    return [Message.user(n) if n[0] == "q" else Message.assistant_text(n) for n in names]
+
+
+def test_a_summarizing_compaction_moves_an_end_back_only_by_the_lookups_dropped_before_it(
+    tmp_path: Path,
+) -> None:
+    """ADR-0423: before it summarizes, a compaction drops each read_rule ask that brought back
+    nothing, with its answer. The ends after q2 and after a3 have such a pair after them and still
+    follow q2 and a3; moved by the session's length, one was lost and one placed after a2. The end
+    after a1 belongs to a turn the summary tells, and goes."""
+    provider = _SummarizerProvider(["the summary"], tokens=100_000)
+    loop = _loop(provider, tmp_path, compactor=Compactor(CompactionConfig()))
+    loop.session.messages = [
+        *_said("q0", "a0", "q1", "a1", "q2", "a2", "q3", "a3", "q4"),
+        *_ask(1, "a-rule"),
+        *_said("a4"),
+    ]
+    loop.session.turn_ends = _ends(4, 5, 8, 12)  # after a1, q2, a3 and a4
+    assert asyncio.run(loop.compact_now(trigger="auto")) is True
+    kept = loop.session.messages
+    assert [m.text for m in kept[1:]] == ["q2", "a2", "q3", "a3", "q4", "a4"]
+    ends = [(e.error, kept[e.after - 1].text) for e in loop.session.turn_ends]
+    assert ends == [("5", "q2"), ("8", "a3"), ("12", "a4")]
+
+
+def test_the_elision_fallback_moves_an_end_back_only_by_the_lookups_dropped_before_it(
+    tmp_path: Path,
+) -> None:
+    """The summarizer raised, so the compaction elides instead (ADR-0083), after the same drop
+    (ADR-0423). Every message left keeps its place, and so does every end: the ends after q0 and
+    after a1 have the pair after them and still follow q0 and a1; moved by the session's length,
+    one was lost and one placed after the elided output."""
+    provider = _ExplodingProvider([], tokens=100_000)
+    loop = _loop(provider, tmp_path, compactor=Compactor(CompactionConfig()))
+    loop.session.messages = [
+        *_said("q0", "a0"),
+        *_tool_pair("t1", "x" * 5000),
+        *_said("q1", "a1"),
+        *_ask(1, "a-rule"),
+        *_said("q2", "a2", "q3", "a3", "q4", "a4"),
+    ]
+    loop.session.turn_ends = _ends(1, 6, 14)  # after q0, a1 and a4
+    assert asyncio.run(loop.compact_now(trigger="auto")) is True
+    assert "summarizer failed (RuntimeError: summarizer down)" in loop.last_compaction
+    kept = loop.session.messages
+    assert len(kept) == 12  # every message but the pair
+    ends = [(e.error, kept[e.after - 1].text) for e in loop.session.turn_ends]
+    assert ends == [("1", "q0"), ("6", "a1"), ("14", "a4")]
 
 
 # ── what the transcript route hands the page ──────────────────────────────────

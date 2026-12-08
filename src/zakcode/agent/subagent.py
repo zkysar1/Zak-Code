@@ -34,6 +34,7 @@ from zakcode.agent.compact import Compactor
 from zakcode.agent.loop import AgentLoop, TurnResult
 from zakcode.agent.prompt import SystemPromptBuilder
 from zakcode.config import Settings
+from zakcode.events import AgentToolCall, AgentToolResult
 from zakcode.hooks import HookManager, SubAgentHookManager
 from zakcode.permissions import PermissionPolicy
 from zakcode.providers.base import Provider
@@ -224,14 +225,21 @@ class SubAgentRunner:
         combined = f"{suffix}\n\n{_HANDOFF}" if suffix and suffix.strip() else _HANDOFF
         return SystemPromptBuilder(extra_instructions=combined, rules=self.rules)
 
-    async def run(self, definition: SubAgentDefinition, prompt: str) -> SubAgentResult:
+    async def run(
+        self,
+        definition: SubAgentDefinition,
+        prompt: str,
+        *,
+        progress: Callable[[AgentToolCall | AgentToolResult], None] | None = None,
+    ) -> SubAgentResult:
         """Run one sub-agent to completion and return its condensed summary.
 
         Counts the spawn against the shared budget's child cap (raising
         :class:`~zakcode.agent.budget.ChildLimitExceeded` past it), builds an
         isolated child loop (fresh session, filtered tools, shared budget, same
         permission gate + hooks as the parent), runs a single turn, and condenses
-        the child's assistant output into a :class:`SubAgentResult`.
+        the child's assistant output into a :class:`SubAgentResult`. ``progress``
+        (ADR-0435) is handed each of the child's tool calls and results as they happen.
         """
         # Count this child against the shared cap before doing any work (raises if
         # the cap is already reached — the parent/task tool decides how to surface it).
@@ -308,6 +316,9 @@ class SubAgentRunner:
             summarizer_thinking=self.summarizer_thinking,
             # Write-grounding + the verify-before-finish gate are always-on in AgentLoop, so
             # delegated create-and-run work is grounded/gated automatically — nothing to thread.
+            # The child's own tool calls and results, as they happen, for the parent's stream
+            # (ADR-0435). None when nothing is relaying: the child runs unreported.
+            tool_observer=progress,
         )
         try:
             result = await loop.arun_turn(prompt)
@@ -371,11 +382,17 @@ class SubAgentManager:
             raise ValueError(f"default type {default!r} is not among the definitions")
         self._default = default
 
-    async def spawn(self, *, type_name: str, prompt: str) -> SubAgentResult:
+    async def spawn(
+        self,
+        *,
+        type_name: str,
+        prompt: str,
+        progress: Callable[[AgentToolCall | AgentToolResult], None] | None = None,
+    ) -> SubAgentResult:
         definition = self._defs.get(type_name)
         if definition is None:
             raise KeyError(f"unknown sub-agent type {type_name!r}")
-        return await self._runner.run(definition, prompt)
+        return await self._runner.run(definition, prompt, progress=progress)
 
     def available_types(self) -> list[str]:
         return list(self._defs)

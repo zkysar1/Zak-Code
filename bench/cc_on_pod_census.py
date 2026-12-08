@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Model-fixed CC arm: runs Claude Code (`claude -p`) on the pod (native Anthropic endpoint)
-# against zds-qwen3.6-35b, so the LOOP can be compared with the MODEL HELD FIXED vs zakcode.
+# against one served model, so the LOOP can be compared with the MODEL HELD FIXED vs zakcode.
 # Produced bench/results/cc-qwen-06-{census,surf}.json; see 06-model-fixed-head-to-head.log.
-"""Model-fixed CC-on-qwen census runner (task-agnostic). Runs `claude -p` on qwen-35B via the pod's
+"""Model-fixed CC-on-qwen census runner (task-agnostic). Runs `claude -p` on --model via the pod's
 native Anthropic endpoint against ONE bench task, N times, capturing verify pass/fail, the tool-call
 trace (which files Read/Edited/Grepped), and the output-tree digest. --surf prepends the task's
 CONTRIBUTING.md (if present) to the prompt to mimic zakcode's CONVENTION_FILENAMES fold.
@@ -19,7 +19,7 @@ ap.add_argument("--task", required=True)
 ap.add_argument("--n", type=int, default=6)
 ap.add_argument("--out", required=True)
 ap.add_argument("--surf", action="store_true", help="prepend CONTRIBUTING.md to the prompt (fold)")
-ap.add_argument("--model", default="zds-qwen3.6-35b")
+ap.add_argument("--model", default="zds-qwen3.8-27b")
 ap.add_argument("--timeout", type=int, default=700)
 A = ap.parse_args()
 
@@ -100,7 +100,7 @@ def analyze_stream(text: str) -> dict:
             "read_contributing": m(reads, "contributing") or m(greps, "contributing") or m(globs, "contributing"),
             "result": result_obj}
 
-arm = f"cc-on-qwen-35B{'-surf' if A.surf else ''}"
+arm = f"cc-on-{A.model}{'-surf' if A.surf else ''}"
 print(f"=== CC-on-qwen CENSUS: {tid} arm={arm} N={A.n} ===", time.strftime("%H:%M:%S"), flush=True)
 runs = []
 for k in range(1, A.n + 1):
