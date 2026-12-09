@@ -27789,3 +27789,90 @@ With the tests as they stood before this change, 63 of 114 fail against it: they
 no marker, and they now make the marker, as an operator does. On the real mount of the probe above,
 this code vouches for the share while it is mounted, and while it is not, for neither the mount point
 nor a directory inside it; a booking made then writes nothing to the directory left behind.
+
+## ADR-0440: a file a tool saves through a temp file keeps the permission bits it had
+
+Status: accepted. 2026-12-09. Follows ADR-0318, which refused `tempfile.mkstemp` for the observe and nudge
+staging files because it makes the file 0600 and `os.replace` carries that mode onto the target.
+
+Context. The edit, write_file, save_image, create_chart_image, create_pdf, create_docx and create_xlsx tools
+publish a file by writing the new bytes to a `tempfile.mkstemp` temp file beside it and renaming that over the
+target with `os.replace`, so a reader never sees half a file. `mkstemp` makes the temp file 0600, and the
+rename carries that mode onto the target. Measured 2026-12-09 on Linux 6.8 with Python 3.11.16 and umask 022,
+calling each tool's `execute` in a scratch directory: a file at 0755, 0644 or 0640 came out 0600 after each of
+the seven tools (21 of 21), and a file created by any of the six tools that can create one came out 0600 where
+a plain `open()` gives 0644 (6 of 6). The cost shows first on a script: edited once, it is no longer
+executable, and running it directly fails with exit status 126, the case
+`test_bash_126_names_the_chmod_escape` already gives the bash tool a hint for. It shows quietly on a file
+that was group-readable on purpose and went owner-only.
+
+Decision.
+1. `zakcode.tools.builtins._file_mode.match_target_mode(tmp_name, target)` sets the temp file's mode just
+   before the rename, and every `os.replace` that publishes a user's file calls it: `edit`, `write_file`,
+   `_write_image_artifact` (`save_image` and `create_chart_image`), `create_pdf` and
+   `_replace_with_artifact` (`create_docx` and `create_xlsx`).
+2. A target that exists: the temp file takes its permission bits, `st_mode & 0o777`. The set-id and sticky
+   bits are not carried. Writing to a file in place clears its set-id bits for an unprivileged process, and
+   the replacement is a new file owned by this process, which is not the file those bits were set on.
+3. A target that does not exist yet: the temp file takes the mode a plain `open(path, "w")` gives, which is
+   0o666 less the process umask. The mode is read off a probe file made beside the target with
+   `O_CREAT | O_EXCL` and mode 0o666, named `.zaktmp-mode-<hex>`, and removed again, so the umask and the
+   directory's default ACL apply as the kernel applies them to a new file.
+4. The step is best effort. A filesystem that refuses `chmod`, or a path that cannot be read, leaves the temp
+   file at 0600 and the save goes on, as it did before this change. No save that succeeded before fails now.
+5. On Windows the step does nothing. A mode there is the read-only attribute alone. A read-only target
+   already refuses the rename, and a read-only temp file made for a refused rename is one the cleanup cannot
+   delete, so carrying the attribute would strand a temp file where the old code left none.
+
+Rejected: `shutil.copymode(target, tmp)`, which carries the set-id and sticky bits too and has nothing to
+copy for a file that does not exist yet; reading the umask with `os.umask(0)` and putting it back, because
+the umask is process-wide and a thread that creates a file between the two calls gets no mask, so its file is
+made world-writable; reading it from `/proc/self/status`, which needs no probe but exists only on Linux 4.7
+and later and takes no account of a default ACL on the directory; creating the temp file with
+`os.open(..., 0o666)` in place of `mkstemp`, which gives a new file the right mode with no probe but needs
+its own random name and retry loop at every site that makes a temp file, and still needs the `chmod` for a
+file that exists; a fixed mode such as 0o644, which drops the executable bit and a deliberate 0o640; and
+writing the target in place, which gives up the atomic replace these tools exist to provide.
+
+Consequences. A file keeps its mode through an edit, a rewrite and a regenerated artifact: an executable
+script stays executable and a 0640 file stays 0640. A file a tool creates is no longer owner-only: it gets
+what `open()` gives, so under umask 022 it is readable by everyone, where it was 0600. That holds for a new
+file that is meant to be private, such as a `.env`; a file that already exists keeps its own mode, so a 0600
+`.env` stays 0600. Whether a name that looks like a secret should be created 0600 is a separate policy
+question, and this change does not answer it. A deployment that relied on the accidental 0600, knowingly or
+not, sets its umask: that is the one control over every file the process creates, and it now governs these
+too. The tool descriptions are unchanged. The cost is one `chmod` per save, and one create and one unlink
+beside the target when the file is new; neither happens on Windows. A crash between making the probe file
+and removing it leaves an empty `.zaktmp-mode-<hex>` file in the directory, as a crash leaves the `mkstemp`
+temp file; nothing sweeps either.
+
+Not claimed. That the owner, group, extended attributes or named ACL entries of the old file survive: the
+replacement is a new file, as before, so a hard link to the old file no longer sees the saved content. That
+anything changes on Windows: the step returns before it does anything there, so the code that runs is the
+code that ran before. That is reasoned from what a Windows mode is, and was not run on Windows here; CI's
+Windows cell, which runs the four cases below that are not skipped there, is the only check. That a
+filesystem which refuses `chmod` keeps the mode: there the step is skipped and the file stays 0600. That a
+saved file is readable by its owner: a file at 0000 or 0200 keeps that mode, where it became 0600 before, and
+a tool that reads the file back after the rename (create_pdf counts its pages, and each of the six tools that
+create a file records its artifact) then reports no page count or no artifact when an unprivileged user runs
+it. That is reasoned from the code and was probed as root, which reads any file; it was not run unprivileged.
+Writing the file in place keeps the mode the same way. The other writers in `src` that rename a temp file or
+a staged file into place (the session store, the status and say files, the ledgers, the skill-usage counts,
+the install swap and the staging files) write the product's own state, not a file a user asked a tool to
+save, and are not changed.
+
+The proof. `tests/test_tool_file_mode.py` has 45 cases. For each of the seven tools, a file at 0755, 0644 or
+0640 keeps that mode when it is replaced (21 cases). For each of the six that create files, a new file takes
+0o666 less the umask under umasks 022, 002 and 027 (18). The edit tool drops a setuid or setgid bit (2). A new
+file leaves no probe file in its directory (1), a save goes on when `chmod` is refused (1), and the step does
+nothing when the platform reads win32 and makes one `chmod` when it reads linux (2). Fourteen one-line
+sabotages, each run against the cases that guard the line it changes, turn all of those cases red: removing
+the `chmod` turns red 21 replace cases, 18 new-file cases and 2 set-id cases in three runs, and 42 of the 45
+over the whole file, the 42nd being the Windows gate's linux case, which expects the call; making the
+existing-file branch return 0600, 21; making the new-file branch return 0600, 18; carrying the set-id bits,
+2; leaving the probe file behind, 1; letting a refused `chmod` raise, 1; removing the Windows early return,
+1; and dropping the call from the edit site turns red the edit tool's 3 replace cases and 2 set-id cases (5),
+from `write_file` 6, from `save_image` and `create_chart_image` 12, from `create_pdf` 6, and from the Office
+helper 12. Before this change the measurement above read 0600 in 27 of 27 cases. The 49 test files that name
+these tools, their modules, the default registry or the atomic writer, this one among them, pass with it:
+1361 passed, 6 skipped (two Windows-only cases and four that need PowerShell, which the box lacks).
