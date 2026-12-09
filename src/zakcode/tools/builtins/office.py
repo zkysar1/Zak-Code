@@ -13,6 +13,7 @@ from typing import Any
 from zakcode.artifacts import ArtifactError, artifact_from_path
 from zakcode.config import PermissionTier
 from zakcode.tools.base import ConcurrencyClass, Tool, ToolContext, ToolResult, ToolSpec
+from zakcode.tools.builtins._file_mode import match_target_mode
 from zakcode.tools.builtins._image_data import (
     format_from_suffix,
     sniff_image_format,
@@ -95,6 +96,7 @@ def _replace_with_artifact(
     data: dict[str, Any],
     output: str,
 ) -> ToolResult:
+    match_target_mode(tmp_name, resolved)
     os.replace(tmp_name, resolved)
     artifacts = []
     with contextlib.suppress(ArtifactError, OSError):
