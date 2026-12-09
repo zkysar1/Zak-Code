@@ -355,7 +355,7 @@ async def test_a_call_made_in_an_earlier_turn_is_new_to_this_one(
     assert len(hook.payloads) == 1 + 3 + _VETO_STALL_THRESHOLD
 
 
-# ── g-374-16998: ceiling on work-lap resets ──────────────────────────────────────
+# ── ceiling on work-lap resets ──────────────────────────────────────
 
 
 @pytest.mark.asyncio
