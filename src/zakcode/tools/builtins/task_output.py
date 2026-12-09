@@ -37,7 +37,8 @@ class TaskOutputTool(Tool):
             "Retrieve the output of a background command started with "
             "Bash(run_in_background=true): its status, its exit code once it has exited, and "
             "the latest output (the last 64KB). block=true (the default) waits up to timeout "
-            "milliseconds for it to exit first; block=false returns what is there now. You are "
+            "milliseconds for it to exit first, and a message waiting for you ends the wait "
+            "early; block=false returns what is there now. You are "
             "notified when it exits anyway — do not poll it with ScheduleWakeup."
         ),
         parameters={
@@ -94,15 +95,24 @@ class TaskOutputTool(Tool):
             timeout = DEFAULT_BLOCK_MS
         timeout = min(timeout, MAX_BLOCK_MS)
         if block:
-            status, code = await tasks.wait(task, timeout / 1000.0)
+            status, code = await tasks.wait(task, timeout / 1000.0, stop_when=ctx.message_waiting)
         else:
             status, code = tasks.status(task)
+        # A message that began waiting for the loop ended the wait (ADR-0433).
+        cut_short = (
+            block
+            and status == "running"
+            and ctx.message_waiting is not None
+            and ctx.message_waiting()
+        )
         output = tasks.output(task)
         head = f"[task {task.id}] status: {status}"
         if code is not None:
             head += f", exit code: {code}"
         head += f"\ncommand: {task.command.strip().splitlines()[0] if task.command.strip() else ''}"
         head += f"\noutput file: {task.output_file}"
+        if cut_short:
+            head += "\nthe wait ended early: a message is waiting for you"
         body = output if output.strip() else "(no output yet)"
         text = f"{head}\n\n{body}"
         data = {
@@ -111,8 +121,11 @@ class TaskOutputTool(Tool):
             "exit_code": code,
             "output_file": task.output_file,
         }
-        if block and status == "running" and timeout >= WAIT_MARK_MIN_MS:
+        if cut_short:
+            data["wait_cut_short"] = "message"
+        elif block and status == "running" and timeout >= WAIT_MARK_MIN_MS:
             # ADR-0410: a whole wait on a task still running is the wait going on, not a stall.
+            # A wait a message cut short did not go on, so it carries no mark.
             age = tasks.age_seconds(task)
             if age is not None and age < WAIT_MARK_MAX_AGE_S:
                 data[WAITED_ON_RUNNING] = True
