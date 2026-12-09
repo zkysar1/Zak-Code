@@ -403,8 +403,8 @@ class Settings(BaseSettings):
             "What this run is, for choosing accounts (ZAKCODE_ANTHROPIC_POOL_USE): dev, test, "
             "demo or prod. An account serves only the uses its registry entry lists; a "
             "card-billed one also needs a monthly cap there, checked against the month's spend "
-            "when a session is seated. A ledger that cannot be written or read weakens that "
-            "check (docs/CONFIG.md). The hard bound is a spend limit on that account at the "
+            "when a session is seated, and only while the ledger can vouch for that spend "
+            "(docs/CONFIG.md). The hard bound is a spend limit on that account at the "
             "provider, which nothing here sets: set one before a prod run uses the pool."
         ),
     )
@@ -418,8 +418,13 @@ class Settings(BaseSettings):
     anthropic_pool_ledger_dir: Path | None = Field(
         default=None,
         description=(
-            "Where the pool writes one row per call (ZAKCODE_ANTHROPIC_POOL_LEDGER_DIR). Unset "
-            "uses anthropic-pool/ under the zakcode home."
+            "Where the pool writes one row per call (ZAKCODE_ANTHROPIC_POOL_LEDGER_DIR). Naming "
+            "it is the operator's word that every run on these keys writes there. Unset uses "
+            "anthropic-pool/ under the zakcode home, which no other user's run shares, and a "
+            "card-billed account is not seated from it. A named directory must hold the file "
+            "anthropic-pool-ledger.marker, made once on the share: without it no row is written "
+            "there and a card-billed account is not seated. The pool makes only the default "
+            "directory, never a named one or its marker."
         ),
     )
 
@@ -519,6 +524,17 @@ class Settings(BaseSettings):
     # is unchanged.
     skill_invocation_budget: int = Field(
         default=0, ge=0, description="Max model-driven Skill invocations per turn (0 = off)."
+    )
+    # Answer a model's re-entry of a skill — the same skill, the same arguments, asked for again
+    # after it has run tools on the body — with a pointer to the copy already in the conversation
+    # instead of a second copy (ADR-0430). Off by default: ADR-0196 delivers the body at every
+    # re-entry because a pointer ended a perpetual loop twice (2026-08-26, 2026-09-18). Turn it on
+    # only for a deployment that has measured its model closing iterations on the pointer. It is
+    # used only while the body is still in the conversation; otherwise, and with the option off,
+    # the body is delivered as before.
+    skill_reentry_pointer: bool = Field(
+        default=False,
+        description="Answer a skill's re-entry with a pointer while its body is in context.",
     )
     # Fold the workspace README.md into the agent's project-context block (alongside the discovered
     # AGENTS.md / CLAUDE.md / ZAK.md guides). The guides are always loaded; this toggles ONLY the
@@ -983,6 +999,15 @@ class Settings(BaseSettings):
                 f"unrecognized model_roles key(s): {unknown}; recognized roles are "
                 f"{sorted(recognized)}"
             )
+        return value
+
+    @field_validator("anthropic_pool_ledger_dir", mode="before")
+    @classmethod
+    def _blank_ledger_dir_is_unset(cls, value: object) -> object:
+        """A blank value is no value: ``ZAKCODE_ANTHROPIC_POOL_LEDGER_DIR=`` must not read as the
+        working directory, which would then count as a directory the operator named for sharing."""
+        if isinstance(value, str) and not value.strip():
+            return None
         return value
 
     @field_validator("reasoning_effort", mode="before")

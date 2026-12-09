@@ -17,7 +17,7 @@ import asyncio
 import contextlib
 import logging
 import os
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
@@ -37,7 +37,7 @@ from zakcode.agent.prompt import SystemPromptBuilder
 from zakcode.config import Settings, load_settings
 from zakcode.events import AgentEvent
 from zakcode.hooks import HookEvent, HookManager, LifecyclePayload
-from zakcode.messages import Message
+from zakcode.messages import Message, WrittenBy
 from zakcode.permissions import PermissionPolicy, PermissionPrompter
 from zakcode.providers.base import Provider, ProviderError, UnknownContextWindow, WindowResolution
 from zakcode.providers.labels import ModelRef
@@ -334,6 +334,29 @@ def _already_loaded_pointer(name: str, page: str | None, args: str, *, worked: b
     return pointer
 
 
+def _reentry_pointer(name: str, args: str) -> str:
+    """What a ``Skill`` call gets when it is a re-entry (ADR-0196) and the operator chose the
+    pointer over a second copy of the body (``skill_reentry_pointer``, ADR-0430).
+
+    The body is in the conversation, unchanged, and the model has run tools on it since: the
+    pass it carried out is over. "Continue from where you are" is the sentence that sent a
+    finished pass to a summary (2026-09-18), so this one says what to DO, as ADR-0196's no-work
+    pointer does: start the next pass, from the first step.
+    """
+    from zakcode.providers.text_tools import defang_untrusted
+
+    pointer = (
+        "[already loaded] Nothing new was loaded: the full instructions "
+        f"for skill {name!r} are in your context, unchanged, earlier in this conversation, "
+        "and you have run tools on them since, so that pass is over. "
+        "Start the NEXT pass now, from their first step: your next action is that step's "
+        "tool call, not another Skill call and not a summary."
+    )
+    if args.strip():
+        pointer = f"[arguments: {defang_untrusted(args.strip())}]\n\n{pointer}"
+    return pointer
+
+
 class _SkillToolResolver:
     """Adapts the Agent's skill registry + selection signal into the
     :class:`~zakcode.tools.base.SkillResolver` the ``use_skill`` tool calls.
@@ -360,6 +383,21 @@ class _SkillToolResolver:
         # ``query`` is the INVOKING turn's prompt (a sub-agent's task, not the parent's), so the
         # signal is attributed to the actual caller even though the resolver is the parent's.
         return await self._agent._load_skill_body(name, source="tool", query=query, args=args)
+
+    async def load_with_context(
+        self,
+        name: str,
+        *,
+        query: str = "",
+        args: str = "",
+        in_context: Callable[[str], bool] | None = None,
+    ) -> SkillLoad:
+        # :meth:`load` plus the CALLING loop's own conversation check (ADR-0430). A sub-agent
+        # shares this resolver, so what the agent's loop holds is not what its delegate holds:
+        # only the call's own context can say whether a body is in the caller's conversation.
+        return await self._agent._load_skill_body(
+            name, source="tool", query=query, args=args, in_context=in_context
+        )
 
     def forget_loads(self) -> None:
         # ADR-0080: a compaction rewrote the transcript, so "already loaded this turn" is no
@@ -759,6 +797,11 @@ class Agent:
         #: iteration on one — and gets the body; asked for again with nothing run since, it
         #: gets the pointer. Written and cleared with the dedup map, never apart from it.
         self._skill_loaded_at_work: dict[str, int] = {}
+        #: The ``args`` each of those bodies arrived with (ADR-0430). A re-entry answered by the
+        #: pointer is the call the body was delivered for, so it carries the same arguments; a
+        #: different sub-command is asked for as a first load is. Written and cleared with the
+        #: dedup map, never apart from it.
+        self._skill_loaded_args: dict[str, str] = {}
         skill_resolver: SkillResolver | None = None
         skills_catalog = ""
         if enable_skills:
@@ -1340,6 +1383,7 @@ class Agent:
         self._skill_invocations_this_turn = 0
         self._skills_loaded_this_turn.clear()
         self._skill_loaded_at_work.clear()
+        self._skill_loaded_args.clear()
 
     def _register_composed_skill(self, user_text: str) -> None:
         """Count a typed ``/<skill>`` turn's body as loaded for the reload dedup (ADR-0063).
@@ -1395,12 +1439,36 @@ class Agent:
         reader = getattr(getattr(self, "loop", None), "work_calls", None)
         return int(reader()) if callable(reader) else 0
 
-    def _note_skill_delivered(self, name: str, digest: str) -> None:
+    def _note_skill_delivered(self, name: str, digest: str, args: str = "") -> None:
         """Record that the body with ``digest`` is in context from here on (the reload dedup,
-        ADR-0063) and where the loop's work count stood when it arrived (ADR-0196). Every
-        door — the tool, a typed ``/<skill>``, the harness's own delivery — registers here."""
+        ADR-0063), where the loop's work count stood when it arrived (ADR-0196) and the
+        arguments it was asked for with (ADR-0430). Every door — the tool, a typed
+        ``/<skill>``, the harness's own delivery — registers here."""
         self._skills_loaded_this_turn[name] = digest
         self._skill_loaded_at_work[name] = self._loop_work_calls()
+        self._skill_loaded_args[name] = args.strip()
+
+    def _reentry_pointer_applies(
+        self, name: str, args: str, body: str, in_context: Callable[[str], bool] | None
+    ) -> bool:
+        """True when a re-entry (ADR-0196) is answered by the pointer, not the body (ADR-0430).
+
+        Three things must all hold: the operator chose it (``skill_reentry_pointer``, off by
+        default), the call is the one the body was delivered for (the same arguments), and the
+        body is STILL in the conversation, character for character. That last test reads the
+        conversation itself, as ADR-0372's rule check does, so a compaction, an elision or a
+        restart that took the copy away needs no reset to be seen. It asks the CALLER's check
+        (``in_context``): a sub-agent shares this agent's resolver and holds a conversation of
+        its own, so this agent's loop cannot say what a delegate has. No check, no pointer. Any
+        one failing, the body is delivered again, as ADR-0196 has it.
+        """
+        if not self.settings.skill_reentry_pointer or in_context is None:
+            return False
+        if args.strip() != self._skill_loaded_args.get(name, ""):
+            return False
+        from zakcode.providers.text_tools import defang_untrusted
+
+        return bool(in_context(defang_untrusted(body)))
 
     def _assert_local_only(self) -> None:
         """Refuse to start when ``local_only`` is set but a configured model is metered.
@@ -1887,7 +1955,7 @@ class Agent:
         )
 
         if not should_consult_classifier(user_text, context_frac):
-            return DifficultyVerdict("deep_code")  # long / large-context -> capable coder, no call
+            return DifficultyVerdict("deep_code", source="fast_path")  # long/large: deep, no call
         provider, model = self._resolve_task_provider("classify")
         # model_catalog (ADR-0109) is what the model may RUN; the user-only commands travel
         # separately (ADR-0127) so the classifier can NAME one without the loop ever seeding
@@ -1914,7 +1982,7 @@ class Agent:
                     temperature=0.0,
                 )
         except ProviderError:
-            return DifficultyVerdict("deep_code")  # classifier unavailable -> fail UP
+            return DifficultyVerdict("deep_code", source="provider_error")  # fail UP
         with contextlib.suppress(Exception):  # accounting must never break routing
             self.session.add_usage(result.usage, model=model, side_call="difficulty_classifier")
             if self._shared_budget is not None:
@@ -1924,7 +1992,9 @@ class Agent:
         try:
             data = coerce_structured(result.text, schema=DIFFICULTY_SCHEMA)
         except StructuredValidationError:
-            return DifficultyVerdict("deep_code")  # output was not schema-valid JSON -> fail UP
+            return DifficultyVerdict(
+                "deep_code", source="invalid_output"
+            )  # not schema-valid: fail UP
         verdict = parse_verdict(data, known=[name for name, _desc in listed])
         if verdict.skill is not None:
             # ADR-0036: the deterministic floor under "never guess" — a skill the request is
@@ -1980,7 +2050,13 @@ class Agent:
         return result.text
 
     async def _load_skill_body(
-        self, name: str, *, source: str, query: str | None = None, args: str = ""
+        self,
+        name: str,
+        *,
+        source: str,
+        query: str | None = None,
+        args: str = "",
+        in_context: Callable[[str], bool] | None = None,
     ) -> SkillLoad:
         """Resolve a skill, read+defang its L1 body, and fire the selection signal — the CORE
         shared by both invocation paths (the CLI ``/<name>`` and the model's ``use_skill`` tool).
@@ -2006,6 +2082,10 @@ class Agent:
         deduped — but it counts as loaded for the dedup, so the model's own ``use_skill`` of
         the same skill right after answers with the current section, not the body again.
         ``disable-model-invocation`` still refuses it: operator-only stays operator-only.
+
+        ``in_context`` is the calling loop's own conversation check (ADR-0430): with the re-entry
+        pointer chosen, a re-entry is answered by a pointer only when it says the body is in THAT
+        conversation. Without one there is no copy to point at, so the body is delivered.
         """
         registry = getattr(self, "skill_registry", None)
         # resolve() (not get()): match the skill's name OR its ``triggers:`` frontmatter, so a
@@ -2096,14 +2176,31 @@ class Agent:
                     pointer = _already_loaded_pointer(skill.name, page, args, worked=False)
                     logger.info("skill %r use_skill deduped (already loaded this turn)", skill.name)
                     return SkillLoad(found=True, name=skill.name, body=pointer, pointer=True)
+                if self._reentry_pointer_applies(skill.name, args, body, in_context):
+                    # ADR-0430, opt-in: the body is still in the conversation, so the re-entry
+                    # is answered by a pointer. The answer is a mark of its own: a second ask
+                    # with nothing run since it is ADR-0063's pointer. It loads nothing (no
+                    # budget, no selection signal); the loop counts the lap all the same.
+                    self._skill_loaded_at_work[skill.name] = self._loop_work_calls()
+                    logger.info(
+                        "skill %r asked for again after work — answered with the re-entry pointer",
+                        skill.name,
+                    )
+                    return SkillLoad(
+                        found=True,
+                        name=skill.name,
+                        body=_reentry_pointer(skill.name, args),
+                        pointer=True,
+                        reentry=True,
+                    )
                 logger.info("skill %r asked for again after work — a re-entry", skill.name)
-            self._note_skill_delivered(skill.name, digest)
+            self._note_skill_delivered(skill.name, digest, args)
         elif source == "harness":
             # A harness-composed re-entry counts as loaded this turn (ADR-0187): the model's
             # own use_skill of the same skill, prompted by the hook's words, then answers
             # with a pointer instead of a second copy of the body — until it has acted on
             # it (ADR-0196).
-            self._note_skill_delivered(skill.name, _skill_digest(body))
+            self._note_skill_delivered(skill.name, _skill_digest(body), args)
         if source == "tool":  # count only model-driven loads that actually inject a body
             self._skill_invocations_this_turn += 1
             self._skill_invocations_total += 1
@@ -2297,8 +2394,8 @@ class Agent:
                 )
             )
 
-    async def arun_turn(self, user_text: str) -> TurnResult:
-        """Run one user turn asynchronously.
+    async def arun_turn(self, user_text: str, *, written_by: WrittenBy = "said") -> TurnResult:
+        """Run one user turn asynchronously. ``written_by`` is who wrote ``user_text`` (ADR-0432).
 
         Seam B: when the turn STALLS and ``best_of_attempts > 1`` with a ``verify_command`` set, fan
         out best-of-N isolated retries and adopt (diff-apply) the first that verifies.
@@ -2308,7 +2405,7 @@ class Agent:
         self._register_composed_skill(user_text)  # …except the skill this turn IS (ADR-0063)
         if self._shared_budget is not None:
             self._shared_budget.reset()  # the pool is per-TURN-tree, not per-Agent
-        result = await self.loop.arun_turn(user_text)
+        result = await self.loop.arun_turn(user_text, written_by=written_by)
         if (
             self.settings.best_of_attempts > 1
             and self.settings.verify_command
@@ -2319,7 +2416,7 @@ class Agent:
             result = await run_best_of_attempts(self, user_text, result)
         return result
 
-    def run_turn(self, user_text: str) -> TurnResult:
+    def run_turn(self, user_text: str, *, written_by: WrittenBy = "said") -> TurnResult:
         """Run one user turn synchronously (wraps :meth:`arun_turn`, so seam B applies).
 
         Refuses to run if an event loop is already active; await ``arun_turn`` from async code.
@@ -2327,24 +2424,34 @@ class Agent:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return asyncio.run(self.arun_turn(user_text))
+            return asyncio.run(self.arun_turn(user_text, written_by=written_by))
         raise RuntimeError(
             "run_turn() cannot be called from a running event loop; await arun_turn() instead."
         )
 
-    def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    def astream_turn(
+        self, user_text: str, *, written_by: WrittenBy = "said"
+    ) -> AsyncIterator[AgentEvent]:
         """Stream one user turn as a sequence of :class:`~zakcode.events.AgentEvent`.
 
         Returns the loop's async iterator directly (no ``await`` needed to obtain
         it), so callers can ``async for event in agent.astream_turn(text)``. This
         is the incremental counterpart to :meth:`run_turn` / :meth:`arun_turn`.
+
+        A caller that stops reading before the turn ends should close the stream
+        (``await stream.aclose()``, or read it inside :func:`contextlib.aclosing`). Work
+        the turn is waiting on, a compaction (ADR-0100) or a delegation (ADR-0435), runs
+        on while the stream is held open and unread; closing the stream, or cancelling
+        the task that reads it, cancels that work. Left unread, a delegation runs until its
+        sub-agents end; by default no ceiling on iterations, cost, tokens or time stops it
+        (ADR-0435).
         """
         self.refresh_settings_hooks()  # ADR-0079: a hook registered since last turn fires now
         self._begin_skill_turn()  # new top-level turn: refill the skills budget, forget loads
         self._register_composed_skill(user_text)  # …except the skill this turn IS (ADR-0063)
         if self._shared_budget is not None:
             self._shared_budget.reset()  # the pool is per-TURN-tree, not per-Agent
-        return self.loop.astream_turn(user_text)
+        return self.loop.astream_turn(user_text, written_by=written_by)
 
     def refresh_settings_hooks(self) -> bool:
         """Re-read the workspace's settings.json hooks if any settings file changed (ADR-0079).

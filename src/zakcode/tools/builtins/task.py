@@ -26,14 +26,24 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import re
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 from zakcode.agent.subagent import SubAgentResult
+from zakcode.background import BackgroundTask
 from zakcode.config import PermissionTier
-from zakcode.tools.base import ConcurrencyClass, Tool, ToolContext, ToolResult, ToolSpec
+from zakcode.tools.base import (
+    ConcurrencyClass,
+    SubAgentSpawner,
+    Tool,
+    ToolContext,
+    ToolResult,
+    ToolSpec,
+)
 
 #: The answer to a batch identical to one that already ran to its end in this turn, while that
 #: result is still in the conversation (ADR-0382). It names when the earlier run returned and
@@ -53,8 +63,30 @@ _PROBE_CHARS = 400
 
 def _batch_key(prepared: list[tuple[str, str]]) -> str:
     """A digest of what a batch runs: each subtask's resolved type and prompt, in order. The
-    resolved type, so a batch that names the default type and one that omits it are one batch."""
+    resolved type, so a batch that names the default type and one that omits it are one batch;
+    the prompt as the child is sent it, with any finished task's facts (ADR-0428)."""
     return hashlib.sha256(json.dumps(prepared, ensure_ascii=False).encode()).hexdigest()
+
+
+def _takes_progress(spawner: SubAgentSpawner) -> bool:
+    """Whether ``spawner.spawn`` takes ``progress`` (ADR-0435). A spawner written before it
+    existed does not, and is called exactly as before: its sub-agents run unreported."""
+    try:
+        parameters = inspect.signature(spawner.spawn).parameters.values()
+    except (TypeError, ValueError):  # no signature to read: call it as before
+        return False
+    return any(p.name == "progress" or p.kind is p.VAR_KEYWORD for p in parameters)
+
+
+#: What the tool's description says about a step the model can take itself (ADR-0415). A sub-agent
+#: starts with nothing but its prompt and runs while the parent waits, so a read,
+#: a search or a status check handed to one costs many calls where doing it directly costs one.
+DO_IT_YOURSELF = (
+    "A sub-agent knows only the prompt you write, and you wait until it "
+    "finishes, so a step you could take yourself in a call or three costs it many calls and much "
+    "longer: read a file, search for a name, list records, or check a process or one of your own "
+    "background tasks directly, with the tool for it."
+)
 
 
 class TaskTool(Tool):
@@ -64,9 +96,12 @@ class TaskTool(Tool):
         name="task",
         description=(
             "Delegate one or more self-contained subtasks to isolated sub-agents that run "
-            "concurrently and return short summaries (not full transcripts). Use it to "
-            "parallelize independent research or work. Each subtask gets a fresh context and "
-            "a filtered toolset; they share one iteration budget."
+            "concurrently and return short summaries (not full transcripts). "
+            f"{DO_IT_YOURSELF} "
+            "Delegate work of many steps that does not need your context, such as research "
+            "across many files or a review that must not share your reasoning, and put "
+            "independent subtasks in one call so they run in parallel. Each subtask gets a "
+            "fresh context and a filtered toolset; they share one iteration budget."
         ),
         parameters={
             "type": "object",
@@ -172,6 +207,12 @@ class TaskTool(Tool):
                 data={"refused": "names_own_running_background_task", "task_id": task_id},
             )
 
+        # ADR-0428: a prompt that names a FINISHED task of this session gets that task's facts
+        # added, as the child cannot look them up. They are part of what the child is sent, so
+        # they are inside the batch key below: they hold no time, so an identical batch over the
+        # same finished task still gets the pointer, and one whose task now reads otherwise runs.
+        prepared = [(t, p + _finished_task_facts(ctx, p)) for t, p in prepared]
+
         # A batch identical to one that ran to its end in this turn gets a pointer to that result
         # while the result is still in the conversation (ADR-0382); rerun=true runs it anyway.
         key = _batch_key(prepared)
@@ -189,8 +230,19 @@ class TaskTool(Tool):
         # Run every subtask concurrently. return_exceptions=True so one child's
         # failure (e.g. the budget's child cap) is reported, not propagated as a
         # crash that would lose the other children's results.
+        # ADR-0435: while a streaming turn runs this call, each child reports its own tool
+        # calls and results through ctx.progress, labelled as the summary below numbers it
+        # when the batch holds more than one. With nothing to report to, or a spawner whose
+        # spawn takes no progress, the plain call.
+        report = ctx.progress if _takes_progress(spawner) else None
+        labels = [f"task {i + 1}" if len(prepared) > 1 else "" for i in range(len(prepared))]
         results = await asyncio.gather(
-            *(spawner.spawn(type_name=tn, prompt=p) for tn, p in prepared),
+            *(
+                spawner.spawn(type_name=tn, prompt=p)
+                if report is None
+                else spawner.spawn(type_name=tn, prompt=p, progress=partial(report, label))
+                for (tn, p), label in zip(prepared, labels, strict=True)
+            ),
             return_exceptions=True,
         )
 
@@ -238,17 +290,59 @@ def _running_background_task_named(
 ) -> tuple[int, str, str, str] | None:
     """The first prompt that names a STILL-RUNNING background task of this session, by its id
     (a whole token) or its output file, as ``(index, id, label, output_file)``; else ``None``.
-    A finished task is not refused: its output file is readable from a child (ADR-0397)."""
+    A finished task is not refused: its output file is readable from a child (ADR-0397), and
+    the child's prompt is given that file and the task's status (ADR-0428)."""
     tasks = getattr(ctx, "background_tasks", None)
     if tasks is None:
         return None
     running = [t for t in tasks.records() if tasks.status(t)[0] == "running"]
     for i, prompt in enumerate(prompts):
         for t in running:
-            whole = rf"(?<![0-9A-Za-z_-]){re.escape(t.id)}(?![0-9A-Za-z_-])"
-            if re.search(whole, prompt) or (t.output_file and t.output_file in prompt):
+            if _names(prompt, t):
                 return i, t.id, t.label, t.output_file
     return None
+
+
+def _finished_task_facts(ctx: ToolContext, prompt: str) -> str:
+    """The paragraph added to a prompt that names FINISHED background tasks of this session, as
+    ADR-0397 matches them: what the child cannot look up, since its own ``TaskOutput`` reads only
+    its own table (ADR-0428). Empty when the prompt names none."""
+    tasks = getattr(ctx, "background_tasks", None)
+    if tasks is None:
+        return ""
+    facts: list[str] = []
+    for t in tasks.records():
+        if not _names(prompt, t):
+            continue
+        status, code = tasks.status(t)
+        if status == "running":
+            continue  # refused before this is asked (ADR-0397)
+        exit_text = f"exit code {code}" if code is not None else "no exit code recorded"
+        command = t.command.strip().splitlines()[0] if t.command.strip() else ""
+        facts.append(
+            f"Background task {t.id} belongs to the session that delegated this work: status "
+            f"{status}, {exit_text}; command `{command}`; output file `{t.output_file}`."
+        )
+    if not facts:
+        return ""
+    if len(facts) == 1:
+        close = "TaskOutput cannot read this task; read the output file instead."
+    else:
+        close = "TaskOutput cannot read these tasks; read their output files instead."
+    return (
+        "\n\n[added by the task tool] "
+        + " ".join(facts)
+        + " A sub-agent has its own task table, so "
+        + close
+    )
+
+
+def _names(prompt: str, task: BackgroundTask) -> bool:
+    """Whether ``prompt`` names ``task``: by its id as a whole token, or by its output file."""
+    whole = rf"(?<![0-9A-Za-z_-]){re.escape(task.id)}(?![0-9A-Za-z_-])"
+    return re.search(whole, prompt) is not None or bool(
+        task.output_file and task.output_file in prompt
+    )
 
 
 __all__ = ["TaskTool"]
