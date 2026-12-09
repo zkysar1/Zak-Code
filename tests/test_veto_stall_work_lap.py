@@ -366,6 +366,7 @@ async def test_ceiling_stops_a_model_that_resets_every_lap(
     the ceiling, the fence trips after ``_VETO_LAP_RESET_CEILING`` resets even though every lap
     held a new call. Without the ceiling this test would run forever."""
     import zakcode.agent.loop as _mod
+
     # Use a test-local ceiling so we can script a finite number of laps.
     monkeypatch.setattr(_mod, "_VETO_LAP_RESET_CEILING", 3)
     script: list[LLMResult] = []
@@ -395,6 +396,7 @@ async def test_lap_of_two_new_calls_still_resets_below_the_ceiling(
     been reached. This test runs only a few laps under a raised ceiling, so the reset fires
     normally and the turn completes."""
     import zakcode.agent.loop as _mod
+
     monkeypatch.setattr(_mod, "_VETO_LAP_RESET_CEILING", 20)
     script: list[LLMResult] = []
     # 5 laps of 2 new calls each. The hook vetoes every time (5 vetoes).
