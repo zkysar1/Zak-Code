@@ -21,7 +21,6 @@ from typing import Any
 import pytest
 
 from zakcode.agent.loop import (
-    _VETO_LAP_RESET_CEILING,
     _VETO_LAP_WORK_CALLS,
     _VETO_STALL_THRESHOLD,
     AgentLoop,
