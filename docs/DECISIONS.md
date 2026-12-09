@@ -27846,6 +27846,9 @@ beside the target when the file is new; neither happens on Windows. A crash betw
 and removing it leaves an empty `.zaktmp-mode-<hex>` file in the directory, as a crash leaves the `mkstemp`
 temp file; nothing sweeps either.
 
+**Amended by ADR-0441 (2026-12-09):** a new file whose name reads as a secret is created 0600, so the question
+above is answered there; every other new file keeps the mode set here.
+
 Not claimed. That the owner, group, extended attributes or named ACL entries of the old file survive: the
 replacement is a new file, as before, so a hard link to the old file no longer sees the saved content. That
 anything changes on Windows: the step returns before it does anything there, so the code that runs is the
@@ -27876,3 +27879,74 @@ from `write_file` 6, from `save_image` and `create_chart_image` 12, from `create
 helper 12. Before this change the measurement above read 0600 in 27 of 27 cases. The 49 test files that name
 these tools, their modules, the default registry or the atomic writer, this one among them, pass with it:
 1361 passed, 6 skipped (two Windows-only cases and four that need PowerShell, which the box lacks).
+
+## ADR-0441: a file a tool creates new is owner-only when its name reads as a secret
+
+Status: accepted. 2026-12-09. Answers the question ADR-0440 left open, and amends the part of its Consequences
+that covers a new file.
+
+Context. ADR-0440 made the tools that save a file through a temp file give a file that does not exist yet what
+a plain `open()` gives, where the temp file's own mode had made it 0600. Its Consequences
+named the cost: a new file that is meant to be private, such as a `.env`, is now readable by everyone under
+umask 022, as a file the shell or an editor writes is. It left open whether a name that looks like a
+secret should be created 0600. The owner answered on 2026-12-09: a file the save tools create whose name
+reads as a secret is created 0600, and every other file keeps the ADR-0440 behaviour.
+
+Decision.
+1. A target that does not exist yet and whose own name reads as a secret gets mode 0o600 on its temp file just
+   before the rename, in place of the mode read off the probe file. The umask does not change it, and no probe
+   file is made for it.
+2. A name reads as a secret when, compared in lower case, it is `.env` or starts with `.env.`, starts with
+   `id_`, ends with `.key` or `.pem`, or contains `token`, `secret` or `credential`. Only the file's own
+   name counts: a file named `notes.txt` in a directory named `secrets` does not read as a secret.
+3. The rule is for creation only. A target that exists keeps the permission bits it has, as ADR-0440 decides: a
+   `.env` at 0644 stays 0644 and one at 0600 stays 0600.
+4. Nothing else changes. The step stays best effort and does nothing on Windows, and every other new file gets
+   what `open()` gives it. The seven tools already call `match_target_mode`, so the rule holds for each of them
+   with no change at their call sites.
+
+Rejected: a list of patterns kept in settings, which is more surface than one rule that names its own cases and
+is widened by a one-line edit when a name turns out to be missing; reusing the `.env` pattern of the
+protected-path floor in `permissions.py`, which answers a different question (whether a tool call on such a path
+may run without asking), names none of the other secrets, and exempts `.env.example`, `.env.sample`,
+`.env.template` and `.env.dist`: this rule takes every `.env.*` name, as the owner asked, and a template created
+owner-only costs one `chmod` where a secret created readable by everyone is exposed;
+creating every new file 0600 again, which is the accident ADR-0440 removed: it suits a file meant to be
+private and costs a `chmod` for every file meant to be shared; and an exemption for names that merely hold a
+secret word, such as `tokenizer.py`, which no pattern can tell apart from a file that holds a token.
+
+Consequences. A new file whose name is `.env` or starts with `.env.`, starts with `id_`, ends with `.key` or
+`.pem`, or holds `token`, `secret` or `credential` is created readable and writable by its owner alone,
+whatever the umask. ADR-0440's sentence that a new file is no longer owner-only now holds for every other new
+file. The rule is a guess from the name and errs toward private, so some files that are not secret are created
+0600 too: a `tokenizer.py`, a `test_secrets.py`, an `id_map.json`, a `.env.example`, and public material such
+as `id_ed25519.pub`, `fullchain.pem` or `ca-bundle.pem`, which a service running as another user may need to
+read. Each is one `chmod` from the mode it would have had, and none changes what git records, which is the
+executable bit alone. A name the rule does not list is created as before: `prod.env`, `.env~`, `.envrc`,
+`.npmrc`, `.netrc`, `.pgpass`, `.htpasswd`, `kubeconfig`, `api_key.txt`, `service-account.json`, a `.p8`,
+`.p12` or `.pfx` file, a keystore and a `terraform.tfvars` among them. A name that reads as a secret costs less
+than before: no probe file is made beside it.
+
+Not claimed. That a file whose name reads as a secret holds one, or that a file that holds one has such a name.
+That an existing file whose name reads as a secret becomes private: it keeps its mode. That the name a caller
+gave counts when it is a symlink: the save tools resolve the path first, so through a dangling `.env` that points
+at `settings.txt` the file created is `settings.txt`, with an ordinary file's mode, as before this change. That
+anything changes on Windows: the step returns before it does anything there, so the new cases, which read POSIX
+permission bits, are skipped there, and CI's Windows cell runs the same four cases as before.
+
+The proof. `tests/test_tool_file_mode.py` has 133 cases: the 45 of ADR-0440 and 88 new ones. A new file with
+each of 13 names that read as a secret, upper-case forms among them, is created 0600 under umasks 022, 002 and
+000 (39). Each of the six tools that create a file makes a secret-named one 0600 (6). A new file with each of 15
+ordinary names, among them near misses such as `idle.py`, `monkey.py`, `key.txt`, `.environment`, `prod.env`,
+`uuid_utils.py`, `a.env.md`, `release.keystore` and `a.pem.md`, still gets 0644 under umask 022 (15). A file named `notes.txt` in a directory named `secrets` is
+created 0644 (1). A secret-named new file is made with no probe file (1). Through a dangling link, a `.env` that
+points at `settings.txt` creates it 0644 and a `notes.txt` that points at `.env` creates it 0600 (2). A file that
+exists under each of four secret-reading names, at 0644, 0600 and 0640, keeps its mode through `edit` and
+`write_file` (24). Twenty-two one-line sabotages each turn at least one case red, and each is restored to the byte:
+making no name read as a secret, which is the behaviour before this change, turns red 47 (the 39, the 6, the
+no-probe case and the link to `.env`); making every name read as one, 35; applying the rule to a file that exists,
+16; testing the whole path in place of the name, 20; dropping `.env`, 8; the `.env.` prefix, 6; `id_`, 6; `.key`,
+3; `.pem`, 6; the word `token`, 5; `secret`, 5; `credential`, 8; the lower-casing, 9; changing 0o600 to 0o640,
+47; asking a secret word to be the whole name, 18; reading `.key` and `.pem` as prefixes, 9; matching `.env` as
+a suffix, 1; making the probe file before returning 0600, 1; and matching `id_`, `.env.`, `.key` or `.pem`
+anywhere in the name, 1 each.

@@ -3,8 +3,8 @@
 The save tools write the new bytes to a temp file beside the target and rename it over the target.
 The temp file is made owner-only, so before the mode was carried across the rename every file these
 tools wrote came out owner-only: a script lost its executable bit and a group-readable file went
-private. A file that does not exist yet gets the mode a plain ``open()`` gives it, which is 0o666
-less the process umask.
+private. A file that does not exist yet gets the mode a plain ``open()`` gives it, normally 0o666
+less the process umask, unless its name reads as a secret: such a file is created owner-only.
 """
 
 from __future__ import annotations
@@ -119,6 +119,172 @@ async def test_a_new_file_gets_the_mode_open_would_give_it(
 
     assert not result.is_error, result.output
     assert _mode(tmp_path / name) == expected == 0o666 & ~mask
+
+
+# Names a new file is created owner-only for, whatever the umask: an env file, a key or a
+# certificate, an SSH key, and a name holding a secret word, in either case.
+_SECRET_NAMES = [
+    ".env",
+    ".env.local",
+    ".env.production.local",
+    "deploy.key",
+    "server.pem",
+    "id_rsa",
+    "id_ed25519",
+    "api_token.txt",
+    "client_secret.json",
+    "credentials.json",
+    "AWS_CREDENTIALS",
+    "Server.PEM",
+    ".ENV",
+]
+
+# Names that only look a little like a secret: a new file of one of them gets what open() gives.
+_ORDINARY_NAMES = [
+    "notes.txt",
+    "README.md",
+    "idle.py",
+    "monkey.py",
+    "keyboard.txt",
+    "key.txt",
+    "pem.txt",
+    ".environment",
+    "environment.py",
+    "envelope.txt",
+    "prod.env",
+    "uuid_utils.py",
+    "a.env.md",
+    "release.keystore",
+    "a.pem.md",
+]
+
+# Every tool that can create a file, with a secret-reading name it accepts.
+_SECRET_CREATORS = [
+    pytest.param(_write_file, "token.txt", id="write_file"),
+    pytest.param(_save_image, "secret.png", id="save_image"),
+    pytest.param(_create_chart_image, "credentials.png", id="create_chart_image"),
+    pytest.param(_create_pdf, "api_token.pdf", id="create_pdf"),
+    pytest.param(_create_docx, "client_secret.docx", id="create_docx"),
+    pytest.param(_create_xlsx, "credentials.xlsx", id="create_xlsx"),
+]
+
+
+@posix_modes
+@pytest.mark.parametrize("mask", [0o022, 0o002, 0o000], ids=["022", "002", "000"])
+@pytest.mark.parametrize("name", _SECRET_NAMES)
+async def test_a_new_file_whose_name_reads_as_a_secret_is_owner_only(
+    tmp_path: Path, name: str, mask: int
+) -> None:
+    previous = os.umask(mask)
+    try:
+        result = await _write_file(ToolContext(workspace_root=tmp_path), name)
+    finally:
+        os.umask(previous)
+
+    assert not result.is_error, result.output
+    assert _mode(tmp_path / name) == 0o600
+
+
+@posix_modes
+@pytest.mark.parametrize(("save", "name"), _SECRET_CREATORS)
+async def test_every_tool_that_creates_a_file_makes_a_secret_named_one_owner_only(
+    tmp_path: Path, save: _Save, name: str
+) -> None:
+    previous = os.umask(0o022)
+    try:
+        result = await save(ToolContext(workspace_root=tmp_path), name)
+    finally:
+        os.umask(previous)
+
+    assert not result.is_error, result.output
+    assert _mode(tmp_path / name) == 0o600
+
+
+@posix_modes
+@pytest.mark.parametrize("name", _ORDINARY_NAMES)
+async def test_a_new_file_with_an_ordinary_name_still_gets_the_mode_open_would_give_it(
+    tmp_path: Path, name: str
+) -> None:
+    previous = os.umask(0o022)
+    try:
+        result = await _write_file(ToolContext(workspace_root=tmp_path), name)
+    finally:
+        os.umask(previous)
+
+    assert not result.is_error, result.output
+    assert _mode(tmp_path / name) == 0o644
+
+
+@posix_modes
+async def test_only_the_files_own_name_counts_not_its_directory(tmp_path: Path) -> None:
+    (tmp_path / "secrets").mkdir()
+    previous = os.umask(0o022)
+    try:
+        result = await _write_file(ToolContext(workspace_root=tmp_path), "secrets/notes.txt")
+    finally:
+        os.umask(previous)
+
+    assert not result.is_error, result.output
+    assert _mode(tmp_path / "secrets" / "notes.txt") == 0o644
+
+
+@posix_modes
+async def test_a_secret_named_new_file_needs_no_probe_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probed: list[Path] = []
+
+    def probe(directory: Path) -> int:
+        probed.append(directory)
+        return 0o644
+
+    monkeypatch.setattr("zakcode.tools.builtins._file_mode._new_file_mode", probe)
+    result = await _write_file(ToolContext(workspace_root=tmp_path), ".env")
+
+    assert not result.is_error, result.output
+    assert probed == []
+    assert _mode(tmp_path / ".env") == 0o600
+
+
+@posix_modes
+@pytest.mark.parametrize(
+    ("link", "destination", "expected"),
+    [(".env", "settings.txt", 0o644), ("notes.txt", ".env", 0o600)],
+    ids=["secret-link", "secret-destination"],
+)
+async def test_through_a_dangling_link_the_destinations_name_counts(
+    tmp_path: Path, link: str, destination: str, expected: int
+) -> None:
+    """The save tools resolve the link first, so the file they create is the destination."""
+    (tmp_path / link).symlink_to(destination)
+    previous = os.umask(0o022)
+    try:
+        result = await _write_file(ToolContext(workspace_root=tmp_path), link)
+    finally:
+        os.umask(previous)
+
+    assert not result.is_error, result.output
+    assert (tmp_path / link).is_symlink()
+    assert _mode(tmp_path / destination) == expected
+
+
+@posix_modes
+@pytest.mark.parametrize("mode", [0o644, 0o600, 0o640], ids=["0644", "0600", "0640"])
+@pytest.mark.parametrize("name", [".env", "deploy.key", "id_rsa", "api_token.txt"])
+@pytest.mark.parametrize("save", [_edit, _write_file], ids=["edit", "write_file"])
+async def test_replacing_a_file_whose_name_reads_as_a_secret_keeps_its_mode(
+    tmp_path: Path, save: _Save, name: str, mode: int
+) -> None:
+    """The rule is for creation only: a file that exists keeps the mode it has."""
+    target = tmp_path / name
+    target.write_bytes(b"before")
+    target.chmod(mode)
+
+    result = await save(ToolContext(workspace_root=tmp_path), name)
+
+    assert not result.is_error, result.output
+    assert target.read_bytes() != b"before"  # the file really was replaced
+    assert _mode(target) == mode
 
 
 @posix_modes
