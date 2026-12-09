@@ -598,6 +598,31 @@ async def test_weak_plan_gets_the_judged_critique_inside_the_tool_result() -> No
 
 
 @pytest.mark.asyncio
+async def test_weak_plan_critique_re_redacts_credential_shaped_judge_notes() -> None:
+    # ADR-0116 (g-378-17417): the critique is APPENDED to the tool output after the
+    # redaction pass ran, and ``notes`` is model-generated — a credential-shaped value in
+    # the judge's notes must not reach the transcript. Without the re-redaction this fails.
+    secret = "sk-live-" + "a" * 24
+    provider = _Scripted(
+        [
+            _plan_call(
+                [{"title": "A", "status": "in_progress", "note": "x"}, {"title": "B", "note": "y"}]
+            ),
+            _judge(_JUDGE_WEAK, f"the deploy half wants {secret} in it"),
+            _done(),
+        ]
+    )
+    loop, session = _loop(provider)
+    result = await loop.arun_turn("build and deploy the thing")
+    assert result.stop_reason == "completed"
+    outputs = _plan_result_outputs(session)
+    critiqued = [o for o in outputs if "[plan critique]" in o]
+    assert len(critiqued) == 1
+    assert secret not in critiqued[0]
+    assert "[REDACTED]" in critiqued[0]
+
+
+@pytest.mark.asyncio
 async def test_strong_plan_judge_stays_silent() -> None:
     provider = _Scripted(
         [

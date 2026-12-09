@@ -14,6 +14,8 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from zakcode.agent.loop import _BLOCKER_NUDGE, AgentLoop
 from zakcode.cli.render import _STOP_LABEL
 from zakcode.events import AgentStatus
@@ -277,3 +279,50 @@ def test_the_tool_is_registered_with_its_aliases() -> None:
     registry = default_registry()
     for name in ("await_user", "ask_user", "wait_for_user"):
         assert registry.get(name) is not None, name
+
+
+# -- ADR-0116 on the post-redaction paths (g-378-17417) ------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_unattended_refusal_re_redacts_credential_shaped_questions() -> None:
+    # The refusal output is BUILT after the tool-output redaction pass, from the unredacted
+    # call arguments: a credential-shaped value in the question must not reach the transcript,
+    # the session file or the observer. Without the re-redaction this fails.
+    secret = "sk-live-" + "a" * 24
+    provider = _Scripted([_await(f"deploy with {secret} now?"), LLMResult(text="ok", tool_calls=[])])
+    loop, session = _loop_with_mode(provider, PermissionMode.AUTONOMOUS)
+    result = await loop.arun_turn("ship it")
+    assert result.stop_reason == "completed"
+    refused = [
+        e
+        for e in loop._trace.of_kind("intervention")
+        if e.data.get("kind") == "awaiting_refused"
+    ]
+    assert refused, "the refusal must still fire"
+    from zakcode.messages import ToolResultBlock
+
+    outputs = [b.output for m in session.messages for b in m.blocks if isinstance(b, ToolResultBlock)]
+    assert any("Your question was:" in o for o in outputs)
+    for o in outputs:
+        if "Your question was:" in o:
+            assert secret not in o
+            assert "[REDACTED]" in o
+
+
+@pytest.mark.asyncio
+async def test_the_streamed_unattended_refusal_re_redacts_credential_shaped_questions() -> None:
+    secret = "sk-live-" + "a" * 24
+    provider = _ScriptedStream(
+        [_await(f"deploy with {secret} now?"), LLMResult(text="ok", tool_calls=[])]
+    )
+    loop, session = _loop_with_mode(provider, PermissionMode.AUTONOMOUS)
+    _ = [e async for e in loop.astream_turn("ship it")]
+    from zakcode.messages import ToolResultBlock
+
+    outputs = [b.output for m in session.messages for b in m.blocks if isinstance(b, ToolResultBlock)]
+    assert any("Your question was:" in o for o in outputs)
+    for o in outputs:
+        if "Your question was:" in o:
+            assert secret not in o
+            assert "[REDACTED]" in o
