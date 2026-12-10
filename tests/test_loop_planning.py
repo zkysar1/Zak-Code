@@ -599,7 +599,7 @@ async def test_weak_plan_gets_the_judged_critique_inside_the_tool_result() -> No
 
 @pytest.mark.asyncio
 async def test_weak_plan_critique_re_redacts_credential_shaped_judge_notes() -> None:
-    # ADR-0116 (g-378-17417): the critique is APPENDED to the tool output after the
+    # ADR-0116: the critique is APPENDED to the tool output after the
     # redaction pass ran, and ``notes`` is model-generated — a credential-shaped value in
     # the judge's notes must not reach the transcript. Without the re-redaction this fails.
     secret = "sk-live-" + "a" * 24

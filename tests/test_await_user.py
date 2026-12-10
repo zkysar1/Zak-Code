@@ -281,7 +281,7 @@ def test_the_tool_is_registered_with_its_aliases() -> None:
         assert registry.get(name) is not None, name
 
 
-# -- ADR-0116 on the post-redaction paths (g-378-17417) ------------------------
+# -- ADR-0116 on the post-redaction paths ------------------------
 
 
 @pytest.mark.asyncio
