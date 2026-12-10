@@ -448,6 +448,7 @@ def test_a_duplicate_is_accepted_and_not_queued_twice(
     assert second.endswith(
         "urgent_kind=spoken-to log_id=log-a seq=9 queued=False depth=1 urgent_shed=0"
     ), second
+    assert " eid=- " in first, "an urgent event has no staged envelope of its own"
 
 
 def test_any_well_formed_kind_is_queued_and_named_in_the_log(
@@ -543,13 +544,24 @@ def test_urgent_frames_add_no_key_to_the_intake_counters(tmp_path: Path) -> None
     assert after["superseded"] == before["superseded"], "nothing was superseded"
 
 
-def test_the_intake_line_of_an_ordinary_frame_is_unchanged(
+def test_the_intake_line_of_an_ordinary_frame_carries_no_urgent_fields(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     with caplog.at_level(logging.INFO, logger="zakcode.server"):
         _client(tmp_path).post("/observe", json=_envelope(kind="heartbeat"))
     (line,) = _intake_lines(caplog)
-    assert line.endswith("farewell_carried=False farewell_shed=0 reports_shed=0"), line
+    assert "farewell_carried=False farewell_shed=0 reports_shed=0 bytes=" in line, line
+    assert line.endswith("changed_names=- dropped_names=-"), line
+
+
+def test_a_lone_surrogate_beside_the_event_is_still_accepted(tmp_path: Path) -> None:
+    """The intake line measures the frame as sent, so measuring it must not fail the frame."""
+    frame = _urgent_frame(1, observation={URGENT_SLICE: _event(1), "nearbyPerception": "\ud800"})
+    resp = _client(tmp_path).post(
+        "/observe", content=json.dumps(frame), headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 200, resp.text
+    assert _seqs(tmp_path) == [1]
 
 
 def _queue_first_setter_body() -> str:
@@ -709,6 +721,26 @@ async def test_the_queue_is_drained_whole_into_one_perception_oldest_first(tmp_p
     [perception] = _perceived(session)
     assert "3 urgent events reached you, oldest first: spoken-to (2), body-down" in perception
     assert perception.index("hello 1") < perception.index("hello 2") < perception.index("hello 3")
+
+
+@pytest.mark.asyncio
+async def test_the_delivery_line_lists_the_events_it_handed_over(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each urgent intake line names one event; the delivery line says which ones went."""
+    batch = [_event(1, kind="spoken-to"), _event(2, kind="body-down")]
+    provider = _Recording([_urgent_call(1), _DONE])
+    loop, session = _loop(provider, tmp_path, tools=[_StageUrgent(tmp_path, [batch])])
+
+    with caplog.at_level(logging.INFO, logger="zakcode.agent.loop"):
+        await loop.arun_turn("begin")
+
+    messages = [r.getMessage() for r in caplog.records]
+    (line,) = [m for m in messages if m.startswith("observation inbox: delivered urgent")]
+    assert line.startswith(
+        f"observation inbox: delivered urgent perception {session.last_envelope} ("
+    )
+    assert line.endswith("chars) events=log-a#1,log-a#2"), line
 
 
 @pytest.mark.asyncio
