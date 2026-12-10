@@ -16912,6 +16912,9 @@ its call for no session, and the test checks that it reads no name that says ses
 options above are listed as library-only, and the test checks that nothing outside
 `zakcode/__init__.py` names them.
 
+**Amended by ADR-0444 (2026-12-10):** decision 5 holds for the file's own fields. The side calls of a
+sub-agent registered for a delegation are counted into `delegation`, as its other model calls are.
+
 ## ADR-0277: the status file says where the plan stands and when it last moved
 
 Status: accepted. 2026-10-03.
@@ -28018,7 +28021,8 @@ says what it made of it.
 ## ADR-0444: the status file counts a delegation's sub-agent model calls
 
 Status: accepted. 2026-12-10. Amends ADR-0266: a delegation's sub-agents no longer show only as the
-parent's `tool` state. Related: ADR-0435 (a delegation's sub-agent steps reach the stream).
+parent's `tool` state. Amends ADR-0276 decision 5 for a registered sub-agent's side calls.
+Related: ADR-0435 (a delegation's sub-agent steps reach the stream).
 
 Context. A `task` call is one tool call made of many model calls, each by a sub-agent that runs on a
 `Session` of its own. Every transition of the status writer is bound to the owning session (ADR-0266),
@@ -28063,8 +28067,11 @@ streamed turn that attached a reporter, and says nothing of a model call that is
 
 Consequences. A monitor that treats a tool held past a limit as stuck can look at `delegation` first: a
 model call that began or ended within its quiet window, or a call out for less than the limit it
-already applies to any step, is a delegation at work; no call begun or ended for longer, and none out,
-is one that stopped. Where the file has no `delegation` (a build older than this one, or no sub-agent
+already applies to any step, is a delegation at work. No call begun or ended within the window, and
+none out, is a delegation that has stopped calling the model only when the window is longer than the
+stretch a working sub-agent spends between two calls (see Not claimed), and the monitor keeps its
+held-tool limit in front of the check: a shorter window calls a working delegation stuck sooner than
+that limit does. Where the file has no `delegation` (a build older than this one, or no sub-agent
 running) it reads as before. `zakcode status --json` prints the field with the rest of the document;
 the human view is unchanged. The field follows the sub-agents, whatever the parent is doing: `/plan`
 runs one at the prompt, so `delegation` can be set while `state` is `idle`, and a reader that wants a
@@ -28074,29 +28081,42 @@ Not claimed. That the sub-agent is getting anywhere: the field says a model call
 that its answer was any use. A call still out is as alive as its provider connection, which the file
 cannot see. Nothing reaches an installed build until it is rebuilt: sessions on earlier builds write no
 field. With several sub-agents running, `last_call_started_at` is the newest start among them: it
-says that some sub-agent began a call lately, not that each one did. The counters assume one end for
-every start. A sub-agent runs the buffered loop, which ends each call in a `finally`; the streaming
-loop starts a call per attempt and some of its retry paths continue without an end, so counting its
-calls would leave `in_flight` too high. No sub-agent runs it.
+says that some sub-agent began a call lately, not that each one did. Between two calls a sub-agent
+runs its tools, which the file does not show (a sub-agent's tool transitions stay no-ops): a working
+sub-agent in a long tool reads `in_flight` 0 with stamps as old as the tool is long. The Bash and
+PowerShell tools hold a command for at most 600 s (`_MAX_TIMEOUT` in each) and a TaskOutput call
+blocks for at most 600 s (`MAX_BLOCK_MS`), and the wait before a retry is at most 120 s
+(`_RETRY_AFTER_CEILING`) before the retry's own counted call, so a quiet window has to be longer
+than 600 s to tell a working sub-agent from one that stopped, and a tool with a longer wait needs a
+longer one. A session id is one registration: registering it again changes nothing and the first
+block to end removes it, and the top-level session's own id is not refused, so registering it would
+count the parent's calls as a sub-agent's. Nothing does either today: each sub-agent runs on a fresh
+session id and the runner is the one caller. The counters assume one end for every start. A
+sub-agent runs the buffered loop, which ends each call in a `finally`; the streaming loop starts a
+call per attempt and some of its retry paths continue without an end, so counting its calls would
+leave `in_flight` too high. No sub-agent runs it.
 
-The proof. `tests/test_status_file.py::TestDelegation` (sixteen tests) holds the writer: the field empty
-until a sub-agent runs, a call counted while the `task` tool is the parent's state, the parent's own
-fields unmoved, the held-for clock (`since`) left alone and `updated_at` refreshed by each write, an
-unregistered session and the parent's own calls not counted, side calls counted, sub-agents totalled
-and the field ending with the last, a leaver taking its open call, a session registered twice keeping
-the calls it has out, an end with no start leaving `in_flight` at zero, a block that raises still
-ending, the field holding counts and times only, a writer never started ignoring registration, and
-the process exiting and a session swap each ending the field. `TestNeverRaises` runs a sub-agent's
-join, calls and leave with the writer's clock broken. `tests/test_subagent_status.py` (three tests)
-runs the real runner and a real child loop on a scripted provider and reads the parent's file while the
-child's call is out: the call shown, two sub-agents counted together, a cancelled delegation leaving no
-field. Twenty-nine sabotages are each caught: the runner not registering its child, a call's start not
-counted, the latest start or end not recorded, an end that never lowers `in_flight`, `in_flight` going
-negative, the field kept after the last sub-agent leaves, a leaver keeping its open call, every join
-reopening the field, a writer never started registering a sub-agent, any session counted as a
-sub-agent, a sub-agent owning the file, each of the four call hooks (model-call start and end,
-side-call start and end) turned off, a join, a call or a leave restarting `since`, a join, a call or
-a leave not refreshing `updated_at`, a second registration of one session resetting its count, the
-join or the leave able to raise, and the exit or the session swap keeping the field or the registry.
-Each was applied with the tests green before it, turned them red, was restored byte for byte and
-left them green.
+The proof. `tests/test_status_file.py::TestDelegation` (eighteen tests) holds the writer: the field
+empty until a sub-agent runs, a call counted while the `task` tool is the parent's state, the
+parent's own fields unmoved, the held-for clock (`since`) left alone and `updated_at` refreshed by
+each write, an unregistered session and the parent's own calls not counted, side calls counted,
+sub-agents totalled and the field ending with the last, the field opening at the first join and not
+at the tool's start, the stamps following the newest call of any sub-agent, a leaver taking its open
+call, a session registered twice keeping the calls it has out, an end with no start leaving
+`in_flight` at zero, a block that raises still ending, the field holding counts and times only, a
+writer never started ignoring registration, and the process exiting and a session swap each ending
+the field. `TestNeverRaises` runs a sub-agent's join, calls and leave with the writer's clock
+broken. `tests/test_subagent_status.py` (three tests) runs the real runner and a real child loop on
+a scripted provider and reads the parent's file while the child's call is out: the call shown, two
+sub-agents counted together, a cancelled delegation leaving no field. Thirty-three sabotages are
+each caught: the runner not registering its child, a call's start not counted, the latest start or
+end not recorded, the start stamp or the end stamp kept at the first call's, an end stamped only
+when no call is left out, `started_at` taken from the parent's `since`, an end that never lowers
+`in_flight`, `in_flight` going negative, the field kept after the last sub-agent leaves, a leaver
+keeping its open call, every join reopening the field, a writer never started registering a
+sub-agent, any session counted as a sub-agent, a sub-agent owning the file, each of the four call
+hooks (model-call start and end, side-call start and end) turned off, a join, a call or a leave
+restarting `since`, a join, a call or a leave not refreshing `updated_at`, a second registration of
+one session resetting its count, the join or the leave able to raise, and the exit or the session
+swap keeping the field or the registry. Each was applied with the tests green before it, turned them
+red, was restored byte for byte and left them green.

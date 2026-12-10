@@ -890,6 +890,40 @@ class TestDelegation:
         assert (one_left["running"], one_left["model_calls"], one_left["in_flight"]) == (1, 2, 1)
         assert _read(self.w)["delegation"] is None
 
+    def test_the_field_opens_at_the_first_join_not_at_the_tools_start(self) -> None:
+        self._in_the_task_tool()  # the parent's tool, and its `since`, start at 05:15:10
+        self.clock[0] = "2026-12-02T05:16:00Z"
+        with self.w.sub_agent(CHILD):
+            self.clock[0] = "2026-12-02T05:17:00Z"
+            with self.w.sub_agent(CHILD_TWO):  # a later join leaves `started_at` where it was
+                field = _read(self.w)["delegation"]
+        assert field["started_at"] == "2026-12-02T05:16:00Z"
+
+    def test_the_stamps_follow_the_newest_call_of_any_sub_agent(self) -> None:
+        self._in_the_task_tool()
+        steps = (
+            ("2026-12-02T05:16:00Z", lambda: self.w.set_model_call_start(CHILD)),
+            ("2026-12-02T05:17:00Z", lambda: self.w.set_model_call_start(CHILD_TWO)),
+            # The first call ends while the second is still out: its end is stamped at once.
+            ("2026-12-02T05:18:00Z", lambda: self.w.set_model_call_end(CHILD)),
+            ("2026-12-02T05:19:00Z", lambda: self.w.set_model_call_end(CHILD_TWO)),
+            ("2026-12-02T05:20:00Z", lambda: self.w.set_model_call_start(CHILD)),
+        )
+        seen = []
+        with self.w.sub_agent(CHILD), self.w.sub_agent(CHILD_TWO):
+            for stamp, step in steps:
+                self.clock[0] = stamp
+                step()
+                f = _read(self.w)["delegation"]
+                seen.append((f["last_call_started_at"], f["last_call_ended_at"], f["in_flight"]))
+        assert seen == [
+            ("2026-12-02T05:16:00Z", None, 1),
+            ("2026-12-02T05:17:00Z", None, 2),
+            ("2026-12-02T05:17:00Z", "2026-12-02T05:18:00Z", 1),
+            ("2026-12-02T05:17:00Z", "2026-12-02T05:19:00Z", 0),
+            ("2026-12-02T05:20:00Z", "2026-12-02T05:19:00Z", 1),
+        ]
+
     def test_a_sub_agent_that_leaves_with_a_call_open_takes_that_call_with_it(self) -> None:
         self._in_the_task_tool()
         first, second = self.w.sub_agent(CHILD), self.w.sub_agent(CHILD_TWO)
