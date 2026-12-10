@@ -27806,9 +27806,9 @@ cover the ceiling: with it lowered to three, a model that makes one new call a l
 with it raised to twenty, five laps of two new calls each start the count over and the turn completes.
 Six cases added after the first sixteen fix what those leave open, from two tests that each run on the
 buffered and the streaming path. Four write the size of a lap of work out, three calls as work and two
-as not, and do not read it from the constant: seven laps of three repeated calls are ended only by the
-hook standing down at the eighth consultation, and laps of two repeated calls end the turn `veto_stall`
-at the fourth. Two fix the start of a turn: after a turn
+as not, and do not read it from the constant: a turn of laps of three repeated calls is refused seven
+times and completes at the eighth consultation, where the hook stands down, and a turn of laps of two
+repeated calls ends `veto_stall` at the fourth. Two fix the start of a turn: after a turn
 that used its resets, the next one carries no mark of the lap and has the whole ceiling (lowered to two,
 it takes six consultations to end the second turn: the empty lap, the two resets and three more). Eight
 sabotages are caught by these six and by none of the first sixteen: the size made two or four, and each
