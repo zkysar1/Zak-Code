@@ -220,7 +220,9 @@ class StatusFileWriter:
     differs from the owning session.  This prevents a nested sub-agent loop
     (which creates its own ``Session``) from clobbering the top-level status.
     :meth:`rebind` moves the binding when the REPL swaps its own session
-    (``/clear``, ``/resume``).
+    (``/clear``, ``/resume``).  The one exception is a sub-agent registered through
+    :meth:`sub_agent`: its model calls are counted into the ``delegation`` field, and
+    nothing else it does reaches the file.
 
     The daemon refresher thread (matching the BusyLease pattern in
     ``say_inbox.py``) keeps ``updated_at`` fresh so an observer can judge
@@ -243,6 +245,10 @@ class StatusFileWriter:
         self._running_tools: int = 0
         self._side_calls: int = 0
         self._plan_source: PlanSource | None = None
+        # The sub-agents running now (:meth:`sub_agent`), each by its session id with the number
+        # of its model calls out. A sub-agent that leaves with a call open takes that call with
+        # it, so the file's ``in_flight`` never keeps one nothing is waiting on.
+        self._sub_agents: dict[str, int] = {}
 
     # ── lifecycle ────────────────────────────────────────────────────────
 
@@ -290,6 +296,7 @@ class StatusFileWriter:
                 "turn": None,
                 "call": None,
                 "tool": None,
+                "delegation": None,
                 "plan": None,
                 "wakeup": _wakeup_field(wakeup_due_at),
                 "last_turn": _carried_last_turn(self._path),
@@ -439,6 +446,8 @@ class StatusFileWriter:
         If ``model`` is provided, the top-level ``model`` field is updated too
         (tracks provider failover without a separate call).
         """
+        if self._sub_agent_call(session_id, started=True):
+            return
         with self._lock:
             if not self._owns(session_id):
                 return
@@ -521,6 +530,8 @@ class StatusFileWriter:
     @_never_raises
     def set_model_call_end(self, session_id: str) -> None:
         """The model call finished — state goes to ``working`` (turn still open)."""
+        if self._sub_agent_call(session_id, started=False):
+            return
         with self._lock:
             if not self._owns(session_id):
                 return
@@ -550,7 +561,8 @@ class StatusFileWriter:
         inside the deep-think tool, and ``/compact`` compacts at the prompt. Side calls can
         overlap, since a deliberation asks for its samples at once, so the file leaves the side
         call only when the last one still out has ended. Bound to the owning session like every
-        transition, so a nested run's side calls never touch the file.
+        transition, so a nested run's side calls never touch the file, except that a registered
+        sub-agent's (:meth:`sub_agent`) are counted into ``delegation`` as model calls.
         """
         self._side_call_start(session_id, kind, model)
         try:
@@ -560,6 +572,8 @@ class StatusFileWriter:
 
     @_never_raises
     def _side_call_start(self, session_id: str, kind: str, model: str) -> None:
+        if self._sub_agent_call(session_id, started=True):
+            return
         with self._lock:
             if not self._owns(session_id):
                 return
@@ -584,6 +598,8 @@ class StatusFileWriter:
 
     @_never_raises
     def _side_call_end(self, session_id: str) -> None:
+        if self._sub_agent_call(session_id, started=False):
+            return
         with self._lock:
             if not self._owns(session_id):
                 return
@@ -601,6 +617,83 @@ class StatusFileWriter:
             self._data["updated_at"] = now_iso
             self._data["call"] = None
         self._write()
+
+    @contextlib.contextmanager
+    def sub_agent(self, session_id: str) -> Iterator[None]:
+        """Show a delegated sub-agent's model calls in the file, for the span of the ``with``
+        block (ADR-0444).
+
+        A sub-agent runs on a session of its own, so each of its transitions is a no-op here
+        (bound to the owning session), and a delegation that ran for hours left the file at
+        ``tool`` with nothing in it that moved: a slow delegation and a hung one read the same
+        to an outside observer. While the block runs, ``session_id`` is registered and its model
+        calls, side calls included, are counted into the ``delegation`` field: the sub-agents
+        running, the calls started, the calls out now, and when the latest call started and
+        ended. Nothing else a sub-agent does reaches the file, and the top-level session's own
+        fields stay as they were. The sub-agents of one delegation run side by side, so the
+        field is the total over those running, and it reads ``None`` again when the last one
+        ends. A no-op before :meth:`start`.
+        """
+        self._sub_agent_start(session_id)
+        try:
+            yield
+        finally:
+            self._sub_agent_end(session_id)
+
+    @_never_raises
+    def _sub_agent_start(self, session_id: str) -> None:
+        with self._lock:
+            if not self._started or session_id in self._sub_agents:
+                return
+            now_iso = _now_iso()
+            if not self._sub_agents:  # the first sub-agent of a delegation opens the field
+                self._data["delegation"] = {
+                    "started_at": now_iso,
+                    "running": 0,
+                    "model_calls": 0,
+                    "in_flight": 0,
+                    "last_call_started_at": None,
+                    "last_call_ended_at": None,
+                }
+            self._sub_agents[session_id] = 0
+            self._data["delegation"]["running"] = len(self._sub_agents)
+            self._data["updated_at"] = now_iso
+        self._write()
+
+    @_never_raises
+    def _sub_agent_end(self, session_id: str) -> None:
+        with self._lock:
+            if self._sub_agents.pop(session_id, None) is None:
+                return
+            if self._sub_agents:
+                field = self._data["delegation"]
+                field["running"] = len(self._sub_agents)
+                field["in_flight"] = sum(self._sub_agents.values())
+            else:
+                self._data["delegation"] = None
+            self._data["updated_at"] = _now_iso()
+        self._write()
+
+    def _sub_agent_call(self, session_id: str, *, started: bool) -> bool:
+        """Count one model call of a registered sub-agent into ``delegation``, and say whether
+        ``session_id`` is one: the caller does nothing more for it, and handles any other
+        session as before."""
+        with self._lock:
+            if session_id not in self._sub_agents:
+                return False
+            field = self._data["delegation"]
+            now_iso = _now_iso()
+            if started:
+                self._sub_agents[session_id] += 1
+                field["model_calls"] += 1
+                field["last_call_started_at"] = now_iso
+            else:
+                self._sub_agents[session_id] = max(0, self._sub_agents[session_id] - 1)
+                field["last_call_ended_at"] = now_iso
+            field["in_flight"] = sum(self._sub_agents.values())
+            self._data["updated_at"] = now_iso
+        self._write()
+        return True
 
     @_never_raises
     def set_tool_start(self, session_id: str, name: str) -> None:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -727,6 +728,186 @@ class TestSideCall:
         after = _read(self.w)
         assert after["state"] == "tool"
         assert after["call"] is None
+
+
+# ── delegation ───────────────────────────────────────────────────────────────
+
+CHILD = "child-session-1"
+CHILD_TWO = "child-session-2"
+_STAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+_DELEGATION_KEYS = {
+    "started_at",
+    "running",
+    "model_calls",
+    "in_flight",
+    "last_call_started_at",
+    "last_call_ended_at",
+}
+
+
+class TestDelegation:
+    """ADR-0444: while a delegation runs, its sub-agents' model calls are counted in the file's
+    ``delegation`` field, and nothing else a sub-agent does reaches the file."""
+
+    @pytest.fixture(autouse=True)
+    def _writer(self, tmp_path: Path) -> Any:
+        self.clock = ["2026-12-02T05:15:10Z"]
+        with patch("zakcode.session.status_file._now_iso", side_effect=lambda: self.clock[0]):
+            self.w = _make_writer(tmp_path)
+            yield
+            self.w._stop_event.set()
+
+    def _in_the_task_tool(self) -> None:
+        self.w.set_turn_start(SID)
+        self.w.set_tool_start(SID, "task")
+
+    def test_the_field_is_empty_until_a_sub_agent_runs(self) -> None:
+        assert _read(self.w)["delegation"] is None
+        self._in_the_task_tool()
+        assert _read(self.w)["delegation"] is None
+
+    def test_a_sub_agents_model_calls_are_counted_while_the_task_tool_runs(self) -> None:
+        self._in_the_task_tool()
+        with self.w.sub_agent(CHILD):
+            opened = _read(self.w)["delegation"]
+            self.clock[0] = "2026-12-02T05:16:00Z"
+            self.w.set_model_call_start(CHILD, model="child-model")
+            out = _read(self.w)["delegation"]
+            self.clock[0] = "2026-12-02T05:23:00Z"
+            self.w.set_model_call_end(CHILD)
+            back = _read(self.w)["delegation"]
+        assert opened == {
+            "started_at": "2026-12-02T05:15:10Z",
+            "running": 1,
+            "model_calls": 0,
+            "in_flight": 0,
+            "last_call_started_at": None,
+            "last_call_ended_at": None,
+        }
+        assert out == {
+            **opened,
+            "model_calls": 1,
+            "in_flight": 1,
+            "last_call_started_at": "2026-12-02T05:16:00Z",
+        }
+        assert back == {**out, "in_flight": 0, "last_call_ended_at": "2026-12-02T05:23:00Z"}
+        assert _read(self.w)["delegation"] is None  # the delegation is over
+
+    def test_the_top_level_sessions_own_fields_do_not_move(self) -> None:
+        self._in_the_task_tool()
+        before = _read(self.w)
+        with self.w.sub_agent(CHILD):
+            self.w.set_turn_start(CHILD)
+            self.w.set_model_call_start(CHILD, model="child-model")
+            self.w.on_text_delta(CHILD, "words the file must never hold")
+            self.w.set_model_call_end(CHILD)
+            self.w.set_tool_start(CHILD, "Read")
+            self.w.set_tool_end(CHILD)
+            self.w.set_idle(CHILD, stop_reason="end_turn")
+            during = _read(self.w)
+        for key in ("state", "since", "model", "turn", "call", "tool", "plan", "wakeup"):
+            assert during[key] == before[key], key
+        assert during["last_turn"] == before["last_turn"]
+        assert "words the file must never hold" not in json.dumps(during)
+
+    def test_a_session_that_is_not_registered_still_touches_nothing(self) -> None:
+        self._in_the_task_tool()
+        before = _read(self.w)
+        self.w.set_model_call_start("stranger", model="m")
+        self.w.set_model_call_end("stranger")
+        with self.w.side_call("stranger", "critic"):
+            pass
+        assert _read(self.w) == before
+        with self.w.sub_agent(CHILD):  # positive control: a registered one is counted
+            self.w.set_model_call_start(CHILD)
+            assert _read(self.w)["delegation"]["model_calls"] == 1
+
+    def test_the_parents_own_model_calls_are_not_counted_as_a_sub_agents(self) -> None:
+        self.w.set_turn_start(SID)
+        with self.w.sub_agent(CHILD):
+            self.w.set_model_call_start(SID, model="parent-model")
+            data = _read(self.w)
+        assert data["call"]["model"] == "parent-model"
+        assert data["turn"]["model_calls"] == 1
+        assert data["delegation"]["model_calls"] == 0
+        assert data["delegation"]["in_flight"] == 0
+
+    def test_a_sub_agents_side_calls_count_as_its_model_calls(self) -> None:
+        self._in_the_task_tool()
+        with self.w.sub_agent(CHILD):
+            with self.w.side_call(CHILD, "summarizer", model="summary-model"):
+                during = _read(self.w)
+            after = _read(self.w)
+        assert during["delegation"]["model_calls"] == 1
+        assert during["delegation"]["in_flight"] == 1
+        assert after["delegation"]["in_flight"] == 0
+        assert after["delegation"]["last_call_ended_at"] == "2026-12-02T05:15:10Z"
+        # The parent's own file is not "in a side call": it is still in the task tool.
+        assert during["state"] == "tool"
+        assert during["call"] is None
+
+    def test_sub_agents_of_one_delegation_are_totalled_and_the_field_ends_with_the_last(
+        self,
+    ) -> None:
+        self._in_the_task_tool()
+        first, second = self.w.sub_agent(CHILD), self.w.sub_agent(CHILD_TWO)
+        first.__enter__()
+        self.w.set_model_call_start(CHILD)
+        self.clock[0] = "2026-12-02T05:20:00Z"
+        second.__enter__()  # joins a delegation under way: the field is not opened again
+        self.w.set_model_call_start(CHILD_TWO)
+        both = _read(self.w)["delegation"]
+        self.w.set_model_call_end(CHILD)
+        first.__exit__(None, None, None)
+        one_left = _read(self.w)["delegation"]
+        second.__exit__(None, None, None)
+        assert both["started_at"] == "2026-12-02T05:15:10Z"
+        assert (both["running"], both["model_calls"], both["in_flight"]) == (2, 2, 2)
+        assert (one_left["running"], one_left["model_calls"], one_left["in_flight"]) == (1, 2, 1)
+        assert _read(self.w)["delegation"] is None
+
+    def test_a_sub_agent_that_leaves_with_a_call_open_takes_that_call_with_it(self) -> None:
+        self._in_the_task_tool()
+        first, second = self.w.sub_agent(CHILD), self.w.sub_agent(CHILD_TWO)
+        first.__enter__()
+        second.__enter__()
+        self.w.set_model_call_start(CHILD)  # cut short: its end never comes
+        first.__exit__(None, None, None)
+        after = _read(self.w)["delegation"]
+        second.__exit__(None, None, None)
+        assert after["running"] == 1
+        assert after["in_flight"] == 0
+        assert after["model_calls"] == 1
+
+    def test_an_end_with_no_start_never_takes_the_count_below_zero(self) -> None:
+        with self.w.sub_agent(CHILD):
+            self.w.set_model_call_end(CHILD)
+            assert _read(self.w)["delegation"]["in_flight"] == 0
+
+    def test_a_sub_agent_whose_body_raises_still_ends_and_the_error_propagates(self) -> None:
+        with pytest.raises(RuntimeError, match="child down"), self.w.sub_agent(CHILD):
+            self.w.set_model_call_start(CHILD)
+            raise RuntimeError("child down")
+        assert _read(self.w)["delegation"] is None
+        self.w.set_model_call_start(CHILD)  # no longer registered: the file is not touched
+        assert _read(self.w)["delegation"] is None
+
+    def test_the_field_holds_counts_and_times_only(self) -> None:
+        with self.w.sub_agent(CHILD):
+            self.w.set_model_call_start(CHILD, model="a-model-name-the-field-must-not-carry")
+            field = _read(self.w)["delegation"]
+        assert set(field) == _DELEGATION_KEYS
+        for value in field.values():
+            assert value is None or isinstance(value, int) or re.fullmatch(_STAMP, value), value
+        assert "a-model-name" not in json.dumps(field)
+
+    def test_a_writer_that_never_started_ignores_a_sub_agent(self) -> None:
+        idle = StatusFileWriter()
+        with idle.sub_agent(CHILD):
+            assert idle._sub_agents == {}
+            idle.set_model_call_start(CHILD)
+        assert idle._path is None
+        assert idle._data == {}
 
 
 # ── plan position ────────────────────────────────────────────────────────────

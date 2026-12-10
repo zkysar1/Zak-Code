@@ -16289,6 +16289,9 @@ called or the session id does not match).
 **Amended by ADR-0277 (2026-10-03):** the file also carries `plan`, the step to work on and when
 the plan last moved.
 
+**Amended by ADR-0444 (2026-12-10):** the file also carries `delegation`, the model calls of the
+sub-agents a `task` call runs, so a delegation no longer shows only as the parent's `tool` state.
+
 **Amended 2026-10-04 (a resumed session says how its last turn ended).** A process that resumes a
 session, as a build restart does, used to start its file with `last_turn: null`, so a restarted
 session that sat stopped at its prompt no longer said how its last turn had ended. It now carries
@@ -28010,3 +28013,75 @@ events.
 
 Not claimed. That the mind used a slice. The line says what arrived; only the mind's own reaction row
 says what it made of it.
+
+
+## ADR-0444: the status file counts a delegation's sub-agent model calls
+
+Status: accepted. 2026-12-10. Amends ADR-0266: a delegation's sub-agents no longer show only as the
+parent's `tool` state. Related: ADR-0435 (a delegation's sub-agent steps reach the stream).
+
+Context. A `task` call is one tool call made of many model calls, each by a sub-agent that runs on a
+`Session` of its own. Every transition of the status writer is bound to the owning session (ADR-0266),
+so the sub-agent's model calls were no-ops there, and the file stayed at `state: tool`, `tool.name:
+task`, with nothing in it that moved, for as long as the delegation ran. Observed on 2026-12-02 on a
+session on a pod model: one delegation ran 3 h 35 min, and a monitor that reads the file called it stuck
+on ten checks in a row, ten minutes apart (it treats a tool held past two hours as stuck, since no step
+takes that long). The pod's access log showed the sub-agent calling the model throughout: 51 requests
+in the first 2 h 15 min, then 3 to 9 per 20 minutes, a call lasting about seven minutes. The delegation
+ended on its own. To an observer outside the process, a slow delegation and a hung one read the same.
+
+Decision.
+1. The file gains `delegation`: `null` unless sub-agents are running, and while they run `started_at`
+   (when the first began), `running` (how many), `model_calls` (calls started so far), `in_flight`
+   (calls out now), `last_call_started_at` and `last_call_ended_at` (`null` until one happened). The
+   sub-agents of one delegation run side by side, so the field totals them, and it goes back to `null`
+   when the last one ends. It holds counts and times only (ADR-0266's privacy rule) and adds about 170
+   bytes while it is set. The schema stays v1: a reader that does not know the key ignores it, as with
+   `plan` (ADR-0277).
+2. `StatusFileWriter.sub_agent(session_id)` is a context manager that registers a sub-agent's session
+   for the span of its block, and `SubAgentRunner.run` wraps the child's turn in it. While registered,
+   the child's model-call start and end, and its side calls (ADR-0276), are counted into the field
+   instead of being dropped. Nothing else the child does reaches the file: its turn, tool, plan and
+   wake-up transitions stay no-ops, so the parent's `state`, `turn`, `call` and `tool` are what they
+   were. A session that is not registered is handled as before. A sub-agent that leaves with a call
+   open, as a cancelled delegation does, takes that call out of `in_flight`, and the block's
+   `finally` makes it leave.
+3. The binding is unchanged: one owner, one file. A writer that was never started (`zakcode serve`
+   starts none) registers nothing and writes nothing.
+
+Alternatives rejected. A file per sub-agent: a sub-agent is not a process, an observer that takes the
+newest file as the process would take a sub-agent's for it, and the files would outlive it. The
+sub-agent writing the parent's `call`: the file would say the parent is in a model call while it is in
+a tool, and `call` has one slot where a delegation can have several calls out. One `last_activity_at`
+stamp: it cannot tell a model call out for 25 minutes (a cold full-context prefill on a GPU pod
+measured 20 to 25 minutes, ADR-0248) from 25 minutes of silence, and a reader must treat those two
+differently. Reusing the progress observer of ADR-0435: it reports tool calls, exists only on a
+streamed turn that attached a reporter, and says nothing of a model call that is out.
+
+Consequences. A monitor that treats a tool held past a limit as stuck can look at `delegation` first: a
+model call that began or ended within its quiet window, or a call out for less than the limit it
+already applies to any step, is a delegation at work; no call begun or ended for longer, and none out,
+is one that stopped. Where the file has no `delegation` (a build older than this one, or no sub-agent
+running) it reads as before. `zakcode status --json` prints the field with the rest of the document;
+the human view is unchanged.
+
+Not claimed. That the sub-agent is getting anywhere: the field says a model call began or ended, not
+that its answer was any use. A call still out is as alive as its provider connection, which the file
+cannot see. Nothing reaches an installed build until it is rebuilt: sessions on earlier builds write no
+field.
+
+The proof. `tests/test_status_file.py::TestDelegation` (twelve tests) holds the writer: the field empty
+until a sub-agent runs, a call counted while the `task` tool is the parent's state, the parent's own
+fields unmoved, an unregistered session and the parent's own calls not counted, side calls counted,
+sub-agents totalled and the field ending with the last, a leaver taking its open call, an end with no
+start leaving `in_flight` at zero, a block that raises still ending, the field holding counts and times
+only, and a writer never started ignoring registration. `tests/test_subagent_status.py` (three tests)
+runs the real runner and a real child loop on a scripted provider and reads the parent's file while the
+child's call is out: the call shown, two sub-agents counted together, a cancelled delegation leaving no
+field. Sixteen sabotages are each caught: the runner not registering its child, a call's start not
+counted, the latest start or end not recorded, an end that never lowers `in_flight`, `in_flight` going
+negative, the field kept after the last sub-agent leaves, a leaver keeping its open call, every join
+reopening the field, a writer never started registering a sub-agent, any session counted as a
+sub-agent, a sub-agent owning the file, and each of the four call hooks (model-call start and end,
+side-call start and end) turned off. Each was applied with the tests green before it, turned them red,
+was restored byte for byte and left them green.
