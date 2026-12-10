@@ -276,7 +276,7 @@ async def test_a_cut_stream_is_charged_at_the_usage_it_had_reported(
 
 
 class _SlowClose(_Cut):
-    """A cut stream whose response takes a while to close, as one on a real socket can."""
+    """A cut stream with a close that waits and lets a cancel out."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -287,13 +287,29 @@ class _SlowClose(_Cut):
         await asyncio.sleep(3600)
 
 
+class _Seat:
+    """A pool seat that only records what it is told to book."""
+
+    def __init__(self) -> None:
+        self.booked: list[str] = []
+
+    def apply(self, call_kwargs: dict[str, Any]) -> str:
+        return "acct-00"
+
+    def on_success(self, usage: Usage, model: str, *, used: str) -> None:
+        self.booked.append(used)
+
+
 async def test_a_cancel_while_the_response_closes_does_not_lose_the_count(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     get_gate().set_budget(cap_usd=10.0, reserve_usd=0.0, floor_usd=0.0)
     stream = _SlowClose()
     monkeypatch.setattr(lp.litellm, "acompletion", _Wire(stream))
-    events = _provider().astream(_MSGS)
+    provider = _provider()
+    seat = _Seat()
+    provider._ring = seat  # type: ignore[assignment]
+    events = provider.astream(_MSGS)
     await events.__anext__()
 
     leaving = asyncio.ensure_future(events.aclose())
@@ -303,6 +319,7 @@ async def test_a_cancel_while_the_response_closes_does_not_lose_the_count(
         await leaving
 
     assert get_gate().snapshot()["unpriced_calls"] == 1
+    assert seat.booked == ["acct-00"], "the pool's booking comes before the close too"
 
 
 async def test_a_stream_that_fails_before_its_first_chunk_is_not_counted(

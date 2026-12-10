@@ -3188,8 +3188,8 @@ class LiteLLMProvider(Provider):
             # account may have been billed for it. The spend gate counts it at the usage it had
             # reported, else as an unpriced call (ADR-0444). The pool books it the same way, at
             # that usage or unpriced, which holds a card-billed account for the month. Both are
-            # counted before the close below: that close waits on the response, and a cancel
-            # delivered there would drop whatever came after it.
+            # counted before the close below, so neither depends on how that close behaves: one
+            # that waited and let a cancel out would drop whatever came after it.
             try:
                 if not completed and chunks > 0:
                     get_gate().charge(streamed_usage)

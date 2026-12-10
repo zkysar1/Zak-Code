@@ -28033,8 +28033,10 @@ once, and the session file wrote the figure as `null`, which the store then refu
 Decision.
 1. A stream that sent at least one chunk and did not finish is charged to the gate where the pool books it:
    at the usage it had reported, else as one unpriced call. No price is estimated from what arrived. Both
-   are counted before the response is closed. The close waits on the response, so a cancel delivered there
-   would drop what came after it, which is where the pool's booking used to sit.
+   are counted before `astream` closes its chunk stream, so neither depends on how that close behaves: one
+   that waited and let a cancel out would drop what came after it. litellm's own stream wrapper lets none
+   out (it shields the close and catches `BaseException` there, read in 1.86.2), so this is defence and not
+   a loss seen with litellm.
 2. A call that fails before its first chunk is not counted, as the pool does not book it.
 3. `_coerce_cost` reads a NaN, an infinite price, or a number too large for a float as 0.0, like any other
    junk. The usage is then priced from litellm's price map by its tokens, and marked `cost_unpriced` when

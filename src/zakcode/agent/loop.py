@@ -11910,11 +11910,10 @@ class AgentLoop:
                 refused_override: tuple[Provider, str] | None = None  # dropped last (ADR-0315)
                 prose_unread = self._prose_unread()  # ADR-0421
                 # A cut stream reports no usage, so the cap stands down where a turn ceiling or
-                # the spend gate counts every call's (ADR-0421). A pool seat also stands
-                # it down: a cut call never reaches the provider's end-of-stream charge
-                # and on_success, so it would never be booked on the pool's spend/ledger
-                # (R1, PR 962): the seat means the pool owns the call's billing, so the
-                # prose cap does not apply to it. The seat is read per attempt, below.
+                # the spend gate counts every call's (ADR-0421). A pool seat also stands it
+                # down (R1, PR 962): a cut call can only be booked at what had been reported by
+                # then, often nothing, which holds a card-billed account for the month. The seat
+                # means the pool owns the call's billing. The seat is read per attempt, below.
                 prose_cap_on = prose_unread and not (
                     (self.budget is not None and self.budget.meters_usage)
                     or bool(get_gate().snapshot().get("armed"))
