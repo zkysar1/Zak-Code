@@ -28065,36 +28065,41 @@ measured 20 to 25 minutes, ADR-0248) from 25 minutes of silence, and a reader mu
 differently. Reusing the progress observer of ADR-0435: it reports tool calls, exists only on a
 streamed turn that attached a reporter, and says nothing of a model call that is out.
 
-Consequences. A monitor that treats a tool held past a limit as stuck can look at `delegation` first: a
-model call that began or ended within its quiet window, or a call out for less than the limit it
-already applies to any step, is a delegation at work. No call begun or ended within the window, and
-none out, is a delegation that has stopped calling the model only when the window is longer than the
-stretch a working sub-agent spends between two calls (see Not claimed), and the monitor keeps its
-held-tool limit in front of the check: a shorter window calls a working delegation stuck sooner than
-that limit does. Where the file has no `delegation` (a build older than this one, or no sub-agent
-running) it reads as before. `zakcode status --json` prints the field with the rest of the document;
-the human view is unchanged. The field follows the sub-agents, whatever the parent is doing: `/plan`
-runs one at the prompt, so `delegation` can be set while `state` is `idle`, and a reader that wants a
-delegation inside a held tool reads `tool` as well.
+Consequences. A monitor that treats a tool held past a limit as stuck can look at `delegation` first,
+to clear a delegation and not to convict one: a model call that began or ended within its quiet window,
+or a call out for less than the limit it already applies to any step, is a delegation at work, and the
+held tool is no reason to page it. The reverse does not follow: no call begun or ended within the
+window, and none out, shows no sub-agent calling the model, not that the delegation stopped (see Not
+claimed). So the monitor keeps its held-tool limit as its verdict, and uses the field only to hold back
+a page that a delegation still calling the model does not deserve. Where the file has no `delegation`
+key (a build older than this one) or the key reads `null` (no sub-agent running), it reads as before.
+`zakcode status --json` prints the field with the rest of the document; the human view is unchanged.
+The field follows the sub-agents, whatever the parent is doing: `/plan` runs one at the prompt, so
+`delegation` can be set while `state` is `idle`, and a reader that wants a delegation inside a held
+tool reads `tool` as well.
 
 Not claimed. That the sub-agent is getting anywhere: the field says a model call began or ended, not
 that its answer was any use. A call still out is as alive as its provider connection, which the file
 cannot see. Nothing reaches an installed build until it is rebuilt: sessions on earlier builds write no
 field. With several sub-agents running, `last_call_started_at` is the newest start among them: it
 says that some sub-agent began a call lately, not that each one did. Between two calls a sub-agent
-runs its tools, which the file does not show (a sub-agent's tool transitions stay no-ops): a working
-sub-agent in a long tool reads `in_flight` 0 with stamps as old as the tool is long. The Bash and
-PowerShell tools hold a command for at most 600 s (`_MAX_TIMEOUT` in each) and a TaskOutput call
-blocks for at most 600 s (`MAX_BLOCK_MS`), and the wait before a retry is at most 120 s
-(`_RETRY_AFTER_CEILING`) before the retry's own counted call, so a quiet window has to be longer
-than 600 s to tell a working sub-agent from one that stopped, and a tool with a longer wait needs a
-longer one. A session id is one registration: registering it again changes nothing and the first
-block to end removes it, and the top-level session's own id is not refused, so registering it would
-count the parent's calls as a sub-agent's. Nothing does either today: each sub-agent runs on a fresh
-session id and the runner is the one caller. The counters assume one end for every start. A
-sub-agent runs the buffered loop, which ends each call in a `finally`; the streaming loop starts a
-call per attempt and some of its retry paths continue without an end, so counting its calls would
-leave `in_flight` too high. No sub-agent runs it.
+runs the batch of tool calls its last answer asked for, and the file does not show them (a
+sub-agent's tool transitions stay no-ops). A batch that holds a shell command or a write runs one
+call after another (`_execute_batch`), and the Bash and PowerShell tools hold one command for at
+most 600 s (`_MAX_TIMEOUT` in each; a TaskOutput call blocks for at most 600 s, `MAX_BLOCK_MS`), so
+a working sub-agent in a long batch reads `in_flight` 0 with stamps as old as the batch is long, and
+the file gives no bound on how long that can be. The wait before a retry is at most 120 s
+(`_RETRY_AFTER_CEILING`), and the retry is a counted call of its own. Registration is by session id,
+per process. A session id registered twice is one registration, and the first block to end removes
+it. The top-level session's own id is not refused, so registering it would count the parent's calls
+as a sub-agent's. Nothing in the runner does either: each sub-agent runs on a fresh session id, and
+the runner is the one caller of `sub_agent`. A registration after the process has exited is not
+refused either: it rewrites the file as `exited` with a field. A sub-agent of an in-process sibling
+agent, such as an isolated attempt of `best_of_attempts`, does register on the same writer, and
+counts into the field while its sibling's own turn stays dark. The counters assume one end for every
+start. A sub-agent runs the buffered loop, which ends each call in a `finally`; the streaming loop
+starts a call per attempt and some of its retry paths continue without an end, so counting its calls
+would leave `in_flight` too high. No sub-agent runs it.
 
 The proof. `tests/test_status_file.py::TestDelegation` (eighteen tests) holds the writer: the field
 empty until a sub-agent runs, a call counted while the `task` tool is the parent's state, the
