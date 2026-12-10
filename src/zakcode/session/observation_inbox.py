@@ -628,6 +628,37 @@ def stage_urgent(path: Path, frame: str, event: dict[str, Any], max_chars: int) 
         return UrgentStaged(True, len(events), shed)
 
 
+#: The most names one list field of the intake log line carries; the rest are counted.
+LOG_NAMES_MAX = 64
+_LOG_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9._:-]")
+
+
+def log_names(names: list[str]) -> str:
+    """Slice names as one field of a log line: comma-separated, ``-`` for none.
+
+    A name is the producer's own word, so every character outside ``A-Z a-z 0-9 . _ : -`` becomes
+    ``_`` and each name is cut at 64 characters: no name can break the line or pose as another
+    field. Past :data:`LOG_NAMES_MAX` names the rest are counted as ``+N``.
+    """
+    shown = [_LOG_NAME_UNSAFE.sub("_", name)[:64] or "_" for name in names[:LOG_NAMES_MAX]]
+    if len(names) > LOG_NAMES_MAX:
+        shown.append(f"+{len(names) - LOG_NAMES_MAX}")
+    return ",".join(shown) or "-"
+
+
+def urgent_event_ids(envelope: dict[str, Any] | None) -> str:
+    """The events a drained urgent queue held, as ``logId#seq``: comma-separated, ``-`` for none.
+
+    The delivery log line carries them, so a reader can join each one to its intake line
+    (``log_id=``, ``seq=``). ``#`` is not a logId character, so the pair splits back.
+    """
+    observation = envelope.get("observation") if envelope else None
+    rows = observation.get(URGENT_EVENTS_SLICE) if isinstance(observation, dict) else None
+    events = rows if isinstance(rows, list) else []
+    ids = [f"{row.get('logId')}#{row.get('seq')}" for row in events if isinstance(row, dict)]
+    return ",".join(ids) or "-"
+
+
 def _not_collected(what: str, section: dict[str, Any]) -> str | None:
     """``<what> was not collected (<reason>)`` when the vessel says so, else ``None``.
 

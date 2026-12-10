@@ -27964,3 +27964,33 @@ from `write_file` 6, from `save_image` and `create_chart_image` 12, from `create
 helper 12. Before this change the measurement above read 0600 in 27 of 27 cases. The 49 test files that name
 these tools, their modules, the default registry or the atomic writer, this one among them, pass with it:
 1361 passed, 6 skipped (two Windows-only cases and four that need PowerShell, which the box lacks).
+
+## ADR-0442: the perception-intake line names a frame's slices, size and envelope id
+
+Status: accepted. 2026-12-10. Adds fields to two log lines; staging and delivery are unchanged.
+
+Context. A live proof run asks which parts of what the vessel sent the mind used, and `serve.log` could
+not answer. The one line per accepted frame counted slices (`slices`, `dropped`, `changed`) but named
+none, gave no size, and carried no key to the turn that took the frame: the delivery line named an
+envelope id the intake line never printed. An urgent delivery drains the whole queue into one perception,
+so which events it held could only be guessed from the order of the lines.
+
+Decision.
+- The `perception-intake` line gains four fields after `reports_shed`: `bytes` (the observation as
+  sent, as compact JSON in UTF-8), `eid` (the id of the staged envelope, the one the mind is shown and
+  the delivery line names; `-` for an urgent event), `changed_names` and `dropped_names` (the
+  sender's `changedSlices` and `droppedSlices`, comma-separated, `-` for none). An urgent frame's
+  line still ends with its event's identity.
+- A slice name is the sender's word, so every character outside `A-Z a-z 0-9 . _ : -` becomes `_`, a
+  name is cut at 64 characters, and past 64 names the rest are counted as `+N`.
+- The urgent delivery line ends with `events=`, the events it drained as `logId#seq`.
+
+Consequences. A reader joins a frame to the turn that took it by `eid`, or by `events=` for an urgent
+one, and a reaction row to its frame by the `envelope=` it cites. A reader that matches the head of the
+line, or its fields through `reports_shed`, is unaffected; one that expected the line to end at
+`reports_shed` is not, nor is one that expected the urgent delivery line to end at `chars)`. The intake
+line is written after the wake, so a quick turn's delivery line can come before it: join by id, not by the
+order of the lines. Each line grows by 60 bytes or more, with the slice names.
+
+Not claimed. That the mind used a slice. The line says what arrived; only the mind's own reaction row
+says what it made of it.
