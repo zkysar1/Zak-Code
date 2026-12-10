@@ -18,6 +18,7 @@ import html
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -1415,17 +1416,21 @@ class LiteLLMProvider(Provider):
 
     @staticmethod
     def _coerce_cost(value: Any) -> float:
-        """Coerce a cost to a non-negative float; junk -> 0.0, never raises."""
+        """Coerce a cost to a finite, non-negative float; junk -> 0.0, never raises.
+
+        NaN and infinity are junk (ADR-0444). Kept, they turn every sum they join non-finite, and a
+        saved session writes them as ``null``, which it cannot load again. A 0.0 here sends the
+        call to the price-map fallback, and to ``cost_unpriced`` when the model has no price.
+        """
         if isinstance(value, bool):
             return 0.0
+        cost = 0.0
         if isinstance(value, int | float):
-            return max(float(value), 0.0)
-        if isinstance(value, str):
-            try:
-                return max(float(value), 0.0)
-            except (TypeError, ValueError):
-                return 0.0
-        return 0.0
+            cost = float(value)
+        elif isinstance(value, str):
+            with contextlib.suppress(ValueError):
+                cost = float(value)
+        return max(cost, 0.0) if math.isfinite(cost) else 0.0
 
     @classmethod
     def _extract_usage(
@@ -3189,16 +3194,19 @@ class LiteLLMProvider(Provider):
             if chunk_stream is not None:
                 with contextlib.suppress(Exception):
                     await chunk_stream.aclose()
-            # A stream that has sent a first chunk is booked however it ended, whether its reader
-            # stopped early or the connection broke. Neither reaches the booking below, and the
-            # account may have been billed for it. It is booked at the usage it had reported, or
-            # unpriced, which holds a card-billed account for the month.
-            if not completed and chunks > 0 and self._ring is not None and used is not None:
-                self._ring.on_success(
-                    streamed_usage if streamed_usage is not None else Usage(),
-                    self.model,
-                    used=used,
-                )
+            # A stream that has sent a first chunk is counted however it ended, whether its reader
+            # stopped early or the connection broke. Neither reaches the counting below, and the
+            # account may have been billed for it. The spend gate counts it at the usage it had
+            # reported, else as an unpriced call (ADR-0444). The pool books it the same way, at
+            # that usage or unpriced, which holds a card-billed account for the month.
+            if not completed and chunks > 0:
+                get_gate().charge(streamed_usage)
+                if self._ring is not None and used is not None:
+                    self._ring.on_success(
+                        streamed_usage if streamed_usage is not None else Usage(),
+                        self.model,
+                        used=used,
+                    )
 
         # The spend gate: the stream counts against this Mind's cap. A stream that reported no usage
         # is counted as unpriced, never guessed.

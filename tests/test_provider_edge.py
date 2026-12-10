@@ -521,6 +521,35 @@ def test_extract_cost_unknown_model_stays_zero() -> None:
     assert usage.cost_usd == 0.0
 
 
+@pytest.mark.parametrize("junk", [float("nan"), float("inf"), "nan", "Infinity"])
+def test_extract_cost_not_finite_is_no_cost(junk: Any) -> None:
+    # A NaN or infinite price is not a price (ADR-0444). This model has none in the price map
+    # either, so the call reads unpriced, as one with no response_cost does.
+    usage = LiteLLMProvider._extract_usage(
+        _FakeResponse(
+            [],
+            _FakeUsage(1000, 100, 1100),
+            hidden={"response_cost": junk},
+            model="madeup-vendor/no-such-model-xyz",
+        )
+    )
+    assert usage.cost_usd == 0.0
+    assert usage.cost_unpriced is True
+
+
+def test_extract_cost_not_finite_falls_back_to_the_price_map() -> None:
+    usage = LiteLLMProvider._extract_usage(
+        _FakeResponse(
+            [],
+            _FakeUsage(1000, 100, 1100),
+            hidden={"response_cost": float("inf")},
+            model="openai/gpt-4o-mini",
+        )
+    )
+    assert 0.0 < usage.cost_usd < 1.0
+    assert usage.cost_unpriced is False
+
+
 async def test_normalize_preserves_tool_calls_through_acomplete(
     provider: LiteLLMProvider, monkeypatch: pytest.MonkeyPatch
 ) -> None:

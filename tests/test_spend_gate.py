@@ -8,6 +8,9 @@ What is pinned here, each with its positive control:
   every sidecar before any vessel pushes a budget;
 * a call's cost is counted from what the provider recorded, an unpriced one is counted as
   unpriced and never guessed, and the soft trip at ``cap - reserve`` fires exactly once;
+* a stream that sent a chunk and did not finish (its reader left, the connection broke, it
+  stalled, or it was cancelled) is counted: at the usage it had reported, else as unpriced; a
+  call that failed before its first chunk is not;
 * the ledger survives a new process, and a ledger that cannot be read fails CLOSED;
 * a refusal against a cap only the ledger holds waits, off the event loop and under one bound,
   for the vessel's first push and is then decided against the cap the gate holds, on both
@@ -40,7 +43,7 @@ import pytest
 import zakcode.providers.litellm_provider as lp
 import zakcode.providers.spend_gate as sg
 from zakcode.messages import Message
-from zakcode.providers.base import QuotaExhausted
+from zakcode.providers.base import ProviderError, QuotaExhausted
 from zakcode.providers.litellm_provider import LiteLLMProvider
 from zakcode.providers.spend_gate import (
     STOP_REASON,
@@ -186,6 +189,101 @@ async def test_below_the_cap_astream_reaches_the_wire_and_an_unreported_usage_is
     snap = get_gate().snapshot()
     assert snap["unpriced_calls"] == 1, "a stream with no usage is counted, never guessed"
     assert snap["spent_usd"] == 0.0
+
+
+class _Cut:
+    """A stream that does not finish: after ``chunks`` chunks it raises, or sends nothing more."""
+
+    _hidden_params: dict[str, Any] = {}
+
+    def __init__(
+        self, *, chunks: int = 1, error: Exception | None = None, usage: Any = None
+    ) -> None:
+        self.chunks = chunks
+        self.error = error
+        self.usage = usage
+
+    def __aiter__(self) -> AsyncIterator[Any]:
+        return self._chunks()
+
+    async def _chunks(self) -> AsyncIterator[Any]:
+        delta = SimpleNamespace(content="o", tool_calls=None)
+        for _ in range(self.chunks):
+            yield SimpleNamespace(
+                model="route-a",
+                choices=[SimpleNamespace(delta=delta, finish_reason=None)],
+                usage=self.usage,
+                _hidden_params={"response_cost": 0.25} if self.usage else {},
+            )
+        if self.error is not None:
+            raise self.error
+        await asyncio.sleep(3600)
+
+
+async def _cut_stream(how: str, stream: _Cut, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read ``stream`` through the provider until it ends the way ``how`` names."""
+    monkeypatch.setattr(lp.litellm, "acompletion", _Wire(stream))
+    provider = _provider()
+    if how == "stalled":
+        provider.stream_stall_timeout = 0.05
+    events = provider.astream(_MSGS)
+    if how == "reader_left":
+        await events.__anext__()
+        await events.aclose()
+        return
+    first = asyncio.Event()
+
+    async def drain() -> None:
+        async for _ in events:
+            first.set()
+
+    reading = asyncio.ensure_future(drain())
+    if how == "cancelled":
+        await _bounded(first.wait())
+        reading.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reading
+        return
+    with pytest.raises(ProviderError):
+        await _bounded(reading)
+
+
+@pytest.mark.parametrize("how", ["reader_left", "broke", "stalled", "cancelled"])
+async def test_a_stream_cut_after_a_chunk_is_counted_as_unpriced(
+    how: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    get_gate().set_budget(cap_usd=10.0, reserve_usd=0.0, floor_usd=0.0)
+    error = RuntimeError("connection reset by peer") if how == "broke" else None
+
+    await _cut_stream(how, _Cut(error=error), monkeypatch)
+
+    snap = get_gate().snapshot()
+    assert snap["unpriced_calls"] == 1, "no usage reached us, so it is counted, never guessed"
+    assert snap["spent_usd"] == 0.0
+
+
+async def test_a_cut_stream_is_charged_at_the_usage_it_had_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    get_gate().set_budget(cap_usd=10.0, reserve_usd=0.0, floor_usd=0.0)
+    usage = SimpleNamespace(prompt_tokens=3, completion_tokens=1, total_tokens=4)
+
+    await _cut_stream("broke", _Cut(usage=usage, error=RuntimeError("reset")), monkeypatch)
+
+    snap = get_gate().snapshot()
+    assert snap["spent_usd"] == pytest.approx(0.25)
+    assert snap["unpriced_calls"] == 0
+
+
+async def test_a_stream_that_fails_before_its_first_chunk_is_not_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    get_gate().set_budget(cap_usd=10.0, reserve_usd=0.0, floor_usd=0.0)
+
+    await _cut_stream("broke", _Cut(chunks=0, error=RuntimeError("reset")), monkeypatch)
+
+    snap = get_gate().snapshot()
+    assert snap["unpriced_calls"] == 0 and snap["spent_usd"] == 0.0
 
 
 async def test_an_unarmed_gate_changes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
