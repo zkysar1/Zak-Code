@@ -58,6 +58,7 @@ import threading
 from pathlib import Path
 from typing import Any, NamedTuple, TypeGuard
 
+from zakcode.secrets import redact_secrets
 from zakcode.session.atomic_write import write_text_atomic
 
 #: The inbox filename under the workspace root.
@@ -592,6 +593,48 @@ def stage_urgent(path: Path, frame: str, event: dict[str, Any], max_chars: int) 
         path.parent.mkdir(parents=True, exist_ok=True)
         write_text_atomic(path, json.dumps(staged, ensure_ascii=False) + "\n")
         return UrgentStaged(True, len(events), shed)
+
+
+#: The most names one list field of the intake log line carries; the rest are counted.
+LOG_NAMES_MAX = 64
+#: The longest name the line cleans. A longer one is logged as ``_overlong_`` and never searched:
+#: a name is the sender's word, and the redactor takes quadratic time on a long hyphenated string.
+LOG_NAME_SOURCE_MAX = 128
+_LOG_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9._:-]")
+
+
+def _log_name(name: str) -> str:
+    if len(name) > LOG_NAME_SOURCE_MAX:
+        return "_overlong_"
+    return _LOG_NAME_UNSAFE.sub("_", redact_secrets(name)[0])[:64] or "_"
+
+
+def log_names(names: list[str]) -> str:
+    """Slice names as one field of a log line: comma-separated, ``-`` for none.
+
+    A name is the producer's own word. A credential-shaped span in it is redacted first (cleaning
+    would hide it from the log's own redactor), then every character outside
+    ``A-Z a-z 0-9 . _ : -`` becomes ``_`` and the name is cut at 64 characters: no name can break
+    the line or pose as another field. A name past :data:`LOG_NAME_SOURCE_MAX` characters is
+    ``_overlong_``, and past :data:`LOG_NAMES_MAX` names the rest are counted as ``+N``.
+    """
+    shown = [_log_name(name) for name in names[:LOG_NAMES_MAX]]
+    if len(names) > LOG_NAMES_MAX:
+        shown.append(f"+{len(names) - LOG_NAMES_MAX}")
+    return ",".join(shown) or "-"
+
+
+def urgent_event_ids(envelope: dict[str, Any] | None) -> str:
+    """The events a drained urgent queue held, as ``logId#seq``: comma-separated, ``-`` for none.
+
+    The delivery log line carries them, so a reader can join each one to its intake line
+    (``log_id=``, ``seq=``). ``#`` is not a logId character, so the pair splits back.
+    """
+    observation = envelope.get("observation") if envelope else None
+    rows = observation.get(URGENT_EVENTS_SLICE) if isinstance(observation, dict) else None
+    events = rows if isinstance(rows, list) else []
+    ids = [f"{row.get('logId')}#{row.get('seq')}" for row in events if isinstance(row, dict)]
+    return ",".join(ids) or "-"
 
 
 def _not_collected(what: str, section: dict[str, Any]) -> str | None:
