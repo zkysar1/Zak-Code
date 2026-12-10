@@ -28034,12 +28034,12 @@ lifespan, up to 0.03 s later, so each cap falls up to 0.03 s after its nominal s
 
 | turn | cap | before: request ended | before: calls begun after the cap | after: request ended | after: calls begun after the cap |
 | --- | --- | --- | --- | --- | --- |
-| `POST /chat` | 2.5 s | 20.73 | 35 of 40 | 2.54, `interrupted` | 0 of 5 |
+| `POST /chat` | 2.5 s | 20.73 | 35 of 40 | 2.53, `interrupted` | 0 of 5 |
 | `POST /chat` | 3.0 s | 20.81 and 21.03 | 34 of 40, 35 of 41 | 3.03, `interrupted` | 0 of 6 |
-| `POST /chat` | 3.5 s | 20.73 | 33 of 40 | 3.54, `interrupted` | 0 of 7 |
-| `POST /chat`, sub-agents on | 3.0 s | 20.84 | 35 of 41 | 3.04, `interrupted` | 0 of 6 |
-| `POST /chat/stream` | 3.0 s | 3.11: the server leaving cut the body | 0 of 6 | 3.04, on the `status: interrupted` frame | 0 of 6 |
-| a say (control) | 3.0 s | last call began 3.12; server left 3.55 | 1 of 6 | run ended 3.13; server left 3.27 | 0 of 5 |
+| `POST /chat` | 3.5 s | 20.73 | 33 of 40 | 3.52, `interrupted` | 0 of 7 |
+| `POST /chat`, sub-agents on | 3.0 s | 20.84 | 35 of 41 | 3.02, `interrupted` | 0 of 6 |
+| `POST /chat/stream` | 3.0 s | 3.11: the server leaving cut the body | 0 of 6 | 3.02, on the `status: interrupted` frame | 0 of 6 |
+| a say (control) | 3.0 s | last call began 3.12; server left 3.55 | 1 of 6 | run ended 3.12; server left 3.24 | 0 of 5 |
 
 Before, the server returned 0.1 s after each `POST /chat` answered, not at the cap, and the cut stream
 reached its client as an incomplete chunked body.
