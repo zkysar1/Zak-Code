@@ -27780,14 +27780,19 @@ it is a local of each turn function, not state `_fire_turn_end` can read, and it
 a changing output (`date`) would make a lap new by itself. A longer threshold, or lifting the fence: it
 is what stops a model that only talks.
 
-Consequences. A model that works between its stops is no longer ended; the hook's refusals go on until
-the hook stands down, with the cost budget as the hard bound, as for any veto that names no skill. A
-model that varies a trivial call every lap (an `echo` with a counter in it) starts the count over each
-time and is not fenced; no recorded run does it. Not measured: a game character's run of fifteen
-minutes on this build; a live run is the check. Open PRs #937 and #971 add a second fence beside this
-one for rule-lookup loops (ADR-0422); the two count different stops and touch different state.
+Consequences. A model that works between its stops is no longer ended at the fourth refusal: a lap of
+work starts the count over, up to twelve resets per turn (`_VETO_LAP_RESET_CEILING`). After the twelfth
+reset a lap of work no longer does, so under a hook that keeps naming a skill, a turn whose model runs
+none ends `veto_stall` three refusals later. That is the fifteenth refusal when every lap held work. It
+bounds a model that varies a trivial call every lap (an `echo` with a counter in it), and it ends a turn
+of real work at the same point. The model's own skill call still starts the count over. A veto that names
+no skill is never fenced: the hook's refusals go on until it stands down, and the cost budget is a hard
+bound only where one is set (`max_cost_usd` is off by default). Not measured: a game character's run of
+fifteen minutes on this build; a live run is the check. Open PRs #937 and #971 add a second fence beside
+this one for rule-lookup loops (ADR-0422); the two count different stops and touch different state.
 
-Tests. `tests/test_veto_stall_work_lap.py`, fourteen cases, the buffered and the streaming path: a lap of
+Tests. `tests/test_veto_stall_work_lap.py`, sixteen cases. Fourteen cover the reset, on the buffered and
+the streaming path: a lap of
 three calls all made before, and a lap of one new call, never end a turn that is refused seven times;
 one repeated call a lap ends it at the fourth refusal with the lap's size in the note; two empty laps,
 a lap of work and three repeats end it six consultations in (main's source ends it at the fourth);
@@ -27795,7 +27800,9 @@ only a lap the model ended in words starts the count over, for each of six stop 
 are no work; a call an earlier turn made is new to the next. Eight sabotages are each caught: any one
 call counts, no novelty clause, no size clause, no `completed` clause, the next lap not counted from
 the refusal, the turn's calls not cleared on the buffered path or on the streaming path, failed calls
-counted. Against main's source with only the constant added so the file imports, all fourteen fail.
+counted. Against main's source with only the constant added so the file imports, all fourteen fail. Two
+cover the ceiling: with it lowered to three, a model that makes one new call a lap is ended `veto_stall`;
+with it raised to twenty, five laps of two new calls each start the count over and the turn completes.
 
 ## ADR-0439: a ledger directory named for sharing vouches only while it holds the ledger's marker file
 
