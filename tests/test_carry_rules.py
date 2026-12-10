@@ -25,12 +25,13 @@ from zakcode.agent.compact import (
     is_summary,
 )
 from zakcode.agent.loop import _CARRY_RULES_FRACTION, AgentLoop
+from zakcode.agent.prompt import SystemPromptBuilder
 from zakcode.messages import Message, ToolResultBlock
 from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
 from zakcode.rules import Rule, RuleRegistry
 from zakcode.session.store import Session, TurnEnd
 from zakcode.tools.base import ToolContext, ToolRegistry
-from zakcode.tools.builtins.read_rule import ReadRuleTool, rule_text
+from zakcode.tools.builtins.read_rule import EDITED_HEAD, ReadRuleTool, rule_text
 from zakcode.usage import Usage
 
 
@@ -81,7 +82,15 @@ def _read(call_id: str, name: str) -> LLMResult:
 _DONE = LLMResult(text="done", usage=Usage(total_tokens=1))
 
 
-def _loop(tmp_path: Path, provider: _Scripted) -> AgentLoop:
+def _loop(
+    tmp_path: Path,
+    provider: _Scripted,
+    *,
+    registry: RuleRegistry | None = None,
+    rules_prompt: str | None = None,
+) -> AgentLoop:
+    """A loop over ``registry`` (else :func:`_registry`); ``rules_prompt`` is the rules text its
+    system prompt was rendered with when the session loaded them."""
     tools = ToolRegistry()
     tools.register(ReadRuleTool())
     return AgentLoop(
@@ -89,8 +98,9 @@ def _loop(tmp_path: Path, provider: _Scripted) -> AgentLoop:
         tools,
         Session(cwd=str(tmp_path), model="t"),
         workspace_root=tmp_path,
-        rule_registry=_registry(),
+        rule_registry=registry if registry is not None else _registry(),
         compactor=Compactor(CompactionConfig(preserve_recent=2)),
+        prompt_builder=None if rules_prompt is None else SystemPromptBuilder(rules=rules_prompt),
     )
 
 
@@ -291,7 +301,8 @@ def test_a_rule_over_the_budget_is_skipped_and_a_smaller_one_after_it_still_goes
 
 
 def test_pinned_rules_and_rules_still_in_the_tail_are_not_carried(tmp_path: Path) -> None:
-    loop = _loop(tmp_path, _Scripted([_DONE]))
+    """A pinned rule whose block the prompt holds, and a rule a kept tool result holds."""
+    loop = _loop(tmp_path, _Scripted([_DONE]), rules_prompt=_registry().render_index())
     loop.session.rule_reads = {"pinned-rule": [5, 2], "alpha-rule": [3, 1]}
     kept = Message.tool_results([ToolResultBlock(tool_use_id="t1", output=_text("alpha-rule"))])
     head = Message.system(f"{SUMMARY_MARKER}\nthe summary")
@@ -299,6 +310,53 @@ def test_pinned_rules_and_rules_still_in_the_tail_are_not_carried(tmp_path: Path
     carried = loop._carried_rules_message([head])
     assert carried is not None
     assert _text("alpha-rule") in carried.text and "Always on." not in carried.text
+
+
+def _edited(registry: RuleRegistry, name: str, content: str) -> str:
+    """Put an edited copy of rule ``name`` in ``registry``, as ``read_rule`` keeps one after the
+    rule's file was edited (ADR-0420), and return the text a carry should hold for it."""
+    old = registry.get(name)
+    assert old is not None
+    rule = Rule(name, content, old.path, always_apply=old.always_apply)
+    rule.edited = True
+    registry.add(rule, replace=True)
+    text = rule_text(name, rule)
+    assert text is not None
+    return EDITED_HEAD.format(name=name) + text
+
+
+@pytest.mark.parametrize("render", ["index", "full"])
+def test_an_edited_rule_is_carried_with_the_line_that_says_it_is_newer(
+    tmp_path: Path, render: str
+) -> None:
+    """The prompt was rendered before the edits and holds the old texts: an edited pinned rule
+    and an edited plain one are carried marked, beside an unedited rule carried as before."""
+    prompt = _registry().render_index() if render == "index" else _registry().render()
+    registry = _registry()
+    pinned = _edited(registry, "pinned-rule", "# Pinned\nAlways on, and check twice.")
+    alpha = _edited(registry, "alpha-rule", "# Alpha\nAlways do the new alpha thing.")
+    loop = _loop(tmp_path, _Scripted([_DONE]), registry=registry, rules_prompt=prompt)
+    loop.session.rule_reads = {"pinned-rule": [3, 1], "alpha-rule": [2, 2], "beta-rule": [1, 3]}
+    carried = loop._carried_rules_message([Message.system(f"{SUMMARY_MARKER}\nthe summary")])
+    assert carried is not None
+    assert pinned in carried.text and alpha in carried.text
+    assert _text("beta-rule") in carried.text
+    assert "Rule 'beta-rule' was changed" not in carried.text
+
+
+def test_a_pinned_rule_cut_short_is_carried_though_the_prompt_block_begins_with_it(
+    tmp_path: Path,
+) -> None:
+    """An edit that deletes the rule's last line: the prompt's older block begins with the new
+    text, so only the mark tells that the prompt does not hold it."""
+    registry = _registry()
+    pinned = _edited(registry, "pinned-rule", "# Pinned")
+    loop = _loop(
+        tmp_path, _Scripted([_DONE]), registry=registry, rules_prompt=_registry().render_index()
+    )
+    loop.session.rule_reads = {"pinned-rule": [3, 1]}
+    carried = loop._carried_rules_message([Message.system(f"{SUMMARY_MARKER}\nthe summary")])
+    assert carried is not None and pinned in carried.text
 
 
 def test_no_reads_carry_nothing_and_a_rule_gone_from_the_registry_is_passed_over(

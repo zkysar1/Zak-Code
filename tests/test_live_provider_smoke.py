@@ -3,7 +3,8 @@
 These are SKIPPED by default (they cost money / need a running model) and never run
 in the normal gate or CI. Opt in explicitly:
 
-    set LIVE_TESTS=1 (and optionally ZAKCODE_LIVE_MODEL), then run this file. Examples:
+    set LIVE_TESTS=1 (and optionally ZAKCODE_LIVE_MODEL) as environment variables, not only in a
+    ``.env`` (litellm loads none while the suite imports it), then run this file. Examples:
         LIVE_TESTS=1 uv run pytest tests/test_live_provider_smoke.py -q
         ZAKCODE_LIVE_MODEL=openai/gpt-4o-mini   (OpenAI; needs OPENAI_API_KEY + quota)
         ZAKCODE_LIVE_MODEL=ollama_chat/llama3.1 (Ollama; needs `ollama serve` + the model)

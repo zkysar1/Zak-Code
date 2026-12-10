@@ -622,13 +622,24 @@ class BackgroundTasks:
             with contextlib.suppress(OSError):
                 Path(name).unlink()
 
-    async def wait(self, task: BackgroundTask, timeout_seconds: float) -> tuple[str, int | None]:
-        """Block until the task is no longer running, or ``timeout_seconds`` pass; either way
-        the current ``(status, exit_code)``."""
+    async def wait(
+        self,
+        task: BackgroundTask,
+        timeout_seconds: float,
+        *,
+        stop_when: Callable[[], bool] | None = None,
+    ) -> tuple[str, int | None]:
+        """Block until the task is no longer running, or ``timeout_seconds`` pass, or
+        ``stop_when`` reads True; either way the current ``(status, exit_code)``.
+
+        ``stop_when`` is asked on every poll, so a wait on a task that never exits ends within
+        one poll of the thing it names: a message waiting for the loop (ADR-0433)."""
         deadline = time.monotonic() + max(0.0, timeout_seconds)
         while True:
             status, code = self.status(task)
             if status != "running" or time.monotonic() >= deadline:
+                return status, code
+            if stop_when is not None and stop_when():
                 return status, code
             await asyncio.sleep(_POLL_SECONDS)
 

@@ -79,6 +79,59 @@ def test_a_plan_call_that_moved_the_plan_is_not_churn() -> None:
     assert closing.plan_only_run == 0
 
 
+def test_the_ask_before_an_advance_neither_lengthens_nor_ends_the_run() -> None:
+    # ADR-0168 amended: the advance now comes on the second unchanged resend. Counted, the ask
+    # would have that resend refused here; ending the run, an edit between each pair of resends
+    # would never reach the bound.
+    tracker = _tracker()
+    _observe_plan(tracker, 1)
+    _observe_plan(tracker, 2, advance_offered=True)
+    assert tracker.plan_only_run == 1
+    assert not tracker.refuses_plan_only(_plan(3))
+    _observe_plan(tracker, 3)  # an edit
+    _observe_plan(tracker, 4, advance_offered=True)
+    assert tracker.plan_only_run == 2
+    assert tracker.refuses_plan_only(_plan(5))
+
+
+def test_an_ask_beside_a_work_call_still_ends_the_run() -> None:
+    # The ask is neutral only for a batch of plan calls (ADR-0168 amended): beside real work the
+    # batch is not plan-only, and any other call ends the run.
+    tracker = _tracker()
+    _observe_plan(tracker, 1)
+    _observe_plan(tracker, 2)
+    assert tracker.plan_only_run == 2
+    mixed = [*_plan(3), ToolCall(id="r1", name="read_file", arguments={"path": "x"})]
+    tracker.observe(
+        mixed,
+        [
+            _receipt(mixed[0], finished=0, advance_offered=True),
+            ToolResultBlock(tool_use_id="r1", output="x"),
+        ],
+    )
+    assert tracker.plan_only_run == 0
+    assert not tracker.refuses_plan_only(_plan(4))
+
+
+def test_an_ask_and_an_advance_in_one_completion_count_as_a_move() -> None:
+    # Two plan calls in one response: the first draws the ask, the second the advance. The plan
+    # moved, so the run ends; the early return for the ask is only for a batch that did not.
+    tracker = _tracker()
+    _observe_plan(tracker, 1)
+    _observe_plan(tracker, 2)
+    assert tracker.plan_only_run == 2
+    calls = [*_plan(3), *_plan(4)]
+    tracker.observe(
+        calls,
+        [
+            _receipt(calls[0], finished=0, advance_offered=True),
+            _receipt(calls[1], finished=0, autoadvanced=True),
+        ],
+    )
+    assert tracker.plan_only_run == 0
+    assert not tracker.refuses_plan_only(_plan(5))
+
+
 def test_an_errored_plan_call_did_not_move_the_plan() -> None:
     tracker = _tracker()
     for n in range(2):

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -50,7 +51,10 @@ def _write(root: Path, name: str, body: str, *, pinned: bool) -> Path:
 
 def _registry(root: Path, *, pinned: bool = True) -> tuple[RuleRegistry, Path]:
     path = _write(root, "error-response", _OLD, pinned=pinned)
-    registry, errors = discover_rules(root)
+    # Discovery also reads the user rules directory under Path.home(): an empty home keeps a
+    # rule kept there from changing what these tests discover.
+    with patch.object(Path, "home", classmethod(lambda cls: root / "home")):
+        registry, errors = discover_rules(root)
     assert not errors
     return registry, path
 
@@ -210,6 +214,57 @@ def test_would_point_follows_the_file_and_changes_nothing(tmp_path: Path) -> Non
     assert would_point({"name": "error-response"}, ctx) is False
     held = registry.get("error-response")
     assert held is not None and held.content == _OLD  # asked, never applied
+
+
+def test_a_pinned_rule_edited_then_reverted_sends_the_reverted_text(tmp_path: Path) -> None:
+    """The prompt holds the reverted text, and the newest copy the model holds says the edit
+    replaced it: the revert goes out marked, never as the pointer to the prompt's block."""
+    registry, _ = _registry(tmp_path)
+    prompt = registry.render_index()
+    _write(tmp_path, "error-response", _NEW, pinned=True)
+    sent = _ask(_ctx(registry, prompt)).output
+    assert sent == _edited()
+    _write(tmp_path, "error-response", _OLD, pinned=True)
+    ctx = _ctx(registry, prompt, held=(sent,), last=sent)
+    assert would_point({"name": "error-response"}, ctx) is False
+    back = _ask(ctx)
+    assert back.output == _edited(_OLD) and back.verbatim
+    held = registry.get("error-response")
+    assert held is not None and held.content == _OLD and held.edited
+    # The marked copy is now the one held, so the next ask points at it, not at the prompt.
+    after = _ask(_ctx(registry, prompt, held=(sent, back.output), last=back.output)).output
+    summary = " Its summary: Errors"
+    assert after == ALREADY_READ.format(n=1, name="error-response", step="", summary=summary)
+
+
+def test_a_rule_edited_then_reverted_sends_the_reverted_text(tmp_path: Path) -> None:
+    """Not pinned: the reverted text is the one the first read sent, still in an earlier tool
+    result, which would otherwise earn the pointer that says the rule is unchanged."""
+    registry, _ = _registry(tmp_path, pinned=False)
+    prompt = registry.render_index()
+    first = _ask(_ctx(registry, prompt)).output
+    _write(tmp_path, "error-response", _NEW, pinned=False)
+    sent = _ask(_ctx(registry, prompt, held=(first,), last=first)).output
+    assert sent == _edited()
+    _write(tmp_path, "error-response", _OLD, pinned=False)
+    ctx = _ctx(registry, prompt, held=(first, sent), last=sent)
+    assert would_point({"name": "error-response"}, ctx) is False
+    assert _ask(ctx).output == _edited(_OLD)
+
+
+def test_a_pinned_rule_cut_short_is_never_pointed_at_the_prompts_longer_text(
+    tmp_path: Path,
+) -> None:
+    """An edit that only deletes the rule's last line leaves a prompt block that begins with the
+    new text: a repeat points at the marked copy, not at the prompt's older, longer one."""
+    registry, _ = _registry(tmp_path)
+    prompt = registry.render_index()
+    _write(tmp_path, "error-response", "# Errors", pinned=True)
+    sent = _ask(_ctx(registry, prompt)).output
+    assert sent == _edited("# Errors")
+    again = _ask(_ctx(registry, prompt, held=(sent,), last="other tool output")).output
+    summary = " Its summary: Errors"
+    assert again == ALREADY_READ.format(n=1, name="error-response", step="", summary=summary)
 
 
 # ── through the loop ─────────────────────────────────────────────────────────

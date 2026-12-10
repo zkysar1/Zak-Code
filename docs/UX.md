@@ -557,19 +557,40 @@ to action. Focus rings are `--focus` gold, as everywhere in the family.
   row, shows the full text in the preview's place (`max-height: 40vh`). Diff lines =
   full-width painted band divs; error cards add a 2px `--err` left border and full-`--fg`
   rows. Downloads (artifact links) stay below the rows, never behind the toggle. Orphan
-  results (no card for the id) render as a standalone muted row, never throw; on
-  `done`/`error` any still-pending card finalizes as `interrupted`. The receipts, rows,
-  argument condensing and footer live in the page's pure `terminal-grammar` block, which
+  results (no card for the id) render as a standalone muted row, marked as the terminal marks a
+  receipt (`tool result · ✓ 3 lines`, `tool result · ✗ boom`), and never throw; on
+  `done`/`error` any still-pending card finalizes as `interrupted`. A tool with no display
+  name of its own is titled as the terminal titles it: each part between the underscores
+  capitalised, the parts joined (`some_new_tool` is `SomeNewTool`, ADR-0436). The receipts,
+  rows, argument condensing and footer live in the page's pure `terminal-grammar` block, which
   `tests/test_webclient_parity.py` runs under node against the terminal renderer.
+- **Delegation steps** — a `tool_progress` event (ADR-0435), what a sub-agent does while its
+  delegation runs: one muted line per sub-agent call inside the delegation's card, under the
+  call line, `Name(args)` with `task N · ` ahead of it when the sub-agents run as a batch, and
+  its receipt after a dash with its duration once it returns (`— Read 3 lines · 0.2s`, in `--err`
+  on a failure); a step still running when the turn ends reads `— interrupted`. A step whose
+  delegation has no card on the page (a page that joined after the call) is a muted `·` row of
+  its own in the same words, and a result whose call the page never saw is the terminal's
+  detached receipt, which carries its mark and names its tool when it failed (`task 2 · ✓ Read 3
+  lines`; a failure, `task 2 · ✗ Read · exited with code 1`, in `--err`) (ADR-0436).
 - **Plan line** — a `task_update` renders as rule 11 says: the one collapsed line in a `☰`
   row, silent when its checklist repeats the last plan drawn (by an update or an
   `update_plan` card); a click opens the checklist, headed `Goal: <request>`.
-- **Status events** — gutter `·`, 12px mono italic `--muted`.
+- **Status events** — gutter `·`, 12px mono italic `--muted`, the message's line breaks kept, as the
+  terminal prints each line on a line of its own (ADR-0436).
 - **Stream-status overlay** — one pinned element above the composer,
   `pointer-events: none`, `aria-hidden`, never reflows. States: send → `✦ thinking…`;
   first delta → `✦ writing…`; outstanding tool_call → `✦ using tools…`; last
   tool_result, no new delta → `✦ thinking…`; `action_required` → `✦ waiting on you`;
-  decision → `✦ thinking…`; `done`/`error`/close → hidden.
+  decision → `✦ thinking…`; `done`/`error`/close → hidden. The three working states end in the
+  terminal's wait line (see Wait line above) as a dim hint, `(■ to interrupt · 12s)`, `■` being
+  the face Send takes while a turn runs; `waiting on you` has none, as the terminal pauses its
+  line for a permission. The seconds are the turn's own, whole and ticking once a second, from
+  its `user_message` stamp, read against the SERVER's clock (the smallest gap between the page's
+  clock and a frame's `at` or the watch response's `Date`), so they agree with the footer's
+  elapsed time whatever the page's clock says, and read short by what an arrival took (a clock
+  corrected forward mid-page reads long by the correction until the page reloads). A turn whose
+  start the page never saw has the hint and no seconds (ADR-0436).
 - **Turn receipt** — rule 13's footer, word for word (ADR-0219): the outcome-colored gutter
   dot (`--ok` for an un-degraded completion, `--err` for provider_error and
   skill_too_large, `--warn` otherwise), then 12px mono `{label} · {n} iterations · {tokens}
@@ -582,7 +603,10 @@ to action. Focus rings are `--focus` gold, as everywhere in the family.
   also end the turn.
 - **Approval card** — above the composer on `action_required`: 3px `--warn` left
   border, `--radius`, slides up; "Permission" is a label, not a heading — the family's
-  small uppercase eyebrow in `--warn`, beside the bold mono tool name. Buttons are the
+  small uppercase eyebrow in `--warn`, beside the bold mono tool name. Its detail opens with
+  how far the call reaches, in the terminal panel's words (`read-only`, `writes inside the
+  workspace`, `full access — touches paths outside the workspace`; a tier with no words reads
+  as its lower-cased name), then the exact arguments and the reason (ADR-0436). Buttons are the
   family's pills: **Allow once** (solid `--fg`/`--bg` inversion — deliberately not
   brand), **Allow for session** (outline, `--brand` on hover), **Deny** (outline, `--err`
   on hover), each with a `kbd` chip. The y/a/n `keydown` fires only while the card is
@@ -666,4 +690,52 @@ the model is no longer one slug — it is a model *per task category*. The displ
 | welcome box | empty-state identity card |
 | permission panel + `permit ›` | approval card + y/a/n keys |
 | consent answer echo | consent receipt row |
-| wait line (spinner) | stream-status overlay |
+| wait line (spinner, verb, `(ctrl-c to interrupt · {N}s)`) | stream-status overlay (label, `(■ to interrupt · {N}s)`) |
+
+## Event parity: terminal ↔ web
+
+The terminal's `StreamRenderer` and the web chat's page read one stream, and for every event on it
+the page carries what the terminal carries, in its own look (ADR-0436). Each row is a match or says
+why not. `tests/test_webclient_event_parity.py` gives both renderers the same events and compares
+the words each draws; a class added to the stream without a case there fails it, and needs a row
+here.
+
+| Event | Terminal | Web chat |
+| --- | --- | --- |
+| `text` | prose after the teal `●`, markdown rendered; the marker comes back after a tool block | prose after an 8px `--brand` dot, markdown rendered; the dot comes back after a card |
+| `thinking` | one `thinking…` row for the phase; the reasoning itself is not printed | a collapsed `thinking…` card holding the reasoning; the status line reads `thinking…` |
+| `tool_call` | `●` call line: bold name, args condensed (rule 9) | tool card: dot, bold name, dim `(args)`; the receipt reads `…` until the result |
+| `tool_result` | `└` receipt with its duration, then the rows at their caps (rules 8–11); a result with no call is a detached receipt | the card's receipt and rows; a result with no card is a muted row marked `✓` or `✗` as the terminal marks it (ADR-0436) |
+| `tool_progress` | a sub-agent's step one level in under its delegation's call line, `task N ·` naming the sub-agent in a batch; a step with no call line to sit under is drawn all the same, its failure naming its tool | a muted line in the delegation's card, its receipt after a dash; a step with no card is a muted `·` row of its own, in the same words and with its mark (ADR-0436) |
+| `status` | `·` row; each line of the message on a line of its own | `·` row; the message's line breaks kept (ADR-0436) |
+| `task_update` | the one plan line, once per plan | the same line in a `☰` row; a click opens the checklist, headed by the request it serves |
+| `usage` | adds into the turn's footer | adds into the turn's footer |
+| `done` | state-colored footer (rule 13): the stop's label and its suffixes, iterations, tokens, cost, elapsed, `HH:MM` | the same words in the state-colored turn-receipt row |
+
+| Around the stream | Terminal | Web chat |
+| --- | --- | --- |
+| the operator's line (`user_message`, a watch marker) | the `›` line typed at the prompt, with its `(HH:MM)` | the `›` user line from the frame, with the same stamp, folded past six lines |
+| a permission ask (`action_required`, a control frame) | the panel: call, how far it reaches, reason, exact arguments, `permit ›` | the approval card: tool, how far it reaches, exact arguments, reason, y/a/n (ADR-0436) |
+| the wait (the REPL's wait line) | spinner, verb, `(ctrl-c to interrupt · {N}s)`; paused while a permission waits | the status line's label and `(■ to interrupt · {N}s)`; no hint while it waits on you (ADR-0436) |
+| a stop (`status` `interrupted`, sent with no `done` after it) | the REPL's `interrupted — turn stopped, returning to prompt` | the status row, then the turn's footer with the stop's label |
+| a server error (`error`, a control frame) | none: the terminal runs its own turns, and a failed one ends in its footer | an error card, which ends the turn |
+| a chat switch (`session_rotated`, a watch marker) | none: the terminal holds one session | the page follows the workspace's active chat |
+
+**Terminal only, by design.** What the REPL owns around the stream: the zakpick advisory (a
+one-time tip, counted across turns from `done.routed_category` and `.routed_escalated`, that sends
+the operator to `/cost`, a slash command the page does not have), the status line a workspace
+configures (a command's first line, printed after a turn), the continuation the REPL queues for an
+unattended session at an idle prompt, and a cockpit pane's notice that a web app serves the
+workspace or has stopped. None is an event on the stream, so the page never receives one, and each
+is about the terminal itself: a slash command, a prompt, a pane.
+
+**Web only.** Artifact links under a tool card (`tool_result.artifacts`), the reasoning text in a
+`thinking` card, the request a plan serves (`task_update.request`) as the checklist's first line,
+and an error card for a frame the page has no case for (none on the stream today).
+
+**Neither draws**, though the stream carries them for a client that wants them: `tool_result.data`,
+`task_update.tasks`, `.finished`, `.total`, `.complete` and `.quality`, `done.trace`, and the `data`
+and `artifacts` of a delegation's step (`tool_progress.step`), whose artifacts the page leaves out
+though it draws a top-level result's. What hangs off a record a surface does draw is not listed
+field by field: a usage record's `cache_creation_tokens` and `reasoning_tokens`, an artifact's
+`mime_type` and `sha256`.
