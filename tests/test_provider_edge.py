@@ -521,7 +521,16 @@ def test_extract_cost_unknown_model_stays_zero() -> None:
     assert usage.cost_usd == 0.0
 
 
-@pytest.mark.parametrize("junk", [float("nan"), float("inf"), "nan", "Infinity"])
+@pytest.mark.parametrize(
+    "junk",
+    [
+        float("nan"),
+        float("inf"),
+        "nan",
+        "Infinity",
+        pytest.param(10**400, id="int-too-big-for-a-float"),
+    ],
+)
 def test_extract_cost_not_finite_is_no_cost(junk: Any) -> None:
     # A NaN or infinite price is not a price (ADR-0444). This model has none in the price map
     # either, so the call reads unpriced, as one with no response_cost does.

@@ -1425,10 +1425,8 @@ class LiteLLMProvider(Provider):
         if isinstance(value, bool):
             return 0.0
         cost = 0.0
-        if isinstance(value, int | float):
-            cost = float(value)
-        elif isinstance(value, str):
-            with contextlib.suppress(ValueError):
+        if isinstance(value, int | float | str):
+            with contextlib.suppress(ValueError, OverflowError):
                 cost = float(value)
         return max(cost, 0.0) if math.isfinite(cost) else 0.0
 
@@ -3185,28 +3183,32 @@ class LiteLLMProvider(Provider):
                 "finish_reason": finish_reason,
                 "deltas": [_compact_delta(d) for d in (*head, *tail)],
             }
-            # A caller that stops reading early closes THIS generator, and an ``async for``
-            # does not close the generator it was suspended in, so the response would stay
-            # open: close that reader here, and it releases the response at once. Measured
-            # 2026-11-08 against a local server: without this, a reader that left after 50
-            # events, by aclose() or by dropping the stream, never closed the connection,
-            # and the server went on sending. A no-op for a stream that already ended.
-            if chunk_stream is not None:
-                with contextlib.suppress(Exception):
-                    await chunk_stream.aclose()
             # A stream that has sent a first chunk is counted however it ended, whether its reader
             # stopped early or the connection broke. Neither reaches the counting below, and the
             # account may have been billed for it. The spend gate counts it at the usage it had
             # reported, else as an unpriced call (ADR-0444). The pool books it the same way, at
-            # that usage or unpriced, which holds a card-billed account for the month.
-            if not completed and chunks > 0:
-                get_gate().charge(streamed_usage)
-                if self._ring is not None and used is not None:
-                    self._ring.on_success(
-                        streamed_usage if streamed_usage is not None else Usage(),
-                        self.model,
-                        used=used,
-                    )
+            # that usage or unpriced, which holds a card-billed account for the month. Both are
+            # counted before the close below: that close waits on the response, and a cancel
+            # delivered there would drop whatever came after it.
+            try:
+                if not completed and chunks > 0:
+                    get_gate().charge(streamed_usage)
+                    if self._ring is not None and used is not None:
+                        self._ring.on_success(
+                            streamed_usage if streamed_usage is not None else Usage(),
+                            self.model,
+                            used=used,
+                        )
+            finally:
+                # A caller that stops reading early closes THIS generator, and an ``async for``
+                # does not close the generator it was suspended in, so the response would stay
+                # open: close that reader here, and it releases the response at once. Measured
+                # 2026-11-08 against a local server: without this, a reader that left after 50
+                # events, by aclose() or by dropping the stream, never closed the connection,
+                # and the server went on sending. A no-op for a stream that already ended.
+                if chunk_stream is not None:
+                    with contextlib.suppress(Exception):
+                        await chunk_stream.aclose()
 
         # The spend gate: the stream counts against this Mind's cap. A stream that reported no usage
         # is counted as unpriced, never guessed.

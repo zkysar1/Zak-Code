@@ -275,6 +275,36 @@ async def test_a_cut_stream_is_charged_at_the_usage_it_had_reported(
     assert snap["unpriced_calls"] == 0
 
 
+class _SlowClose(_Cut):
+    """A cut stream whose response takes a while to close, as one on a real socket can."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.closing = asyncio.Event()
+
+    async def aclose(self) -> None:
+        self.closing.set()
+        await asyncio.sleep(3600)
+
+
+async def test_a_cancel_while_the_response_closes_does_not_lose_the_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    get_gate().set_budget(cap_usd=10.0, reserve_usd=0.0, floor_usd=0.0)
+    stream = _SlowClose()
+    monkeypatch.setattr(lp.litellm, "acompletion", _Wire(stream))
+    events = _provider().astream(_MSGS)
+    await events.__anext__()
+
+    leaving = asyncio.ensure_future(events.aclose())
+    await _bounded(stream.closing.wait())
+    leaving.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await leaving
+
+    assert get_gate().snapshot()["unpriced_calls"] == 1
+
+
 async def test_a_stream_that_fails_before_its_first_chunk_is_not_counted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
