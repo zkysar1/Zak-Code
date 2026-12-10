@@ -27804,10 +27804,11 @@ the refusal, the turn's calls not cleared on the buffered path or on the streami
 counted. Against main's source with only the constant added so the file imports, all fourteen fail. Two
 cover the ceiling: with it lowered to three, a model that makes one new call a lap is ended `veto_stall`;
 with it raised to twenty, five laps of two new calls each start the count over and the turn completes.
-Six cases added after the first sixteen fix what those leave open, each on the buffered and the streaming
-path. Four write the size of a lap of work out as three and do not read it from the constant: seven laps
-of three repeated calls are ended only by the hook standing down at the eighth consultation, and laps of
-two repeated calls end the turn `veto_stall` at the fourth. Two fix the start of a turn: after a turn
+Six cases added after the first sixteen fix what those leave open, from two tests that each run on the
+buffered and the streaming path. Four write the size of a lap of work out, three calls as work and two
+as not, and do not read it from the constant: seven laps of three repeated calls are ended only by the
+hook standing down at the eighth consultation, and laps of two repeated calls end the turn `veto_stall`
+at the fourth. Two fix the start of a turn: after a turn
 that used its resets, the next one carries no mark of the lap and has the whole ceiling (lowered to two,
 it takes six consultations to end the second turn: the empty lap, the two resets and three more). Eight
 sabotages are caught by these six and by none of the first sixteen: the size made two or four, and each
