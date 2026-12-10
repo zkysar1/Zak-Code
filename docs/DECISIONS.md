@@ -27981,16 +27981,23 @@ Decision.
   the delivery line names; `-` for an urgent event), `changed_names` and `dropped_names` (the
   sender's `changedSlices` and `droppedSlices`, comma-separated, `-` for none). An urgent frame's
   line still ends with its event's identity.
-- A slice name is the sender's word, so every character outside `A-Z a-z 0-9 . _ : -` becomes `_`, a
-  name is cut at 64 characters, and past 64 names the rest are counted as `+N`.
+- A slice name is the sender's word, so a credential-shaped span in it is redacted, every character
+  outside `A-Z a-z 0-9 . _ : -` becomes `_`, a name is cut at 64 characters, and past 64 names the rest
+  are counted as `+N`.
+- The two lists are what the sender said. A slice the receiver itself leaves out (to fit a carried
+  report, or beside an urgent event) is counted in `farewell_shed`, not named in `dropped_names`.
 - The urgent delivery line ends with `events=`, the events it drained as `logId#seq`.
 
 Consequences. A reader joins a frame to the turn that took it by `eid`, or by `events=` for an urgent
-one, and a reaction row to its frame by the `envelope=` it cites. A reader that matches the head of the
-line, or its fields through `reports_shed`, is unaffected; one that expected the line to end at
-`reports_shed` is not, nor is one that expected the urgent delivery line to end at `chars)`. The intake
-line is written after the wake, so a quick turn's delivery line can come before it: join by id, not by the
-order of the lines. Each line grows by 60 bytes or more, with the slice names.
+one, and a reaction row to its frame by the `envelope=` it cites. A frame replaced before the mind read
+it has no delivery line of its own: what the receiver carries forward from it (its list of changes, a
+farewell's report) goes out under the newer frame's `eid`, and the newer line says so with
+`merged=True` or `farewell_carried=True`. A reader that matches the head of the line, or its fields
+through `reports_shed`, is unaffected; one that expected the line to end at `reports_shed` is not, nor is
+one that expected the urgent delivery line to end at `chars)`. The intake line is written after the wake,
+so a quick turn's delivery line can come before it: join by id, not by the order of the lines. An intake
+line grows by about 50 to 60 bytes plus the slice names, and the urgent delivery line by its list of
+events.
 
 Not claimed. That the mind used a slice. The line says what arrived; only the mind's own reaction row
 says what it made of it.

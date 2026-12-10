@@ -563,12 +563,40 @@ def test_a_slice_name_cannot_break_the_log_line_or_pose_as_a_field(
 ) -> None:
     with caplog.at_level(logging.INFO, logger="zakcode.server"):
         _client(tmp_path).post(
-            "/observe", json=_envelope(changedSlices=["a b\nwake=delivered", "x,y"])
+            "/observe",
+            json=_envelope(
+                changedSlices=["a b\nwake=delivered", "x,y"],
+                droppedSlices=["c d\neid=env-forged", "n" * 100],
+            ),
         )
     (fields,) = _intake_fields(caplog)
     assert fields["changed_names"] == "a_b_wake_delivered,x_y"
+    assert fields["dropped_names"] == "c_d_eid_env-forged," + "n" * 64
     assert fields["wake"] == "not-attempted"
     assert log_names(["n"] * 70) == ",".join(["n"] * 64) + ",+6"
+    key = "sk-" + "FAKEfake0123456789abcd"
+    assert key not in log_names([f"api_key={key}"]), "redacted before the cleaning hides it"
+
+
+def test_a_frame_that_carries_a_report_logs_what_was_sent_under_the_staged_id(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The staged frame holds more than was sent: the line keeps the sender's names and size."""
+    client = _client(tmp_path)
+    client.post("/observe", json=_farewell("unit-1"))
+    sent = _envelope(kind="heartbeat")
+    with caplog.at_level(logging.INFO, logger="zakcode.server"):
+        client.post("/observe", json=sent)
+    (fields,) = _intake_fields(caplog)
+    staged = read_observation(tmp_path / ".observation")
+    assert staged is not None and "bodyReport" in staged["changedSlices"]
+    assert fields["farewell_carried"] == "True"
+    assert fields["changed_names"] == "-"
+    compact = json.dumps(
+        sent["observation"], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    assert fields["bytes"] == str(len(compact.encode("utf-8")))
+    assert fields["eid"] == envelope_id(staged)
 
 
 def test_a_read_between_the_peek_and_the_write_cannot_deliver_a_carried_report_twice(

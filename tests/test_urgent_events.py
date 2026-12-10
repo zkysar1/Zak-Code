@@ -554,6 +554,16 @@ def test_the_intake_line_of_an_ordinary_frame_carries_no_urgent_fields(
     assert line.endswith("changed_names=- dropped_names=-"), line
 
 
+def test_a_lone_surrogate_beside_the_event_is_still_accepted(tmp_path: Path) -> None:
+    """The intake line measures the frame as sent, so measuring it must not fail the frame."""
+    frame = _urgent_frame(1, observation={URGENT_SLICE: _event(1), "nearbyPerception": "\ud800"})
+    resp = _client(tmp_path).post(
+        "/observe", content=json.dumps(frame), headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 200, resp.text
+    assert _seqs(tmp_path) == [1]
+
+
 def _queue_first_setter_body() -> str:
     """The ORDER assertion, made from inside the setter: the queue is on disk at signal time.
 

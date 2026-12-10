@@ -61,6 +61,7 @@ import threading
 from pathlib import Path
 from typing import Any, NamedTuple, TypeGuard
 
+from zakcode.secrets import redact_secrets
 from zakcode.session.atomic_write import write_text_atomic
 
 #: The inbox filename under the workspace root.
@@ -636,11 +637,16 @@ _LOG_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9._:-]")
 def log_names(names: list[str]) -> str:
     """Slice names as one field of a log line: comma-separated, ``-`` for none.
 
-    A name is the producer's own word, so every character outside ``A-Z a-z 0-9 . _ : -`` becomes
-    ``_`` and each name is cut at 64 characters: no name can break the line or pose as another
-    field. Past :data:`LOG_NAMES_MAX` names the rest are counted as ``+N``.
+    A name is the producer's own word. A credential-shaped span in it is redacted first (cleaning
+    would hide it from the log's own redactor), then every character outside
+    ``A-Z a-z 0-9 . _ : -`` becomes ``_`` and the name is cut at 64 characters: no name can break
+    the line or pose as another field. Past :data:`LOG_NAMES_MAX` names the rest are counted as
+    ``+N``.
     """
-    shown = [_LOG_NAME_UNSAFE.sub("_", name)[:64] or "_" for name in names[:LOG_NAMES_MAX]]
+    shown = [
+        _LOG_NAME_UNSAFE.sub("_", redact_secrets(name)[0])[:64] or "_"
+        for name in names[:LOG_NAMES_MAX]
+    ]
     if len(names) > LOG_NAMES_MAX:
         shown.append(f"+{len(names) - LOG_NAMES_MAX}")
     return ",".join(shown) or "-"
