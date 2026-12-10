@@ -27971,3 +27971,43 @@ from `write_file` 6, from `save_image` and `create_chart_image` 12, from `create
 helper 12. Before this change the measurement above read 0600 in 27 of 27 cases. The 49 test files that name
 these tools, their modules, the default registry or the atomic writer, this one among them, pass with it:
 1361 passed, 6 skipped (two Windows-only cases and four that need PowerShell, which the box lacks).
+
+## ADR-0443: the sender marks which parts of a frame are held until read
+
+Status: accepted. 2026-12-10. Replaces the change-list carry (`merge_changes`, ADR-0271) and the report
+carry of ADR-0328. The urgent queue (ADR-0384) is unchanged.
+
+Context. A perception frame that lands on an unread one replaces it, except for two parts the receiver
+picked out by name: it merged an unread change list into the newer frame, and it carried an unread
+farewell report, shedding other slices in an order it chose. So the transport knew a sender's slice names
+and ranked them: it decided what the reader could afford to lose, and anything else a sender needed
+delivered once was lost with the next frame. Which part of a frame is an event, and which a reading of
+current state, is something only the sender knows.
+
+Decision.
+1. `POST /observe` takes `keepUntilRead`, a list of slice names. A slice it names is an event, held
+   until the mind reads it. Every other slice is latest-wins, whatever it is called.
+2. When a frame lands on an unread one, each part the unread frame marked moves to `earlierUnread`,
+   oldest first, as `{"slice", "observedAt", "value"}`; the newer frame's slices stand as sent. The
+   receiver merges, rewrites and deduplicates nothing.
+3. The staged observation stays inside the intake's size floor, and only size and age decide what goes.
+   A held part is kept if it fits beside the newer frame's marked slices once every unmarked one has made
+   way, newest part first; each of the others is counted in `earlierUnreadShed`. Then the newer frame's
+   unmarked slices go, largest first and only as far as the kept parts need, because a later frame says
+   them again. So no slice is given up for a part that is dropped anyway. The newer frame's own marked
+   slices are never shed.
+4. `earlierUnread` and `earlierUnreadShed` are the receiver's names, stripped from every incoming frame.
+   They replace `earlierBodyReports` and `earlierBodyReportsShed`.
+5. The narration reads a change list or a farewell report wherever the frame holds it, and says how many
+   held parts were dropped.
+6. On the `perception-intake` line, `merged`, `farewell_carried`, `farewell_shed` and `reports_shed`
+   become `held`, `slices_shed` and `parts_shed`.
+
+Consequences. A sender that marks nothing gets plain latest-wins, change lists and farewell reports
+included, so a sender that wants them kept has to send the mark before this receiver reaches it. The
+order is safe: a receiver that does not know the field ignores it. A frame staged by the earlier version
+carries no mark, so the first frame to land on it after an upgrade replaces it whole. Change lists now
+arrive one per frame rather than merged, so a long unread streak spends more of the floor on them, and
+sheds the oldest first. A list too large to sit beside the newer one is not held at all: over 73 pairs of
+saved frames from a busy run, where a change list was about two thirds of a frame, the newer frame still
+named 2558 of the older frames' 4819 changed units, against 2598 under the earlier merge.

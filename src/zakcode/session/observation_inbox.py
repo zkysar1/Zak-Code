@@ -14,17 +14,14 @@ workspace inbox, and it is deliberately NOT a third say:
 
 Semantics:
 
-- **Latest-wins, with two scoped exceptions.** Only the newest envelope is ever on disk. There
-  is no queue and no :func:`requeue` counterpart to ``say_inbox.requeue_say`` — a failed turn
-  does not put a stale perception back, because by then the world has moved. The exceptions
-  are the two EVENTS, which are not readings of current state. ``changesPerception``:
-  :func:`merge_changes` carries the unread envelope's list forward when a newer frame
-  supersedes it (the route peeks via :func:`peek_observation` to do that). Two envelopes can
-  land inside one ReAct iteration, and dropping the first list tells the mind only the second
-  half of its own history. This bounds that loss rather than removing it — the EVENT_DRIVEN
-  FIFO (perception-module.md §5.1) is still the v2 answer. And a farewell's ``bodyReport``:
-  :func:`carry_farewell` keeps an unread report on disk through every later frame, because
-  the vessel keeps nothing a body learned and nothing follows a farewell to repeat it.
+- **Latest-wins, except what the producer marks.** Only the newest envelope is ever on disk.
+  There is no queue and no :func:`requeue` counterpart to ``say_inbox.requeue_say`` — a failed
+  turn does not put a stale perception back, because by then the world has moved. The exception
+  is a part the producer names in ``keepUntilRead``: an EVENT rather than a reading of current
+  state, so no later frame says it again. When a newer frame lands on an unread one,
+  :func:`carry_unread` holds each such part in ``earlierUnread``, oldest first, until the frame
+  is read (the route peeks via :func:`peek_observation` to do that). Which parts those are is the
+  producer's word: the carry knows no slice name, and drops a part only for size, oldest first.
 - **Urgent events are a queue, not a frame.** A frame stamped ``urgent`` carries ONE event the
   producer wants answered rather than merely seen, and it is the one thing latest-wins must
   never do to a reading: a later frame replaces a reading because the newest one IS the world,
@@ -165,7 +162,7 @@ def peek_observation(path: Path) -> dict[str, Any] | None:
 
     The deliberate opposite of :func:`read_observation` on exactly one axis: the file stays
     on disk. ``POST /observe`` needs to look at an unread envelope in order to carry its
-    change list into the frame that supersedes it, and consuming there would DELIVER that
+    marked parts into the frame that supersedes it, and consuming there would DELIVER that
     envelope to nobody — the exactly-once guarantee turned into exactly-never.
     """
     try:
@@ -221,18 +218,16 @@ PLACE_SLICES = ("spatialPerception", "bodyPerception")
 COMPANY_SLICES = ("unitPerception", "communicationPerception")
 
 #: The slice a farewell carries: a body's account of where it went and who it met (the vessel's
-#: ``BodyReport``, ``reportVersion`` 1). Like the change list it is an EVENT, not a reading of
-#: the world: the last word of a body that no longer exists, which no later frame repeats.
+#: ``BodyReport``, ``reportVersion`` 1). Read here by the narrator only.
 FAREWELL_SLICE = "bodyReport"
 
-#: Where an UNREAD farewell's report goes when another farewell lands on it, oldest first. A
-#: mind can have several bodies, and stopping a character sends one farewell per body; plain
-#: latest-wins would keep the last body's words and discard every other body's.
-EARLIER_FAREWELL_SLICE = "earlierBodyReports"
+#: Where the receiver holds the marked parts of frames nobody has read yet, oldest first, each
+#: ``{"slice", "observedAt", "value"}``. See :func:`carry_unread`.
+EARLIER_UNREAD_SLICE = "earlierUnread"
 
-#: How many earlier reports the floor made :func:`carry_farewell` drop, kept as a count so a
-#: loss the receiver cannot undo is at least told.
-SHED_FAREWELL_SLICE = "earlierBodyReportsShed"
+#: How many held parts did not fit and were dropped, kept as a count so a loss the receiver
+#: cannot undo is at least told.
+SHED_UNREAD_SLICE = "earlierUnreadShed"
 
 #: The file an urgent frame's event is queued in: beside the single slot, never in it.
 URGENT_FILENAME = ".observation-urgent"
@@ -248,11 +243,11 @@ URGENT_EVENTS_SLICE = "urgentEvents"
 URGENT_DROPPED_SLICE = "urgentEventsDropped"
 
 #: The slice names the receiver mints. A producer cannot supply them: the route strips them from
-#: every incoming frame, so a roster of bodies or a queue of urgent events found on disk was put
-#: there by the receiver and not by a vessel.
+#: every incoming frame, so a held part or a queue of urgent events found on disk was put there by
+#: the receiver and not by a vessel.
 RECEIVER_SLICES = (
-    EARLIER_FAREWELL_SLICE,
-    SHED_FAREWELL_SLICE,
+    EARLIER_UNREAD_SLICE,
+    SHED_UNREAD_SLICE,
     URGENT_EVENTS_SLICE,
     URGENT_DROPPED_SLICE,
 )
@@ -314,17 +309,29 @@ def _wire_name(value: Any) -> str:
     return folded[:HEARD_SENDER_MAX_CHARS]
 
 
-def _narrate_changes(observation: dict[str, Any]) -> list[str]:
-    """What moved since the last round — ``brief.md changed, 812 -> 1,204 bytes``.
+def _values_of(observation: dict[str, Any], name: str) -> list[Any]:
+    """Every value of slice ``name`` the frame holds, oldest first: unread ones, then its own."""
+    rows = observation.get(EARLIER_UNREAD_SLICE)
+    values = [
+        row.get("value")
+        for row in (rows if isinstance(rows, list) else [])
+        if isinstance(row, dict) and row.get("slice") == name
+    ]
+    if name in observation:
+        values.append(observation[name])
+    return values
 
-    Reads ``changesPerception`` as EITHER a mapping of ``{name: row}`` or a flat list of
-    already-worded strings, because the producer does not exist yet and the choice between
-    those two is not this consumer's to make. Within a row the byte pair is read from
-    ``previousBytes``/``bytes`` — the vessel's own naming idiom (cf. ``previousPositions``) —
-    and a row carrying neither degrades to a bare ``X changed`` rather than being dropped:
-    THAT something changed is the perception, how much is detail.
+
+def _change_lines(raw: Any) -> list[str]:
+    """One change list, worded — ``brief.md changed, 812 -> 1,204 bytes``.
+
+    Reads it as EITHER a mapping of ``{name: row}`` or a flat list of already-worded strings,
+    because the producer does not exist yet and the choice between those two is not this
+    consumer's to make. Within a row the byte pair is read from ``previousBytes``/``bytes`` — the
+    vessel's own naming idiom (cf. ``previousPositions``) — and a row carrying neither degrades to
+    a bare ``X changed`` rather than being dropped: THAT something changed is the perception,
+    how much is detail.
     """
-    raw = observation.get(CHANGES_SLICE)
     if isinstance(raw, list):
         return [str(item) for item in raw if item]
     if not isinstance(raw, dict):
@@ -340,6 +347,14 @@ def _narrate_changes(observation: dict[str, Any]) -> list[str]:
         else:
             lines.append(f"{name} changed")
     return lines
+
+
+def _narrate_changes(observation: dict[str, Any]) -> list[str]:
+    """What moved since the mind last read: every ``changesPerception`` held, read as one."""
+    merged: Any = None
+    for value in _values_of(observation, CHANGES_SLICE):
+        merged = merge_changes(merged, value)
+    return _change_lines(merged)
 
 
 def _coalesce_rows(previous_row: Any, incoming_row: Any) -> Any:
@@ -363,25 +378,16 @@ def _coalesce_rows(previous_row: Any, incoming_row: Any) -> Any:
 
 
 def merge_changes(previous: Any, incoming: Any) -> Any:
-    """Concatenate two ``changesPerception`` slices, OLDEST FIRST.
+    """Read two change lists as one, OLDEST FIRST, for the narration.
 
-    Changes are the one slice where latest-wins is WRONG, and the distinction is the whole
-    point: every other slice is current world STATE, where the newest reading simply is the
-    truth, but a change is an EVENT — and an event that gets overwritten before the mind
-    reads it never happened as far as the mind is concerned. Two envelopes can land inside a
-    single ReAct iteration, so plain supersession collapses a red->green under the following
-    green->red and the mind is told only the second half of its own history.
+    A change is an EVENT, so a frame holding two lists (an unread one, then the newest) tells
+    both: a red->green under the following green->red is still two things that happened.
 
     Shape-preserving on purpose. ``changesPerception`` still has no producer, and
-    :func:`_narrate_changes` therefore accepts EITHER a mapping of ``{name: row}`` or a flat
+    :func:`_change_lines` therefore accepts EITHER a mapping of ``{name: row}`` or a flat
     list of already-worded strings; choosing between them here would be this consumer making
     a decision that is explicitly not its to make. Same-shape pairs merge in that shape, and
-    a mixed pair normalises through the narrator to the list form — the only representation
-    that can hold both.
-
-    This is the v1 substitute for the EVENT_DRIVEN FIFO (perception-module.md §5.1), which
-    stays v2: it bounds the loss rather than removing it, because a third envelope still
-    merges into the second's result rather than queueing behind it.
+    a mixed pair normalises to the list form — the only representation that can hold both.
     """
     if not previous:
         return incoming
@@ -394,7 +400,7 @@ def merge_changes(previous: Any, incoming: Any) -> Any:
         for name, row in incoming.items():
             merged[name] = _coalesce_rows(merged.get(name), row)
         return merged
-    return _narrate_changes({CHANGES_SLICE: previous}) + _narrate_changes({CHANGES_SLICE: incoming})
+    return _change_lines(previous) + _change_lines(incoming)
 
 
 def _compact_chars(observation: dict[str, Any]) -> int:
@@ -418,108 +424,68 @@ def staged_kind(incoming: str, pending: Any) -> str:
     return incoming
 
 
-def carry_farewell(
-    pending_observation: Any, observation: dict[str, Any], max_chars: int
+def carry_unread(
+    pending: Any, incoming: dict[str, Any], keep: list[str], max_chars: int
 ) -> dict[str, Any]:
-    """``observation`` with an UNREAD farewell's report carried into it.
+    """The ``observation`` to stage when ``incoming`` lands on the UNREAD envelope ``pending``.
 
-    The second exception to latest-wins (the first is :func:`merge_changes`). A farewell is a
-    body's last word and nothing follows it, so a frame that lands on it must not be the end of
-    it: the vessel keeps nothing a body learned, which makes the unread report the last copy of
-    that knowledge anywhere. ``pending_observation`` is the unread frame's ``observation`` map,
-    as :func:`peek_observation` returns it; with no report in it ``observation`` comes back
-    unchanged.
+    A frame is latest-wins except for the parts its producer marked ``keepUntilRead``: each is an
+    event, which no later frame says again. So every marked part of ``pending`` joins
+    ``earlierUnread``, behind whatever that already held, with the time it was observed, and the
+    newer frame's own slices stand as sent. ``keep`` is the newer frame's mark. Nothing here
+    knows a slice name.
 
-    - A frame that is not a farewell keeps the unread report as THE ``bodyReport``; every other
-      slice stays latest-wins, because the newest reading of the world IS the world.
-    - A second farewell keeps its own report as ``bodyReport`` and moves the unread ones to
-      ``earlierBodyReports``, oldest first. The same body reporting twice (same ``unitKey``) is
-      one body, and only the newest of its reports survives.
-
-    The receiver's floor governs what it WRITES, so the result is fitted to ``max_chars``, and
-    what is shed goes in the order a mind misses it least: the newest frame's other slices (the
-    next round reads the world again), then the OLDEST earlier reports, then the change list.
-    The newest report is never shed — a report that cleared the floor on its way in fits alone.
-    An earlier report the fit has to drop cannot be given back, so it is COUNTED, across
-    carries, in ``earlierBodyReportsShed``: the mind should at least know one is missing. The
-    count is written too, so it is inside the fit, and it gives way only after the change list,
-    when the newest report leaves no room for even that.
+    The result is fitted to ``max_chars``, the floor the route applies to a frame, and only size
+    and age decide what goes. A held part is kept if it fits beside the newer frame's marked
+    slices once every unmarked one has made way, the newest part first; each of the others is
+    counted in ``earlierUnreadShed``. Then the newer frame's unmarked slices go, largest first and
+    only as far as the kept parts need, because a later frame says them again. So no slice is ever
+    given up for a part that is shed anyway. The newer frame's marked slices are never shed: they
+    cleared the floor on the way in. The count itself goes only when there is no room even for it.
     """
-    if not isinstance(pending_observation, dict):
-        return observation
-    unread = pending_observation.get(FAREWELL_SLICE)
-    if not isinstance(unread, dict):
-        return observation
-    earlier = pending_observation.get(EARLIER_FAREWELL_SLICE)
-    carried = [row for row in earlier if isinstance(row, dict)] if isinstance(earlier, list) else []
-    already_shed = pending_observation.get(SHED_FAREWELL_SLICE)
-    shed = already_shed if _is_count(already_shed) and already_shed > 0 else 0
-    result = dict(observation)
-    if isinstance(result.get(FAREWELL_SLICE), dict):
-        carried.append(unread)
-        unit = result[FAREWELL_SLICE].get("unitKey")
-        if unit is not None:
-            carried = [row for row in carried if row.get("unitKey") != unit]
-    else:
-        result[FAREWELL_SLICE] = unread
-    if carried:
-        result[EARLIER_FAREWELL_SLICE] = carried
-    else:
-        result.pop(EARLIER_FAREWELL_SLICE, None)
-    if shed:
-        result[SHED_FAREWELL_SLICE] = shed
-    else:
-        result.pop(SHED_FAREWELL_SLICE, None)
-    if _compact_chars(result) <= max_chars:
+    held: list[dict[str, Any]] = []
+    shed = 0
+    unread = pending.get("observation") if isinstance(pending, dict) else None
+    if isinstance(unread, dict):
+        rows = unread.get(EARLIER_UNREAD_SLICE)
+        held = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+        count = unread.get(SHED_UNREAD_SLICE)
+        shed = count if _is_count(count) and count > 0 else 0
+        marked = pending.get("keepUntilRead")
+        names = [n for n in marked if isinstance(n, str)] if isinstance(marked, list) else []
+        held += [
+            {"slice": name, "observedAt": pending.get("observedAt"), "value": unread[name]}
+            for name in dict.fromkeys(names)
+            if name in unread and name not in RECEIVER_SLICES
+        ]
+
+    def staged(slices: dict[str, Any], rows: list[dict[str, Any]], count: int) -> dict[str, Any]:
+        result = dict(slices)
+        if rows:
+            result[EARLIER_UNREAD_SLICE] = rows
+        if count:
+            result[SHED_UNREAD_SLICE] = count
         return result
-    kept = (FAREWELL_SLICE, EARLIER_FAREWELL_SLICE, SHED_FAREWELL_SLICE, CHANGES_SLICE)
-    result = {name: value for name, value in result.items() if name in kept}
-    while _compact_chars(result) > max_chars and result.get(EARLIER_FAREWELL_SLICE):
-        remaining = result[EARLIER_FAREWELL_SLICE][1:]
-        if remaining:
-            result[EARLIER_FAREWELL_SLICE] = remaining
-        else:
-            del result[EARLIER_FAREWELL_SLICE]
-        shed += 1
-        result[SHED_FAREWELL_SLICE] = shed
-    for last_resort in (CHANGES_SLICE, SHED_FAREWELL_SLICE):
-        if _compact_chars(result) > max_chars:
-            result.pop(last_resort, None)
+
+    marked = {name: value for name, value in incoming.items() if name in keep}
+    kept: list[dict[str, Any]] = []
+    for row in reversed(held):
+        trial = [row, *kept]
+        if _compact_chars(staged(marked, trial, shed + len(held) - len(trial))) <= max_chars:
+            kept = trial
+    shed += len(held) - len(kept)
+
+    slices = dict(incoming)
+    unmarked = sorted(
+        (name for name in slices if name not in keep),
+        key=lambda name: (-_compact_chars({name: slices[name]}), name),
+    )
+    while unmarked and _compact_chars(staged(slices, kept, shed)) > max_chars:
+        del slices[unmarked.pop(0)]
+    result = staged(slices, kept, shed)
+    if _compact_chars(result) > max_chars:
+        result.pop(SHED_UNREAD_SLICE, None)
     return result
-
-
-def carry_forward(
-    pending_observation: Any, incoming: dict[str, Any], max_chars: int
-) -> tuple[dict[str, Any], bool, bool]:
-    """What ``incoming`` stages on an UNREAD frame, as ``(observation, merged, carried)``.
-
-    The two EVENTS latest-wins must not lose are carried here under the one floor: the unread
-    change list (:func:`merge_changes`) and an unread farewell's report (:func:`carry_farewell`).
-    ``merged`` says the unread change list was merged into the frame, ``carried`` says an unread
-    report rode forward in it, and every other slice is the incoming frame's.
-
-    The two ride together only when they fit together, and the report never gives way. When the
-    merged list does not survive the fit beside it, the newest frame's own list stands instead,
-    which is what an overflow has always meant for a change list. Fitting the report first and
-    merging after would let a merge that fits alone push a list that fits beside the report
-    off the disk with it.
-    """
-    if not isinstance(pending_observation, dict):
-        return incoming, False, False
-    has_report = isinstance(pending_observation.get(FAREWELL_SLICE), dict)
-    unread_changes = pending_observation.get(CHANGES_SLICE)
-    if unread_changes:
-        candidate = dict(incoming)
-        candidate[CHANGES_SLICE] = merge_changes(unread_changes, incoming.get(CHANGES_SLICE))
-        if has_report:
-            fitted = carry_farewell(pending_observation, candidate, max_chars)
-            if CHANGES_SLICE in fitted:
-                return fitted, True, True
-        elif _compact_chars(candidate) <= max_chars:
-            return candidate, True, False
-    if has_report:
-        return carry_farewell(pending_observation, incoming, max_chars), False, True
-    return incoming, False, False
 
 
 def urgent_path(workspace_root: str | os.PathLike[str]) -> Path:
@@ -689,9 +655,10 @@ def _narrate_farewell(observation: dict[str, Any]) -> list[str]:
     when the vessel says it did not collect them, that is passed on as the gap it is
     (:func:`_not_collected`), never as "you went nowhere" or "you used no cells".
     """
-    report = _slice_of(observation, FAREWELL_SLICE)
-    if not report:
+    reports = [r for r in _values_of(observation, FAREWELL_SLICE) if isinstance(r, dict) and r]
+    if not reports:
         return []
+    report = reports[-1]
     unit = report.get("unitKey")
     head = (
         f"your body {unit.strip()} has ended"
@@ -748,22 +715,13 @@ def _narrate_farewell(observation: dict[str, Any]) -> list[str]:
     if cells_gap:
         lines.append(cells_gap)
 
-    others = observation.get(EARLIER_FAREWELL_SLICE)
-    kept = sum(1 for row in others if isinstance(row, dict)) if isinstance(others, list) else 0
-    dropped = observation.get(SHED_FAREWELL_SLICE)
-    shed = dropped if _is_count(dropped) and dropped > 0 else 0
-    if kept or shed:
-        noun = "body" if kept + shed == 1 else "bodies"
-        if not shed:
-            where_reports = f"their reports are in {EARLIER_FAREWELL_SLICE}"
-        elif kept:
-            where_reports = (
-                f"{EARLIER_FAREWELL_SLICE} holds {kept} of their reports "
-                f"and {shed} did not fit and could not be kept"
-            )
-        else:
-            where_reports = "their reports did not fit and could not be kept"
-        lines.append(f"{kept + shed} other {noun} ended before you read this; {where_reports}")
+    others = len(reports) - 1
+    if others:
+        noun = "body" if others == 1 else "bodies"
+        lines.append(
+            f"{others} other {noun} ended before you read this; "
+            f"their reports are in {EARLIER_UNREAD_SLICE}"
+        )
     return lines
 
 
@@ -859,6 +817,11 @@ def narrate_observation(envelope: dict[str, Any] | None) -> list[str]:
         + _narrate_company(observation)
     )
     lines = lines[:NARRATION_MAX_LINES]
+    shed = observation.get(SHED_UNREAD_SLICE)
+    if _is_count(shed) and shed > 0:
+        # A loss the mind cannot see by looking again, so it also rides outside the line cap.
+        parts = "part" if shed == 1 else "parts"
+        lines.append(f"({shed} earlier unread {parts} did not fit and could not be kept)")
     dropped = envelope.get("droppedSlices") or []
     if dropped:
         # The vessel telling us what it could NOT fit is itself perception: without this the
