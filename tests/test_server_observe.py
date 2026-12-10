@@ -224,6 +224,47 @@ def test_observe_sheds_a_held_part_rather_than_exceed_the_size_floor(tmp_path: P
     }
 
 
+def test_observe_names_the_slices_the_fit_shed_beside_the_vessels_own(
+    tmp_path: Path,
+) -> None:
+    """A slice the RECEIVER sheds must be named in the staged frame's ``droppedSlices``.
+
+    The vessel names what IT could not fit; the fit below can shed more when held parts need
+    room, and the narration reads only ``droppedSlices``. Without this, a mind would read a
+    partial world as a complete one — the staged frame would claim silence about slices the
+    receiver itself removed. The vessel's own names come first, receiver-shed names follow,
+    and a name the vessel already listed is not repeated.
+    """
+    client = _client(tmp_path)
+    half = OBSERVATION_MAX_CHARS // 2
+    first = client.post(
+        "/observe", json=_marked({"cuePerception": ["a" * half]}, ["cuePerception"])
+    )
+    assert first.status_code == 200
+    second = client.post(
+        "/observe",
+        json=_marked(
+            {
+                "cuePerception": ["b"],
+                "heavyPerception": {"blob": "x" * half},
+            },
+            ["cuePerception"],
+            droppedSlices=["inventoryPerception"],
+        ),
+    )
+    assert second.status_code == 200
+    staged = _staged(tmp_path)
+    assert "heavyPerception" not in staged["observation"], "the fit shed it to make room"
+    assert staged["observation"]["earlierUnread"] == [
+        _held("cuePerception", ["a" * half])
+    ], "the held part survived; the shed made room for it"
+    assert staged["droppedSlices"] == ["inventoryPerception", "heavyPerception"]
+    assert (
+        "(Perception incomplete — the vessel dropped: inventoryPerception, heavyPerception)"
+        in narrate_observation(staged)
+    ), "the mind is told what the receiver could not fit"
+
+
 def test_observe_measures_the_floor_in_compact_units(tmp_path: Path) -> None:
     """The carry's floor is measured in the intake's units.
 
