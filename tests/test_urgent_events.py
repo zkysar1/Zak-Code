@@ -448,6 +448,7 @@ def test_a_duplicate_is_accepted_and_not_queued_twice(
     assert second.endswith(
         "urgent_kind=spoken-to log_id=log-a seq=9 queued=False depth=1 urgent_shed=0"
     ), second
+    assert " eid=- " in first, "an urgent event has no staged envelope of its own"
 
 
 def test_any_well_formed_kind_is_queued_and_named_in_the_log(
@@ -543,13 +544,24 @@ def test_urgent_frames_add_no_key_to_the_intake_counters(tmp_path: Path) -> None
     assert after["superseded"] == before["superseded"], "nothing was superseded"
 
 
-def test_the_intake_line_of_an_ordinary_frame_is_unchanged(
+def test_the_intake_line_of_an_ordinary_frame_carries_no_urgent_fields(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     with caplog.at_level(logging.INFO, logger="zakcode.server"):
         _client(tmp_path).post("/observe", json=_envelope(kind="heartbeat"))
     (line,) = _intake_lines(caplog)
-    assert line.endswith("farewell_carried=False farewell_shed=0 reports_shed=0"), line
+    assert "farewell_carried=False farewell_shed=0 reports_shed=0 bytes=" in line, line
+    assert line.endswith("changed_names=- dropped_names=-"), line
+
+
+def test_a_lone_surrogate_beside_the_event_is_still_accepted(tmp_path: Path) -> None:
+    """The intake line measures the frame as sent, so measuring it must not fail the frame."""
+    frame = _urgent_frame(1, observation={URGENT_SLICE: _event(1), "nearbyPerception": "\ud800"})
+    resp = _client(tmp_path).post(
+        "/observe", content=json.dumps(frame), headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 200, resp.text
+    assert _seqs(tmp_path) == [1]
 
 
 def _queue_first_setter_body() -> str:
@@ -712,6 +724,26 @@ async def test_the_queue_is_drained_whole_into_one_perception_oldest_first(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_the_delivery_line_lists_the_events_it_handed_over(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each urgent intake line names one event; the delivery line says which ones went."""
+    batch = [_event(1, kind="spoken-to"), _event(2, kind="body-down")]
+    provider = _Recording([_urgent_call(1), _DONE])
+    loop, session = _loop(provider, tmp_path, tools=[_StageUrgent(tmp_path, [batch])])
+
+    with caplog.at_level(logging.INFO, logger="zakcode.agent.loop"):
+        await loop.arun_turn("begin")
+
+    messages = [r.getMessage() for r in caplog.records]
+    (line,) = [m for m in messages if m.startswith("observation inbox: delivered urgent")]
+    assert line.startswith(
+        f"observation inbox: delivered urgent perception {session.last_envelope} ("
+    )
+    assert line.endswith("chars) events=log-a#1,log-a#2"), line
+
+
+@pytest.mark.asyncio
 async def test_a_delivered_urgent_perception_becomes_the_sessions_last_envelope(
     tmp_path: Path,
 ) -> None:
@@ -818,18 +850,34 @@ async def test_the_bound_runs_across_turns_because_turns_are_what_it_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(loop_module, "_URGENT_INTERVAL_S", 0.3)
+    # A timer can fire up to one clock tick early, and the production stamp itself sits one
+    # render+persist after the sleep returns, so the floor carries two resolutions plus a
+    # margin for a loaded runner; a turn's own start does NOT (its work could legitimately
+    # outlast the bound, which is exactly the mis-measurement this replaces: on py3.11
+    # windows-latest, CI run 43953985063, the turn-start reading hit 0.0 s against a 0.2 s
+    # floor while the production bound was correctly already spent).
+    resolution = time.get_clock_info("monotonic").resolution
+    floor = loop_module._URGENT_INTERVAL_S - 2 * resolution - 0.05
     provider = _Timed([_DONE, _DONE])
     loop, session = _loop(provider, tmp_path)
     _stage(tmp_path, _event(1))
     await loop.arun_turn("begin")
     assert len(_perceived(session)) == 1, "control: the first turn took the event"
+    first_stamp = loop._urgent_delivered_at
+    assert first_stamp is not None, "control: the first turn stamped its delivery"
 
     _stage(tmp_path, _event(2))
-    began = time.monotonic()
     await loop.arun_turn("again")
 
     assert len(_perceived(session)) == 2
-    assert provider.at[1] - began >= 0.2, "a new turn started an urgent delivery inside the bound"
+    second_stamp = loop._urgent_delivered_at
+    assert second_stamp is not None, "the second turn stamped its delivery"
+    # The bound is measured between DELIVERY STAMPS, the two moments the production code
+    # actually bounds: the wait runs from the first stamp to the second delivery's start,
+    # and this gap is that wait plus the stamp's own render+persist tail.
+    assert second_stamp - first_stamp >= floor, (
+        "a new turn started an urgent delivery inside the bound"
+    )
 
 
 @pytest.mark.asyncio

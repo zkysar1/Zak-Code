@@ -140,6 +140,8 @@ from zakcode.session.observation_inbox import (
     URGENT_SLICE,
     WAKING_KINDS,
     carry_forward,
+    envelope_id,
+    log_names,
     parse_urgent_event,
     peek_observation,
     stage_urgent,
@@ -2630,6 +2632,9 @@ def create_app(
             if name not in RECEIVER_SLICES
         }
         urgent_log = ""
+        # The staged envelope's id. It stays None for an urgent event: the queue's id changes
+        # with every event that joins it, so the delivery line lists its events instead.
+        eid: str | None = None
         if request.kind == KIND_URGENT:
             # AN URGENT FRAME IS AN EVENT, NOT A READING, so it never takes the single slot below
             # and never replaces what is in it. Latest-wins is right for a reading because the
@@ -2735,6 +2740,7 @@ def create_app(
                     "frame": OBSERVATION_FRAME.format(observed_at=request.observedAt),
                 }
                 write_text_atomic(target, json.dumps(staged, ensure_ascii=False) + "\n")
+                eid = envelope_id(staged)
         # THE FRAME IS ON DISK BEFORE THE AGENT IS TOLD TO LOOK. A wake that overtakes its
         # own payload wakes a loop to an empty inbox, which is worse than not waking it.
         #
@@ -2856,12 +2862,16 @@ def create_app(
         # One line per accepted frame. `perception-intake` is the marker a log filter
         # anchors on and no sibling line emits it; an unparseable observedAt logs
         # age=None rather than a fabricated number, so a broken clock or a changed
-        # envelope shape is visible here instead of silently reading as fresh. An urgent frame's
-        # line ends with the identity of its event and what the queue did with it.
+        # envelope shape is visible here instead of silently reading as fresh. `bytes` is the
+        # observation as sent, in compact JSON. `eid` is the id the mind is shown and the
+        # delivery line names, so a reader can join a frame to the turn that took it;
+        # `changed_names` and `dropped_names` are the sender's own two lists. An urgent
+        # frame's line ends with the identity of its event and what the queue did with it.
         logger.info(
             "perception-intake ref=%s kind=%s age_s=%s superseded=%s merged=%s "
             "slices=%d dropped=%d changed=%d wake=%s mode=%s farewell_carried=%s "
-            "farewell_shed=%d reports_shed=%d%s",
+            "farewell_shed=%d reports_shed=%d bytes=%d eid=%s changed_names=%s "
+            "dropped_names=%s%s",
             ref,
             request.kind or "-",
             age,
@@ -2875,6 +2885,10 @@ def create_app(
             farewell_carried,
             len(shed_slices),
             observation.get(SHED_FAREWELL_SLICE, 0),
+            len(payload.encode("utf-8", "surrogatepass")),
+            eid or "-",
+            log_names(request.changedSlices),
+            log_names(request.droppedSlices),
             urgent_log,
         )
         return {

@@ -14,6 +14,7 @@ from zakcode.tools.base import (
     ToolResult,
     ToolSpec,
 )
+from zakcode.tools.builtins._file_mode import match_target_mode
 from zakcode.tools.builtins._safety import (
     PathEscapeError,
     check_literal_content,
@@ -238,6 +239,7 @@ class EditFileTool(Tool):
                     handle.write(data)
                     handle.flush()
                     os.fsync(handle.fileno())
+                match_target_mode(tmp_name, resolved)
                 os.replace(tmp_name, resolved)
             except Exception:
                 # Best-effort cleanup of the temp file on failure.

@@ -124,7 +124,7 @@ def ask_rewrite(client: httpx.Client, name: str, desc: str, holdout: str) -> str
     r = client.post(
         os.environ["OPENAI_BASE_URL"].rstrip("/") + "/chat/completions",
         json={
-            "model": "zds-qwen3.6-35b",
+            "model": "zds-qwen3.8-27b",
             "messages": [
                 {
                     "role": "system",
