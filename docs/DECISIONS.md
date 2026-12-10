@@ -27789,7 +27789,8 @@ of real work at the same point. The model's own skill call still starts the coun
 no skill is never fenced: the hook's refusals go on until it stands down, and the cost budget is a hard
 bound only where one is set (`max_cost_usd` is off by default). Not measured: a game character's run of
 fifteen minutes on this build; a live run is the check. Open PRs #937 and #971 add a second fence beside
-this one for rule-lookup loops (ADR-0422); the two count different stops and touch different state.
+this one for rule-lookup loops (ADR-0422); the two count different stops and touch different state. #971
+replaces #937 (https://github.com/zkysar1/Zak-Code/pull/971).
 
 Tests. `tests/test_veto_stall_work_lap.py`, sixteen cases. Fourteen cover the reset, on the buffered and
 the streaming path: a lap of
