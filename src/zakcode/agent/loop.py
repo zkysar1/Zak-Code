@@ -2409,8 +2409,8 @@ _VETO_STALL_THRESHOLD = 3
 #: How many times the ADR-0438 work-lap reset can start the fence over in one turn.
 #: Without a ceiling, a model that makes even one new call per lap resets ``_vetoes_without_skill``
 #: every time and the fence never trips: the probe at head 12d742522464 ran 60 iterations this way.
-#: Twelve: four full fence cycles (each ``_VETO_STALL_THRESHOLD`` vetoes plus one work lap), which
-#: covers a legitimate long turn that alternates work and skill re-entries without masking a spin.
+#: Twelve resets per turn: a lap of work after the twelfth no longer starts the count over, so a
+#: model that runs no skill is ended three skill-naming vetoes later.
 _VETO_LAP_RESET_CEILING = 12
 
 
