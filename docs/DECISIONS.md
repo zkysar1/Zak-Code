@@ -28056,10 +28056,10 @@ runs on the current session at once, while the chat turn is still unwinding. A c
 of its session only while the registry still holds its own Stop, and leaves the reservation, the Stop and
 the agent there to the turn that holds them now. Measured with a cap of 3 s, a reserve of 1.5 s, a digest
 of 0.9 s and a chat on the current session: with the chat turn letting go unconditionally, the digest turn
-ran from 1.51 s with an empty registry, a second `POST /chat` naming the session at 1.9 s was accepted and
-ran on after the run had ended, and `POST /interrupt` naming the session answered `requested: false`; with
-the guard, the second chat is refused with 409, as it is on main, and `POST /interrupt` answers
-`requested: true` and ends the digest turn.
+started at 1.50 s and the registry was empty from 1.52 s, `POST /interrupt` naming the session at 1.7 s
+answered `requested: false`, and a second `POST /chat` naming it at 1.9 s was accepted and ran on after the
+run had ended (2.41 s); with the guard, the second chat at 1.9 s is refused with 409, as it is on main, and
+`POST /interrupt` at 2.0 s answers `requested: true` and ends the digest turn.
 
 Consequences. A chat turn ends within one beat of the cap and a say turn within one watcher tick, and the
 server can leave when the run's ending runs. The proof is `tests/test_run_cap_ends_chat_turn.py`: a turn
@@ -28094,8 +28094,14 @@ turn runs the server cannot leave, which is the failure this change ends for a t
 chat turn the cap stopped and the digest turn on the same session each save their own copy of the
 conversation, the later save wins, and the stopped chat turn's lines can be missing from the saved
 conversation (measured with a stand-in agent: the saved conversation held the digest's line and not the
-chat's). A stop of the process (ADR-0322) is unchanged: it writes the file alone, which a chat turn does not
-read.
+chat's). A digest turn the run's budget cuts inside the release of its agent leaves its session reserved: the
+two steps that take the agent and the session out of the registry come after that release, and do not run when
+the cut lands inside it. Measured on main with no chat turn at all, a cap of 3 s, a reserve of 1.5 s and a
+digest of 1.4 s whose agent takes 1.0 s to close: the digest finished at 2.91 s, the run ended at 3.0 s with
+the session still in the registry, and a `POST /chat` naming it afterwards answered 409. This change measures
+the same, with or without a chat turn on the session. A server that leaves when the run ends, as
+`zakcode webapp` does, never shows it. A stop of the process (ADR-0322) is unchanged: it writes the file
+alone, which a chat turn does not read.
 
 Not claimed. A live run on a hosted vessel with a real model. The stand-in ends a turn only when it is
 cancelled or has asked for tools for 20 s, so the readings are the cap's timing against a turn that does not

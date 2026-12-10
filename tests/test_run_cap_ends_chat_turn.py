@@ -1,6 +1,6 @@
 """The run's time cap ends a turn a client posted to ``/chat`` or ``/chat/stream`` (ADR-0445).
 
-A chat turn waits on its own Stop (ADR-0336), not on the workspace interrupt file a say turn
+A chat turn waits on its own Stop (ADR-0327), not on the workspace interrupt file a say turn
 polls, so a cap that raised the file alone left such a turn running: it ran on past the cap, and
 the server could not leave while it ran.
 
