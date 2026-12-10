@@ -28010,3 +28010,94 @@ events.
 
 Not claimed. That the mind used a slice. The line says what arrived; only the mind's own reaction row
 says what it made of it.
+
+## ADR-0445: the run's cap ends a turn a client posted to /chat or /chat/stream
+
+Status: accepted. 2026-12-10. Amends ADR-0039 (the cap) and follows ADR-0327 (a chat turn's own Stop) and
+ADR-0336 (a say turn's).
+
+Context. A turn a client posts to `POST /chat` or `POST /chat/stream` waits on its own Stop, which only a
+`POST /interrupt` naming its chat sets (ADR-0327). It never reads the workspace interrupt file a say turn
+polls, and the cap ended a turn by writing that file alone, so the cap did not reach it. Two clocks notice
+the cap. The deadline watcher ticks every `_DEADLINE_WATCH_SECONDS` (1.0 s) while a turn is in flight. The
+consumer's beat loop checks between beats every `_IDLE_BEAT_SECONDS` (0.5 s), and a chat turn does not park
+it as a say turn does. The loop's beat is the finer one, so it notices the cap first or together with the
+watcher; it then leaves, cancels the watcher and ends the run with the chat turn still running, and the
+server cannot leave until the open request has been answered.
+
+Measured on 2026-12-10 on a loopback server built by `create_app` with the default served agent factory
+(in one row the same factory with `enable_subagents=True`), the real agent loop, an `on_run_end` that sets
+uvicorn's `should_exit` as `zakcode webapp` does, and a scripted stand-in for the model (0.5 s a call, no
+network, nothing billed). Seconds from just before the server starts; the cap's clock starts at its
+lifespan, up to 0.03 s later, so each cap falls up to 0.03 s after its nominal second. Before is main at
+0bcfcc7; after is this change.
+
+| turn | cap | before: request ended | before: calls begun after the cap | after: request ended | after: calls begun after the cap |
+| --- | --- | --- | --- | --- | --- |
+| `POST /chat` | 2.5 s | 20.73 | 35 of 40 | 2.54, `interrupted` | 0 of 5 |
+| `POST /chat` | 3.0 s | 20.81 and 21.03 | 34 of 40, 35 of 41 | 3.03, `interrupted` | 0 of 6 |
+| `POST /chat` | 3.5 s | 20.73 | 33 of 40 | 3.54, `interrupted` | 0 of 7 |
+| `POST /chat`, sub-agents on | 3.0 s | 20.84 | 35 of 41 | 3.04, `interrupted` | 0 of 6 |
+| `POST /chat/stream` | 3.0 s | 3.11: the server leaving cut the body | 0 of 6 | 3.04, on the `status: interrupted` frame | 0 of 6 |
+| a say (control) | 3.0 s | last call began 3.12; server left 3.55 | 1 of 6 | run ended 3.13; server left 3.27 | 0 of 5 |
+
+Before, the server returned 0.1 s after each `POST /chat` answered, not at the cap, and the cut stream
+reached its client as an incomplete chunked body.
+
+Decision. When the cap lands, every turn in flight has its Stop set, the registry `POST /interrupt` naming
+a chat uses, from both places that notice the cap: the watcher, beside the interrupt file it raises, and
+the end of the consumer's loop when the loop left on the cap, before the run's ending runs. A `POST /chat`
+turn then ends as a stopped chat turn does: the request answers `stop_reason: "interrupted"`, the turn is
+cancelled where it waits and the chat is saved. A streamed turn ends on the `status: interrupted` frame
+instead of being cut when the server leaves. A say turn's Stop is set too, which ends it as the file does.
+
+The run's ending can start a turn on the session of the chat turn the cap has just stopped: the digest turn
+runs on the current session at once, while the chat turn is still unwinding. A chat turn therefore lets go
+of its session only while the registry still holds its own Stop, and leaves the reservation, the Stop and
+the agent there to the turn that holds them now. Measured with a cap of 3 s, a reserve of 1.5 s, a digest
+of 0.9 s and a chat on the current session: with the chat turn letting go unconditionally, the digest turn
+ran from 1.51 s with an empty registry, a second `POST /chat` naming the session at 1.9 s was accepted and
+ran on after the run had ended, and `POST /interrupt` naming the session answered `requested: false`; with
+the guard, the second chat is refused with 409, as it is on main, and `POST /interrupt` answers
+`requested: true` and ends the digest turn.
+
+Consequences. A chat turn ends within one beat of the cap and a say turn within one watcher tick, and the
+server can leave when the run's ending runs. The proof is `tests/test_run_cap_ends_chat_turn.py`: a turn
+that ends only when it is cancelled, against a 0.3 s cap (1.2 s at the shipped periods), through each door,
+with the watcher alone, with the beat loop alone (the other clock is slowed past the test) and with both at
+their shipped periods; and, with a digest configured and the chat on the current session, through each door,
+that a chat named on the session is refused and `POST /interrupt` reaches the digest turn once the stopped
+chat turn has let go. With the watcher's call removed the watcher-alone tests fail, with the loop's call
+removed the beat-loop-alone and shipped-period tests fail, and with it moved after the run's ending the
+digest tests fail, each with the request still open after 6 s; with a chat turn letting go of its session
+unconditionally the digest tests fail on the chat that is accepted; and with everything in place all eight
+pass.
+
+The file the watcher writes at the cap is not taken when a say turn ends on its Stop before its poll reaches
+the file, and the poll looks at the file only while the Stop is unset. Measured with a say turn in flight, no
+digest and a cap of 1.2 s: the file was on disk after the run, and on main it was not. The next say turn, the
+digest turn included, takes it as it takes any signal that predates the turn (measured: gone after a run with
+a digest). Until one runs, the first approval prompt of a turn reads it as an interrupt and is denied once
+(`SayInboxPrompter.confirm`).
+
+Not covered. A stop that names no reason (`POST /run/stop`, reason `stopped`) ends the run and leaves a chat
+turn in flight running, as before (measured on main and on this change: a stop at 1.0 s, `on_run_end` at
+1.5 s, the turn still open when the probe ended it at 4.0 s). The loop's call is keyed on the run's stop
+reason `duration_cap`, which `POST /run/stop` can name as well: a stop naming it ended the chat turn at
+1.5 s. The two other interrupts the watcher raises, when a window opened by `POST /run/stop` runs out (the
+spend gate's soft trip opens the same window), still write the file alone, so a chat turn running then goes
+on. A `POST /chat` that arrives after the Stops were set, on a session no turn holds, is accepted, and
+nothing stops its turn: measured on a loopback uvicorn server wired as `zakcode webapp` wires it, with a cap
+of 3.0 s, a reserve of 2 s and a digest of 1.5 s, a chat posted at 1.41 s was accepted at 1.42 s,
+`on_run_end` fired at 2.51 s, and the server was still up when the probe forced it out at 8.0 s. While that
+turn runs the server cannot leave, which is the failure this change ends for a turn already in flight. A
+chat turn the cap stopped and the digest turn on the same session each save their own copy of the
+conversation, the later save wins, and the stopped chat turn's lines can be missing from the saved
+conversation (measured with a stand-in agent: the saved conversation held the digest's line and not the
+chat's). A stop of the process (ADR-0322) is unchanged: it writes the file alone, which a chat turn does not
+read.
+
+Not claimed. A live run on a hosted vessel with a real model. The stand-in ends a turn only when it is
+cancelled or has asked for tools for 20 s, so the readings are the cap's timing against a turn that does not
+end itself, not a bill. Which clock noticed the cap in each reading was not recorded; the tests pin each
+clock alone instead.
