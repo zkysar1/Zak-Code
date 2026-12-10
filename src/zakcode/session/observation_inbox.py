@@ -631,7 +631,16 @@ def stage_urgent(path: Path, frame: str, event: dict[str, Any], max_chars: int) 
 
 #: The most names one list field of the intake log line carries; the rest are counted.
 LOG_NAMES_MAX = 64
+#: The longest name the line cleans. A longer one is logged as ``_overlong_`` and never searched:
+#: a name is the sender's word, and the redactor takes quadratic time on a long hyphenated string.
+LOG_NAME_SOURCE_MAX = 128
 _LOG_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9._:-]")
+
+
+def _log_name(name: str) -> str:
+    if len(name) > LOG_NAME_SOURCE_MAX:
+        return "_overlong_"
+    return _LOG_NAME_UNSAFE.sub("_", redact_secrets(name)[0])[:64] or "_"
 
 
 def log_names(names: list[str]) -> str:
@@ -640,13 +649,10 @@ def log_names(names: list[str]) -> str:
     A name is the producer's own word. A credential-shaped span in it is redacted first (cleaning
     would hide it from the log's own redactor), then every character outside
     ``A-Z a-z 0-9 . _ : -`` becomes ``_`` and the name is cut at 64 characters: no name can break
-    the line or pose as another field. Past :data:`LOG_NAMES_MAX` names the rest are counted as
-    ``+N``.
+    the line or pose as another field. A name past :data:`LOG_NAME_SOURCE_MAX` characters is
+    ``_overlong_``, and past :data:`LOG_NAMES_MAX` names the rest are counted as ``+N``.
     """
-    shown = [
-        _LOG_NAME_UNSAFE.sub("_", redact_secrets(name)[0])[:64] or "_"
-        for name in names[:LOG_NAMES_MAX]
-    ]
+    shown = [_log_name(name) for name in names[:LOG_NAMES_MAX]]
     if len(names) > LOG_NAMES_MAX:
         shown.append(f"+{len(names) - LOG_NAMES_MAX}")
     return ",".join(shown) or "-"

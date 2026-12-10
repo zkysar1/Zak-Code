@@ -27983,7 +27983,8 @@ Decision.
   line still ends with its event's identity.
 - A slice name is the sender's word, so a credential-shaped span in it is redacted, every character
   outside `A-Z a-z 0-9 . _ : -` becomes `_`, a name is cut at 64 characters, and past 64 names the rest
-  are counted as `+N`.
+  are counted as `+N`. A name longer than 128 characters is logged as `_overlong_` without being
+  searched, because the redactor takes quadratic time on a long hyphenated string.
 - The two lists are what the sender said. A slice the receiver itself leaves out (to fit a carried
   report, or beside an urgent event) is counted in `farewell_shed`, not named in `dropped_names`.
 - The urgent delivery line ends with `events=`, the events it drained as `logId#seq`.

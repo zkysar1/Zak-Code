@@ -576,6 +576,8 @@ def test_a_slice_name_cannot_break_the_log_line_or_pose_as_a_field(
     assert log_names(["n"] * 70) == ",".join(["n"] * 64) + ",+6"
     key = "sk-" + "FAKEfake0123456789abcd"
     assert key not in log_names([f"api_key={key}"]), "redacted before the cleaning hides it"
+    # A long hyphenated name never reaches the redactor, whose time grows with its square.
+    assert log_names(["a-" * 10_000, "n" * 128]) == "_overlong_," + "n" * 64
 
 
 def test_a_frame_that_carries_a_report_logs_what_was_sent_under_the_staged_id(
