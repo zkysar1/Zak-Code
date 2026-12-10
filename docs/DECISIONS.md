@@ -27789,7 +27789,8 @@ of real work at the same point. The model's own skill call still starts the coun
 no skill is never fenced: the hook's refusals go on until it stands down, and the cost budget is a hard
 bound only where one is set (`max_cost_usd` is off by default). Not measured: a game character's run of
 fifteen minutes on this build; a live run is the check. Open PRs #937 and #971 add a second fence beside
-this one for rule-lookup loops (ADR-0422); the two count different stops and touch different state.
+this one for rule-lookup loops (ADR-0422); the two count different stops and touch different state. #971
+replaces #937 (https://github.com/zkysar1/Zak-Code/pull/971).
 
 Tests. `tests/test_veto_stall_work_lap.py`, sixteen cases. Fourteen cover the reset, on the buffered and
 the streaming path: a lap of
@@ -27971,6 +27972,44 @@ from `write_file` 6, from `save_image` and `create_chart_image` 12, from `create
 helper 12. Before this change the measurement above read 0600 in 27 of 27 cases. The 49 test files that name
 these tools, their modules, the default registry or the atomic writer, this one among them, pass with it:
 1361 passed, 6 skipped (two Windows-only cases and four that need PowerShell, which the box lacks).
+
+## ADR-0442: the perception-intake line names a frame's slices, size and envelope id
+
+Status: accepted. 2026-12-10. Adds fields to two log lines; staging and delivery are unchanged.
+
+Context. A live proof run asks which parts of what the vessel sent the mind used, and `serve.log` could
+not answer. The one line per accepted frame counted slices (`slices`, `dropped`, `changed`) but named
+none, gave no size, and carried no key to the turn that took the frame: the delivery line named an
+envelope id the intake line never printed. An urgent delivery drains the whole queue into one perception,
+so which events it held could only be guessed from the order of the lines.
+
+Decision.
+- The `perception-intake` line gains four fields after `reports_shed`: `bytes` (the observation as
+  sent, as compact JSON in UTF-8), `eid` (the id of the staged envelope, the one the mind is shown and
+  the delivery line names; `-` for an urgent event), `changed_names` and `dropped_names` (the
+  sender's `changedSlices` and `droppedSlices`, comma-separated, `-` for none). An urgent frame's
+  line still ends with its event's identity.
+- A slice name is the sender's word, so a credential-shaped span in it is redacted, every character
+  outside `A-Z a-z 0-9 . _ : -` becomes `_`, a name is cut at 64 characters, and past 64 names the rest
+  are counted as `+N`. A name longer than 128 characters is logged as `_overlong_` without being
+  searched, because the redactor takes quadratic time on a long hyphenated string.
+- The two lists are what the sender said. A slice the receiver itself leaves out (to fit a carried
+  report, or beside an urgent event) is counted in `farewell_shed`, not named in `dropped_names`.
+- The urgent delivery line ends with `events=`, the events it drained as `logId#seq`.
+
+Consequences. A reader joins a frame to the turn that took it by `eid`, or by `events=` for an urgent
+one, and a reaction row to its frame by the `envelope=` it cites. A frame replaced before the mind read
+it has no delivery line of its own: what the receiver carries forward from it (its list of changes, a
+farewell's report) goes out under the newer frame's `eid`, and the newer line says so with
+`merged=True` or `farewell_carried=True`. A reader that matches the head of the line, or its fields
+through `reports_shed`, is unaffected; one that expected the line to end at `reports_shed` is not, nor is
+one that expected the urgent delivery line to end at `chars)`. The intake line is written after the wake,
+so a quick turn's delivery line can come before it: join by id, not by the order of the lines. An intake
+line grows by about 50 to 60 bytes plus the slice names, and the urgent delivery line by its list of
+events.
+
+Not claimed. That the mind used a slice. The line says what arrived; only the mind's own reaction row
+says what it made of it.
 
 ## ADR-0443: a perception message carries what the vessel sent, and the runtime writes no summary of it
 

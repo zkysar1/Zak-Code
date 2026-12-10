@@ -230,6 +230,7 @@ from zakcode.session.observation_inbox import (
     observation_pending,
     read_observation,
     render_observation,
+    urgent_event_ids,
     urgent_path,
 )
 from zakcode.session.say_inbox import (
@@ -9608,7 +9609,10 @@ class AgentLoop:
         self._persist()
         self._note("intervention", f"urgent perception {eid} delivered mid-turn", kind="urgent")
         logger.info(
-            "observation inbox: delivered urgent perception %s (%d chars)", eid, len(rendered)
+            "observation inbox: delivered urgent perception %s (%d chars) events=%s",
+            eid,
+            len(rendered),
+            urgent_event_ids(envelope),
         )
         return True
 
