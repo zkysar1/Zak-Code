@@ -7167,6 +7167,10 @@ class AgentLoop:
                 # prompter -- never a prompt no one can answer. The turn continues.
                 assert self.permission_policy is not None  # unattended() guarantees a policy
                 mode = self.permission_policy.mode.value
+                # ADR-0116: this output is BUILT after the redaction pass above, from the
+                # unredacted call arguments — re-scrub it before it reaches the transcript,
+                # the session file and the observer.
+                safe_question = redact_credential_tokens(question)[0]
                 block.is_error = True
                 block.output = (
                     "await_user has no operator to wait for: this session is unattended "
@@ -7174,9 +7178,9 @@ class AgentLoop:
                     "will resume a waiting turn. Make the decision yourself and continue, or "
                     "record it for later review (a note, or a plan step marked blocked with what "
                     "it waits on) -- do not call await_user again. "
-                    f"Your question was: {question or 'unspecified'}"
+                    f"Your question was: {safe_question or 'unspecified'}"
                 )
-                block.data = {"awaiting_refused": True, "question": question}
+                block.data = {"awaiting_refused": True, "question": safe_question}
                 self._note(
                     "intervention",
                     f"await_user refused -- unattended session ({mode}); the loop continues",
@@ -8541,7 +8545,9 @@ class AgentLoop:
             return ""  # empty scores = could not judge (fail-open); high overall = sound plan
         weakest = sorted(card.scores.items(), key=lambda kv: kv[1])[:2]
         weak_line = "; ".join(f"{name} {round(value * 100)}%" for name, value in weakest)
-        note = f" — {card.notes}" if card.notes else ""
+        # ADR-0116: this string is APPENDED to the tool output after the redaction pass ran,
+        # and ``notes`` is model-generated — re-scrub before it reaches the transcript.
+        note = f" — {redact_credential_tokens(card.notes)[0]}" if card.notes else ""
         return (
             f"[plan critique] A decomposition judge scored this plan "
             f"{round(card.overall * 100)}% against the goal (weakest: {weak_line}){note}. "
