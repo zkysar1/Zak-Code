@@ -32,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +43,14 @@ from zakcode.config import Settings
 from zakcode.events import AgentDone, AgentEvent, AgentTextDelta
 from zakcode.messages import Message
 from zakcode.server.app import create_app
-from zakcode.session.say_inbox import read_say, say_path, say_pending, write_say
+from zakcode.session.say_inbox import (
+    interrupt_path,
+    read_say,
+    request_interrupt,
+    say_path,
+    say_pending,
+    write_say,
+)
 from zakcode.session.store import Session, SessionStore
 from zakcode.usage import Usage
 
@@ -858,6 +865,138 @@ def test_startup_keeps_a_different_say(tmp_path: Path) -> None:
     assert "operator typed this" in seen, (
         f"the non-matching say was dropped by startup instead of being delivered: {seen}"
     )
+
+
+# ── a cancelled say consumer ends ─────────────────────────────────────────────
+
+
+class _SlowToEndAgent:
+    """A turn that runs until it is cancelled, and then ends only when cancelled again.
+
+    ``error``, if given, is what the turn raises as it ends.
+    """
+
+    def __init__(
+        self,
+        session: Session,
+        running: asyncio.Event,
+        ending: asyncio.Event,
+        error: Exception | None = None,
+    ) -> None:
+        self.session = session
+        self._running = running
+        self._ending = ending
+        self._error = error
+
+    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+        self._running.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            self._ending.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if self._error is not None:
+                    raise self._error from None
+                raise
+        yield AgentDone(stop_reason="completed", iterations=1, usage=Usage())
+
+
+async def _cancel_the_consumer(ending: asyncio.Event) -> bool:
+    """Cancel the say consumer while it waits for a task it cancelled; True if it ends."""
+    await asyncio.wait_for(ending.wait(), timeout=5)
+    consumer = next(
+        task
+        for task in asyncio.all_tasks()
+        if getattr(task.get_coro(), "__qualname__", "").endswith("_serve_say_inbox")
+    )
+    consumer.cancel()
+    done, _ = await asyncio.wait({consumer}, timeout=3)
+    return consumer in done
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("boom")], ids=["cancelled", "failed"])
+def test_a_cancel_while_the_consumer_waits_for_a_stopped_turn_ends_it(
+    tmp_path: Path, error: Exception | None
+) -> None:
+    """Stop cancels the turn and the consumer waits for it to end. A cancel of the consumer
+    that lands in that wait ends the consumer, whether the turn then ends cancelled or with
+    an error."""
+    assert write_say(say_path(tmp_path), "operator typed this")
+    running, ending = asyncio.Event(), asyncio.Event()
+    app, _ = _build(
+        tmp_path, agent_for=lambda session: _SlowToEndAgent(session, running, ending, error)
+    )
+
+    async def scenario() -> bool:
+        await app.state.start_consumer()
+        await asyncio.wait_for(running.wait(), timeout=5)
+        request_interrupt(interrupt_path(tmp_path))
+        return await _cancel_the_consumer(ending)
+
+    assert asyncio.run(scenario()), "the consumer swallowed its cancel and is still running"
+
+
+def test_a_cancel_while_the_consumer_waits_for_its_stop_watcher_ends_it(tmp_path: Path) -> None:
+    """When a turn ends, the consumer cancels the task that watches for Stop and waits for it.
+    A cancel of the consumer that lands in that wait ends the consumer."""
+    assert write_say(say_path(tmp_path), "operator typed this")
+    ending = asyncio.Event()
+    app, _ = _build(tmp_path, agent_for=lambda session: _TimedAgent(session, [], [], [0.05]))
+
+    async def slow_to_end(watch: Coroutine[Any, Any, None]) -> None:
+        try:
+            await watch
+        except asyncio.CancelledError:
+            ending.set()
+            await asyncio.Event().wait()  # ends only when cancelled again
+
+    def factory(loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        if getattr(coro, "__qualname__", "").endswith("_watch_interrupt"):
+            coro = slow_to_end(coro)
+        return asyncio.Task(coro, loop=loop, **kwargs)
+
+    async def scenario() -> bool:
+        asyncio.get_running_loop().set_task_factory(factory)
+        await app.state.start_consumer()
+        return await _cancel_the_consumer(ending)
+
+    assert asyncio.run(scenario()), "the consumer swallowed its cancel and is still running"
+
+
+class _FailsWhenStoppedAgent:
+    """A turn that raises an error when it is cancelled."""
+
+    def __init__(self, session: Session, running: asyncio.Event) -> None:
+        self.session = session
+        self._running = running
+
+    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+        self._running.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise RuntimeError("the turn failed while stopping") from None
+        yield AgentDone(stop_reason="completed", iterations=1, usage=Usage())
+
+
+def test_a_stopped_turn_that_fails_while_ending_is_reported(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The consumer is not being cancelled, so the error reaches it and the turn is reported
+    as failed."""
+    assert write_say(say_path(tmp_path), "operator typed this")
+    running = asyncio.Event()
+    app, _ = _build(tmp_path, agent_for=lambda session: _FailsWhenStoppedAgent(session, running))
+
+    async def scenario() -> None:
+        await app.state.start_consumer()
+        await asyncio.wait_for(running.wait(), timeout=5)
+        request_interrupt(interrupt_path(tmp_path))
+        await _until(lambda: bool(_lines(caplog, "say consumer: turn failed")))
+
+    asyncio.run(scenario())
 
 
 # ── ported cases (shared window, zero reserve, duration_cap, ended restart) ───
