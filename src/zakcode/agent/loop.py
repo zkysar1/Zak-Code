@@ -274,7 +274,7 @@ from zakcode.tools.base import (
     ToolResult,
     ToolSpec,
 )
-from zakcode.tools.builtins.read_rule import rule_text, would_point
+from zakcode.tools.builtins.read_rule import EDITED_HEAD, pinned_in_prompt, rule_text, would_point
 from zakcode.tools.builtins.update_plan import (
     PLAN_ADVANCE,
     PLAN_TOOL_NAMES,
@@ -4632,12 +4632,14 @@ class AgentLoop:
         (ADR-0386).
 
         ``messages`` is the compacted list about to be installed. A rule goes when this session
-        asked ``read_rule`` for it, it is still in the registry, it is not pinned in the prompt
-        (``alwaysApply``, ADR-0105), and no tool result in ``messages`` still holds its text.
+        asked ``read_rule`` for it, it is still in the registry, the prompt does not hold its text
+        pinned (:func:`pinned_in_prompt`: ``alwaysApply``, ADR-0105, and never a copy taken after
+        an edit to its file, ADR-0420), and no tool result in ``messages`` still holds its text.
         Most-asked first, then most recently asked, within :data:`_CARRY_RULES_FRACTION` of the
         window counted like the kept tail; a rule that does not fit is skipped and a smaller one
         after it can still go. The text is :func:`rule_text`'s, the one ``read_rule`` returns, so
-        the pointer's check finds it. A courtesy: never raises into a compaction.
+        the pointer's check finds it, behind :data:`EDITED_HEAD` for an edited rule as
+        ``read_rule`` sends it. A courtesy: never raises into a compaction.
         """
         registry = self._rule_registry
         if registry is None or not self.session.rule_reads:
@@ -4660,7 +4662,7 @@ class AgentLoop:
             used = cost(_CARRIED_RULES_HEAD)
             for name, _ in ranked:
                 rule = registry.get(name)
-                if rule is None or rule.always_apply:
+                if rule is None or pinned_in_prompt(rule, self._rules_in_prompt):
                     continue
                 text = rule_text(name, rule)
                 if text is None or any(
@@ -4669,6 +4671,10 @@ class AgentLoop:
                     for block in message.blocks
                 ):
                     continue
+                if getattr(rule, "edited", False):
+                    # Newer than the copy the prompt holds: carried behind the line that says
+                    # so, as read_rule sent it (ADR-0420).
+                    text = EDITED_HEAD.format(name=name) + text
                 need = cost(text)
                 if used + need > budget:
                     continue
@@ -8327,7 +8333,9 @@ class AgentLoop:
         # one-line index). ``save_rule`` has no parameter for the flag and refuses a description
         # with any line break, so a rule it saves is plain. A rule file the model writes with its
         # file tools inside the workspace can carry ``alwaysApply: true``, and from the next
-        # session that rule is pinned and sources a figure (ADR-0044, residual).
+        # session that rule is pinned and sources a figure (ADR-0044, residual). An edit that
+        # changes a loaded rule's body and adds the flag counts sooner: the next ``read_rule`` of
+        # that rule keeps the edited copy in the registry read below (ADR-0420).
         pinned = list(self._prompt_input_items.get("identity", {}).values())
         if self._rule_registry is not None:
             for name in self._rule_registry.names():
