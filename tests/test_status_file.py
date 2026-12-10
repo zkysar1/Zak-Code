@@ -796,6 +796,7 @@ class TestDelegation:
     def test_the_top_level_sessions_own_fields_do_not_move(self) -> None:
         self._in_the_task_tool()
         before = _read(self.w)
+        self.clock[0] = "2026-12-02T05:16:00Z"  # time passes, so a moved `since` would show
         with self.w.sub_agent(CHILD):
             self.w.set_turn_start(CHILD)
             self.w.set_model_call_start(CHILD, model="child-model")
@@ -809,6 +810,29 @@ class TestDelegation:
             assert during[key] == before[key], key
         assert during["last_turn"] == before["last_turn"]
         assert "words the file must never hold" not in json.dumps(during)
+
+    def test_each_change_to_the_field_refreshes_updated_at_and_never_the_held_for_clock(
+        self,
+    ) -> None:
+        # `since` is how long the parent has held its tool, the clock a monitor judges "stuck" by:
+        # a sub-agent's calls must not restart it, and every write to the field must show in
+        # `updated_at`.
+        self._in_the_task_tool()
+        held_since = _read(self.w)["since"]
+        block = self.w.sub_agent(CHILD)
+        steps = (
+            ("2026-12-02T05:16:00Z", block.__enter__),
+            ("2026-12-02T05:17:00Z", lambda: self.w.set_model_call_start(CHILD)),
+            ("2026-12-02T05:18:00Z", lambda: self.w.set_model_call_end(CHILD)),
+            ("2026-12-02T05:19:00Z", lambda: block.__exit__(None, None, None)),
+        )
+        seen = []
+        for stamp, step in steps:
+            self.clock[0] = stamp
+            step()
+            data = _read(self.w)
+            seen.append((data["updated_at"], data["since"]))
+        assert seen == [(stamp, held_since) for stamp, _ in steps]
 
     def test_a_session_that_is_not_registered_still_touches_nothing(self) -> None:
         self._in_the_task_tool()
@@ -879,6 +903,19 @@ class TestDelegation:
         assert after["in_flight"] == 0
         assert after["model_calls"] == 1
 
+    def test_a_session_registered_twice_keeps_the_calls_it_has_out(self) -> None:
+        self._in_the_task_tool()
+        outer, again = self.w.sub_agent(CHILD), self.w.sub_agent(CHILD)
+        outer.__enter__()
+        self.w.set_model_call_start(CHILD)
+        again.__enter__()  # a second claim on a session that is already counted changes nothing
+        self.w.set_model_call_start(CHILD)
+        field = _read(self.w)["delegation"]
+        again.__exit__(None, None, None)
+        outer.__exit__(None, None, None)
+        assert (field["running"], field["model_calls"], field["in_flight"]) == (1, 2, 2)
+        assert _read(self.w)["delegation"] is None
+
     def test_an_end_with_no_start_never_takes_the_count_below_zero(self) -> None:
         with self.w.sub_agent(CHILD):
             self.w.set_model_call_end(CHILD)
@@ -908,6 +945,32 @@ class TestDelegation:
             idle.set_model_call_start(CHILD)
         assert idle._path is None
         assert idle._data == {}
+
+    def test_the_process_exiting_leaves_no_delegation_in_the_file(self) -> None:
+        self._in_the_task_tool()
+        block = self.w.sub_agent(CHILD)
+        block.__enter__()
+        self.w.set_model_call_start(CHILD)
+        self.w.set_exited()
+        data, registered = _read(self.w), dict(self.w._sub_agents)
+        block.__exit__(None, None, None)  # the unwinding after it has nothing left to end
+        assert data["state"] == "exited"
+        assert data["delegation"] is None
+        assert registered == {}
+        assert _read(self.w)["delegation"] is None
+
+    def test_a_session_swap_leaves_no_delegation_in_the_file(self) -> None:
+        self._in_the_task_tool()
+        block = self.w.sub_agent(CHILD)
+        block.__enter__()
+        self.w.set_model_call_start(CHILD)
+        self.w.rebind("fresh-session")
+        data, registered = _read(self.w), dict(self.w._sub_agents)
+        block.__exit__(None, None, None)
+        assert data["session"] == "fresh-session"
+        assert data["delegation"] is None
+        assert registered == {}
+        assert _read(self.w)["delegation"] is None
 
 
 # ── plan position ────────────────────────────────────────────────────────────
@@ -2442,11 +2505,18 @@ class TestNeverRaises:
         try:
             w.set_turn_start(SID)
             w.set_model_call_start(SID)
+            block = w.sub_agent(CHILD)  # open before the clock breaks
+            block.__enter__()
 
             def broken_clock() -> str:
                 raise RuntimeError("clock unavailable")
 
             monkeypatch.setattr("zakcode.session.status_file._now_iso", broken_clock)
+            w.set_model_call_start(CHILD)  # a sub-agent's call, counted with the clock broken
+            w.set_model_call_end(CHILD)
+            block.__exit__(None, None, None)  # its leave fails at the clock and still returns
+            with w.sub_agent(CHILD_TWO):  # and so does a join
+                pass
             w.on_text_delta(SID, "first output")
             w.on_thinking_delta(SID, "x")
             w.on_tool_call_delta(SID, "x")

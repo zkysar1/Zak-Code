@@ -125,9 +125,10 @@ async def test_the_sub_agents_of_one_batch_are_counted_together(tmp_path: Path) 
         after = _read(writer)
     finally:
         writer._stop_event.set()
-    # The second call to arrive read the file with both out; the first, with only itself.
+    # The second call to arrive read the file with both out. The first read it with its own call
+    # out, and the other sub-agent registered or not, whichever the scheduler ran first.
     first, second = provider.seen
-    assert (first["delegation"]["running"], first["delegation"]["in_flight"]) == (1, 1)
+    assert first["delegation"]["in_flight"] >= 1
     assert second["delegation"]["running"] == 2
     assert second["delegation"]["in_flight"] == 2
     assert second["delegation"]["model_calls"] == 2
@@ -135,8 +136,9 @@ async def test_the_sub_agents_of_one_batch_are_counted_together(tmp_path: Path) 
 
 
 async def test_a_cancelled_delegation_leaves_no_field_behind(tmp_path: Path) -> None:
-    # A /stop or an interrupt cancels the delegation while a call is out. The call's end never
-    # comes, and the field must not keep it: the file goes back to the parent's own state.
+    # A /stop or an interrupt cancels the delegation while a call is out. The loop ends that call
+    # in a ``finally`` and the runner's block ends with the sub-agent, and the field must keep
+    # neither: the file goes back to the parent's own state.
     writer = _parent_in_the_task_tool(tmp_path)
     provider = _WatchedProvider(writer, gate=asyncio.Barrier(2))  # one party: the call never ends
     runner = _runner(tmp_path, provider)

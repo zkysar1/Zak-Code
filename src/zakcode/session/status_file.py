@@ -632,7 +632,8 @@ class StatusFileWriter:
         ended. Nothing else a sub-agent does reaches the file, and the top-level session's own
         fields stay as they were. The sub-agents of one delegation run side by side, so the
         field is the total over those running, and it reads ``None`` again when the last one
-        ends. A no-op before :meth:`start`.
+        ends, and when the process exits or the session is swapped (:meth:`rebind`). A no-op
+        before :meth:`start`.
         """
         self._sub_agent_start(session_id)
         try:
@@ -771,6 +772,7 @@ class StatusFileWriter:
             self._session_id = session_id
             self._running_tools = 0
             self._side_calls = 0
+            self._sub_agents.clear()
             self._plan_source = None
             self._data.update(
                 {
@@ -782,6 +784,7 @@ class StatusFileWriter:
                     "call": None,
                     "tool": None,
                     "plan": None,
+                    "delegation": None,
                     "wakeup": _wakeup_field(wakeup_due_at),
                     "last_turn": _carried_last_turn(new_path),
                 }
@@ -820,7 +823,9 @@ class StatusFileWriter:
             self._data["call"] = None
             self._data["tool"] = None
             self._data["turn"] = None
+            self._data["delegation"] = None
             self._running_tools = 0
+            self._sub_agents.clear()
         self._write()
 
     # ── throttled write for streaming progress ───────────────────────────
