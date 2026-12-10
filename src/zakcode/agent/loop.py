@@ -8446,7 +8446,8 @@ class AgentLoop:
         weakest = sorted(card.scores.items(), key=lambda kv: kv[1])[:2]
         weak_line = "; ".join(f"{name} {round(value * 100)}%" for name, value in weakest)
         # ADR-0116: this string is APPENDED to the tool output after the redaction pass ran,
-        # and ``notes`` is model-generated — re-scrub before it reaches the transcript (g-378-17417).
+        # and ``notes`` is model-generated — re-scrub before it reaches the transcript
+        # (g-378-17417).
         note = f" — {redact_credential_tokens(card.notes)[0]}" if card.notes else ""
         return (
             f"[plan critique] A decomposition judge scored this plan "

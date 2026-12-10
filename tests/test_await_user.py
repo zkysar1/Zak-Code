@@ -290,19 +290,21 @@ async def test_the_unattended_refusal_re_redacts_credential_shaped_questions() -
     # call arguments: a credential-shaped value in the question must not reach the transcript,
     # the session file or the observer. Without the re-redaction this fails.
     secret = "sk-live-" + "a" * 24
-    provider = _Scripted([_await(f"deploy with {secret} now?"), LLMResult(text="ok", tool_calls=[])])
+    provider = _Scripted(
+        [_await(f"deploy with {secret} now?"), LLMResult(text="ok", tool_calls=[])]
+    )
     loop, session = _loop_with_mode(provider, PermissionMode.AUTONOMOUS)
     result = await loop.arun_turn("ship it")
     assert result.stop_reason == "completed"
     refused = [
-        e
-        for e in loop._trace.of_kind("intervention")
-        if e.data.get("kind") == "awaiting_refused"
+        e for e in loop._trace.of_kind("intervention") if e.data.get("kind") == "awaiting_refused"
     ]
     assert refused, "the refusal must still fire"
     from zakcode.messages import ToolResultBlock
 
-    outputs = [b.output for m in session.messages for b in m.blocks if isinstance(b, ToolResultBlock)]
+    outputs = [
+        b.output for m in session.messages for b in m.blocks if isinstance(b, ToolResultBlock)
+    ]
     assert any("Your question was:" in o for o in outputs)
     for o in outputs:
         if "Your question was:" in o:
@@ -320,7 +322,9 @@ async def test_the_streamed_unattended_refusal_re_redacts_credential_shaped_ques
     _ = [e async for e in loop.astream_turn("ship it")]
     from zakcode.messages import ToolResultBlock
 
-    outputs = [b.output for m in session.messages for b in m.blocks if isinstance(b, ToolResultBlock)]
+    outputs = [
+        b.output for m in session.messages for b in m.blocks if isinstance(b, ToolResultBlock)
+    ]
     assert any("Your question was:" in o for o in outputs)
     for o in outputs:
         if "Your question was:" in o:
