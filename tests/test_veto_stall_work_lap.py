@@ -242,6 +242,39 @@ async def test_a_model_that_repeats_one_call_a_lap_is_still_ended(tmp_path: Path
     assert held is not None  # the net is behind it, as before
 
 
+@pytest.mark.parametrize("runner", ["buffered", "streaming"])
+@pytest.mark.parametrize(
+    ("lap_calls", "stop_reason", "consulted"),
+    [
+        # Not a lap of work: the fence counts it, and the fourth refusal ends the turn.
+        (2, "veto_stall", _VETO_STALL_THRESHOLD + 1),
+        # A lap of work: it starts the count over every time, so only the hook ends the turn.
+        (3, "completed", 2 * _VETO_STALL_THRESHOLD + 2),
+    ],
+)
+@pytest.mark.asyncio
+async def test_three_repeated_calls_a_lap_are_work_and_two_are_not(
+    tmp_path: Path, runner: str, lap_calls: int, stop_reason: str, consulted: int
+) -> None:
+    """The size of a lap of work is three, written out here and not read from
+    ``_VETO_LAP_WORK_CALLS``: a test that follows the constant moves with it. ``tick`` is the
+    same call every time, so only the first lap's is new to the turn. Two a lap is the spiral
+    (the fence counts it and ends the turn at the fourth refusal); three a lap starts the count
+    over every time, so the turn is ended only when the hook stands down."""
+    laps = 2 * _VETO_STALL_THRESHOLD + 1
+    script: list[LLMResult] = []
+    for i in range(laps + 1):
+        script += _lap(i, *[_call("tick") for _ in range(lap_calls)])
+    hook = _Hook([_veto()] * laps + [None])
+    loop = _loop(_Scripted(script), tmp_path)
+    loop.hook_manager.register_turn_end(hook)
+
+    ended, _ = await _run(loop, runner)
+
+    assert ended == stop_reason
+    assert len(hook.payloads) == consulted
+
+
 @pytest.mark.asyncio
 async def test_work_starts_the_count_over_and_repeating_afterwards_ends_the_turn(
     tmp_path: Path,
@@ -416,3 +449,40 @@ async def test_lap_of_two_new_calls_still_resets_below_the_ceiling(
     saw = _notes(loop, "veto_lap_work")
     assert len(saw) == 4  # laps 1-4 each noted the reset
     assert all(n["calls"] == 2 and n["new"] == 2 for n in saw)
+
+
+# ── what one turn leaves behind is no part of the next ────────────────────────────
+
+
+@pytest.mark.parametrize("runner", ["buffered", "streaming"])
+@pytest.mark.asyncio
+async def test_a_turn_starts_with_a_clean_lap_and_a_full_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: str
+) -> None:
+    """The lap's marks and the count of resets are cleared when a turn starts, on the buffered
+    path and on the streaming path. Turn one ends on a lap of three new calls with the ceiling
+    (two, here) used up and the hook standing down. Turn two opens with a lap of words, then one
+    new call a lap, and has the whole ceiling to itself: the empty lap, two resets and three
+    refusals the fence counts make six consultations. A mark left over from turn one makes the
+    empty lap look like work and ends turn two a consultation sooner (five); a count of resets
+    left over ends it two sooner (four)."""
+    import zakcode.agent.loop as _mod
+
+    monkeypatch.setattr(_mod, "_VETO_LAP_RESET_CEILING", 2)
+    script: list[LLMResult] = []
+    for i in range(3):  # turn one: three laps of three new calls each
+        script += _lap(i, *[_call("echo", text=f"one {i} {j}") for j in range(3)])
+    script += _lap(3)  # turn two: a lap of words, then one new call a lap
+    for i in range(4, 14):
+        script += _lap(i, _call("echo", text=f"two {i}"))
+    hook = _Hook([_veto(), _veto(), None] + [_veto()] * 20)
+    loop = _loop(_Scripted(script), tmp_path)
+    loop.hook_manager.register_turn_end(hook)
+
+    first, _ = await _run(loop, runner)
+    assert first == "completed"
+    assert len(hook.payloads) == 3  # two refusals, then the hook stood down
+    second, _ = await _run(loop, runner)
+
+    assert second == "veto_stall"
+    assert len(hook.payloads) - 3 == 1 + 2 + _VETO_STALL_THRESHOLD  # words, two resets, the fence

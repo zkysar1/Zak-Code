@@ -27792,7 +27792,7 @@ fifteen minutes on this build; a live run is the check. Open PRs #937 and #971 a
 this one for rule-lookup loops (ADR-0422); the two count different stops and touch different state. #971
 replaces #937 (https://github.com/zkysar1/Zak-Code/pull/971).
 
-Tests. `tests/test_veto_stall_work_lap.py`, sixteen cases. Fourteen cover the reset, on the buffered and
+Tests. `tests/test_veto_stall_work_lap.py`, twenty-two cases. Fourteen cover the reset, on the buffered and
 the streaming path: a lap of
 three calls all made before, and a lap of one new call, never end a turn that is refused seven times;
 one repeated call a lap ends it at the fourth refusal with the lap's size in the note; two empty laps,
@@ -27804,6 +27804,16 @@ the refusal, the turn's calls not cleared on the buffered path or on the streami
 counted. Against main's source with only the constant added so the file imports, all fourteen fail. Two
 cover the ceiling: with it lowered to three, a model that makes one new call a lap is ended `veto_stall`;
 with it raised to twenty, five laps of two new calls each start the count over and the turn completes.
+Six cases added after the first sixteen fix what those leave open, each on the buffered and the streaming
+path. Four write the size of a lap of work out as three and do not read it from the constant: seven laps
+of three repeated calls are ended only by the hook standing down at the eighth consultation, and laps of
+two repeated calls end the turn `veto_stall` at the fourth. Two fix the start of a turn: after a turn
+that used its resets, the next one carries no mark of the lap and has the whole ceiling (lowered to two,
+it takes six consultations to end the second turn: the empty lap, the two resets and three more). Eight
+sabotages are caught by these six and by none of the first sixteen: the size made two or four, and each
+of the three lines that clear the lap's work mark, its new-call mark and the count of resets when a turn
+starts, on the buffered path and on the streaming path. The two that clear the turn's calls when a turn
+starts are caught by the first sixteen and by none of these six.
 
 ## ADR-0439: a ledger directory named for sharing vouches only while it holds the ledger's marker file
 
