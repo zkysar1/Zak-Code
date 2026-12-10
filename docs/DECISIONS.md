@@ -28010,3 +28010,30 @@ events.
 
 Not claimed. That the mind used a slice. The line says what arrived; only the mind's own reaction row
 says what it made of it.
+
+## ADR-0443: a perception message carries what the vessel sent, and the runtime writes no summary of it
+
+Status: accepted. 2026-12-10. Replaces the narration that ADR-0328, ADR-0408 and ADR-0425 describe.
+
+Context. `render_observation` put a second-person summary between the frame and the slices, under
+"These perceptions just happened:": up to eight lines composed from the slices the runtime knew by
+name (urgent events, a body's farewell, the change list, where the body is, who is near and who is
+heard), plus a line naming the slices the vessel had to drop. To write it, the runtime had to know the
+vessel's slice shapes and decide what to say first, which three things to name and what to leave to
+the raw JSON below. The slices always followed in full, so the summary carried nothing a reader could
+not get from them; it chose an order and a wording on the reader's behalf. Where its idea of a shape
+was wrong, it stated something false as perception: field names reported as the people heard
+(ADR-0408) and as the people nearby, even in an empty census (ADR-0425).
+
+Decision.
+1. `render_observation` returns the frame and then the observation as indented JSON. No text composed
+   from the slices is added.
+2. When the envelope's `droppedSlices` list is not empty, it goes ahead of the slices on one line,
+   `droppedSlices: [...]`, JSON-encoded, so a partial picture is not read as a whole one and a name the
+   wire gave cannot start a line of its own.
+3. The narrator and its constants are removed. `_narrate_changes` stays for the one case that still
+   needs worded lines: merging two change lists of different shapes.
+
+Rejected: keeping the summary behind a setting, which adds a knob nothing has asked for; having the
+vessel write the same sentences, which moves the same choice to the other side of the wire. A host
+that finds a reader does better with a lead can ask for one deliberately, with its own wording.
