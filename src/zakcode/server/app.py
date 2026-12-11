@@ -2710,9 +2710,7 @@ def create_app(
                     "observation": observation,
                     # The slices of THIS frame the next carry must hold.
                     "keepUntilRead": [name for name in request.keepUntilRead if name in incoming],
-                    "droppedSlices": list(
-                        dict.fromkeys(request.droppedSlices + shed_slices)
-                    ),
+                    "droppedSlices": list(dict.fromkeys(request.droppedSlices + shed_slices)),
                     # Staged alongside the payload so whatever reads this file can tell a narrowed
                     # CHANGE, or a body's FAREWELL, from a periodic full picture — the same
                     # distinction the wake below turns on, and useless to a reader that has to guess

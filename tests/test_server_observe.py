@@ -34,9 +34,9 @@ from zakcode.server.app import OBSERVATION_MAX_CHARS, create_app
 from zakcode.session.observation_inbox import (
     envelope_id,
     log_names,
-    narrate_observation,
     peek_observation,
     read_observation,
+    render_observation,
 )
 from zakcode.session.store import Session, SessionStore
 
@@ -183,10 +183,10 @@ def test_a_marked_part_reaches_the_host_once_however_many_frames_supersede_it(
     assert "earlierUnread" not in _staged(tmp_path)["observation"], "read once, delivered once"
 
 
-def test_two_changes_of_one_entity_reach_the_mind_as_sent_and_narrate_as_one_span(
+def test_two_changes_of_one_entity_reach_the_mind_as_the_vessel_sent_them(
     tmp_path: Path,
 ) -> None:
-    """The route rewrites nothing: both lists arrive, and only the narration reads them as one.
+    """The route rewrites nothing: the older list is held as sent, beside the newer one.
 
     Told only the newest row, a mind would believe the file started at 1,204 bytes.
     """
@@ -198,7 +198,9 @@ def test_two_changes_of_one_entity_reach_the_mind_as_sent_and_narrate_as_one_spa
     staged = _staged(tmp_path)
     assert staged["observation"]["changesPerception"] == second
     assert staged["observation"]["earlierUnread"][0]["value"] == first
-    assert "brief.md changed, 812 -> 900 bytes" in narrate_observation(staged)
+    rendered = render_observation(staged)
+    assert rendered is not None
+    assert '"previousBytes": 812' in rendered and '"bytes": 900' in rendered, "both rows are read"
 
 
 def test_observe_sheds_a_held_part_rather_than_exceed_the_size_floor(tmp_path: Path) -> None:
@@ -230,10 +232,10 @@ def test_observe_names_the_slices_the_fit_shed_beside_the_vessels_own(
     """A slice the RECEIVER sheds must be named in the staged frame's ``droppedSlices``.
 
     The vessel names what IT could not fit; the fit below can shed more when held parts need
-    room, and the narration reads only ``droppedSlices``. Without this, a mind would read a
-    partial world as a complete one — the staged frame would claim silence about slices the
-    receiver itself removed. The vessel's own names come first, receiver-shed names follow,
-    and a name the vessel already listed is not repeated.
+    room, and a rendered frame names what is missing only through ``droppedSlices``. Without
+    this, a mind would read a partial world as a complete one — the staged frame would claim
+    silence about slices the receiver itself removed. The vessel's own names come first,
+    receiver-shed names follow, and a name the vessel already listed is not repeated.
     """
     client = _client(tmp_path)
     half = OBSERVATION_MAX_CHARS // 2
@@ -255,14 +257,15 @@ def test_observe_names_the_slices_the_fit_shed_beside_the_vessels_own(
     assert second.status_code == 200
     staged = _staged(tmp_path)
     assert "heavyPerception" not in staged["observation"], "the fit shed it to make room"
-    assert staged["observation"]["earlierUnread"] == [
-        _held("cuePerception", ["a" * half])
-    ], "the held part survived; the shed made room for it"
+    assert staged["observation"]["earlierUnread"] == [_held("cuePerception", ["a" * half])], (
+        "the held part survived; the shed made room for it"
+    )
     assert staged["droppedSlices"] == ["inventoryPerception", "heavyPerception"]
-    assert (
-        "(Perception incomplete — the vessel dropped: inventoryPerception, heavyPerception)"
-        in narrate_observation(staged)
-    ), "the mind is told what the receiver could not fit"
+    rendered = render_observation(staged)
+    assert rendered is not None
+    assert 'droppedSlices: ["inventoryPerception", "heavyPerception"]' in rendered, (
+        "the mind is told what the receiver could not fit"
+    )
 
 
 def test_observe_measures_the_floor_in_compact_units(tmp_path: Path) -> None:
