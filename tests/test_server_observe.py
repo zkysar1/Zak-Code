@@ -160,6 +160,18 @@ def test_observe_holds_a_marked_part_behind_a_frame_that_lacks_it(tmp_path: Path
     assert staged["changedSlices"] == ["earlierUnread"], "what is held is named as present"
 
 
+def test_observe_stages_the_mark_only_for_slices_the_frame_carries(tmp_path: Path) -> None:
+    """The staged mark names what THIS frame can still hold, and nothing it does not carry.
+
+    The next carry reads the mark off the unread frame. A name the frame never carried would sit
+    on disk describing no part, so the route keeps only the marked names the frame holds.
+    """
+    client = _client(tmp_path)
+    frame = _marked({"cuePerception": ["a bell"]}, ["absentPerception", "cuePerception"])
+    assert client.post("/observe", json=frame).status_code == 200
+    assert _staged(tmp_path)["keepUntilRead"] == ["cuePerception"]
+
+
 @pytest.mark.parametrize("name", ["changesPerception", "bodyReport"])
 def test_observe_knows_no_slice_name(tmp_path: Path, name: str) -> None:
     """Unmarked, even a change list or a body's report is replaced by the newer frame."""
