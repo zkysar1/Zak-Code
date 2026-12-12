@@ -28211,7 +28211,7 @@ one session resetting its count, the join or the leave able to raise, and the ex
 swap keeping the field or the registry. Each was applied with the tests green before it, turned them
 red, was restored byte for byte and left them green.
 
-## ADR-0446: the plugin allowlist is read once, from the environment the process was launched with, so a `.env` file does not grant a plugin its trust
+## ADR-0448: the plugin allowlist is read once, from the environment the process was launched with, so a `.env` file does not grant a plugin its trust
 
 Status: accepted. 2026-12-12. Amends the plugin-trust paragraph of `docs/GUARDRAILS.md`: the name
 allowlist has one source, the environment the person who started zakcode gave it.

@@ -3437,7 +3437,7 @@ def _build_chat_agent(
     One builder for both the initial session and ``/clear`` so they never drift.
     ``enable_rules`` mirrors the ``--no-rules`` chat flag (on by default). Trusted plugins
     come from ``ZAKCODE_TRUSTED_PLUGINS`` (comma-separated names) as the process was launched
-    with it, never from a ``.env`` file (ADR-0446); a discovered plugin runs only if it is
+    with it, never from a ``.env`` file (ADR-0448); a discovered plugin runs only if it is
     named there (else it is listed by ``/plugins`` as skipped/untrusted).
     """
     from zakcode import Agent

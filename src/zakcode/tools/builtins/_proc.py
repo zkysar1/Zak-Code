@@ -79,7 +79,7 @@ def child_environment(
     route a child around the egress proxy, or hand it a model credential. The plugin allowlist
     goes last for the same reason: a zakcode that a command starts reads it from this
     environment, and the value in it is the one this process was launched with, never a ``.env``
-    entry or a settings block (ADR-0446). Prefer the project's
+    entry or a settings block (ADR-0448). Prefer the project's
     virtualenv interpreter for the child (see :func:`_project_venv_bin`): an agent that runs
     ``python -m pytest`` / ``pip`` should hit the WORKSPACE's installed deps, not a bare
     system python — the venv's bin dir goes FIRST on PATH, mirroring an activated venv.

@@ -1,5 +1,5 @@
 """Plugin trust comes from the environment a process was launched with, not from a ``.env`` file
-(ADR-0446).
+(ADR-0448).
 
 ``ZAKCODE_TRUSTED_PLUGINS`` lets a plugin's code run in the process, and a repository can ship
 both a ``.env`` and a ``.zakcode/plugins`` directory of its own. The child-process tests below plant

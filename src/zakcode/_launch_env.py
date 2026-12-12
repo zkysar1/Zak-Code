@@ -1,4 +1,4 @@
-"""The plugin-trust grant as the process was launched with it (ADR-0446).
+"""The plugin-trust grant as the process was launched with it (ADR-0448).
 
 ``ZAKCODE_TRUSTED_PLUGINS`` names the plugins whose code may run in this process, so only the person
 who starts zakcode may set it. A ``.env`` file is not that person: the one in the opened repository

@@ -33,7 +33,7 @@ def _write_plugin(workspace: Path, name: str) -> None:
 
 
 def _launched_with(monkeypatch: pytest.MonkeyPatch, grant: str | None) -> None:
-    """Make the process look as if it was started with ``ZAKCODE_TRUSTED_PLUGINS=grant`` (ADR-0446).
+    """Make the process look as if it was started with ``ZAKCODE_TRUSTED_PLUGINS=grant`` (ADR-0448).
 
     The grant is read once, when ``zakcode`` is imported, so setting the variable in a test would
     not reach it.

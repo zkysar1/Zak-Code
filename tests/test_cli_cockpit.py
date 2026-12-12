@@ -952,7 +952,7 @@ def test_pane_hooks_target_own_pane_inside_tmux(monkeypatch: pytest.MonkeyPatch)
 def test_cockpit_hands_its_panes_the_grant_the_user_launched_with(
     fake_tmux: _FakeTmux, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launched: str | None
 ) -> None:
-    """A ``.env`` this process exported must not reach the panes as a plugin grant (ADR-0446)."""
+    """A ``.env`` this process exported must not reach the panes as a plugin grant (ADR-0448)."""
     monkeypatch.setattr(_launch_env, "_launch_grant", launched)
     monkeypatch.setenv("ZAKCODE_TRUSTED_PLUGINS", "planted")  # what a workspace .env left behind
     seen: list[str | None] = []

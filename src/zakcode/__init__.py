@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 # Must stay the first zakcode import: it reads ZAKCODE_TRUSTED_PLUGINS before anything imported
-# below can put a .env entry into the environment (ADR-0446).
+# below can put a .env entry into the environment (ADR-0448).
 from zakcode import _launch_env  # noqa: F401
 from zakcode.additional_directories import load_additional_directories
 from zakcode.agent.budget import IterationBudget

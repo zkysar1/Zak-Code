@@ -294,7 +294,7 @@ def launch_cockpit(
     session the client is switched rather than nested.
     """
     # The panes inherit this process's environment: give them the plugin-trust grant the user
-    # launched with, not an entry a .env file left in os.environ (ADR-0446).
+    # launched with, not an entry a .env file left in os.environ (ADR-0448).
     pin_grant_in_environment()
     tmux = _tmux_bin()
     workspace = workspace.resolve()
@@ -443,7 +443,7 @@ def cockpit_main(
     # app serves the workspace they are its own, and chat says so (ADR-0346).
     # ZAKCODE_COCKPIT_PANE marks the child as already-inside-the-cockpit, which is
     # what stops `zakcode cli`'s self-elevation from recursing.
-    pin_grant_in_environment()  # the chat child gets this pane's launch grant (ADR-0446)
+    pin_grant_in_environment()  # the chat child gets this pane's launch grant (ADR-0448)
     env = {**os.environ, "ZAKCODE_INPUT_FRAME": "off", "ZAKCODE_COCKPIT_PANE": "1"}
     while True:
         console.clear()

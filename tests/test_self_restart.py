@@ -271,7 +271,7 @@ def test_restart_hands_the_new_build_the_grant_this_one_launched_with(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launched: str | None
 ) -> None:
     """The new build starts in this environment, so a ``.env`` entry left in it must not become a
-    plugin-trust grant there (ADR-0446)."""
+    plugin-trust grant there (ADR-0448)."""
     agent, _ = _agent(tmp_path)
     monkeypatch.setattr(cli, "install_changed", lambda: ("old-build", "new-build"))
     monkeypatch.setattr(_launch_env, "_launch_grant", launched)
