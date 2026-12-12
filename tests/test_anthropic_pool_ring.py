@@ -88,6 +88,7 @@ from zakcode.providers.base import (
     StreamUsage,
 )
 from zakcode.providers.litellm_provider import LiteLLMProvider
+from zakcode.providers.spend_gate import SpendGate, get_gate, reset_gate_for_tests
 from zakcode.usage import Usage
 
 _SPENT = (
@@ -1658,6 +1659,25 @@ async def test_a_stream_that_only_thought_before_it_ended_is_booked_unpriced_and
         await _text(later, "buffered")
     assert f"acct-00 (slot 00): {_VOUCH}: {_UNPRICED}" in str(raised.value)
     assert anthropic.keys_seen() == sent
+
+
+async def test_a_stream_its_reader_left_is_counted_once_by_the_gate_and_once_by_the_pool(
+    tmp_path: Path, anthropic: _Anthropic, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The spend gate counts a cut stream beside the pool's booking, each of them once."""
+    _prod_keys(monkeypatch, "00")
+    anthropic.answers = {"key-00": "ok"}
+    seated = _provider(tmp_path, anthropic, anthropic_pool_use="prod")
+    reset_gate_for_tests(SpendGate())
+    try:
+        get_gate().set_budget(cap_usd=10.0, reserve_usd=0.0, floor_usd=0.0)
+        await _stop_at_the_first(seated, StreamTextDelta)
+        assert get_gate().snapshot()["unpriced_calls"] == 1
+    finally:
+        reset_gate_for_tests(None)
+
+    [row] = _ledger_rows(tmp_path / "ledger")
+    assert (row["member"], row["unpriced"]) == ("acct-00", True)
 
 
 async def test_a_stream_closed_once_its_usage_came_is_booked_at_that_usage(

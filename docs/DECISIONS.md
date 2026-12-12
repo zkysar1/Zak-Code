@@ -26841,6 +26841,43 @@ Consequences.
   summaries condense it. The wording is the smaller lever: ADR-0400 measured that new words for
   the index line that brings a rule up did not move the total asks.
 
+## ADR-0424: read_rule's answer to a name that is no rule says where to look, not every rule name
+
+Status: accepted. 2026-11-28. Changes the fix text of ADR-0380; its closest-name lead is kept.
+
+Context. A name that matches no rule was answered "no rule named X", the one or two closest rule
+names, then "Use one of the available rules:" and every rule name. Measured 2026-11-28 over 12
+hours on eleven worker sessions of a host framework, from transcript metadata only: 32 such
+answers. Of the 15 distinct names asked for whose spelling the measurement kept, four are skills,
+two are a few letters off a rule, six are other documents of the workspace (each a file named
+`<name>.md`), and three exist nowhere. Four of the 32 answers were each followed within a minute
+by a run of 13 to 29 responses whose only calls were `read_rule`, 8 to 11 minutes long, with 14 to
+18 rule texts read in the 10 minutes after the answer; after a first read, the per-session median
+was 0 to 8 rule texts in the next 10 minutes. On that framework's rules directory the rules index
+names all 39 rules and drops none, so the list was a second copy of it, most of the answer's 930
+to 980 characters.
+
+Decision. A name that matches a skill (the matcher the shell's not-found answer and the tool
+registry use: case-insensitive, a leading slash stripped) is answered "'X' is a skill, not a rule:
+load it with Skill(skill="x")". Any other name keeps the closest-name lead, then reads "Your
+system prompt lists the rules by name. For another document, find a file named 'X.md' with your
+file tools and read it." No rule names are listed. The line does not say the prompt names every
+rule: a rules budget can drop some (the full render drops some of those 39), and the closest-name
+lead still offers a dropped rule's name, because it matches against every rule.
+
+Alternatives rejected. Searching the workspace for the file in the tool: a walk of the whole
+workspace on every miss, for a search the model's file tools make in one call. Keeping the list
+under a softer verb: it is still the index again, and the runs began right after it.
+
+Consequences. A miss answer is about 200 characters. Not verified: that the runs came from the
+list rather than from what the model was looking for, nor that a session told where a document is
+goes there and stops asking for rules. To read after the roll, per session against its own hours
+before: rule texts read in the 10 minutes after a miss answer (14 to 18 after four of 32 before),
+miss answers per session-hour, and how often the call after a skill answer is that Skill call.
+Tests in `tests/test_read_rule_tool.py`: the whole answer for an unknown name, a skill named as a
+skill whatever its case, a name that is neither not called a skill with skills on, and the near
+and far names with the lead before the index line.
+
 ## ADR-0425: the narration names the others near the mind from the census's summaries, never the slice's field names
 
 Status: accepted. 2026-11-28. Narrows how the observation narration reads the unit slice, as
@@ -28210,6 +28247,117 @@ restarting `since`, a join, a call or a leave not refreshing `updated_at`, a sec
 one session resetting its count, the join or the leave able to raise, and the exit or the session
 swap keeping the field or the registry. Each was applied with the tests green before it, turned them
 red, was restored byte for byte and left them green.
+
+## ADR-0445: the spend gate counts a stream that did not finish, and a price that is not finite is no price
+
+Status: accepted. 2026-12-10.
+
+Context. The spend gate (`providers/spend_gate.py`) refuses a model call once the cap is spent, and the
+streamed path charged it only after the chunk loop ran to its end. A stream that had sent a chunk and then
+did not finish (its reader stopped reading, the connection broke, a gap outlasted the stall bound, the call
+was cancelled) was booked by the Anthropic account pool, at the usage it had reported or unpriced, and
+counted by nothing in the gate. Measured 2026-12-10 against `main` at 0bcfcc7 with a fake stream: each of
+the four endings left `unpriced_calls` at 0 and `spent_usd` at 0.0, so the health view showed nothing
+unpriced against the cap while calls that could be billed went uncounted.
+
+The second gap is the price itself. `_coerce_cost` returned a NaN or a positive infinite `response_cost` as
+it found it (a negative infinity already read as 0.0). The gate and the pool refuse a figure that is not
+finite, but the usage record carried it on: every sum that took it was not finite either, a NaN added
+nothing to the `max_cost_usd` ceiling and did not count as unpriced, an infinity tripped that ceiling at
+once, and the session file wrote the figure as `null`, which the store then refused to load
+(`SessionCorruptError`).
+
+Decision.
+1. A stream that sent at least one chunk and did not finish is charged to the gate where the pool books it:
+   at the usage it had reported, else as one unpriced call. No price is estimated from what arrived. Both
+   are counted before `astream` closes its chunk stream, so neither depends on how that close behaves: one
+   that waited and let a cancel out would drop what came after it. litellm's own stream wrapper lets none
+   out (it shields the close and catches `BaseException` there, read in 1.86.2), so this is defence and not
+   a loss seen with litellm.
+2. A call that fails before its first chunk is not counted, as the pool does not book it.
+3. `_coerce_cost` reads a NaN, an infinite price, or a number too large for a float as 0.0, like any other
+   junk. The usage is then priced from litellm's price map by its tokens, and marked `cost_unpriced` when
+   the model has no price.
+
+Alternatives rejected. Estimating a cut stream's cost from the chunks received: the gate never guesses a
+price, and the provider may bill more than arrived. Counting a call that failed before its first chunk: such
+a failure is often a refusal before any work (a credit refusal, a refused key, a refused field), which would
+count calls that were never billed. Refusing a figure that is not finite in `Usage` itself: the figure seen
+to get in is the reply's `response_cost`, and it is stopped where that is read.
+
+Consequences. `unpriced_calls` in `/sidecar/health` now also counts a stopped or broken stream; it adds no
+spend and refuses nothing. A cut stream that had reported usage adds that cost to `spent_usd`, so the soft
+trip can fire from it.
+
+Not claimed. That the figure for a cut stream that had reported usage is the whole bill: it is what had been
+reported by then. That a call that failed, stalled or was cancelled before its first chunk was not billed.
+That a session already saved with a `null` price loads: nothing here repairs one. That a price in litellm's
+own map is finite: only the reply's `response_cost` is read through `_coerce_cost`.
+
+## ADR-0447: a plan finished in a typed skill turn names the skill on all three finished-plan rails
+
+Status: accepted. 2026-12-12. Amends ADR-0108 and ADR-0392 (closes the third item of its "Not
+covered"). Related: ADR-0110 and ADR-0112 (the plan's request anchor), ADR-0205 and ADR-0208 (when the
+per-call line is silent).
+
+Context. Three rails speak once a plan is finished: `update_plan`'s receipt, the per-call "[plan] Plan
+complete" line the loop sends on every later call of the turn, and the bare-status rail that answers a
+completion ending on the plan's status. Only the receipt knew a loop session (ADR-0392); all three
+otherwise send the model back to "the user's original request". A typed `/<skill>` turn anchors that
+request as "/<skill> (typed skill turn)" (ADR-0112), so in such a turn the rails asked the model to
+answer a command. Read on 2026-12-12 in three transcripts of unattended sessions of a host framework:
+31 finished-plan rails reached the model, 26 of them ADR-0108's and 5 the loop's. After the 26, the
+model went on with a tool call 17 times, ended its turn on text 7 times (one ended "Verdict:
+/<skill> succeeded … No action is needed", with the work the skill had handed it undone), and twice a
+compaction came next. Two of the three sessions' stored state read `loop_skill` empty and the plan's
+request "/<skill> (typed skill turn)"; the third had a loop named and its request anchored on a message
+from the harness.
+
+Decision.
+1. `PlanContext.skill` holds the skill a typed `/<skill>` turn was running when it anchored the plan,
+   else empty. It is set where the request is (`_anchor_request`) and kept with the plan.
+2. `finished_plan_pass(loop_skill, network)` in `update_plan.py` is the one reading the three rails
+   share: the loop's sentence while `Session.loop_skill` names a loop (ADR-0392's words, unchanged),
+   else the skill's sentence while the plan's context names a skill, else `""`, which keeps ADR-0108's
+   wording. A named loop wins: it is the hook's word for what comes next.
+3. The skill's sentence: "This turn runs the /<skill> skill, so the plan was one pass of its work, not
+   a deliverable: do not report that it is finished. Do what /<skill>, or the skill it handed over to,
+   says comes next — its next step, its re-entry or its close." Like the loop's, it says nothing about
+   a request or a verdict. "The skill it handed over to" allows for a skill that ends by starting
+   another.
+4. The receipt is "Plan complete — every step is terminal. " followed by the sentence. The per-call
+   line keeps its first sentence and the step counts, and the sentence replaces "Answer the user's
+   original request now". The bare-status rail keeps its status line, and the sentence replaces
+   "Re-read the user's ORIGINAL request". The per-call line still reads ADR-0205's and ADR-0208's
+   silences first; the bare-status rail never read them, and it is still asked once per turn.
+5. `_LOOP_COMPLETE_HINT` becomes `_PLAN_COMPLETE` plus `_LOOP_PASS`, with the same text, so the loop's
+   words exist once.
+
+Alternatives rejected. Anchoring a typed skill turn's plan on the skill's body: the body is a procedure,
+and a rail that says "answer" still asks for an answer. Leaving the request empty in such a turn: the
+rail's wording, not its quote, is what the session acted on. No rail in such a turn: ADR-0108 measured
+what a small model does with silence after a finished plan.
+
+Not covered. A typed skill whose work is answering a question now gets the skill's sentence; its next
+step is still the answer, but the rail no longer names one. A skill a turn-end hook delivers in the
+middle of a turn does not re-anchor the plan; it names the session's loop, and the loop's sentence wins.
+
+Not verified. That sessions opened by a typed skill go on with the skill's work after a finished plan
+instead of ending the turn on a status. To read after the roll, per session: the share of finished-plan
+rails followed by a turn that ends on text, against the 7 of 26 above.
+
+The proof. `tests/test_plan_complete_skill_rail.py` (21 tests): the shared reading (a typed skill, a
+loop, a loop named in a typed skill turn, a request, a blank loop name, no network); the bare-status
+rail's ADR-0108 form for a request; the receipt in a typed skill turn, with a named loop, and for a
+plain request; and, through both turn paths, the skill anchored by a typed skill turn and not by a
+plain one, the per-call line and the bare-status rail naming the skill in a typed skill turn and the
+loop in a loop session, and the request's wording on both for a plain turn.
+`tests/test_plan_complete_loop_rail.py` and `tests/test_plan_step_done.py` read the loop's receipt
+through the new constants. Four mutants, each run against the new file by the host's mutation harness:
+the shared reading ignoring the skill (6 tests red), the per-call line ignoring the shared reading
+(6 red), the bare-status rail left on ADR-0108's wording at both turn paths (4 red), and the anchor not
+recording the skill (6 red). Each was applied with the tests green before it, turned them red, was
+restored byte for byte and left them green.
 
 ## ADR-0448: the plugin allowlist is read once, from the environment the process was launched with, so a `.env` file does not grant a plugin its trust
 
