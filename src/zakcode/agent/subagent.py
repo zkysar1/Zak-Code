@@ -38,6 +38,7 @@ from zakcode.events import AgentToolCall, AgentToolResult
 from zakcode.hooks import HookManager, SubAgentHookManager
 from zakcode.permissions import PermissionPolicy
 from zakcode.providers.base import Provider
+from zakcode.session.status_file import get_writer as _status_writer
 from zakcode.session.store import Session
 from zakcode.tools.base import SkillResolver, ToolRegistry
 from zakcode.usage import Usage
@@ -328,7 +329,10 @@ class SubAgentRunner:
             tool_observer=progress,
         )
         try:
-            result = await loop.arun_turn(prompt)
+            # The child's session is its own, which the status file ignores. Registered here, the
+            # child's model calls show in the parent's file for as long as it runs (ADR-0444).
+            with _status_writer().sub_agent(session.id):
+                result = await loop.arun_turn(prompt)
         finally:
             # The child loop is discarded here; release its egress-proxy listener (a no-op when
             # off) so a delegation tree doesn't leak one listener per child on a long-lived loop.
