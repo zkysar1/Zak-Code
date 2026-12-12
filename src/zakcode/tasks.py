@@ -285,6 +285,10 @@ class PlanContext(BaseModel):
     """
 
     request: str = ""
+    #: ADR-0447 — the skill a typed ``/<skill>`` turn was running when the plan was anchored,
+    #: else empty. A plan finished in such a turn was a pass of that skill's work, not an answer
+    #: to a question, so its finished-plan rails name the skill instead of "the request".
+    skill: str = ""
 
 
 class Task(BaseModel):

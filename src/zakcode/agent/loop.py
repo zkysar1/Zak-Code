@@ -281,6 +281,7 @@ from zakcode.tools.builtins.update_plan import (
     PLAN_TOOL_NAMES,
     STEP_DONE_ARG,
     authors_a_plan,
+    finished_plan_pass,
 )
 from zakcode.usage import Usage
 from zakcode.wakeup import (
@@ -1457,6 +1458,17 @@ _VERDICT_NUDGE = (
 #: A bare status is short. A longer completion that happens to END on a status phrase has
 #: room for its conclusion above it and is left alone — the rail is for the one-liner.
 _BARE_STATUS_MAX_CHARS = 600
+
+
+def _verdict_nudge(passed: str) -> str:
+    """The plan-verdict rail for this turn: :data:`_VERDICT_NUDGE`, or, when the finished plan was
+    one pass of a loop or of a typed skill's work (ADR-0447), the status line followed by
+    ``passed``, the sentence :func:`finished_plan_pass` returned. No request waits on such a
+    plan, so the rail names what comes next instead of asking for a verdict."""
+    if not passed:
+        return _VERDICT_NUDGE
+    return f'You ended on the plan\'s status ("plan finished" / "all steps complete"). {passed}'
+
 
 #: Broken-record guard (ADR-0026): a completion RE-SENT verbatim within one turn is the
 #: parroting attractor — a turn_end veto (or any gate nudge) re-prompts, and a small model
@@ -5400,8 +5412,11 @@ class AgentLoop:
             return
         skill = _composed_skill_name(user_text)
         headline = f"/{skill} (typed skill turn)" if skill else user_text
-        # Head AND tail (ADR-0112): a long request's constraints live at its end.
-        network.context = PlanContext(request=clip_ends(headline, MAX_REQUEST_CHARS))
+        # Head AND tail (ADR-0112): a long request's constraints live at its end. The skill is
+        # kept as a field too (ADR-0447): the finished-plan rails read it, never the headline.
+        network.context = PlanContext(
+            request=clip_ends(headline, MAX_REQUEST_CHARS), skill=skill or ""
+        )
 
     def _refused_plan_is_current(self) -> bool:
         """Whether the board holds exactly the finished plan a turn-end hook refused a stop on
@@ -5453,11 +5468,19 @@ class AgentLoop:
             # the network itself stays intact for the UIs and the next turn's reset. The
             # request rides along (ADR-0110) so "the original request" needs no scrolling.
             finished, total = network.progress()
+            # ADR-0447: a plan finished in a loop pass or a typed skill turn answers no question,
+            # so the line names the work's skill instead, as update_plan's receipt does.
+            passed = finished_plan_pass(self.session.loop_skill, network)
             ask = f' The original request was: "{request}".' if request else ""
+            then = (
+                f" {passed}"
+                if passed
+                else f"{ask} Answer the user's original request now — lead with the conclusion "
+                "or verdict, then the evidence the steps produced."
+            )
             return Message.user(
                 f"[plan] Plan complete ({finished}/{total} steps done); the checklist is no "
-                f"longer shown.{ask} Answer the user's original request now — lead with the "
-                "conclusion or verdict, then the evidence the steps produced."
+                f"longer shown.{then}"
             )
         undecomposed = network.undecomposed()
         just_updated = (
@@ -11117,7 +11140,8 @@ class AgentLoop:
                         "asking for the verdict",
                         kind="verdict_gate",
                     )
-                    self.session.add_message(_rail_message(_VERDICT_NUDGE))
+                    passed = finished_plan_pass(self.session.loop_skill, self.session.task_network)
+                    self.session.add_message(_rail_message(_verdict_nudge(passed)))
                     self._persist()
                     last_signature = None
                     repeat_count = 0
@@ -13348,7 +13372,10 @@ class AgentLoop:
                             "asking for the verdict",
                             kind="verdict_gate",
                         )
-                        self.session.add_message(_rail_message(_VERDICT_NUDGE))
+                        passed = finished_plan_pass(
+                            self.session.loop_skill, self.session.task_network
+                        )
+                        self.session.add_message(_rail_message(_verdict_nudge(passed)))
                         self._persist()
                         last_signature = None
                         repeat_count = 0
