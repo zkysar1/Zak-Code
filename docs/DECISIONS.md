@@ -28298,9 +28298,9 @@ and the grant in the environment of the commands the model runs. It does not rea
    more environments stops none of them. The children that are not pinned include hook commands, the
    status-line command, the run-end command and the framework's own signal and mode scripts (each
    built with the settings block overlaid, ADR-0212), MCP server processes (`os.environ` plus the
-   server's own `env`), the best-of verifier (the operator's `verify_command`, which inherits
-   `os.environ`) and the CLI's own `git`, `tmux`, process-listing, install, update and process-kill
-   calls. None of them is a command the model chooses.
+   server's own `env`), the best-of verifier (`verify_command`, which a `.env` file can set and
+   which inherits `os.environ`) and the CLI's own `git`, `tmux`, process-listing, install, update
+   and process-kill calls. None of them is a command the model chooses.
 3. A pane of a tmux server that is already running. It inherits the server's environment, not the
    launching process's: a grant the person typed does not reach it, and a value the server was
    started with does. That was so before this change and is unchanged.
