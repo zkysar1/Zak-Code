@@ -33,7 +33,8 @@ from zakcode.tools.base import (
 from zakcode.tools.builtins.update_plan import (
     _CHALLENGED_HINT,
     _COMPLETE_HINT,
-    _LOOP_COMPLETE_HINT,
+    _LOOP_PASS,
+    _PLAN_COMPLETE,
     PLAN_TOOL_NAMES,
     STEP_DONE_ARG,
     STEP_DONE_NUDGE,
@@ -342,14 +343,14 @@ async def test_a_step_of_a_paged_skill_is_not_closed_inside_a_call(tmp_path: Pat
 
 @pytest.mark.parametrize(
     ("loop_skill", "rail"),
-    [("", _COMPLETE_HINT), ("cycle loop", _LOOP_COMPLETE_HINT.format(skill="cycle"))],
+    [("", _COMPLETE_HINT), ("cycle loop", _PLAN_COMPLETE + _LOOP_PASS.format(skill="cycle"))],
     ids=["request", "loop"],
 )
 async def test_closing_the_last_step_says_the_plan_is_complete_with_the_verdict_rail(
     tmp_path: Path, loop_skill: str, rail: str
 ) -> None:
-    # The receipt's verdict rail (ADR-0108, ADR-0392) goes with the line: the plan line that
-    # follows has no loop version, so the loop's rail is the only one that names the loop.
+    # The receipt's verdict rail (ADR-0108, ADR-0392) goes with the line; the plan line that
+    # follows reads the same pass sentence (ADR-0447).
     loop, _write_tool, session = _loop(
         tmp_path,
         [

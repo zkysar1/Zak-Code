@@ -35,12 +35,13 @@ from zakcode.tasks import TaskNetwork
 from zakcode.tools.base import ToolContext
 from zakcode.tools.builtins.update_plan import (
     _COMPLETE_HINT,
-    _LOOP_COMPLETE_HINT,
+    _LOOP_PASS,
+    _PLAN_COMPLETE,
     UpdatePlanTool,
 )
 
 DONE = [{"title": "a", "status": "done"}, {"title": "b", "status": "done"}]
-LOOP_RAIL = _LOOP_COMPLETE_HINT.format(skill="work-loop")
+LOOP_RAIL = _PLAN_COMPLETE + _LOOP_PASS.format(skill="work-loop")
 
 
 def _ctx(loop_skill: Callable[[], str] | None = None) -> ToolContext:
@@ -65,7 +66,7 @@ async def test_a_plan_finished_in_a_loop_session_gets_the_loop_rail() -> None:
 async def test_the_loop_rail_names_the_skill_without_its_arguments() -> None:
     # Session.loop_skill is "<name> <args>"; the rail is about the skill, not how it was called.
     result = await UpdatePlanTool().execute({"tasks": DONE}, _ctx(lambda: "orchestrate loop"))
-    assert result.hint == _LOOP_COMPLETE_HINT.format(skill="orchestrate")
+    assert result.hint == _PLAN_COMPLETE + _LOOP_PASS.format(skill="orchestrate")
 
 
 async def test_every_receipt_that_reports_a_finished_plan_carries_the_loop_rail() -> None:
@@ -174,4 +175,4 @@ async def test_a_plan_finished_after_the_hook_names_the_loop_gets_the_loop_rail(
     assert loop.session.loop_skill == ""
     assert await _run(loop, "one step", streamed=streamed) == "completed"
     assert loop.session.loop_skill == "cycle loop"
-    assert finished_rails == [_COMPLETE_HINT, _LOOP_COMPLETE_HINT.format(skill="cycle")]
+    assert finished_rails == [_COMPLETE_HINT, _PLAN_COMPLETE + _LOOP_PASS.format(skill="cycle")]

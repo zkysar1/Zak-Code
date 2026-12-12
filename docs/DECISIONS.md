@@ -28247,3 +28247,68 @@ restarting `since`, a join, a call or a leave not refreshing `updated_at`, a sec
 one session resetting its count, the join or the leave able to raise, and the exit or the session
 swap keeping the field or the registry. Each was applied with the tests green before it, turned them
 red, was restored byte for byte and left them green.
+
+## ADR-0447: a plan finished in a typed skill turn names the skill on all three finished-plan rails
+
+Status: accepted. 2026-12-12. Amends ADR-0108 and ADR-0392 (closes the third item of its "Not
+covered"). Related: ADR-0110 and ADR-0112 (the plan's request anchor), ADR-0205 and ADR-0208 (when the
+per-call line is silent).
+
+Context. Three rails speak once a plan is finished: `update_plan`'s receipt, the per-call "[plan] Plan
+complete" line the loop sends on every later call of the turn, and the bare-status rail that answers a
+completion ending on the plan's status. Only the receipt knew a loop session (ADR-0392); all three
+otherwise send the model back to "the user's original request". A typed `/<skill>` turn anchors that
+request as "/<skill> (typed skill turn)" (ADR-0112), so in such a turn the rails asked the model to
+answer a command. Read on 2026-12-12 in three transcripts of unattended sessions of a host framework:
+31 finished-plan rails reached the model, 26 of them ADR-0108's and 5 the loop's. After the 26, the
+model went on with a tool call 17 times, ended its turn on text 7 times (one ended "Verdict:
+/<skill> succeeded … No action is needed", with the work the skill had handed it undone), and twice a
+compaction came next. Two of the three sessions' stored state read `loop_skill` empty and the plan's
+request "/<skill> (typed skill turn)"; the third had a loop named and its request anchored on a message
+from the harness.
+
+Decision.
+1. `PlanContext.skill` holds the skill a typed `/<skill>` turn was running when it anchored the plan,
+   else empty. It is set where the request is (`_anchor_request`) and kept with the plan.
+2. `finished_plan_pass(loop_skill, network)` in `update_plan.py` is the one reading the three rails
+   share: the loop's sentence while `Session.loop_skill` names a loop (ADR-0392's words, unchanged),
+   else the skill's sentence while the plan's context names a skill, else `""`, which keeps ADR-0108's
+   wording. A named loop wins: it is the hook's word for what comes next.
+3. The skill's sentence: "This turn runs the /<skill> skill, so the plan was one pass of its work, not
+   a deliverable: do not report that it is finished. Do what /<skill>, or the skill it handed over to,
+   says comes next — its next step, its re-entry or its close." Like the loop's, it says nothing about
+   a request or a verdict. "The skill it handed over to" allows for a skill that ends by starting
+   another.
+4. The receipt is "Plan complete — every step is terminal. " followed by the sentence. The per-call
+   line keeps its first sentence and the step counts, and the sentence replaces "Answer the user's
+   original request now". The bare-status rail keeps its status line, and the sentence replaces
+   "Re-read the user's ORIGINAL request". ADR-0205's and ADR-0208's silences are read first, as
+   before, and the bare-status rail is still asked once per turn.
+5. `_LOOP_COMPLETE_HINT` becomes `_PLAN_COMPLETE` plus `_LOOP_PASS`, with the same text, so the loop's
+   words exist once.
+
+Alternatives rejected. Anchoring a typed skill turn's plan on the skill's body: the body is a procedure,
+and a rail that says "answer" still asks for an answer. Leaving the request empty in such a turn: the
+rail's wording, not its quote, is what the session acted on. No rail in such a turn: ADR-0108 measured
+what a small model does with silence after a finished plan.
+
+Not covered. A typed skill whose work is answering a question now gets the skill's sentence; its next
+step is still the answer, but the rail no longer names one. A skill a turn-end hook delivers in the
+middle of a turn does not re-anchor the plan; it names the session's loop, and the loop's sentence wins.
+
+Not verified. That sessions opened by a typed skill go on with the skill's work after a finished plan
+instead of ending the turn on a status. To read after the roll, per session: the share of finished-plan
+rails followed by a turn that ends on text, against the 7 of 26 above.
+
+The proof. `tests/test_plan_complete_skill_rail.py` (21 tests): the shared reading (a typed skill, a
+loop, a loop named in a typed skill turn, a request, a blank loop name, no network); the bare-status
+rail's ADR-0108 form for a request; the receipt in a typed skill turn, with a named loop, and for a
+plain request; and, through both turn paths, the skill anchored by a typed skill turn and not by a
+plain one, the per-call line and the bare-status rail naming the skill in a typed skill turn and the
+loop in a loop session, and the request's wording on both for a plain turn.
+`tests/test_plan_complete_loop_rail.py` and `tests/test_plan_step_done.py` read the loop's receipt
+through the new constants. Four mutants, each run against the new file by the host's mutation harness:
+the shared reading ignoring the skill (6 tests red), the per-call line ignoring the shared reading
+(6 red), the bare-status rail left on ADR-0108's wording at both turn paths (4 red), and the anchor not
+recording the skill (6 red). Each was applied with the tests green before it, turned them red, was
+restored byte for byte and left them green.
