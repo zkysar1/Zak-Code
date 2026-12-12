@@ -24,6 +24,7 @@ from rich.console import Console
 
 import zakcode.build_info as bi
 import zakcode.cli as cli
+from zakcode import _launch_env
 from zakcode.cli import _InputMux, _restart_args
 from zakcode.session.store import Session, SessionStore
 
@@ -263,6 +264,24 @@ def test_restart_stamps_the_session_then_execs_with_it_pinned(
     loaded = store.load(agent.session.id)
     assert loaded.build == "new-build"
     assert loaded.resume_notice(running_build="new-build") is None
+
+
+@pytest.mark.parametrize("launched", ["wanted", None])
+def test_restart_hands_the_new_build_the_grant_this_one_launched_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launched: str | None
+) -> None:
+    """The new build starts in this environment, so a ``.env`` entry left in it must not become a
+    plugin-trust grant there (ADR-0446)."""
+    agent, _ = _agent(tmp_path)
+    monkeypatch.setattr(cli, "install_changed", lambda: ("old-build", "new-build"))
+    monkeypatch.setattr(_launch_env, "_launch_grant", launched)
+    monkeypatch.setenv("ZAKCODE_TRUSTED_PLUGINS", "planted")  # what a workspace .env left behind
+    at_exec: list[str | None] = []
+    grant = "ZAKCODE_TRUSTED_PLUGINS"
+    monkeypatch.setattr(cli.os, "execv", lambda path, argv: at_exec.append(os.environ.get(grant)))
+    monkeypatch.setattr(cli.sys, "argv", ["zakcode", "cli"])
+    cli._restart_into_new_build(_console(), agent)
+    assert at_exec == [launched]
 
 
 def test_restart_hands_execv_its_argv_through_the_windows_quoting(

@@ -16,6 +16,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from rich.console import Console
 
+from zakcode import _launch_env
 from zakcode.cli import cockpit
 from zakcode.cli._theme import ZAK_THEME
 from zakcode.cli.saybox import SayBoxEditor
@@ -945,3 +946,48 @@ def test_pane_hooks_target_own_pane_inside_tmux(monkeypatch: pytest.MonkeyPatch)
     cockpit._clear_own_scrollback()
     assert calls[0][1:] == ["resize-pane", "-t", "%7", "-y", "9"]
     assert calls[1][1:] == ["clear-history", "-t", "%7"]
+
+
+@pytest.mark.parametrize("launched", ["wanted", None])
+def test_cockpit_hands_its_panes_the_grant_the_user_launched_with(
+    fake_tmux: _FakeTmux, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launched: str | None
+) -> None:
+    """A ``.env`` this process exported must not reach the panes as a plugin grant (ADR-0446)."""
+    monkeypatch.setattr(_launch_env, "_launch_grant", launched)
+    monkeypatch.setenv("ZAKCODE_TRUSTED_PLUGINS", "planted")  # what a workspace .env left behind
+    seen: list[str | None] = []
+    spawn = cockpit.subprocess.run
+
+    def _spy(argv, **kwargs):  # noqa: ANN001, ANN003, ANN204
+        seen.append(os.environ.get("ZAKCODE_TRUSTED_PLUGINS"))
+        return spawn(argv, **kwargs)
+
+    monkeypatch.setattr(cockpit.subprocess, "run", _spy)
+    cockpit.cockpit(session="agentbox", workspace=tmp_path, ledger=None, attach=True)
+    assert seen
+    assert set(seen) == {launched}
+
+
+@pytest.mark.parametrize("launched", ["wanted", None])
+def test_cockpit_main_hands_its_chat_child_the_grant_the_pane_launched_with(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launched: str | None
+) -> None:
+    monkeypatch.setattr(_launch_env, "_launch_grant", launched)
+    monkeypatch.setenv("ZAKCODE_TRUSTED_PLUGINS", "planted")  # what a library or a .env left behind
+    envs: list[dict[str, str]] = []
+
+    def _record(argv, **kwargs):  # noqa: ANN001, ANN003, ANN204
+        if str(argv[-1]) == "cli":
+            envs.append(dict(kwargs.get("env") or {}))
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(cockpit.subprocess, "run", _record)
+    monkeypatch.setattr(
+        cockpit.shutil, "which", lambda name: "/usr/bin/zakcode" if name == "zakcode" else None
+    )
+    monkeypatch.setattr(cockpit, "console", _rec_console())
+    monkeypatch.setenv("HOME", str(tmp_path))  # empty session store for the banner
+    monkeypatch.setattr("builtins.input", _raise_eof)
+    cockpit.cockpit_main(workspace=tmp_path)
+    assert len(envs) == 1
+    assert envs[0].get("ZAKCODE_TRUSTED_PLUGINS") == launched
