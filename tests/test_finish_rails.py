@@ -181,6 +181,15 @@ async def test_a_flagged_gap_becomes_a_plan_step_and_is_done_before_the_finish()
     seeded = [t for t in session.task_network.leaves() if t.title.startswith("Reviewer flagged")]
     assert seeded and seeded[0].origin == "harness" and seeded[0].status == "done"
     assert provider.calls == 6  # plan, judge, answer, review (gap), plan, answer — one review
+    # ADR-0431: the verdict is on the trace; the seeded step's close above is its label.
+    (review,) = result.trace.of_kind("review")
+    assert review.detail == "flagged"
+    assert review.data == {
+        "gate": "plan_review",
+        "approved": False,
+        "source": "model",
+        "issues_chars": len(gap),
+    }
 
 
 @pytest.mark.asyncio
@@ -218,6 +227,9 @@ async def test_plan_review_fails_open_on_an_unparseable_verdict() -> None:
     result = await loop.arun_turn("are there .tar.gz files in the drive?")
     assert result.stop_reason == "completed" and result.degraded is False
     assert _nudges(session, REVIEW_PHRASE) == []
+    # ADR-0431: the approval is the judge failing open, and the trace says so.
+    (review,) = result.trace.of_kind("review")
+    assert review.detail == "approved" and review.data["source"] == "error"
 
 
 @pytest.mark.asyncio
@@ -243,3 +255,5 @@ async def test_plan_review_holds_on_the_streaming_path() -> None:
     done = events[-1]
     assert done.stop_reason == "completed" and done.open_steps == 0
     assert len(_nudges(session, REVIEW_PHRASE)) == 1
+    (review,) = done.trace.of_kind("review")  # ADR-0431, streaming twin
+    assert review.detail == "flagged" and review.data["gate"] == "plan_review"

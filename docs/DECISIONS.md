@@ -27056,6 +27056,17 @@ with `escalated` true is one the classifier got wrong). A deep verdict carries n
 nothing moves a deep turn down; a deep turn that ran on the deep coder but never needed to is not
 measured here. A clean turn whose classifier was consulted now has a non-empty trace.
 
+Amended 2026-11-30 (ADR-0431, after this ADR's review). `escalated` alone is not the whole label. A
+`quick_code` verdict still yields to the context-size guard on every iteration
+(`classify_main_turn`), so a quick turn whose context passes the guard's fraction moves to
+`deep_code` with `escalated` false, and only a later `route` event to `deep_code` shows it. So a
+quick verdict was overruled when `stop.escalated` is true or a later `route` event names
+`deep_code`; the two are different labels (a struggle signal against a context that grew), and a
+reader keeps them apart. A trace file's `turn_<n>` counts the trace files already on disk, so it
+matches the session's turn order only when tracing was on from the session's first turn. A
+`context_frac` of 1.0 can mean the window was unknown or the token count failed, not a full
+window; a reader drops those rows or treats the value as missing.
+
 Not verified. No trace from a served workspace has been read since; how many turns consult the
 classifier, and how often a quick verdict escalates, are not measured.
 
@@ -27064,7 +27075,6 @@ event with its category, `source="model"`, no skill, the request length and a co
 its `stop` event has `escalated` false; the streaming twin notes the event with a fail-up verdict's
 `source`; and `Agent._classify_difficulty` returns `fast_path`, `provider_error` and
 `invalid_output` on a long request, a provider error and output that is not JSON.
-
 
 ## ADR-0430: a skill's re-entry can be answered by a pointer while its body is still whole in the conversation (opt-in)
 
@@ -27163,6 +27173,43 @@ the vetoed-stop door with the option on, one body and then a pointer, and with a
 in the conversation a pointer straight away; and the Skill tool handing the caller's check only to
 a resolver that takes it, with the result carrying both flags.
 
+## ADR-0431: the fresh-eyes reviewer's verdict goes on the turn's trace, with whether the judge answered
+
+Status: accepted. 2026-11-30. Adds one trace event and one verdict field; every gate is unchanged.
+
+Context. The fresh-eyes plan review (ADR-0117, on by default) and the completion review (off unless
+`completion_review_attempts` is set) both call `AgentLoop._completion_critic`, which asks one judge
+(`binary_judge`) whether a finishing turn covers the request. Each review notes an `intervention`
+event before it runs, but not what the judge said. A flag is visible only as the plan step it seeds
+(`Reviewer flagged: …`); an approval is visible nowhere. And `binary_judge` fails open: a provider
+error or an unparseable answer returns `approved=True`, the same verdict a judge that read the work
+and found no gap would give. So nobody can count how often the reviewer flags, how often a flag was
+right, or how often an approval was really a failed call. ADR-0128, ADR-0193/0194 and ADR-0265
+record costly wrong flags; how common they are is not known. These counts decide whether the review
+can move to a small trained judge or to rules.
+
+Decision.
+- `BinaryVerdict` gains `source`: `"model"` when a judge answered, `"error"` when `binary_judge`
+  failed open. `vote_binary` reports `"error"` only when every judge in the vote failed. It defaults
+  to `"model"`, so a verdict built before this keeps working.
+- `_completion_critic` takes `gate` (`"completion_review"` by default; the plan review passes
+  `"plan_review"`) and notes one `review` event per judge call: its detail is `approved` or
+  `flagged`, and its data holds `gate`, `approved`, `source` and `issues_chars`. The issues' text is
+  not copied onto the trace. The step a flag seeds is titled with it, and is in the session's plan.
+
+Consequences. With `trace_dir` set, every review is counted: approvals, flags, and approvals that were
+a failed call. A flag's label is already kept: the seeded step is later closed as done (the gap was
+real) or cancelled (the reviewer was wrong), in the session's plan history. An approval has no
+label here, since nothing records a gap the reviewer missed. A test stub that replaces
+`_completion_critic` must accept the `gate` keyword.
+
+Not verified. No trace from a served workspace has been read since; the flag rate and how flags end
+are not measured.
+
+The proof. `tests/test_finish_rails.py` pins a flagged plan review's `review` event (gate, approval,
+`source="model"`, the issues' length), an unparseable verdict's `review` event (`approved`,
+`source="error"`), and the streaming twin's flag. `tests/test_judge.py` pins `source` on an answer, on
+the fail-open path, and on a vote, which is `"error"` only when every judge failed.
 
 ## ADR-0432: a stored user message says who wrote it, and the transcript returns that
 
