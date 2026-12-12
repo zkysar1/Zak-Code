@@ -115,23 +115,59 @@ _COMPLETE_HINT = (
     "with the conclusion or verdict, then the evidence the steps produced."
 )
 
+#: How this tool's receipt opens when the plan was a pass of other work (ADR-0447): the pass
+#: sentence below follows it.
+_PLAN_COMPLETE = "Plan complete — every step is terminal. "
+
 #: Verdict rail for a session that runs a loop (ADR-0392). A turn-end hook has named the skill
 #: that re-enters this session's loop (``Session.loop_skill``, ADR-0187), so a finished plan was
 #: one pass of that loop and no request is waiting on it. Served loop sessions given the rail
 #: above went looking for one: they added steps to deliver a final verdict on "the original
 #: request" and re-read rules about answering it. This rail names the loop and says nothing about
 #: a request or a verdict, because those words were what the sessions acted on.
-_LOOP_COMPLETE_HINT = (
-    "Plan complete — every step is terminal. This session runs the /{skill} loop, so the plan was "
-    "one pass of it, not a deliverable: do not report that it is finished. Do what /{skill} says "
+_LOOP_PASS = (
+    "This session runs the /{skill} loop, so the plan was one pass of it, not a deliverable: do "
+    "not report that it is finished. Do what /{skill} says comes next — its next step, its "
+    "re-entry or its close."
+)
+
+#: Verdict rail for a plan finished in a typed ``/<skill>`` turn (ADR-0447). The turn's "request"
+#: is a command, not a question: an unattended session opened by a typed skill kept that anchor
+#: for the whole turn, every finished plan was told to answer it, and the session answered that
+#: the skill had succeeded and ended its turn instead of going on with the work the skill had
+#: handed it.
+#: The rail names the skill, says nothing about a request or a verdict (ADR-0392's reason), and
+#: allows for the skill having handed over to another.
+_SKILL_PASS = (
+    "This turn runs the /{skill} skill, so the plan was one pass of its work, not a deliverable: "
+    "do not report that it is finished. Do what /{skill}, or the skill it handed over to, says "
     "comes next — its next step, its re-entry or its close."
 )
 
 
+def finished_plan_pass(loop_skill: str, network: TaskNetwork | None) -> str:
+    """What a finished plan's rails say when the plan was one pass of other work (ADR-0447): the
+    loop's sentence once a turn-end hook has named the session's loop (ADR-0392), the skill's when
+    the plan was anchored by a typed ``/<skill>`` turn, else ``""``: the plan answers a person's
+    request (ADR-0108). ONE reading, shared by this tool's receipt and the loop's two finished-plan
+    rails, so the three cannot disagree. A named loop wins: it is the hook's word for what comes
+    next."""
+    loop = str(loop_skill or "").split()
+    if loop:
+        return _LOOP_PASS.format(skill=loop[0])
+    skill = network.context.skill.split() if network is not None else []
+    if skill:
+        return _SKILL_PASS.format(skill=skill[0])
+    return ""
+
+
 def _complete_hint(ctx: ToolContext) -> str:
-    """The verdict rail for this session: the loop's once a hook has named one (ADR-0392)."""
-    loop = (ctx.loop_skill() if ctx.loop_skill is not None else "").split()
-    return _LOOP_COMPLETE_HINT.format(skill=loop[0]) if loop else _COMPLETE_HINT
+    """The verdict rail for this session: the loop's once a hook has named one (ADR-0392), the
+    skill's in a typed skill turn (ADR-0447), else the request's (ADR-0108)."""
+    passed = finished_plan_pass(
+        ctx.loop_skill() if ctx.loop_skill is not None else "", ctx.task_network
+    )
+    return _PLAN_COMPLETE + passed if passed else _COMPLETE_HINT
 
 
 #: Challenge rail (ADR-0116): the harness just REOPENED a step the model closed on a null
