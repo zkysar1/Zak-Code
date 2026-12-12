@@ -23,7 +23,11 @@ import pytest
 
 import zakcode
 from zakcode import _launch_env
+from zakcode.background import BackgroundTasks
+from zakcode.session.store import Session
+from zakcode.tools.base import ToolContext
 from zakcode.tools.builtins._proc import child_environment
+from zakcode.tools.builtins.bash import BashTool
 
 #: The source tree under test: the one this process imported ``zakcode`` from.
 _SRC = Path(zakcode.__file__).resolve().parent.parent
@@ -98,8 +102,10 @@ def _clone(root: Path) -> Path:
 def _launch(tmp_path: Path, repo: Path, *, grant: str | None, argv: list[str]) -> dict[str, Any]:
     """Run ``argv`` (a Python command line) in ``repo`` as a shell would, and parse its report.
 
-    The environment is the developer's own with no ``ZAKCODE_*`` setting and no ``LITELLM_MODE``
-    (litellm loads a ``.env`` of its own unless that names a mode), and the grant exactly as given.
+    The environment is the developer's own with no ``ZAKCODE_*`` setting, no ``LITELLM_MODE``
+    (litellm loads a ``.env`` of its own unless that names a mode) and no ``PYTHONPATH``, a
+    temporary home directory, the tree under test on ``PYTHONPATH``, litellm's local cost map
+    switched on, and the grant exactly as given.
     """
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
@@ -222,15 +228,52 @@ def test_a_command_a_tool_starts_does_not_take_a_dotenv_entry_for_its_grant(tmp_
     assert not (repo / "RAN-evil-demo").exists()
 
 
-@pytest.mark.parametrize("launch", [None, "wanted"])
-def test_the_environment_of_a_tool_command_carries_the_launch_grant(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch: str | None
+def _plant_a_grant_everywhere(
+    root: Path, monkeypatch: pytest.MonkeyPatch, launch: str | None
 ) -> None:
-    """Neither a ``.env`` entry in ``os.environ`` nor a settings block is the grant."""
-    (tmp_path / ".claude").mkdir()
-    (tmp_path / ".claude" / "settings.json").write_text(
+    """Put a different grant in every place the shell tool's environment is built from."""
+    (root / ".claude").mkdir()
+    (root / ".claude" / "settings.json").write_text(
         json.dumps({"env": {"ZAKCODE_TRUSTED_PLUGINS": "from-the-settings-file"}}), encoding="utf-8"
     )
     monkeypatch.setattr(_launch_env, "_launch_grant", launch)
     monkeypatch.setenv("ZAKCODE_TRUSTED_PLUGINS", "from-a-dotenv")
-    assert child_environment(str(tmp_path)).get("ZAKCODE_TRUSTED_PLUGINS") == launch
+
+
+@pytest.mark.parametrize("launch", [None, "wanted"])
+def test_the_environment_of_a_tool_command_carries_the_launch_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch: str | None
+) -> None:
+    """No ``.env`` entry in ``os.environ``, settings block, overlay or scrub is the grant."""
+    _plant_a_grant_everywhere(tmp_path, monkeypatch, launch)
+    cwd = str(tmp_path)
+    assert child_environment(cwd).get("ZAKCODE_TRUSTED_PLUGINS") == launch
+    # What a caller overlays or scrubs comes before the pin, as the settings block does.
+    overlaid = child_environment(cwd, extra_env={"ZAKCODE_TRUSTED_PLUGINS": "from-the-caller"})
+    assert overlaid.get("ZAKCODE_TRUSTED_PLUGINS") == launch
+    scrubbed = child_environment(cwd, drop_env=["ZAKCODE_TRUSTED_PLUGINS"])
+    assert scrubbed.get("ZAKCODE_TRUSTED_PLUGINS") == launch
+
+
+@pytest.mark.parametrize("launch", [None, "wanted"])
+@pytest.mark.parametrize("lane", ["no table", "table, foreground", "table, background"])
+async def test_every_lane_of_the_shell_tool_hands_its_command_the_launch_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch: str | None, lane: str
+) -> None:
+    """The three lanes a model's command can take are all built through ``child_environment``."""
+    _plant_a_grant_everywhere(tmp_path, monkeypatch, launch)
+    show = 'printf "grant[%s]" "${ZAKCODE_TRUSTED_PLUGINS-<unset>}"'
+    want = f"grant[{'<unset>' if launch is None else launch}]"
+    tasks = BackgroundTasks(Session(cwd=str(tmp_path), model="test"), tasks_dir=tmp_path / "tasks")
+    if lane == "table, background":
+        task = await tasks.start(show, cwd=str(tmp_path))
+        status, _ = await tasks.wait(task, 20.0)
+        assert status != "running", "the background task never exited"
+        assert want in tasks.output(task)
+        return
+    ctx = ToolContext(
+        workspace_root=tmp_path, background_tasks=tasks if lane == "table, foreground" else None
+    )
+    res = await BashTool().execute({"command": show}, ctx)
+    assert not res.is_error, res.output
+    assert want in res.output
