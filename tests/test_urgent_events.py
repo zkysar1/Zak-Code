@@ -650,6 +650,42 @@ class _Timed(_Recording):
         return await super().acomplete(messages, **kwargs)
 
 
+class _SleepSpy:
+    """Records every ``asyncio.sleep`` the loop makes, WITHOUT changing when it ends.
+
+    A bound wait is the ONE thing the urgent pacing does that a wall clock cannot
+    separate from delivery work: on a loaded runner the work between two provider
+    calls can outlast the bound with no wait at all, which is what made the
+    first-delivery control flake (CI run 48603150824, windows-latest, gaps of
+    0.562 s and 0.672 s against a 0.2 s floor). The spy therefore does NOT swallow
+    the sleep — it lets it run for real, because a control that skips the wait
+    would measure a runner that never waits — but it brackets each wait with the
+    production stamp ``loop._urgent_delivered_at`` (set by the delivery code via
+    ``time.monotonic``) so a wait can be attributed to the delivery that made it:
+    ``stamp_before`` None => the FIRST delivery (nothing stamped yet);
+    ``stamp_before`` set => the second delivery waiting out its own bound. The
+    sleep's own ``delay`` is the bound the code computed, so it is runner-speed
+    independent. Delegating everything else keeps the rest of the loop's ``asyncio``
+    use untouched.
+    """
+
+    def __init__(self, loop: Any) -> None:
+        self._loop = loop
+        self.waits: list[dict[str, Any]] = []
+
+    async def sleep(self, delay: float) -> None:
+        before = self._loop._urgent_delivered_at
+        try:
+            await sys.modules["asyncio"].sleep(delay)
+        finally:
+            self.waits.append(
+                {"delay": delay, "stamp_before": before, "stamp_after": self._loop._urgent_delivered_at}
+            )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(sys.modules["asyncio"], name)
+
+
 def _urgent_call(n: int) -> LLMResult:
     """A distinct call per batch: three identical outcomes in a row are a stuck signal."""
     return LLMResult(text="", tool_calls=[ToolCall(id=f"u{n}", name="urgent", arguments={"n": n})])
@@ -786,13 +822,35 @@ async def test_a_second_delivery_waits_out_the_bound_instead_of_skipping_it(
         tmp_path,
         tools=[_StageUrgent(tmp_path, [[_event(1)], [_event(2)]])],
     )
+    spy = _SleepSpy(loop)
+    monkeypatch.setattr(loop_module, "asyncio", spy)
 
     await loop.arun_turn("begin")
 
     assert len(_perceived(session)) == 2, "the second event was skipped, not delivered"
     assert "hello 2" in _all_text(provider.seen[-1])
-    assert provider.at[1] - provider.at[0] < 0.2, "control: the FIRST delivery waited"
-    assert provider.at[2] - provider.at[1] >= 0.25, "the second came inside the bound"
+    # The control reads the WAIT the production code makes, not the wall clock between
+    # provider calls: on a loaded runner the delivery work alone can outlast any
+    # wall-clock floor with no wait at all (the flake this replaces: CI run 48603150824,
+    # windows-latest, gaps of 0.562 s and 0.672 s against a 0.2 s floor). Each wait is
+    # attributed by the production stamp it brackets: stamp_before None => the FIRST
+    # delivery (nothing stamped yet); stamp_before set => the second delivery waiting out
+    # its own bound. The first delivery has no bound to wait out, so it sleeps NOTHING; a
+    # first delivery that waits out the bound (the mutation this control exists to catch)
+    # sleeps at least the bound before its call and fails here. The floor tracks
+    # _URGENT_INTERVAL_S, not a hardcoded second.
+    bound = loop_module._URGENT_INTERVAL_S
+    first_delivered_waits = [w for w in spy.waits if w["stamp_before"] is None]
+    assert not first_delivered_waits, (
+        f"control: the FIRST delivery waited {first_delivered_waits} before its call"
+    )
+    second_delivered_waits = [w for w in spy.waits if w["stamp_before"] is not None]
+    assert len(second_delivered_waits) == 1, (
+        "the second delivery did not wait out the bound exactly once"
+    )
+    assert second_delivered_waits[0]["delay"] >= bound - 0.05, (
+        f"the second delivery's wait {second_delivered_waits[0]['delay']} was not the bound"
+    )
 
 
 @pytest.mark.asyncio
