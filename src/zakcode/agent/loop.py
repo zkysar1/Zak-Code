@@ -230,6 +230,7 @@ from zakcode.session.observation_inbox import (
     observation_pending,
     read_observation,
     render_observation,
+    urgent_event_ids,
     urgent_path,
 )
 from zakcode.session.say_inbox import (
@@ -274,7 +275,7 @@ from zakcode.tools.base import (
     ToolResult,
     ToolSpec,
 )
-from zakcode.tools.builtins.read_rule import rule_text, would_point
+from zakcode.tools.builtins.read_rule import EDITED_HEAD, pinned_in_prompt, rule_text, would_point
 from zakcode.tools.builtins.update_plan import (
     PLAN_ADVANCE,
     PLAN_TOOL_NAMES,
@@ -2406,6 +2407,22 @@ _VETO_LAP_WORK_CALLS = 3
 #: hook keeps Claude Code's unbounded contract.
 _VETO_STALL_THRESHOLD = 3
 
+#: How many times the ADR-0438 work-lap reset can start the fence over in one turn.
+#: Without a ceiling, a model that makes even one new call per lap resets ``_vetoes_without_skill``
+#: every time and the fence never trips: the probe at head 12d742522464 ran 60 iterations this way.
+#: Twelve resets per turn: a lap of work after the twelfth no longer starts the count over, so a
+#: model that runs no skill is ended three skill-naming vetoes later.
+_VETO_LAP_RESET_CEILING = 12
+
+#: How many stops of a rule-lookup loop a turn-end hook may send back, with no work call but
+#: lookups between them, before the loop compacts its context (ADR-0422). The doom guard and
+#: the lookup-only bound stop such a loop, and every vetoed stop resets them, so on a loop
+#: whose hook vetoes every stop nothing else ever ends it. Measured 2026-11-28 on a worker
+#: session: one pinned rule asked for 16 times in 37 minutes, two pointer answers and a
+#: doom-loop stop the hook sent back, five times over. A second trip with still no work
+#: between ends the turn as ``veto_stall`` instead: compaction did not end the loop either.
+_LOOKUP_VETO_FENCE = 2
+
 
 def skill_reentry_in(reason: str) -> tuple[str, str] | None:
     """The ``(skill, args)`` a turn-end hook's continuation asks the loop to re-enter with, or
@@ -3564,6 +3581,15 @@ class AgentLoop:
         # the net instead of cancelling it. Per turn, like the fence.
         self._veto_stall_cause = ""
         self._veto_delivered: str | None = None
+        # The lookup-loop fence (ADR-0422): stops of a rule-lookup loop a hook sent back with
+        # nothing but lookups between them, and whether the fence has compacted since the last
+        # work call. Per turn; a work call that is not a lookup starts both over.
+        self._lookup_vetoes = 0
+        self._lookup_compacted = False
+        # Why the next compaction check compacts whatever the size (ADR-0422), or None. Taken
+        # by that check: this turn's next call or, when the turn ended first, the next turn's
+        # start.
+        self._compact_due: str | None = None
         # Work calls this loop has run (ADR-0196): successful calls to anything but the
         # plan, the skill tool and the wake-up. Never reset — the skill door compares two
         # readings of it, and only ever within one skill turn.
@@ -3573,6 +3599,7 @@ class AgentLoop:
         # turn had not made before, and the calls the turn has made (hashed). Per turn.
         self._lap_work_calls = 0
         self._lap_new_calls = 0
+        self._lap_resets = 0  # how many times the work-lap reset fired this turn
         self._turn_calls_seen: set[int] = set()
         #: Whether the last completion answered and then asked only to print (ADR-0217, amended).
         #: Read by the ephemeral tail of the very next call, which hands the print's result back;
@@ -4495,12 +4522,14 @@ class AgentLoop:
         happened or
         failed (``None`` when the threshold was not reached) so the streaming path can
         surface it — a silent transcript rewrite reads as memory loss to an operator
-        watching the session.
+        watching the session. A compaction the lookup-loop fence asked for (ADR-0422) runs
+        whatever the size.
         """
+        due, self._compact_due = self._compact_due, None
         if self.compactor is None:
             return None
         caps = self.provider.capabilities()
-        if not self.compactor.should_compact(
+        if due is None and not self.compactor.should_compact(
             self.session.messages,
             context_window=caps.context_window,
             count_tokens=self._count_tokens_anchored,
@@ -4519,7 +4548,7 @@ class AgentLoop:
         compacted, outcome = await self._compact_or_elide(trigger="auto")
         if not compacted:
             return f"compaction failed — {outcome}; continuing with the full history"
-        return f"context near the window — {outcome}"
+        return f"{due or 'context near the window'} — {outcome}"
 
     def _ask_for_report(self) -> None:
         """Ask a sub-agent for its report, once (ADR-0412): the rail joins the conversation, and
@@ -4597,12 +4626,18 @@ class AgentLoop:
         needs no reset. ``read_rule`` closes its text with a line naming the rule, so a contained
         copy is the rule as it reads now, with or without a note after it.
         """
+        return self._tool_result_holds(text) or any(
+            is_carried_rules(message) and text in message.text for message in self.session.messages
+        )
+
+    def _tool_result_holds(self, text: str) -> bool:
+        """True if a tool result in the conversation contains ``text``, the carried rules message
+        not counted (ADR-0417): ``read_rule`` sends a rule's text once when only that message
+        holds it."""
         return any(
             isinstance(block, ToolResultBlock) and text in block.output
             for message in self.session.messages
             for block in message.blocks
-        ) or any(
-            is_carried_rules(message) and text in message.text for message in self.session.messages
         )
 
     def _note_rule_read(self, name: str) -> None:
@@ -4618,12 +4653,14 @@ class AgentLoop:
         (ADR-0386).
 
         ``messages`` is the compacted list about to be installed. A rule goes when this session
-        asked ``read_rule`` for it, it is still in the registry, it is not pinned in the prompt
-        (``alwaysApply``, ADR-0105), and no tool result in ``messages`` still holds its text.
+        asked ``read_rule`` for it, it is still in the registry, the prompt does not hold its text
+        pinned (:func:`pinned_in_prompt`: ``alwaysApply``, ADR-0105, and never a copy taken after
+        an edit to its file, ADR-0420), and no tool result in ``messages`` still holds its text.
         Most-asked first, then most recently asked, within :data:`_CARRY_RULES_FRACTION` of the
         window counted like the kept tail; a rule that does not fit is skipped and a smaller one
         after it can still go. The text is :func:`rule_text`'s, the one ``read_rule`` returns, so
-        the pointer's check finds it. A courtesy: never raises into a compaction.
+        the pointer's check finds it, behind :data:`EDITED_HEAD` for an edited rule as
+        ``read_rule`` sends it. A courtesy: never raises into a compaction.
         """
         registry = self._rule_registry
         if registry is None or not self.session.rule_reads:
@@ -4646,7 +4683,7 @@ class AgentLoop:
             used = cost(_CARRIED_RULES_HEAD)
             for name, _ in ranked:
                 rule = registry.get(name)
-                if rule is None or rule.always_apply:
+                if rule is None or pinned_in_prompt(rule, self._rules_in_prompt):
                     continue
                 text = rule_text(name, rule)
                 if text is None or any(
@@ -4655,6 +4692,10 @@ class AgentLoop:
                     for block in message.blocks
                 ):
                     continue
+                if getattr(rule, "edited", False):
+                    # Newer than the copy the prompt holds: carried behind the line that says
+                    # so, as read_rule sent it (ADR-0420).
+                    text = EDITED_HEAD.format(name=name) + text
                 need = cost(text)
                 if used + need > budget:
                     continue
@@ -7146,6 +7187,10 @@ class AgentLoop:
                 # prompter -- never a prompt no one can answer. The turn continues.
                 assert self.permission_policy is not None  # unattended() guarantees a policy
                 mode = self.permission_policy.mode.value
+                # ADR-0116: this output is BUILT after the redaction pass above, from the
+                # unredacted call arguments — re-scrub it before it reaches the transcript,
+                # the session file and the observer.
+                safe_question = redact_credential_tokens(question)[0]
                 block.is_error = True
                 block.output = (
                     "await_user has no operator to wait for: this session is unattended "
@@ -7153,9 +7198,9 @@ class AgentLoop:
                     "will resume a waiting turn. Make the decision yourself and continue, or "
                     "record it for later review (a note, or a plan step marked blocked with what "
                     "it waits on) -- do not call await_user again. "
-                    f"Your question was: {question or 'unspecified'}"
+                    f"Your question was: {safe_question or 'unspecified'}"
                 )
-                block.data = {"awaiting_refused": True, "question": question}
+                block.data = {"awaiting_refused": True, "question": safe_question}
                 self._note(
                     "intervention",
                     f"await_user refused -- unattended session ({mode}); the loop continues",
@@ -7178,6 +7223,9 @@ class AgentLoop:
             # The model ACTED (ADR-0196). Keeping the plan, loading a skill and re-arming the
             # wake-up are not acts on a skill's instructions; anything else that ran is.
             self._work_calls += 1
+            if call.name != "read_rule":
+                self._lookup_vetoes = 0  # the lookup-loop fence starts over (ADR-0422)
+                self._lookup_compacted = False
         self._count_stretch_io(call, block)  # ADR-0405
         if call.name in _READ_TOOLS and not block.is_error:
             raw_path = call.arguments.get("path") or call.arguments.get("file_path") or ""
@@ -8313,7 +8361,9 @@ class AgentLoop:
         # one-line index). ``save_rule`` has no parameter for the flag and refuses a description
         # with any line break, so a rule it saves is plain. A rule file the model writes with its
         # file tools inside the workspace can carry ``alwaysApply: true``, and from the next
-        # session that rule is pinned and sources a figure (ADR-0044, residual).
+        # session that rule is pinned and sources a figure (ADR-0044, residual). An edit that
+        # changes a loaded rule's body and adds the flag counts sooner: the next ``read_rule`` of
+        # that rule keeps the edited copy in the registry read below (ADR-0420).
         pinned = list(self._prompt_input_items.get("identity", {}).values())
         if self._rule_registry is not None:
             for name in self._rule_registry.names():
@@ -8518,7 +8568,9 @@ class AgentLoop:
             return ""  # empty scores = could not judge (fail-open); high overall = sound plan
         weakest = sorted(card.scores.items(), key=lambda kv: kv[1])[:2]
         weak_line = "; ".join(f"{name} {round(value * 100)}%" for name, value in weakest)
-        note = f" — {card.notes}" if card.notes else ""
+        # ADR-0116: this string is APPENDED to the tool output after the redaction pass ran,
+        # and ``notes`` is model-generated — re-scrub before it reaches the transcript.
+        note = f" — {redact_credential_tokens(card.notes)[0]}" if card.notes else ""
         return (
             f"[plan critique] A decomposition judge scored this plan "
             f"{round(card.overall * 100)}% against the goal (weakest: {weak_line}){note}. "
@@ -8924,6 +8976,7 @@ class AgentLoop:
         stuck_took_action: bool,
         allow_veto: bool = True,
         replied: bool = False,
+        lookup: bool = False,
     ) -> str | None:
         """Run TURN_END hooks at a vetoable break site (the Stop-hook seam, T2/T3).
 
@@ -8938,7 +8991,10 @@ class AgentLoop:
         that just failed; and a veto that names a skill re-entry after
         :data:`_VETO_STALL_THRESHOLD` such vetoes were honoured with no skill call between
         them is refused, ending the turn as ``veto_stall`` with a wake-up left behind (the
-        fence, ADR-0187). Observe-only hooks (``register_turn_end_observer``) fire on EVERY
+        fence, ADR-0187). A second fence counts the stops ``lookup`` marks, a rule-lookup
+        loop's: the :data:`_LOOKUP_VETO_FENCE`-th veto of one with only lookups between
+        compacts the context before the turn goes on, and the next such trip ends the turn as
+        ``veto_stall`` (ADR-0422). Observe-only hooks (``register_turn_end_observer``) fire on EVERY
         turn end, vetoable or not. ``allow_veto=False`` is a turn end the caller has decided is
         final (a quota refusal on a turn a client waits on, ADR-0393): the observers run, no
         veto-capable hook is asked. ``replied`` says the reply that ended the turn had visible
@@ -9005,22 +9061,30 @@ class AgentLoop:
         if stop_reason == "completed" and (
             self._lap_new_calls or self._lap_work_calls >= _VETO_LAP_WORK_CALLS
         ):
-            # ADR-0438: the lap that has just ended did real work and the model ended it in
-            # words. That is not the spin the fence is for, so the fence starts over, as it
-            # does for the model's own skill call. A stop the guards raised (stuck, a doom
-            # loop, a provider error) is a spin by their own judgment: never a work lap.
-            if self._vetoes_without_skill:
-                self._note(
-                    "intervention",
-                    f"the lap that ended held {self._lap_work_calls} work calls, "
-                    f"{self._lap_new_calls} of them new to the turn — the turn-end fence "
-                    f"starts over (it had counted {self._vetoes_without_skill})",
-                    kind="veto_lap_work",
-                    calls=self._lap_work_calls,
-                    new=self._lap_new_calls,
-                    vetoes=self._vetoes_without_skill,
-                )
-            self._vetoes_without_skill = 0
+            # ceiling on resets so a model that makes one new call per lap cannot
+            # keep the fence from ever tripping. Without it the probe ran 60 iterations.
+            if self._lap_resets >= _VETO_LAP_RESET_CEILING:
+                # The ceiling is reached: do NOT reset. Fall through to the fence check below,
+                # which will trip on the next veto if the count is at or past the threshold.
+                pass
+            else:
+                # ADR-0438: the lap that has just ended did real work and the model ended it in
+                # words. That is not the spin the fence is for, so the fence starts over, as it
+                # does for the model's own skill call. A stop the guards raised (stuck, a doom
+                # loop, a provider error) is a spin by their own judgment: never a work lap.
+                if self._vetoes_without_skill:
+                    self._note(
+                        "intervention",
+                        f"the lap that ended held {self._lap_work_calls} work calls, "
+                        f"{self._lap_new_calls} of them new to the turn — the turn-end fence "
+                        f"starts over (it had counted {self._vetoes_without_skill})",
+                        kind="veto_lap_work",
+                        calls=self._lap_work_calls,
+                        new=self._lap_new_calls,
+                        vetoes=self._vetoes_without_skill,
+                    )
+                self._vetoes_without_skill = 0
+                self._lap_resets += 1
         if reentry is not None and self._vetoes_without_skill >= _VETO_STALL_THRESHOLD:
             # The fence (ADR-0187): the hook asks for a skill re-entry AGAIN after that many
             # were honoured and the model ran no skill at all. Re-prompting is the spin
@@ -9047,6 +9111,39 @@ class AgentLoop:
             )
             self._arm_stall_net()
             return None
+        if lookup:
+            # The lookup-loop fence (ADR-0422): the stop came from a loop of rule lookups, and the
+            # guards that stopped it start over at every veto. Such asks grow with the context
+            # held since the last compaction, so compact at the fence; a second trip with still
+            # no work between ends the turn, as the ADR-0187 fence does.
+            self._lookup_vetoes += 1
+            if self._lookup_vetoes >= _LOOKUP_VETO_FENCE and self._lookup_compacted:
+                self._veto_stall = True
+                self._veto_stall_cause = stop_reason
+                self._note(
+                    "intervention",
+                    f"a rule-lookup loop was sent back {self._lookup_vetoes} times again after its "
+                    "context was compacted, with no work call between — ending the turn "
+                    "(veto_stall) instead of re-prompting",
+                    kind="veto_stall",
+                    lookup=True,
+                    vetoes=self._lookup_vetoes,
+                )
+                self._arm_stall_net()
+                return None
+            if self._lookup_vetoes >= _LOOKUP_VETO_FENCE:
+                self._compact_due = (
+                    f"a rule-lookup loop was sent back {self._lookup_vetoes} times with no work "
+                    "call between"
+                )
+                self._note(
+                    "intervention",
+                    f"{self._compact_due} — compacting the context before the next call",
+                    kind="lookup_loop_compact",
+                    vetoes=self._lookup_vetoes,
+                )
+                self._lookup_vetoes = 0
+                self._lookup_compacted = True
         # A veto opens a NEW turn for per-turn skill state (ADR-0048): the hook that vetoed
         # is telling the model to do more work, and that work may be a skill it already
         # loaded — a perpetual-loop framework's mandated re-entry is exactly that. Reset
@@ -9058,6 +9155,7 @@ class AgentLoop:
         # ADR-0438: this refusal ends the lap; the next one is counted from here.
         self._lap_work_calls = 0
         self._lap_new_calls = 0
+        # NOTE: _lap_resets is NOT reset here — it is per-turn, not per-lap.
         # ADR-0205: the stop is refused and the turn goes on. If it was taken on a FINISHED plan,
         # remember which, so that plan's "answer now" line stays silent (see
         # :meth:`_plan_reminder`) for as long as the board holds exactly it. Any refusal counts,
@@ -9577,7 +9675,10 @@ class AgentLoop:
         self._persist()
         self._note("intervention", f"urgent perception {eid} delivered mid-turn", kind="urgent")
         logger.info(
-            "observation inbox: delivered urgent perception %s (%d chars)", eid, len(rendered)
+            "observation inbox: delivered urgent perception %s (%d chars) events=%s",
+            eid,
+            len(rendered),
+            urgent_event_ids(envelope),
         )
         return True
 
@@ -9704,6 +9805,7 @@ class AgentLoop:
         turn_started = time.monotonic()
         await self._fire_session_start_once()
         self._elide_ended_skill_bodies()  # before the compactor measures (ADR-0045)
+        self._compact_due = None  # a lookup loop's compaction is for its own turn (ADR-0422)
         await self._maybe_compact()
         self._reset_stale_or_completed_plan()
         self._anchor_request(user_text)  # ADR-0110: a fresh plan knows what it is for
@@ -9771,11 +9873,14 @@ class AgentLoop:
         self._vetoes_without_skill = 0  # the ADR-0187 fence's count; a skill call resets it
         self._lap_work_calls = 0  # ADR-0438: the fence's lap, and the calls the turn has made
         self._lap_new_calls = 0
+        self._lap_resets = 0  # ceiling on work-lap resets, per turn
         self._turn_calls_seen.clear()
         self._hook_governs_turn_end = False  # ADR-0208: every turn starts ungoverned
         self._veto_stall = False
         self._veto_stall_cause = ""
         self._veto_delivered = None
+        self._lookup_vetoes = 0  # the lookup-loop fence (ADR-0422), per turn
+        self._lookup_compacted = False
         provider_error_vetoes = 0  # CONSECUTIVE hook-vetoed provider-error re-entries (ADR-0181)
         refusal_ends_turn = False  # this turn's provider_error is a quota refusal it ends on
         length_continuations = 0  # finish_reason="length" auto-continuations (parity #5)
@@ -9819,6 +9924,7 @@ class AgentLoop:
             skill_pages_for=self._skill_pages_for_delivery,  # whole when it fits (ADR-0192)
             rule_registry=self._rule_registry,  # read_rule's source (None = rules disabled)
             in_context=self._tool_output_in_context,  # read_rule's repeat check (ADR-0372)
+            in_tool_results=self._tool_result_holds,  # read_rule, carried text (ADR-0417)
             last_tool_output=self._last_tool_output,  # read_rule: after its pointer (ADR-0381)
             in_prompt=self._rules_in_prompt,  # read_rule: a rule pinned whole there (ADR-0387)
             note_rule_read=self._note_rule_read,  # read_rule's ask count, for the carry (ADR-0386)
@@ -11177,6 +11283,7 @@ class AgentLoop:
                     veto_count=turn_end_vetoes,
                     turn_assistant=turn_assistant,
                     stuck_took_action=stuck.took_action,
+                    lookup=lookup_rules(signature) is not None,
                 )
                 if prompt is not None:
                     turn_end_vetoes += 1
@@ -11332,6 +11439,7 @@ class AgentLoop:
                     veto_count=turn_end_vetoes,
                     turn_assistant=turn_assistant,
                     stuck_took_action=stuck.took_action,
+                    lookup=stuck.last_was_lookup_only,
                 )
                 if prompt is not None:
                     self._note(
@@ -11514,6 +11622,7 @@ class AgentLoop:
             turn_started = time.monotonic()
             await self._fire_session_start_once()
             self._elide_ended_skill_bodies()  # before the compactor measures (ADR-0045)
+            self._compact_due = None  # ADR-0422 — see _run_turn (buffered twin)
             compaction = asyncio.ensure_future(self._maybe_compact())
             async for waiting in self._statuses_until(compaction):  # ADR-0100
                 yield waiting
@@ -11574,11 +11683,14 @@ class AgentLoop:
             self._vetoes_without_skill = 0  # the ADR-0187 fence's count; a skill call resets it
             self._lap_work_calls = 0  # ADR-0438: the fence's lap, and the turn's calls
             self._lap_new_calls = 0
+            self._lap_resets = 0  # ceiling on work-lap resets, per turn
             self._turn_calls_seen.clear()
             self._hook_governs_turn_end = False  # ADR-0208: every turn starts ungoverned
             self._veto_stall = False
             self._veto_stall_cause = ""
             self._veto_delivered = None
+            self._lookup_vetoes = 0  # the lookup-loop fence (ADR-0422), per turn
+            self._lookup_compacted = False
             # CONSECUTIVE hook-vetoed provider-error re-entries (ADR-0181)
             provider_error_vetoes = 0
             length_continuations = 0  # finish_reason="length" auto-continuations (parity #5)
@@ -11624,6 +11736,7 @@ class AgentLoop:
                 skill_pages_for=self._skill_pages_for_delivery,  # whole when it fits (ADR-0192)
                 rule_registry=self._rule_registry,  # read_rule's source (None = rules disabled)
                 in_context=self._tool_output_in_context,  # read_rule's repeat check (ADR-0372)
+                in_tool_results=self._tool_result_holds,  # read_rule, carried text (ADR-0417)
                 last_tool_output=self._last_tool_output,  # read_rule: after its pointer (ADR-0381)
                 in_prompt=self._rules_in_prompt,  # read_rule: a rule pinned whole there (ADR-0387)
                 # read_rule's ask count, for the carry (ADR-0386)
@@ -13391,6 +13504,7 @@ class AgentLoop:
                         veto_count=turn_end_vetoes,
                         turn_assistant=turn_assistant,
                         stuck_took_action=stuck.took_action,
+                        lookup=lookup_rules(signature) is not None,
                     )
                     if prompt is not None:
                         turn_end_vetoes += 1
@@ -13604,6 +13718,7 @@ class AgentLoop:
                         veto_count=turn_end_vetoes,
                         turn_assistant=turn_assistant,
                         stuck_took_action=stuck.took_action,
+                        lookup=stuck.last_was_lookup_only,
                     )
                     if prompt is not None:
                         self._note(
