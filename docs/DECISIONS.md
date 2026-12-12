@@ -28210,3 +28210,50 @@ restarting `since`, a join, a call or a leave not refreshing `updated_at`, a sec
 one session resetting its count, the join or the leave able to raise, and the exit or the session
 swap keeping the field or the registry. Each was applied with the tests green before it, turned them
 red, was restored byte for byte and left them green.
+
+## ADR-0445: the spend gate counts a stream that did not finish, and a price that is not finite is no price
+
+Status: accepted. 2026-12-10.
+
+Context. The spend gate (`providers/spend_gate.py`) refuses a model call once the cap is spent, and the
+streamed path charged it only after the chunk loop ran to its end. A stream that had sent a chunk and then
+did not finish (its reader stopped reading, the connection broke, a gap outlasted the stall bound, the call
+was cancelled) was booked by the Anthropic account pool, at the usage it had reported or unpriced, and
+counted by nothing in the gate. Measured 2026-12-10 against `main` at 0bcfcc7 with a fake stream: each of
+the four endings left `unpriced_calls` at 0 and `spent_usd` at 0.0, so the health view showed nothing
+unpriced against the cap while calls that could be billed went uncounted.
+
+The second gap is the price itself. `_coerce_cost` returned a NaN or a positive infinite `response_cost` as
+it found it (a negative infinity already read as 0.0). The gate and the pool refuse a figure that is not
+finite, but the usage record carried it on: every sum that took it was not finite either, a NaN added
+nothing to the `max_cost_usd` ceiling and did not count as unpriced, an infinity tripped that ceiling at
+once, and the session file wrote the figure as `null`, which the store then refused to load
+(`SessionCorruptError`).
+
+Decision.
+1. A stream that sent at least one chunk and did not finish is charged to the gate where the pool books it:
+   at the usage it had reported, else as one unpriced call. No price is estimated from what arrived. Both
+   are counted before `astream` closes its chunk stream, so neither depends on how that close behaves: one
+   that waited and let a cancel out would drop what came after it. litellm's own stream wrapper lets none
+   out (it shields the close and catches `BaseException` there, read in 1.86.2), so this is defence and not
+   a loss seen with litellm.
+2. A call that fails before its first chunk is not counted, as the pool does not book it.
+3. `_coerce_cost` reads a NaN, an infinite price, or a number too large for a float as 0.0, like any other
+   junk. The usage is then priced from litellm's price map by its tokens, and marked `cost_unpriced` when
+   the model has no price.
+
+Alternatives rejected. Estimating a cut stream's cost from the chunks received: the gate never guesses a
+price, and the provider may bill more than arrived. Counting a call that failed before its first chunk: such
+a failure is often a refusal before any work (a credit refusal, a refused key, a refused field), which would
+count calls that were never billed. Refusing a figure that is not finite in `Usage` itself: the figure seen
+to get in is the reply's `response_cost`, and it is stopped where that is read.
+
+Consequences. `unpriced_calls` in `/sidecar/health` now also counts a stopped or broken stream; it adds no
+spend and refuses nothing. A cut stream that had reported usage adds that cost to `spent_usd`, so the soft
+trip can fire from it.
+
+Not claimed. That the figure for a cut stream that had reported usage is the whole bill: it is what had been
+reported by then. That a call that failed, stalled or was cancelled before its first chunk was not billed.
+That a session already saved with a `null` price loads: nothing here repairs one. That a price in litellm's
+own map is finite: only the reply's `response_cost` is read through `_coerce_cost`.
+

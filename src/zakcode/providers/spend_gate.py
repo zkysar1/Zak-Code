@@ -23,9 +23,11 @@ Once armed:
   runs no loop and answers the refusal at once. Tools, files, ``/sidecar/health`` and
   ``/run/stop`` are never refused, and the process never exits: a tripped Mind stays up and
   answers each turn with the refusal.
-* :meth:`SpendGate.charge` adds each answered call's cost. When ``spent`` first reaches
-  ``cap - reserve`` it calls the soft-trip hook ONCE, and the app starts the run's graceful
-  ending with reason ``mind_budget_cap``. The reserve is what that ending may spend.
+* :meth:`SpendGate.charge` adds each answered call's cost, and the cost of a stream that sent a
+  chunk and did not finish: the usage it had reported, else one unpriced call (ADR-0445). When
+  ``spent`` first reaches ``cap - reserve`` it calls the soft-trip hook ONCE, and the app starts
+  the run's graceful ending with reason ``mind_budget_cap``. The reserve is what that ending may
+  spend.
 
 ``spent = max(base + counted, floor)``. ``base`` is the floor when the gate armed, ``counted``
 is what this process charged since, and ``floor`` is the newest value the vessel pushed. The
@@ -339,7 +341,7 @@ class SpendGate:
             )
 
     def charge(self, usage: Any) -> None:
-        """Count one answered call. ``usage`` is a :class:`~zakcode.usage.Usage` or None."""
+        """Count one answered or cut call. ``usage`` is a :class:`~zakcode.usage.Usage` or None."""
         with self._lock:
             if not self._armed:
                 return
