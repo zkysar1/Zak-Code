@@ -115,7 +115,7 @@ groups are listed individually; pure helpers are noted at the end).
 | TaskCreateTool | Create a background/tracked task (task spec/description) | yes | Planned | P2 | M4 | State (FS), indirect NET/PROC. |
 | TaskGetTool | Fetch a task's status/details (`task_id`) | yes | Planned | P2 | M4 | State (FS). |
 | TaskListTool | List tracked tasks (filters) | yes | Planned | P2 | M4 | State (FS). |
-| TaskOutputTool | Retrieve a task's output (`task_id`) | yes | Implemented | P2 | M4 | State (FS). ADR-0191: status, exit code and the last 64KB of a background command's output; `block` waits (default 30 s, max 600 s). Background commands only — sub-agents stay synchronous. |
+| TaskOutputTool | Retrieve a task's output (`task_id`) | yes | Implemented | P2 | M4 | State (FS). ADR-0191: status, exit code and the last 64KB of a background command's output; `block` waits (default 30 s, max 600 s). Background commands only — sub-agents stay synchronous. ADR-0428: an unknown id is answered with whose ids it reads (the session's own, 9 hex characters); a delegation naming a finished task sends the child its facts. |
 | TaskStopTool | Stop/cancel a running task (`task_id`) | yes | Implemented | P2 | M4 | State (FS), PROC. ADR-0191: kills the background command's whole process group (by handle, or by pid after a restart). |
 | TaskUpdateTool | Update a task's fields/status (`task_id`, fields) | yes | Planned | P2 | M4 | State (FS). |
 | TeamCreateTool | Create a multi-agent team (team spec) | yes | Planned | P2 | M4 | State (FS), NET. Multi-agent orchestration. |

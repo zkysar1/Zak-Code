@@ -5,7 +5,10 @@ conversation, or pinned in the system prompt) reads nothing new, and each can na
 so the doom guard's repeat test (ADR-0391) never sees a repeat. Measured 2026-11-20 on a served
 fleet: one worker session sent 374 such single-call completions in 90 minutes, 344 answered by a
 pointer, and no guard fired. The third such completion in a row is answered unexecuted, but only
-when every rule it asks for would get a pointer: a first read and ``refresh=true`` always run.
+when every rule it asks for would get a pointer: a first read, and a ``refresh=true`` ask its text
+goes out for, always run. A refresh answered by a pointer is counted as a plain lookup is
+(ADR-0426): measured 2026-11-28 on one worker session, 212 asks in a row over 28 minutes, five
+rules in turn, and of 76 asks for two of them 71 were refreshes answered by that pointer.
 
 Tracker-level tests pin the counting, read_rule-level tests pin that the loop's prediction is the
 tool's own decision, and loop-level tests pin the refusal on BOTH turn paths.
@@ -126,13 +129,36 @@ def test_an_error_answer_ends_the_run() -> None:
     assert tracker.lookup_only_run == 0
 
 
-def test_a_refresh_is_never_due_and_never_counted() -> None:
+def test_a_refresh_answered_by_a_pointer_is_counted_and_due_at_the_bound() -> None:
+    """A refresh while the copy an earlier one sent is held is answered by a pointer (ADR-0413):
+    it reads nothing new, so it counts as a plain lookup does (ADR-0426)."""
+    tracker = _tracker()
+    _answered(tracker, _ask("a", n=1, refresh=True))
+    _answered(tracker, _ask("b", n=2, refresh=True))
+    assert tracker.lookup_only_run == 2
+    assert tracker.lookup_only_due(_ask("c", n=3, refresh=True))
+    assert tracker.lookup_only_due([*_ask("c", n=3), *_ask("a", n=4, refresh=True)])
+    _answered(tracker, [*_ask("c", n=3), *_ask("a", n=4, refresh=True)])  # mixed, all pointers
+    assert tracker.lookup_only_run == 3
+
+
+def test_a_refresh_its_text_goes_out_for_ends_the_run() -> None:
     tracker = _tracker()
     _answered(tracker, _ask("a", n=1))
     _answered(tracker, _ask("b", n=2))
-    assert not tracker.lookup_only_due(_ask("a", n=3, refresh=True))
-    _answered(tracker, _ask("a", n=3, refresh=True))  # even flagged, it is an ask on purpose
+    _answered(tracker, _ask("a", n=3, refresh=True), pointers=(False,))  # the text again
     assert tracker.lookup_only_run == 0
+    assert not tracker.lookup_only_due(_ask("b", n=4, refresh=True))
+
+
+def test_a_refused_refresh_is_a_lookup_refusal() -> None:
+    tracker = _tracker()
+    _answered(tracker, _ask("a", n=1, refresh=True))
+    _answered(tracker, _ask("b", n=2, refresh=True))
+    _refused(tracker, _ask("c", n=3, refresh=True))
+    assert tracker.last_signals == [SIG_LOOKUP_ONLY]
+    assert tracker.last_was_lookup_only and not tracker.last_was_plan_only
+    assert tracker.lookup_only_run == 3 and tracker.plan_only_run == 0
 
 
 def test_any_other_tool_in_the_completion_ends_the_run_and_is_never_due() -> None:
@@ -206,7 +232,11 @@ def test_what_the_rails_say_is_true_of_what_was_counted() -> None:
     )
     assert "current step is 2 'Run the tests': apply the rules you have to it" in text
     assert "or answer in text if the work is done" in text
-    assert "refresh=true returns a rule's text only if you need its exact wording" in text
+    assert (
+        "refresh=true sends a rule's text again once, and while that copy is in your context "
+        "another refresh sends nothing new" in text
+    )
+    assert "only if you need its exact wording" not in text
     assert "plan tools" not in text and "print" not in text
     assert tracker.lookup_only_message(None).count("Apply the rules you have") == 1
     _refused(tracker, _ask("c", n=3))
@@ -398,6 +428,48 @@ async def test_a_model_cycling_through_rules_it_holds_ends_the_turn_stuck(stream
     assert probe.runs == 0
     if streamed:
         assert "idle bound: the calls were not executed" in _STATUSES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+async def test_a_model_cycling_through_refreshes_of_rules_it_holds_ends_the_turn_stuck(
+    streamed: bool,
+) -> None:
+    """The measured loop (ADR-0426): the rules it holds refreshed in turn, again and again. Each
+    first refresh sends the text marked; every later one gets the pointer to that copy, which the
+    bound counts, so the third such answer in a row is refused and the ladder stops the turn."""
+    script = [_plan_call(_steps("a", "b")), _judge_ok(), *_first_reads()]
+    script += [_rule_call(n, _RULES[n % 3], refresh=True) for n in range(3, 40)]
+    script += [_done(), _review_ok()]
+    session, loop, probe, stop_reason = await _turn(script, streamed)
+    assert stop_reason == "stuck"
+    results = _rule_results(session)
+    # Three first reads, three refreshes answered by the marked text, two by the pointer, then
+    # five refused, the fifth refusal the stop.
+    assert _kinds(results) == ["text"] * 6 + ["pointer"] * 2 + ["refused"] * 5
+    assert results[3].output.startswith("[sent again on refresh] Rule 'a-rule':\n# a-rule")
+    assert "was sent again on an earlier refresh=true ask" in results[6].output
+    assert "another refresh sends nothing new" in results[8].output
+    stops = [e for e in loop._trace.events if e.data.get("kind") == "stuck"]
+    assert stops and stops[-1].data.get("lookup_only") == 7
+    assert probe.runs == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+async def test_refreshes_between_real_steps_are_never_refused(streamed: bool) -> None:
+    """Positive control: two refreshes answered by pointers, then work, never reach the bound."""
+    script = [_plan_call(_steps("a", "b")), _judge_ok(), *_first_reads()]
+    for n in range(1, 5):
+        script += [_probe_call(n)]
+        script += [_rule_call(10 * n, "a-rule", refresh=True)]
+        script += [_rule_call(10 * n + 1, "b-rule", refresh=True)]
+    script += [_done(), _review_ok()]
+    session, loop, probe, stop_reason = await _turn(script, streamed)
+    assert stop_reason == "completed"
+    assert _kinds(_rule_results(session)) == ["text"] * 5 + ["pointer"] * 6
+    assert probe.runs == 4
+    assert not [e for e in loop._trace.events if e.data.get("kind") == "plan_only_bound"]
 
 
 @pytest.mark.asyncio

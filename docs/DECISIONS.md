@@ -10918,6 +10918,22 @@ closed, or its process killed while a tool batch runs can also leave calls unans
 session already saved in the old order is not repaired on load, so it stays refused until a
 compaction drops those messages.
 
+**Amendment (2026-12-04): a request pairs every tool call with a result, whatever the stored
+history holds.** The cases the amendment above leaves open (a turn cancelled, a stream closed or a
+process killed while a batch runs, and a session saved in the old order) are handled where a
+request is built. Before it translates a history, `LiteLLMProvider` puts each batch's results
+right after the message that made the calls, one per call and in the order of the calls, taking
+each from wherever it sits before the model's next response (calls that share an id take theirs
+in order, and of two results for one call the first is kept). A call with none gets a result
+saying that none was recorded. A result that answers no call of the assistant message before it
+is left out, since compaction can part an old-order batch and keep only its result
+(`_pair_tool_calls`, on the buffered and streamed paths; `BitNetProvider` has a translation of
+its own and is not changed). The stored history is not changed, so the record still shows what
+happened. Since these requests can no longer carry either shape, no special handling of those
+refusals is added; ADR-0181 already bounds the vetoes a provider error gets. Tests:
+`tests/test_unanswered_tool_calls.py`, against a gateway that refuses a mis-paired history,
+including a turn cancelled while its tool runs and a stream closed before it does.
+
 ## ADR-0188: function tools on the gpt-5.6 chat route ride with `reasoning_effort="none"`, a remedy the provider names is applied in place, and the sidecar signs the stop it raises
 
 **Status:** Accepted (2026-09-17)
@@ -16273,6 +16289,9 @@ called or the session id does not match).
 **Amended by ADR-0277 (2026-10-03):** the file also carries `plan`, the step to work on and when
 the plan last moved.
 
+**Amended by ADR-0444 (2026-12-10):** the file also carries `delegation`, the model calls of the
+sub-agents a `task` call runs, so a delegation no longer shows only as the parent's `tool` state.
+
 **Amended 2026-10-04 (a resumed session says how its last turn ended).** A process that resumes a
 session, as a build restart does, used to start its file with `last_turn: null`, so a restarted
 session that sat stopped at its prompt no longer said how its last turn had ended. It now carries
@@ -16892,6 +16911,9 @@ any other function: structured output's one caller, the server's raw `/complete`
 its call for no session, and the test checks that it reads no name that says session. The two
 options above are listed as library-only, and the test checks that nothing outside
 `zakcode/__init__.py` names them.
+
+**Amended by ADR-0444 (2026-12-10):** decision 5 holds for the file's own fields. The side calls of a
+sub-agent registered for a delegation are counted into `delegation`, as its other model calls are.
 
 ## ADR-0277: the status file says where the plan stands and when it last moved
 
@@ -22993,6 +23015,11 @@ Not verified.
 - A browser. The page's script ran under node against a live server, as ADR-0286's tests run it.
 - A real provider failing; the tests' providers raise.
 
+**Amended by ADR-0423 (2026-11-28):** a compaction that summarizes, and the elision it falls back
+to, first drop the `read_rule` asks a request does not carry, with their answers. An end moves back
+by the messages dropped before it, then with the messages it followed as above; after such a drop,
+an elision keeps every message but the dropped ones.
+
 ## ADR-0362: a page showing another chat keeps its chat list current, and says when a chat waits on a permission
 
 Status: accepted. 2026-11-04. Builds on ADR-0319 (the chat list, and viewing a chat that is not
@@ -26120,6 +26147,113 @@ Whether a model fills nested fields as well without the repeated prose was not m
 descriptions are on the outermost step in the same schema. A test holds each description to one
 occurrence and every level to the outer step's fields, with no constraint of its own.
 
+## ADR-0412: a sub-agent whose context fills reports to its parent instead of being summarized
+
+Status: accepted. 2026-11-26. Amends #751 (2026-10-09), which gave a delegated sub-agent the
+parent's compactor so that a child no longer dies at the window. It keeps that change's aim, an
+answer for the parent and not a stop, and ends the child there instead of letting it read on.
+
+Context. A sub-agent's loop runs with no iteration bound (`DEFAULT_MAX_ITERATIONS` is 0), and its
+parent's turn waits inside the `task` call until the child's turn ends. With the parent's
+compactor, a child that fills its window is summarized and goes on reading, and a summary keeps
+only a short account of what it read (ADR-0405), so it reads much of it again. ADR-0038 rejected a
+finite default iteration cap and a wall-clock cap, because a legitimate long task would hit
+them; this decision adds neither. The bound here is the child's own window, which the loop
+already measures: a delegate is one context of work, and what it did not get to is a narrower task
+the parent can delegate again.
+
+What was measured, before building. Eleven served sessions on local models, 72 h to 23:18Z on
+2026-11-26, from their transcripts (tool names, timestamps and counts only). 221 `task` calls; the
+parents waited 7,328 minutes inside them, 15% of the sessions' wall time; 83 waits ran 30 minutes
+or more, 53 an hour or more, 10 two hours or more. On three of those sessions, each child
+transcript linked to its call by start time: of the 21 children whose parent waited an hour or
+more, 13 had been summarized at least once. Their first summary came 9 to 101 minutes in, and
+they ran on after it for 7 to 172 minutes, 815 minutes in all. One child was summarized twice in
+83 minutes while its parent waited on a one-line code lookup.
+
+Decision.
+- `AgentLoop(report_at_window=True)` marks a sub-agent loop; `SubAgentRunner` sets it on every
+  child and nothing else does. Structural, like `turn_end_vetoable`, not a setting.
+- At the compaction threshold, `_maybe_compact` does not summarize such a loop. It adds one
+  `[harness]` rail asking for the report (what was found, with paths, line numbers and values, and
+  what was not reached), and the turn ends after the next reply with
+  `stop_reason="context_full"`. A tool called in that reply does not run; it gets a "Not executed"
+  result so the session stays resumable. At the threshold nothing is rewritten, so no PreCompact
+  hook fires there; the overflow recovery, and the room made before a second ask, compact as
+  they did before and fire it.
+- An overflow the threshold check did not see coming is still recovered in the call by the
+  existing ladder (`_recover_context`), and the first rung that makes room asks for the report on
+  the retried call. The compactor stays on the child for that reason only.
+- A reply to the ask with no text in it, or only whitespace, is no report: thinking took the room
+  the window left, or the model called a tool. It is asked once more, with the room a call the
+  window held down lacked (ADR-0310), and with thinking off where the provider takes that
+  override (`providers/thinking.py`): an OpenAI-compatible route (a bare model name, or an
+  `openai/`, `openai_like/`, `hosted_vllm/` or `text-completion-openai/` one) reached through a
+  configured `api_base` gets the switch as written, a Gemini model the lowest thinking budget it
+  accepts (2.5-pro cannot switch thinking off), and every other route, Anthropic and Ollama among
+  them, gets none, so there the second ask goes out with thinking as it was. A tool it
+  called gets a "Not executed" result. That first reply with no report did no work, so its unit
+  goes back to the shared iteration pool, as a discarded completion's does; a loop's own per-turn
+  cap still counts it (`IterationBudget.refund`). The reply to the second ask ends the turn
+  whatever it holds, so a child is asked at most twice; a retried call can come before it (the
+  overflow recovery's, or a retry of a discarded reply, next point), and so can the stops listed
+  under "Not done". When it holds no text either, the turn ends
+  `stop_reason="context_full_no_report"`, and that reply is not refunded.
+- Once the ask is made, no plan reminder, injected context or answered note rides the ephemeral
+  tail, so no other instruction outranks it. A reply discarded as degenerate, as a capped
+  restatement or as an apology spiral is still retried once behind its own rail (ADR-0018,
+  ADR-0368, ADR-0040), and the reply to that is handled as above.
+- The `task` tool tells the parent the child's context filled and it was asked for its report,
+  which ends the text (the text is every reply the child wrote), and that what it did not reach is
+  a task for a new, narrower sub-agent. A `context_full` child ran to its end for ADR-0382: the
+  same batch again gets the pointer, since it would fill the same window at the same place. The
+  pointer fires only while the earlier result, with that note, is still in the conversation.
+  `rerun=true` still runs it. For `context_full_no_report` the parent is told the text is not a
+  report (it is what the child wrote before, the output of the last tool it ran, or a line saying
+  it wrote nothing). That batch did not run to its end: the parent holds no report from it, so a
+  pointer would send it back to text that is not one, and the same batch runs again. The note
+  still tells the parent to narrow it.
+- ADR-0405's note that a summary is near is not given to a sub-agent: it is not summarized at the
+  threshold, so the note would be false, and the note suggests a sub-agent, which a child cannot
+  start.
+- A parent's own loop is unchanged: it is summarized at the threshold and reads on, and it is
+  told a summary is near as before.
+
+Not done, and not measured. How much of what a child read after its first summary went into its
+answer is not measured: the transcripts were read for metadata only. A child is given no notice
+before its window fills; the ask is the first it hears of it. The ask needs the compactor's
+threshold: a child with no compactor still dies at the window,
+as before. A child can still end with no report: when it answers both asks with no text
+(`context_full_no_report`), when the overflow ladder runs out (`provider_error`), when an
+iteration bound is spent before the ask is answered (`max_iterations`), when the report reply
+crosses a cost budget (`budget_exhausted`), or when it degenerates twice; a report cut at the
+output cap is delivered as cut. `context_full` is not a degraded stop: the report is the designed
+end of a delegate whose window filled. `context_full_no_report` is not marked degraded either:
+nothing reads a child's degraded flag, since the parent gets a child's turn only through
+`SubAgentResult`, which carries none. Thinking stays on for the second ask where the provider
+takes no thinking override, so there an empty second reply is likelier; that is not measured on
+such a provider. Whether parents delegate a narrower task, do the
+rest themselves, or stop is what the trial reads: per session, minutes waited in `task` calls,
+waits over an hour, and `context_full` ends, against each session's previous 72 h.
+
+The proof. `tests/test_subagent_compaction.py` drives the real delegation seam on a scripted
+small-window server: with compaction off the child still dies at the window (the control); at the
+threshold the child is asked once and its report is the answer, with reads left undone; blind to
+the size, the child runs into the window, the recovery compacts and the retried call is the
+report; a Write called in the report does not run; an empty reply and a tool-only reply are each
+asked once more, with thinking off, and the reply to that ends the turn, even when it is empty or
+a tool call again, and then the parent is told the child gave no report; a child with a plan reads
+the ask last; and a parent reading the same files itself is summarized and finishes every read. A
+loop built directly with `report_at_window`, buffered and streaming, ends its turn on the report,
+answers the Write called in it "Not executed", asks once more after a tool-only reply, a blank one
+and one the window held down, which it compacts first, and ends `context_full_no_report` on a
+second reply that is empty, blank or a tool call, which does not run; asking twice costs the
+shared pool what asking once does, whether the second reply is a report or not.
+`tests/test_task_tool.py` pins
+the parent's notes, the pointer for a repeated `context_full` batch and a second run for a
+`context_full_no_report` one, and `tests/test_summary_ahead.py` that the stretch which tells a
+parent loop a summary is near tells a sub-agent nothing.
+
 ## ADR-0413: a refresh sends a held rule's text once; the next refresh gets a pointer to that copy
 
 Status: accepted. 2026-11-27. Narrows the `refresh=true` way back to a rule's text (ADR-0379,
@@ -26265,6 +26399,51 @@ times, no loop-skill gate, a held wake-up replaced, cancelled, counted, or cance
 is spent, the bound lifted for turns that do nothing, the method renamed from under the REPL, the
 REPL speaking when refused, and one for each REPL and sentinel case above.
 
+## ADR-0415: the task tool's description tells the model to take a short step itself
+
+Status: accepted. 2026-11-27. Narrows when the `task` tool is reached for (ADR-0382, ADR-0397).
+
+Context. The description said "Use it to parallelize independent research or work" and nothing
+about what a delegation costs. A sub-agent starts with only its prompt and the always-on rules,
+and the parent's turn waits on the call (`NEVER_PARALLEL`). In the sessions measured below, each
+sub-agent ran on the same model as its parent.
+On a slow local model that wait is long, and the sub-agent's own calls compete with every other
+session for the same inference capacity. Measured from transcript metadata over the 24 hours to
+2026-11-27T16:00Z on eleven worker sessions sharing one local model: 48 `task` calls, and 1,460
+minutes in which a parent waited on one, about 9% of those sessions' wall time. The six sessions
+that delegated ran 36 sub-agents, which made 1,466 model calls of their own, about 15% of every
+model call the eleven sessions made. Fourteen of the runs were one lookup: read a file and report
+on it, list the records of one kind, find the files whose names carry an id, read one attribute of
+a process, find one pattern in one file. Two of those named a background task of the parent that
+was still running, which ADR-0397 now refuses. The other twelve made 652 model calls and kept
+their parents waiting 716 minutes, 15 to 107 minutes each (median 56), for an answer the parent
+could have read in one to three calls of its own. The remaining runs were independent reviews and
+research across many files, the work delegation is for.
+
+Decision. The description keeps its first and last sentences and between them says what a
+sub-agent costs and which steps to take directly (`DO_IT_YOURSELF`): a sub-agent knows only the
+prompt it is given, and the caller waits until it finishes, so a step the
+caller could take in a call or three costs it many calls and much longer; reading a file,
+searching for a name, listing records, and checking a process or one of the caller's own
+background tasks are named. It then names what delegation is for: work of many steps that does not
+need the caller's context, such as research across many files or a review that must not share the
+caller's reasoning, with independent subtasks put in one call so they run in parallel. Nothing is
+refused and the tool behaves as before: a short step can still be delegated.
+
+Alternatives rejected. A refusal keyed on the prompt's wording (a lookup and a review use the same
+verbs: the measured briefs of both said "read", "check" and "report"). A cap on a sub-agent's calls
+(it would cut the reviews and research the tool exists for along with the lookups, and it leaves the
+choice to delegate where it was). A line in the system prompt instead (the description is what the
+model reads when it picks the tool, and it reaches every caller of the tool whatever system prompt
+that caller composes).
+
+Consequences. The description grows from 283 to 741 characters in every request's tool list, in
+the cached prefix. Pinned in `tests/test_task_tool.py`: the description carries the paragraph, which
+names the four steps, what a sub-agent knows and that the caller waits, and the description still
+names the review and parallel uses after it and ends with the budget sentence. The effect is read on
+the same sessions once the build reaches them: the sub-agent runs that are one lookup, and the
+minutes parents wait on them.
+
 ## ADR-0416: a plan step closes inside the next call (`step_done`)
 
 Status: accepted. 2026-11-27. Builds on ADR-0237 (the pairing request), ADR-0371 (the plan line) and
@@ -26355,6 +26534,350 @@ the system prompt still give for a response with no other call to make. The rece
 line (`STEP_DONE_NUDGE`): a response that only closes a step costs a whole model call, so put `step_done` on
 the next step's first call.
 
+## ADR-0417: a rule carried across a compaction is sent as a tool result on its first ask
+
+Status: accepted. 2026-11-27. Narrows when `read_rule` answers with a pointer (ADR-0372, ADR-0379, ADR-0387);
+the carry itself (ADR-0386) is unchanged.
+
+Context. After a compaction the loop carries the texts of the rules the session read into one system message
+right after the summary (ADR-0386). The pointer's check, `_tool_output_in_context`, answers true when a tool
+result or that carried message holds the text, so the first ask after a compaction got `ALREADY_READ` ("is in
+your context from an earlier read_rule call") or `JUST_ASKED` ("was answered by the tool result just before
+this call"). Both are false in that state: no read_rule call and no tool result holds the text, only the
+carried system message does. Measured 2026-11-27, 06:00 to 18:15 UTC, from the transcripts of eleven
+unattended worker sessions on one local 27B model:
+- 357 `read_rule` asks: 245 answered with a pointer (69 percent), 53 refused by the lookup-only bound (15
+  percent), 57 with the rule text (16 percent).
+- Counted per compaction segment and rule: 96 rule-segments where the rule was never answered with its text
+  took 254 asks (158 beyond the first); 42 rule-segments where it was answered with its text took 104 asks (45
+  non-text asks after the text).
+- Responses whose only calls were `read_rule` took 4.2 percent of all model-response time (274 responses,
+  15,575 of about 374,000 seconds).
+- One session asked for one short rule 13 times in nine minutes this way, each answer a 237-byte pointer,
+  never the text.
+
+Decision.
+- A plain ask (not `refresh=true`) for a rule whose text is held only by the carried-rules message, with no
+  tool result holding it, is answered with the rule's text itself, the same `rule_text` string a first read
+  returns. That result now holds the text, so later asks get the existing pointers exactly as before.
+- `ToolContext` gets `in_tool_results`, a narrower sibling of `in_context` that reads tool results only; the
+  loop backs it with `_tool_result_holds`, and `_tool_output_in_context` is now that check or the carried
+  message, so its other users (the task tool) are unchanged. `_pointer_template` decides on `in_tool_results`,
+  and on `in_context` when a context does not set it, so a bare context or a test double behaves as before.
+- The pinned branch, the refresh path and the pointer count are unchanged. `would_point` calls
+  `_pointer_template`, so the lookup-only bound (ADR-0399) still refuses only an ask the tool would answer
+  with a pointer: in the carried-only state it is false.
+
+Alternatives rejected.
+- Reword the pointer to say where the carried copy is. `JUST_ASKED` already names the text's first and last
+  lines and the model still asked again.
+- Stop carrying rule texts. The carry saves the re-fetch for the rules the model applies without asking.
+- Send the text on every ask. Measured re-asks after a text are about one per rule per segment (45 over 42
+  rule-segments), so the pointers stay for those.
+
+Consequences. The first ask for a carried rule costs the rule's text once (bounded by `MAX_RULE_BODY_CHARS`)
+instead of a pointer and the asks that follow it. The carried copy stays in the conversation, so the text is
+held twice until the next compaction. Pinned in `tests/test_read_rule_carried_text.py`;
+`tests/test_carry_rules.py` now expects the text, then the pointer. To measure after the roll, on the same
+kind of sessions: the pointer and refusal shares of `read_rule` asks (69 and 15 percent before), runs of three
+or more pointers for one rule, and the share of model time in responses whose only calls are `read_rule` (4.2
+percent before).
+
+## ADR-0419: no fresh-eyes plan review in a session whose turn-end hook has named its loop
+
+Status: accepted. 2026-11-27. Narrows when the plan review (ADR-0117) runs; the review is unchanged.
+
+Context. Once a plan is finished, the fresh-eyes review reads the model's last answer against the
+turn's request and, on a gap, seeds a "Reviewer flagged" step that the plan gate then holds the turn
+for. A session whose turn-end hook has named its loop (`Session.loop_skill`, ADR-0187) has no
+request waiting on that answer: its turns are the loop's own passes and its turn end is the hook's
+(ADR-0392). There the review reads a pass's report against the loop's re-entry prompt, and the gaps
+it flags are gaps against that prompt. Measured on 11 served loop sessions over 102 session-hours on
+2026-11-27 (3,536 model responses, 301,221 model seconds): the review flagged a gap 25 times, and
+the 49 responses that followed, until the next call that was not a plan tool, a wakeup or an echo,
+took 8,299 seconds, 2.8% of all model time. The review's own model call on each finished plan is
+not in that figure.
+
+Decision. The review is not due once `Session.loop_skill` names a loop; an empty or blank name keeps
+it. A plan finished before any hook has named the loop is reviewed as before, so ADR-0208's first
+finish is unchanged.
+
+Consequences. In a session with a named loop a finished plan goes to the hook unreviewed: no review
+call, no seeded step, no plan-gate hold on one. Every other session keeps the review. Whether a loop
+pass ever had a real gap that the review caught and the hook would not have was not measured.
+Pinned in `tests/test_plan_review_loop_session.py` on both turn paths: a session with a named loop
+finishes its plan with no review call; an empty and a blank name are still reviewed; a session's
+first finish is reviewed and, once its hook has named the loop, its next turn's finish is not.
+Removing the new condition turns the four loop-session tests red and leaves the four controls green.
+ADR-0208's new-turn test no longer scripts a review call for its second turn, which runs after
+the first turn's hook has named the loop.
+
+## ADR-0420: `read_rule` answers with the rule's file as it reads now
+
+Status: accepted. 2026-11-28. Changes what `read_rule` returns for a rule whose file was edited
+after the session loaded it, and keeps that rule's new copy in the registry; the prompt and every
+other answer are unchanged.
+
+Context. The rule registry is read once, when the process starts, and the system prompt's rules are
+rendered from it. A rule file edited after that reached a running session only at its next restart:
+a pinned rule (ADR-0105) was answered with the pointer to the prompt's old copy (ADR-0387), and a
+rule read before was answered with the pointer to the old text (ADR-0379). Measured 2026-11-28 on
+eleven worker sessions behind one pod: a pinned rule's fix landed about three hours before, every
+session still held the copy it started with, and each of the 46 asks for it in those hours was
+answered with the pointer to that copy or refused as a repeat. The asks and the searches for what
+the old text named took 4.7 percent of all model time, up to 17.8 percent of one session's.
+
+Decision.
+- Before it answers, `read_rule` re-reads the rule's file (`reread_rule`). When the file still
+  names the same rule and its body changed, that copy replaces the registry's, so later asks are
+  answered against it and a compaction's carry (ADR-0386) reads it.
+- The new text goes out whatever the pointers would have said, behind a line saying it was changed
+  on disk after the session loaded it and replaces every earlier copy, the prompt's included. Every
+  later copy of it carries the same line, so a copy sent after a compaction says it too.
+- That holds when the conversation or the prompt already holds the new text, as after an edit and
+  a revert. An edited copy never counts as pinned in the prompt, since the prompt was rendered
+  before the edit and a block that only begins the same way is not its text. A compaction's carry
+  asks the same, so it carries an edited pinned rule too, behind the same line.
+- A file that is gone, unreadable, empty, or now names another rule leaves the loaded copy in
+  place. `would_point` (ADR-0399) reads the file the same way and changes nothing.
+- Discovery and the re-read parse a file with one function, so both read a rule the same way.
+
+Consequences. A fix to a rule reaches a running session the next time it asks for that rule, with
+no restart. The prompt is not re-rendered, so the cached prefix is untouched and the old pinned copy
+stays there: the marked text is what says which one is current. A session that never asks for the
+rule still sees only the old copy until its next start, where ADR-0260's notice names the change.
+Each ask now reads one small file. Pinned in `tests/test_read_rule_edited_on_disk.py`; eight
+mutations, each reverting one line of the re-read, its guards, the registry update, the mark, the
+`would_point` check or discovery's pinned flag, each turned the tests red. An edit and a revert, an
+edit that cuts the last line, and the carry are pinned there and in `tests/test_carry_rules.py`.
+
+## ADR-0421: a loop session's unread prose is cut at 2,500 characters and never continued
+
+Status: accepted. 2026-11-28.
+
+Context. A session running a loop skill answers tool results and the harness's own messages, and
+its turn-end hook refuses each stop so the loop goes on. Once the hook has continued a turn, a
+prose reply is read by no one: the hook answers it, and the model then does the work it described.
+Measured over three hours of eleven such sessions on one self-hosted 27B model (1,820 model-minutes;
+transcript times and sizes only), replies with no tool call took 254 minutes (13.9%), and the 23 of
+them over 2,000 characters took 116 of those minutes. A cap at 2,500 characters of prose before any
+tool call would have cut 18 replies, an estimated 55 minutes past the cap (each reply's minutes
+times its share of characters past the cap; thinking time is not separated out, so this is an upper
+bound), and 2 replies that called a tool after more than 2,500 characters of prose. Three replies
+that reached the output limit were continued ("Continue exactly where you left off"), and the
+continuations, prose again, took 20 more minutes.
+
+Amended the same day, after the first rollout. The floor passed only when a turn-end hook refused a
+`completed` stop. In one such session, 24.5 of the 36.1 model-minutes measured went to three prose
+replies of 15,000 to 16,000 characters, in a turn a person's message had opened. The plan gate,
+not the hook, kept sending that turn's replies back, so the floor never passed and nothing was cut.
+A review of the first fix found that a gate sending back a short preface with no tool call would
+pass the floor too, and the person's answer after the work would be cut.
+
+Decision.
+- The loop holds the floor from the moment a reply with text tries to end a turn and the turn goes
+  on, until a person speaks (a message delivered mid-turn) or the turn ends. A turn-end hook that
+  refuses the stop passes the floor on any such reply: the hook refusing it is the loop taking the
+  turn over. A gate that sends the reply back (the plan gate, or another) passes it only on a full
+  answer, one with more than the cap of text or one continued at the output limit; a shorter reply
+  may be a preface, and the answer may still be coming. The first answer of a turn is never
+  touched: whoever opened the turn may be waiting for it, and in a turn a person opened the answer
+  often comes after tool results. An answer cut off at the output limit and continued has not yet
+  tried to end the turn, so its continuation is the first answer too. That mark lasts one reply: a
+  continuation that calls a tool has not tried to end the turn either, and a person speaking before
+  it lands makes the next reply theirs. A turn that goes on after no
+  reply with text (silence, even after a preface earlier in the turn, which ends as `completed`
+  too; a provider error; a stall) has not answered them, so the floor does not pass.
+- While the loop holds the floor in a session with a loop skill, a streamed reply whose visible
+  text passes 2,500 characters before any tool call starts is cut where it passes, by the exit the
+  degeneration probe takes (ADR-0018). The reply ends as written with the finish reason
+  `prose_cap`, the turn is marked degraded, and the turn-end hook decides what follows. Thinking is
+  not counted.
+- Two replies are not cut: one that arrived whole (its text in a single delta, a provider replaying
+  a finished result: nothing is left to save, and the calls that follow would be lost) and one
+  already writing a text tool call when it passes the cap (`speaks_tool_protocol`, new in the
+  text-tool module).
+- The cut stands down when a turn ceiling (`max_cost_usd` or `max_tokens`, `meters_usage`) or an
+  armed spend gate counts each call's usage, because a cut stream never receives the usage the
+  provider sends at its end. A pool seat (ADR-0323) stands it down for the same reason: the pool
+  owns the billing of a seated call, and a cut call hands it no usage. The seat is read on every
+  attempt, so a model failover that replaces the provider replaces the answer with it.
+- Prose of that kind that reaches the output limit is not continued, on the buffered path as on the
+  streaming one, and the turn is marked degraded as before.
+- A constant, not a setting (the no-knobs ruling).
+
+Alternatives rejected. A prompt line asking for short prose: after each such reply the hook already
+tells the model a text reply is not a stop, and the replies above were measured with that in place.
+A lower output limit on these calls: it would cut tool calls and thinking with the prose. Cutting
+every reply that follows a tool result: an answer to a person arrives after tool results.
+
+Consequences. Closing the stream is what frees the engine: the provider closes its response when the
+loop stops reading (ADR-0018's exit), and a server that aborts a generation whose client is gone
+stops decoding there. A cut call reports no usage, exactly like a call the degeneration probe cuts,
+so `/cost` and the usage notes do not count it; a ceiling, an armed gate or a pool seat keeps every
+stream whole for that reason. A false cut costs the call it would have made: the hook continues the
+turn and the model makes it again. That holds for a call written in the text protocol after more
+than the cap of prose too, since the native path salvages such a call only when its stream ends.
+Pinned in `tests/test_loop_prose_cap.py`: the cut (the stream left unread, the turn degraded, no
+continuation), a reply exactly at the cap kept whole, a call after too much prose cut with it; the
+first answer of a turn, a veto after silence, a silent end after a preface (streamed and
+buffered), a new turn after one the loop held (streamed and buffered), an answer after a person's
+mid-turn message and a session without a loop skill left whole; the floor held after a cut; the
+floor passed by the plan gate, streamed and buffered, with the continued first answer left whole
+and continued again, and not passed on a short preface the plan gate sent back, after a
+continuation that called a tool, or after a person spoke between a cut-off reply and its
+continuation, each streamed and buffered; a short preface before a call, text after a native call has
+started, thinking, a reply that arrived whole and a text tool call left whole; a turn ceiling, an
+armed spend gate and a pool seat keeping the stream (the seat found behind wrappers and read again
+after a failover, to a seat and away from one); prose cut off at the output limit not continued,
+streamed and buffered, and a cut-off first answer still continued.
+
+## ADR-0422: a rule-lookup loop a turn-end hook keeps sending back is compacted, then ended
+
+Status: accepted. 2026-11-28. Adds a fence to the turn-end veto; amends nothing else.
+
+Context. Two guards stop a loop of `read_rule` asks for rules the model already holds: the doom
+guard (the same batch three times, ADR-0391) and the lookup-only bound with the stuck ladder behind
+it (ADR-0399). A loop run by a framework whose turn-end hook refuses every stop sends each of those
+stops back, and every honoured veto resets both guards, so the loop starts over two asks later. The
+ADR-0187 fence does not count these vetoes: it counts only a reason that names a skill re-entry,
+and a skill call starts it over. Measured 2026-11-28 on one worker session's transcript: one pinned
+rule asked for 16 times in 37 minutes, in the shape "two pointer answers, a doom-loop stop the hook
+sent back" five times over, until the model ran a command. On the same sessions about one call in
+seven was a rule ask answered by a pointer, at 44 to 62 seconds of model time each, and the asks
+in a stretch between two compactions grew with the stretch's length.
+
+Decision.
+- `_fire_turn_end` takes `lookup`: the doom-loop sites pass whether the repeated batch was plain
+  lookups, the stuck sites whether the lookup-only bound fired. A veto of such a stop counts.
+- A work call that is not `read_rule` (ADR-0196's count, a lookup left out) starts the count over,
+  and so does a new turn.
+- At the second counted veto the loop goes on as before, and the next call's compaction check
+  compacts whatever the size, saying why in its notice.
+- At the second counted veto after that compaction, still with no work call between, the veto is
+  refused and the turn ends as `veto_stall` with the ADR-0187 net behind it.
+- The count marks the compaction when it asks for it, not when one runs: with no compactor, or a
+  compaction that fails, the second trip still ends the turn, since nothing changed the context the
+  loop runs on. A compaction asked for that has not run when the turn ends goes with the turn.
+
+Alternatives rejected. Ending the turn at the first trip: an unattended session continues a doom
+loop's end only with plan steps open and once in a row (ADR-0090), and a `stuck` end is not
+compacted on resume, so the turn could end at a prompt with the same context. Folding these vetoes
+into the ADR-0187 count: its reason test and its reset belong to a skill re-entry, which a lookup
+loop need not involve. Keeping the guards' counts across a veto: the loop would be refused sooner,
+and a refused ask is still a model call.
+
+Consequences. A lookup loop on a vetoing hook costs two cycles and one compaction before it goes
+on, and at most one more pair of cycles before the turn ends. Not measured: whether the compaction
+ends the loop; a trial on a running session is how it will be. A loop that puts a successful
+command between its asks is not counted; a failed call is no work, so it does not start the count
+over. Pinned in `tests/test_lookup_veto_fence.py`, both turn paths: the compaction after two vetoes
+of a doom-loop lookup stop and of a stuck lookup stop, the `veto_stall` end after two more, the
+count started over by a work call and by a new turn, a second compaction after a work call and in a
+new turn, the turn ended with no compactor, an asked-for compaction dropped with its turn, and a
+doom loop of failing calls that is not counted.
+
+## ADR-0423: a compaction drops the rule lookups a request does not carry
+
+Status: accepted. 2026-11-28. Follows ADR-0400 on the compaction side, and changes the last
+sentence of its harness line and of ADR-0387's pinned-rule pointer. Amends ADR-0361 for the turn
+ends a compaction moves.
+
+Context. ADR-0400 sends a completion that only asked `read_rule` for rules the model holds, with
+the tool message answering it, as one harness line, and the session keeps both messages. A
+compaction reads the session, so the summarizer was handed every such ask and its pointer answer,
+and the kept tail could be a run of them: a compaction in the middle of a run, by size or on
+overflow, could open the next window on that run. The harness line and the pinned-rule pointer
+both told the model to apply the rule to the step it was on.
+
+What was measured, before building. One served worker session, read from its own transcript
+(tool names, times, rule names, fixed answer labels, and counts of rule names in each summary
+only), 2026-11-22 to 2026-11-28 06:00. One pinned rule, whose text names its own condition (a
+deploy or a remote service call), was asked 0 to 3 times an hour for five days. A summary at
+23:58 named it five times after two asks; from 02:00 it was asked 14, 23, 45 and 43 times in the
+next four hours, and each of the five summaries after that named it two to seven times. Three
+resume compactions in that stretch (ADR-0033) were followed by 39, 47 and 42 rule asks in the next
+hour (26, 47 and 33 for that rule): a new window did not end the run. In the two hours to 06:00,
+completions that only asked for it (84 asks) took 51.8 of the session's 86.4 model-minutes (60%;
+a completion's minutes are the time from the record before it). In ten other worker sessions over
+the same two hours such completions took 0 to 27%. The compaction at 05:56 came at 67k tokens of
+a 131k window, right after six such completions with no other call between.
+
+Decision.
+- `_compact_or_elide` hands the compactor `_drop_pointer_asks(session.messages)`: the history
+  without each pair `_hide_pointer_asks` replaces with a line (`_pointer_ask_names`, ADR-0400),
+  and with no line in its place. The summarizer never reads such a pair, and the history a
+  compaction installs (summary, carried rules, kept tail) holds none. The elision fallback
+  (ADR-0083) is handed the same list.
+- Each turn end (ADR-0361) moves back by the messages dropped before it, then with the messages
+  it followed: `_compact_or_elide` hands `Session.shift_turn_ends` where the dropped messages
+  stood, on the summary path and on the elision fallback. An end that followed a dropped pair
+  moves with the last message kept before it.
+- What ADR-0400 sends as it is stays: a first read, a `refresh=true` text, an error, a refusal
+  (ADR-0399), a batch with another tool, text beside the call. A lookup that brought something
+  back is summarized as before.
+- The harness line ends "Go on with the step you are on." instead of "Apply it to the step you are
+  on and take its next action.". The pinned pointer says "and it is always in force, so this ask
+  changed nothing. Go back to your current step, '<title>' and carry on;" ("Go back and carry
+  on;" with no plan) instead of "Apply it to your current step, '<title>';", in the same step
+  field the other pointers fill, so every caller formats it as before. A pinned rule states its
+  own condition, and the answer to an ask that changed nothing sends the model back to its work
+  instead of making the rule that work.
+
+Consequences.
+- The counters read their own state, not the messages, and are unchanged: ADR-0399's run, the doom
+  guard (ADR-0391) and the ask count a carry ranks by (ADR-0386). A pointer's ask number starts
+  over after a compaction, as before.
+- A compaction's outcome line counts the session before the drop, so "compacted N → M" includes
+  the dropped pairs.
+- `elide_now`, the second rung of the overflow recovery (ADR-0083), is still handed the session's
+  own list, so what it installs keeps every such pair.
+- A compaction soon after one that summarized, with only such lookups in between, now does
+  nothing: the drop leaves nothing older than the kept tail but the summary and the rules carried
+  after it, so the compactor answers "nothing old enough to compact" and the session keeps the
+  pairs, where before this ADR it compacted.
+- Not measured yet: how fast the asks fall in a session whose summary already names the rule. The
+  earlier summary is folded into the next (ADR-0330), so the names it carries go only as later
+  summaries condense it. The wording is the smaller lever: ADR-0400 measured that new words for
+  the index line that brings a rule up did not move the total asks.
+
+## ADR-0424: read_rule's answer to a name that is no rule says where to look, not every rule name
+
+Status: accepted. 2026-11-28. Changes the fix text of ADR-0380; its closest-name lead is kept.
+
+Context. A name that matches no rule was answered "no rule named X", the one or two closest rule
+names, then "Use one of the available rules:" and every rule name. Measured 2026-11-28 over 12
+hours on eleven worker sessions of a host framework, from transcript metadata only: 32 such
+answers. Of the 15 distinct names asked for whose spelling the measurement kept, four are skills,
+two are a few letters off a rule, six are other documents of the workspace (each a file named
+`<name>.md`), and three exist nowhere. Four of the 32 answers were each followed within a minute
+by a run of 13 to 29 responses whose only calls were `read_rule`, 8 to 11 minutes long, with 14 to
+18 rule texts read in the 10 minutes after the answer; after a first read, the per-session median
+was 0 to 8 rule texts in the next 10 minutes. On that framework's rules directory the rules index
+names all 39 rules and drops none, so the list was a second copy of it, most of the answer's 930
+to 980 characters.
+
+Decision. A name that matches a skill (the matcher the shell's not-found answer and the tool
+registry use: case-insensitive, a leading slash stripped) is answered "'X' is a skill, not a rule:
+load it with Skill(skill="x")". Any other name keeps the closest-name lead, then reads "Your
+system prompt lists the rules by name. For another document, find a file named 'X.md' with your
+file tools and read it." No rule names are listed. The line does not say the prompt names every
+rule: a rules budget can drop some (the full render drops some of those 39), and the closest-name
+lead still offers a dropped rule's name, because it matches against every rule.
+
+Alternatives rejected. Searching the workspace for the file in the tool: a walk of the whole
+workspace on every miss, for a search the model's file tools make in one call. Keeping the list
+under a softer verb: it is still the index again, and the runs began right after it.
+
+Consequences. A miss answer is about 200 characters. Not verified: that the runs came from the
+list rather than from what the model was looking for, nor that a session told where a document is
+goes there and stops asking for rules. To read after the roll, per session against its own hours
+before: rule texts read in the 10 minutes after a miss answer (14 to 18 after four of 32 before),
+miss answers per session-hour, and how often the call after a skill answer is that Skill call.
+Tests in `tests/test_read_rule_tool.py`: the whole answer for an unknown name, a skill named as a
+skill whatever its case, a name that is neither not called a skill with skills on, and the near
+and far names with the lead before the index line.
+
 ## ADR-0425: the narration names the others near the mind from the census's summaries, never the slice's field names
 
 Status: accepted. 2026-11-28. Narrows how the observation narration reads the unit slice, as
@@ -26408,6 +26931,99 @@ beside a mapping not counted; count fields that disagree with the list not read;
 newline, an escape and a line separator folded to one line, and a 500-character name cut at 64; and
 nine shapes of census with no list of people saying nothing. Run against the source before this
 change, 20 of the file's 124 tests fail.
+
+## ADR-0426: a refresh answered by a pointer counts toward the lookup-only bound
+
+Status: accepted. 2026-11-28. Amends ADR-0399's count, on ADR-0413's pointer.
+
+Context. ADR-0399 bounds completions that only ask `read_rule` for rules the model holds: the third
+such completion in a row whose every answer would be a pointer is refused unexecuted and climbs the
+stuck ladder. It counted plain lookups only. A `refresh=true` ask was an ask on purpose, and then it
+was always answered by the text. ADR-0413 changed that answer: a refresh while the copy an earlier
+refresh sent is still in the conversation is answered by `REFRESHED`, a flagged pointer that sends
+nothing new. Its record names the gap this left: "a run of refreshes answered by `REFRESHED` does
+not climb ADR-0399's ladder and ADR-0391's lookup repeat test does not see it".
+
+What was measured. One worker session on one local model, from its transcripts only (tool names,
+times, rule names, the `refresh` flag, which fixed template opened each answer, result sizes),
+2026-11-28: one run of 212 `read_rule` asks in a row over 28 minutes, no other tool between them,
+five rules in turn. It ended when a compaction took the copies away. Of the 76 asks for two of
+those five rules from 16:30, 71 were `refresh=true` asks answered by `REFRESHED`, 3 plain asks
+answered by the pinned pointer, and 2 refreshes answered by the text. Nothing counted them: each
+completion named another rule than the one before it, so ADR-0391's test of adjacent batches never
+matched; ADR-0399's run skipped every refresh; and each answer's ask number made every outcome new.
+Over the same six hours on eleven worker sessions, `read_rule` was 728 of 3,708 tool calls, and
+runs of ten or more in a row held 263 calls, 212 of them that one run.
+
+Decision.
+- `lookup_rules` takes `refresh=True`, which reads a `refresh=true` ask as a lookup. The bound passes
+  it at all three places it reads a completion: the run counts a completion whose every answer is a
+  pointer, refreshes among them; a completion the bound refused counts on `SIG_LOOKUP_ONLY`; and
+  `lookup_only_due` is true for refreshes at the bound.
+- The loop still refuses only what `would_point` says the tool would answer with a pointer, the one
+  decision ADR-0413 kept. The first refresh of a held rule sends its text marked and ends the run, as
+  a first read does; a refresh after the rule's file changed, or after a compaction or an elision
+  took the copy away, sends the text again and is never refused.
+- The refusal's last sentence no longer offers `refresh=true` as the way back to the text, the very
+  ask it may be refusing: "refresh=true sends a rule's text again once, and while that copy is in
+  your context another refresh sends nothing new."
+- Every other reader of `lookup_rules` keeps plain lookups, the default: ADR-0391's repeat test and
+  the doom guard's recovery texts are unchanged.
+
+Not done, and not measured. A run like the measured one is now refused from its third pointer in a
+row, and the ladder stops the turn at the fifth refusal; what a session does after that stop, sent
+back by a turn-end hook for instance, is outside this change. An exact repeat of one refresh still
+meets the doom guard first, with its general recovery texts, as before. The trial reads the longest
+run of `read_rule` asks per session before and after.
+
+The proof. `tests/test_lookup_only_bound.py` pins a refresh answered by a pointer counted, and due
+at the bound, alone or beside a plain ask; a refresh answered by its text ending the run; a refused
+refresh counted as a lookup refusal; the refusal's sentence; and, on both turn paths, the measured
+shape (three held rules each refreshed once, then refreshed in turn) ended `stuck` after two pointers
+and five refusals, and refreshes between real steps never refused. A mutation run reverted each
+changed site in turn (the due test, the refusal count, the run count, the sentence, the parameter),
+plus two mutations that widen the bound past this decision (counting an answer that sent the text,
+never ending the run), and each turned its case red while a control case stayed green.
+
+## ADR-0428: a delegation that names a finished background task of this session is sent with that task's facts
+
+Status: accepted. 2026-11-28. Follows ADR-0397, and keeps ADR-0382's pointer for a batch that
+already ran.
+
+Context. ADR-0397 refuses a delegation that names a still-running background task of this session
+and lets one that names a finished task through, since the task's output file is readable from a
+child. Nothing told the child where that file is, and its own `TaskOutput` answers "no background
+task with id ..." for its parent's ids: a sub-agent has its own task table. Measured from
+sub-agent transcripts of worker sessions on 2026-11-28 (tool names, times, and each `TaskOutput`
+call's `task_id`): two sub-agents spent 43 and 78 tool calls looking for finished tasks of their
+parents that their `TaskOutput` could not see. Other `TaskOutput` calls named ids another tool had
+made (a letter and eight base-36 characters), copied from a note; one session's sub-agents spent 388
+calls, over three hours, looking for two of them.
+
+Decision.
+- A subtask whose prompt names a finished task of this session, as ADR-0397 matches (the id as a
+  whole token, or the output file), is sent with one paragraph the tool writes after the prompt:
+  the id, the status and exit code, the command's first line, the output file, and "A sub-agent has
+  its own task table, so TaskOutput cannot read this task; read the output file instead." A sibling
+  that names no task is sent as written. A running task is still refused, before any of this.
+- The paragraph is inside ADR-0382's batch key, as it is part of what the child is sent. It holds
+  no time, so an identical batch over the same finished task still gets the pointer, and a task
+  that reads otherwise at the second ask (an exit file that landed late) runs the batch again,
+  where the pointer would call a result unchanged that its child was told otherwise.
+- `TaskOutput`'s not-found answer keeps its sentence and its known list and adds that a task id
+  belongs to the session that started it (a sub-agent and its parent do not share a task table)
+  and that this tool's ids are 9 hex characters, so an id of another shape was not made here; an id
+  of another shape is named as one.
+
+Not verified. Whether a child sent the paragraph reads the file and stops searching. To read after
+the roll: sub-agent `TaskOutput` calls answered not-found, which should fall.
+
+The proof. `tests/test_task_own_background_task.py` pins the paragraph word for word, sent only to
+the child whose prompt names the task, by id or by output file alone; two tasks in one paragraph,
+one of them lost; a running task still refused beside a finished one; prompts that name no task
+sent as written; the pointer for an identical batch; and a second ask run again once the task reads
+otherwise. `tests/test_background_bash.py` pins the not-found answer for a 9-hex id and for one of
+another shape.
 
 ## ADR-0429: the difficulty verdict goes on the turn's trace, with where it came from
 
@@ -26715,6 +27331,227 @@ turn through the interrupt file when the ending opens: that stops the work the w
 the ending would run as a later turn, where a message read at a boundary arrives inside the
 conversation that has the context for the stop. Reading the say slot inside `TaskOutput`: a second copy
 of the question the boundary asks, which would drift from it.
+
+
+## ADR-0434: the card-billed pool account is seated only while the month's ledger can be vouched for
+
+Status: accepted. 2026-12-02. Builds on ADR-0323 (the Anthropic credit pool) and on the registry refresh of
+PR 877, which gave the card-billed account a monthly cap and the `prod` use.
+
+Context. The sibling runtime's policy (its POLICY.md, Rule 9, at the source commit pinned in
+`tests/fixtures/anthropic_pool/SOURCE.json`) selects the card-billed account only while that runtime can vouch for
+the month: its shared directory was found, every file in it was read and parsed, and its own bookings were
+published within the last minute. A runtime with no shared directory never selects the card, and a promo account
+does not wait on any of it, because the provider enforces its limit. The policy's vectors run against `Pool`,
+which does no I/O, so they cannot see the layer that reads and writes the ledger, and on `main` at 13acc70 that
+layer failed open in every way the month's figure can come up short. Probed on that file with one booking of
+5.0 dollars as the control (it read `{"acct-00": 5.0}`):
+- a month file that cannot be opened (a directory in its place) read as `{}`, so the card read as zero dollars;
+- a file with bytes that are not UTF-8 raised `UnicodeDecodeError` out of `month_totals`, which every new
+  seating calls, whatever the use. That is a `ValueError` and not a `ProviderError`, so no new pool session
+  could be seated until the file was fixed, and the failure was a raw exception;
+- a row whose `est_usd` is NaN made the account's total NaN, and `raise_spend_to`'s `max(own count, total)`
+  returned the own count (5.0), which left every other run's spend out of the cap; a negative `est_usd` was
+  subtracted from the total (2.0);
+- `PoolLedger.append` logged a failed write once and went on, and the row was never tried again;
+- a call litellm could not price was booked at 0 dollars with `unpriced: true` in its row, which nothing read;
+- nothing was logged when a session was seated on the card.
+
+Decision.
+1. `Pool` takes an optional `card_hold(member_id, now)` and `why_not` consults it for a card-billed account, after
+   the no-cap check and before the cap, so the reason is part of the text of a refused call. `Pool` still does no
+   I/O: `PoolRuntime` supplies the hook. A runtime with no ledger at all holds the card, and otherwise
+   `PoolLedger.hold` decides. A promo account never consults it.
+2. `PoolLedger.hold` reports, in this order: the directory is the per-user default and was not named; a row of this
+   process could not be written this month, or a call of it could not be booked; the last read of the month's file
+   found it unreadable, or found a line that is not a booking; a call on that account was booked unpriced; and the
+   month's file has not been read by this process at all. It reads no file. `month_totals`, which every new seating
+   calls first, makes the read and records the verdict. The last clause exists because what this process counted
+   itself is a floor: the file may hold what other runs booked. Every route that seats a session reads the month first
+   (a new seating, and the move of decision 10), so the clause is the net under a route that does not.
+3. `month_totals` reads a missing month file as vouched for (nothing is booked and nothing is missing, so a
+   card-only run can book its first call of a month), a file that cannot be read or decoded as unvouched, and a
+   line that is not a booking as counting for nothing and unvouched. A booking is a JSON object with a `member`
+   that is a non-empty string and an `est_usd` that is a JSON number, finite and at least zero: a string of
+   digits and `true` are not numbers here, though `float()` reads both. A blank line is not a line. A clean read
+   clears the verdict of an earlier bad one.
+4. A row that could not be written holds the month for the process for good, whether the disk refused it or it could
+   not be turned into a line. The sibling runtime lifts its hold when its next write lands, because it republishes its
+   whole month with every write and the later write makes its file whole; here a row is appended once and not tried
+   again, so a later write that lands leaves the file short of it. A call that could not be booked at all holds the
+   month the same way (decision 12).
+5. An unpriced booking holds that account for the rest of the month, in the process that made it and in every
+   process that reads its row. `PoolRuntime.record` books a call as unpriced unless its cost is a finite number
+   above zero. No call on a pool account is free, so a call that came to zero was not priced: litellm had no price
+   for the model, the answer reported no usage, or it reported tokens only in a total that no price is computed
+   from. A NaN, infinite or negative figure is no price at all: a NaN counted into the month makes the account's
+   figure NaN, which no cap is ever reached by, and the row written for it is a line decision 3 refuses. Such a
+   call is booked at zero and its row says why. The sibling runtime books a model with no rate row at a fallback
+   rate and never at zero; this runtime does not, because `Usage` deliberately never guesses a price, and a guessed
+   rate would put a made-up figure into the cap.
+6. The per-user default ledger directory (`anthropic_pool_ledger_dir` unset) does not vouch. It is the policy's
+   "no shared directory" case: a run on a fresh home, a CI runner or a new box starts the month at zero whatever the
+   other runs on the same keys have spent, and `runtime_for` always builds a ledger, so the no-ledger hold of
+   decision 1 alone would never be reached by a configured run. Naming the directory is the operator's word that
+   every run on the keys writes there.
+7. A session seated on a card-billed account, at its start or by a move, is logged as a WARNING that names the
+   account, its slot, the month's spend so far and the cap, and never a key.
+8. The row is written with the pool's lock held. `PoolRuntime.record` counts the call and writes its row in one
+   hold of the lock that every seating takes, so a session seated next sees what the call booked: a call booked
+   unpriced, or a row that could not be written. Were the row written after the lock was let go, a seating could
+   fall between the two and put a new session on the card that the call should have held. The ledger keeps no lock
+   of its own.
+9. A blank `ZAKCODE_ANTHROPIC_POOL_LEDGER_DIR` is no directory. `Settings` reads an empty or whitespace-only value
+   as unset: a bare `VAR=` line would otherwise be a `Path` of the working directory, and a directory counts as
+   named for sharing by being named.
+10. A refusal that moves a live session reads the month's file again before it decides. A credit refusal or a
+   refused key takes the pool's lock, reads the month as a new seating does, and only then lets the pool choose the
+   next account, so a move onto the card goes by the figures and the verdict of that moment. A session can be hours
+   old when its account runs out of credit: other runs have booked on the card since it was seated, or the file has
+   gone bad, and the sibling policy lets the card be selected only on files it has read within the last five
+   minutes. A refusal that cannot move the session (a 429, a 5xx) reads nothing.
+
+11. A stream that sent a first chunk and did not finish is booked. Its reader may have stopped early (a turn
+   interrupted, a stall cut by a timeout, a compaction summary cut short because it opened no tag or began to restate
+   its own lines, or a reply cut by the degeneration probe), or its connection may have broken, or the provider may
+   have sent an error in the middle of it (an overloaded error, for example). None of these reaches the booking that
+   follows the last chunk, and the account may have been billed for it. `LiteLLMProvider.astream` books it in its
+   `finally`, at the usage it had reported or, when the usage chunk had not come, unpriced, which holds a card-billed
+   account for the month (decision 5). With litellm 1.86.2 and the loopback stub the usage is one event, after the
+   last text, so a stream closed before it is booked unpriced: its row has no tokens, where a call whose model has no
+   price keeps the tokens it reported. A stream that sent no chunk is not booked: before litellm's first chunk this
+   side has read nothing of the answer. That chunk can come after the provider has acknowledged the request, so a
+   stream that dies in between is not booked either (Not claimed). A stream that ran to its end is booked once, after
+   its last chunk, as before. A reader that drops the stream without closing it, as the degeneration probe does, has
+   it booked when the generator is collected. The booking cannot replace what ended the stream, because
+   `PoolRuntime.record` does not raise (decision 12).
+12. A call that could not be booked holds the month. `PoolRuntime.record` counts a call and writes its row. A step of
+   it that raises is logged, `PoolLedger.lose` holds the month for the process as a row that could not be written does
+   (decision 4), and the call goes on: it already happened and was billed, and what it cost is not in the month's
+   figure. So a failed booking raises no Exception out of `record`, and a booking made in a stream's cleanup, on a
+   close, a cancellation or a collection, cannot replace what ended the stream or surface from a task nobody awaits,
+   with one exception: a logging handler whose `emit` raises lets its error out, because `record` logs a failed
+   booking before it holds the month, so that failure then leaves the card unheld (a row the ledger itself could not
+   write is held before it is logged; Not claimed). Two other things pass through: an error of the clock, which
+   `record` reads before the handler and which is `datetime.now`, and a BaseException such as KeyboardInterrupt, which
+   is not caught. The handler is in `record` and not in the stream's cleanup, because a finished stream and a buffered
+   call reach the ledger through `record` too, and the hold is made there. Apart from such a logging handler, nothing
+   was found that makes a step of it raise, and the handler in `record` is for what was not found: without it a failed
+   booking left the month vouched, because only the write of a row held a month. The reason a refused call carries is
+   the one for a row that could not be written, since the file lacks the call's row either way.
+
+Alternatives rejected. Lifting the failed-write hold at the next write that lands (decision 4). Booking an unpriced
+call at a fallback rate (decision 5), or an unfinished stream as the sibling policy does, at an output of 1 (decision
+11): `Usage` here never guesses a price. Booking an unfinished stream at a reserve instead, an upper bound from the
+request's size and its output cap, which would keep the card available after a stopped turn: it needs a token estimate
+in the spend path, which `Usage` does not make either, and it is the change to choose if holding the card for the
+month after a stopped turn proves too dear. Withholding the card after any call that failed on this side: a buffered
+call that timed out, or a stream that failed before litellm's first chunk, may or may not have been billed by the
+provider, the sibling policy does not book an answer that arrives after its own timeout either, and one refused
+connection would then take the card out of service until the month ended. Moving a session by the figures and the
+verdict of its seating, which the documentation of the cap said from PR 877 on and this change kept at first: the
+session can be hours old (decision 10). Refusing every move onto the card once the last read is older than some bound:
+a session whose promo account ran out would end its turn though the month is fine, and a fresh read answers what an
+age only guesses at. Letting a month this process has not read vouch because it counted its own spend (decision 2):
+that count is a floor. Writing a stand-in row for a lost booking, so that every process on the directory withholds the
+card: an unpriced row holds the account it names and no other, so a lost booking on a promo account would leave the
+card open elsewhere, and holding the card from every process takes a month-level marker in the file, a new kind of row
+for every reader to learn. It is the change to make if a booking is ever found to fail (decision 12).
+
+Consequences. A `prod` run that reaches the card with a ledger that cannot be vouched for ends its turn before any
+request, with a message that names the account and the reason, and a promo account goes on serving. A run that never
+named a ledger directory never reaches the card, and its error says which setting to name. A month file holding bytes
+that are not UTF-8 no longer stops every seating: it withholds the card only. One unpriced call takes the card out of
+the seating of every run that reads its row, and one failed write, or one call that could not be booked, takes it out
+of the seating of the process that made it, for the month; either costs the last account in rank. A turn interrupted
+while it streams from the card-billed account does the same as an unpriced call, for this process and for every
+process reading the file, and the session itself carries on. So does any other end of a stream before its usage comes:
+a stall cut by a timeout, a compaction summary cut short because it opened no tag or began to restate its own lines, a
+reply cut by the degeneration probe, a connection that broke, an error the provider sent in the middle of the stream
+(an overloaded error, for example). Most of these are routine events and not faults, and the first of them on the card
+takes it out of service for new sessions and for moves until the month ends; a run with no other account left then
+ends its turn naming the reason, and the reason names a stream that ended before its usage came among its causes. The
+row of such a stream has no tokens, which tells it from a call whose model has no price, and not from an answer that
+reported no usage. On a promo account the same ends write an unpriced row that holds nothing. A refusal that moves a
+live session now costs one read of the month's file, under the pool's lock. A session that outlives its month reads
+the new month's file when it is moved, and reaches the card only if that file vouches.
+
+Not claimed. That the month's figure is complete: a call the provider billed and this side never booked (a buffered
+answer that failed to parse, never arrived or arrived after its timeout, a booking that failed (decision 12), a
+process that ended while it streamed, or a stream that failed before litellm's first chunk, which can come after the
+provider has acknowledged the request) is not in it, a stream that did not finish is in it at zero dollars (decision
+11), `est_usd` is litellm's price and not a bill, and a run on another directory or machine is not counted, so the
+spend limit on the card-billed account at the provider is the hard bound, which this repository neither sets nor
+checks. That the spend gate counts a stream that did not finish: it counts one after its last chunk, as before. That
+an answer with no usage is booked on every route: litellm 1.86.2, called through a stub that answered without a
+`usage` field (probed 2026-12-02), raised `APIConnectionError: 'usage'` on a buffered call and
+`MidStreamFallbackError` naming `'usage'` on a streamed one. The buffered call never reaches the booking. The streamed
+one failed after its first chunk, so it is booked unpriced (decision 11). A litellm that answered without usage and
+without raising would have a buffered answer booked as unpriced (decision 5) and a streamed one that ended normally
+not booked at all. That a pool whose models litellm has no price for is held before its first call: every call is then
+unpriced, so the first one holds the card, and a session already seated carries on, as a session on the card does past
+the cap. That a seat is checked again once it is made: a session on the card stays there past the cap and past a month
+that goes bad, as in the sibling policy (its Rule 3), and only a move is decided on the month as it is. That a hold
+outlasts the process: a failed write, or a call that could not be booked, is remembered only in memory, and an
+unpriced row is read back from the file. That `record` never raises: besides the clock and a BaseException, a logging
+handler whose `emit` raises lets its error out of it, and a booking that fails in `record` is logged before the month
+is held, so that failure leaves the card unheld; holding the month first and keeping the handler's error in would end
+that, and neither is done. That a named ledger directory has to exist to vouch for the month: one that does not exist
+counts as a month with nothing booked, and the first booking makes it (decision 9: a directory counts as named for
+sharing by being named), so a run whose share is not mounted, or whose path is mistyped, starts a ledger of its own
+and vouches for it. Creating only the per-user default directory, and withholding the card for a named directory that
+is absent, would end that; it is left for its own change, and should be settled, with the provider-side spend limit
+above, before the card-billed account serves a `prod` run.
+That a ledger which blocks is survived: a read or a write that does not
+return (a FIFO in the file's place, or a network mount that has gone away) holds the pool's lock with it, and every
+other session's request waits behind it, so a stall holds back every call and spends nothing. Opening the file without
+blocking and refusing what is not a regular file would end the FIFO case, and the mount case cannot be bounded without
+a worker thread and a timeout; neither is done, because nothing in this repository makes a FIFO. The read is taken
+under that lock when a session is seated and when a refusal moves one (decision 10), and the row is now written under
+it too (decision 8). That litellm's price is made safe where it is read: `_coerce_cost` in the LiteLLM provider still
+returns a NaN or an infinite price as it found it, and this change refuses one where the pool books the call.
+
+The proof. `tests/test_anthropic_pool_ring.py` pins: fifteen shapes of a line that is not a booking (not JSON, not an
+object, a bare number, no member, no `est_usd`, a member that is not a name, a member with no name, a spend that is
+not a number, one written as a string of digits, one that is `true`, negative, NaN, infinite, too large to be a
+number, nested too deep to read) counting for nothing, withholding the card and clearing on a clean read; bytes that
+are not UTF-8 and a directory in the file's place withholding the card while the file reads as nothing; a month with
+no file, and one with a blank line, vouched for; a month this process has not read not vouched for, and not by a read
+of another month; the reason given for a withheld card being the first cause that holds, in the order of decision 2,
+and the vouching named before the cap; an unpriced booking holding that account and no other, in the process that
+wrote it and in one that reads the file, and clean next month; a failed write holding the month whatever is written
+after, saying so once, whether the disk refused the row, it could not be turned into a line, or the directory's name
+is one the system refuses; a move after a month rolled reading the new month's file and reaching the card only if it
+vouches; a move, on a credit refusal and on a refused key, going by the file as it is when the refusal comes (a card
+booked past its cap by another run, a file gone bad since the seating) and not by the seating's read, here and through
+the provider; a call's booking and its row both made with the pool's lock held; a runtime with no ledger refusing the
+card and serving a promo account; a model with no price, a figure the provider says is not a price, an answer that
+reports nothing, tokens carried by a cost of zero (prompt, completion or only a total), and a cost that is NaN,
+infinite, negative or negative zero, each booked unpriced and holding the card for a new session here and in another
+process, while the session that made the call keeps its seat; a priced call leaving the card available; through the
+provider, the card withheld for five shapes of a bad month with the reason in the error and no request sent, a promo
+account serving on a bad month, a move onto the card allowed on a good month and refused on a bad one, and a buffered
+answer of zero tokens booked unpriced; a stream that began and did not finish, because its reader stopped at its first
+text, its connection broke or the provider sent an error in the middle of it, booked unpriced and holding the card for
+a new session, and so one that had sent only thinking; one closed once its usage came, booked at that usage and
+leaving the card available; one that sent no chunk not booked, with the card still seated; one closed early with the
+pool off closing quietly; a call that could not be booked, logged once and naming the account, holding the month for
+the process while a promo account goes on serving; through the provider, a stream whose booking fails ending as it
+would have, run to its end or closed by its reader, and holding the card; the WARNING once per seating and on a move
+and not for a promo account; the per-user default directory withholding the card, a named one seating it, and a promo
+account still seated and counted in the default; a blank `ZAKCODE_ANTHROPIC_POOL_LEDGER_DIR` read as unset;
+`add_spend` and `raise_spend_to` taking the larger of the process's count and the ledger's, with no ledger; and a
+process steering new sessions off a promo account by its own count with no ledger and with one that cannot be written.
+Every test reads one fixed instant, so none can straddle a month end. Fifty-five sabotages, one at a time (each
+decision above; each clause of what makes a line a booking and each exception a line may raise; the verdict kept per
+read, the hold kept per account, and a read remembered; the order of the reasons given; each clause of what a price
+is; the read of the month's file at a seating and at a move, for either kind of refusal; both WARNING sites; the
+named-directory flag at its two ends and the blank directory; both spend primitives; the non-UTF-8 handler; the
+unread-month rule; the row written under the pool's lock, the two ways a write can fail; the booking of a stream that
+did not finish: never, for a stream with no chunk, a second time at its end, with its flag never set, for a stream
+with no usage, ignoring the usage it had reported, with no pool, and only once text had been delivered; the cause
+named in the reason a refused call carries; and a failed booking raising again, and not holding the month), each
+turned a test red and left the file restored byte for byte and the tests green.
 
 ## ADR-0435: a delegation's sub-agent steps reach the stream while they run
 
@@ -27066,3 +27903,446 @@ Alternatives rejected. Leaving the load on: the file it finds outranks both docu
 reported as the operator's own. Setting the variable and leaving it, as with `LITELLM_LOG`: it would
 change which `.env` other programs load, not only Zak Code's. Setting it only in the test suite: the
 suite would then agree with CI while every dev install kept the third file.
+
+## ADR-0438: a lap that did real work is not a stall — the turn-end fence starts over on one
+
+Status: accepted. 2026-12-08. Amends ADR-0187's reset, and ADR-0196's rejection of starting the fence
+over on work. Builds on ADR-0209 (a lap that showed nothing new is no lap of work).
+
+Context. The ADR-0187 fence counts the stops a turn-end hook refused while naming a skill re-entry, and
+the fourth ends the turn `veto_stall`. Only the model's own skill call, or a new turn, starts the count
+over. Since ADR-0196 the harness delivers that skill itself and tells the model "Do not call the skill
+tool for it again and do not stop to summarize", so a model that does as it is told never calls one: the
+count only grows, and the fourth time it ends in words the turn ends however much it did in between,
+with a wake-up 600 s away (`wakeup.DEFAULT_DELAY_SECONDS`) and no model call until then. ADR-0196 had
+rejected starting the fence over on work because "the spin it was built for (2026-09-17) ran `echo`
+between refusals, which this counter calls work".
+
+Measured 2026-12-01 to 2026-12-08 03:49Z, from the `turn ended: stop_reason=` lines of 37 served
+loops' `serve.log` files on the shared disk: loops on a host framework's game-character profile ended 21
+turns, 10 of them `veto_stall`; loops on its fleet profile ended 46, none, because that profile's model
+calls the skill itself every iteration. One game character alone ended four so, each after 143 to 393 s
+of play, and its run of 2026-12-08 made 37 tool calls across its four laps. The fence counted refusals,
+not what happened between them, which an old run had already shown: a build on which every door resumes
+can still end its turns `veto_stall` (`bench/results/served-luna-preregistration.log`, sample 6).
+
+Decision. The count starts over when the lap that has just ended (the model's calls since the last
+refused stop, or since the turn began) did real work and the model ended it in words:
+
+1. Real work is successful work calls (ADR-0196's definition: the call did not fail and is not the plan,
+   the skill tool or the wake-up) in either of two amounts: `_VETO_LAP_WORK_CALLS` (three) of them in
+   the lap, or one the turn had not made before (the tool and its arguments, `stuck.call_signature`;
+   the turn is the scope, so a call an earlier turn made is new again).
+2. Only a lap the model ended itself (`stop_reason == "completed"`) can be one. A lap a guard ended
+   (`stuck`, `doom_loop`, `gave_up`, `recipe_stalled`, `provider_error`) is the spin by that guard's
+   own judgment, whatever its size.
+3. It starts over as the model's own skill call does: the count goes to 0, the refusal that ends the lap
+   is then counted (1), and three more laps with no work end the turn. The next lap is counted from that
+   refusal.
+4. The trace says what the fence saw: `veto_lap_work` (`calls`, `new`, `vetoes`) each time a lap starts a
+   non-zero count over, and the `veto_stall` note carries the last lap's `calls` and `new`.
+
+The threshold, the skill note, the stall net, the unbounded generic vetoes and the fence itself are
+untouched: a model that only talks is ended as it was.
+
+Which laps it keeps and which it ends. Kept (the fence still counts them, and the fourth refusal ends
+the turn): words only, a text a lap (`bench/results/served-luna-preregistration.log`, four refusals in a
+row, twice; `tests/test_turn_end_reentry.py`); the skill tool asked again and answered with the pointer
+(sample 5's control, three deliveries and three dedupes, ended at iteration 18: the skill tool is not
+work); one `echo` and the same words every lap (the 2026-09-17 spiral: new on the first lap, repeated
+after); any number of calls that failed; a lap a guard ended, of any size. Ended (the lap starts the count
+over): three or more successful calls in a lap, even all made earlier in the turn; a lap with one call the
+turn had not made, at any size. The game character's four laps (37 calls, nine on average) are in the
+second group when each held three or one new: the split per lap was not read, so the live run is the check.
+
+Alternatives rejected. Starting over on any successful work call (ADR-0196's rejection stands): a lap of
+one repeated `echo` is the spiral. Size alone: a lap that is one new action (a line said, a step taken)
+is progress. Novelty alone: a lap of the same three actions made before is work (a character striking
+ore three times a lap) that no argument can tell from a poll, and a ten-minute rest is the price of
+misreading it; the stuck ladder and the doom guard already bound loops of identical outcomes. The two
+together, because each covers what the other misses. Counting a lap's distinct calls for its size: the
+same repeated action. Reading the words of two laps: they differ by a number while the model does
+nothing, and the calls are what the harness ran. Reading the stuck tracker's per-lap newness (ADR-0209):
+it is a local of each turn function, not state `_fire_turn_end` can read, and it keys on outcomes, so
+a changing output (`date`) would make a lap new by itself. A longer threshold, or lifting the fence: it
+is what stops a model that only talks.
+
+Consequences. A model that works between its stops is no longer ended at the fourth refusal: a lap of
+work starts the count over, up to twelve resets per turn (`_VETO_LAP_RESET_CEILING`). After the twelfth
+reset a lap of work no longer does, so under a hook that keeps naming a skill, a turn whose model runs
+none ends `veto_stall` three refusals later. That is the fifteenth refusal when every lap held work. It
+bounds a model that varies a trivial call every lap (an `echo` with a counter in it), and it ends a turn
+of real work at the same point. The model's own skill call still starts the count over. A veto that names
+no skill is never fenced: the hook's refusals go on until it stands down, and the cost budget is a hard
+bound only where one is set (`max_cost_usd` is off by default). Not measured: a game character's run of
+fifteen minutes on this build; a live run is the check. Open PRs #937 and #971 add a second fence beside
+this one for rule-lookup loops (ADR-0422); the two count different stops and touch different state. #971
+replaces #937 (https://github.com/zkysar1/Zak-Code/pull/971).
+
+Tests. `tests/test_veto_stall_work_lap.py`, twenty-two cases. Fourteen cover the reset, on the buffered and
+the streaming path: a lap of
+three calls all made before, and a lap of one new call, never end a turn that is refused seven times;
+one repeated call a lap ends it at the fourth refusal with the lap's size in the note; two empty laps,
+a lap of work and three repeats end it six consultations in (main's source ends it at the fourth);
+only a lap the model ended in words starts the count over, for each of six stop reasons; failed calls
+are no work; a call an earlier turn made is new to the next. Eight sabotages are each caught: any one
+call counts, no novelty clause, no size clause, no `completed` clause, the next lap not counted from
+the refusal, the turn's calls not cleared on the buffered path or on the streaming path, failed calls
+counted. Against main's source with only the constant added so the file imports, all fourteen fail. Two
+cover the ceiling: with it lowered to three, a model that makes one new call a lap is ended `veto_stall`;
+with it raised to twenty, five laps of two new calls each start the count over and the turn completes.
+Six cases added after the first sixteen fix what those leave open, from two tests that each run on the
+buffered and the streaming path. Four write the size of a lap of work out, three calls as work and two
+as not, and do not read it from the constant: a turn of laps of three repeated calls is refused seven
+times and completes at the eighth consultation, where the hook stands down, and a turn of laps of two
+repeated calls ends `veto_stall` at the fourth. Two fix the start of a turn: after a turn
+that used its resets, the next one carries no mark of the lap and has the whole ceiling (lowered to two,
+it takes six consultations to end the second turn: the empty lap, the two resets and three more). Eight
+sabotages are caught by these six and by none of the first sixteen: the size made two or four, and each
+of the three lines that clear the lap's work mark, its new-call mark and the count of resets when a turn
+starts, on the buffered path and on the streaming path. The two that clear the turn's calls when a turn
+starts are caught by the first sixteen and by none of these six.
+
+## ADR-0439: a ledger directory named for sharing vouches only while it holds the ledger's marker file
+
+Status: accepted. 2026-12-08. Builds on ADR-0434, whose Not claimed section left this change for its
+own decision.
+
+Context. ADR-0434 reads a ledger directory that does not exist as a month with nothing booked, and the
+first booking made it (its decision 9: a directory counts as named for sharing by being named). A run
+whose share is not mounted, or whose path is mistyped, therefore started a ledger of its own and
+vouched for it, so a card-billed account could be seated against a month that held none of what the
+other runs on the same keys had booked. ADR-0434 named a remedy, which is to create only the per-user
+default directory and to withhold the card for a named directory that is absent. Absence is not
+enough. A share that is not mounted leaves an empty directory where it was mounted, and an empty
+directory is also what a new ledger looks like. A first form of this change therefore also refused a
+named directory that is itself a mount point (`os.path.ismount`). That is the wrong way round. Probed
+2026-12-08 on Linux 6.8 with a tmpfs mounted over a directory in a private mount namespace, the
+directory is a mount point while the share is mounted, and after the unmount it is still there, empty,
+and no longer one. That form refused the healthy state and seated the card in the broken one. A signal
+that the failure itself removes cannot be the guard; only something the share holds can.
+
+Decision.
+1. A directory named for sharing vouches only while it holds a file named
+   `anthropic-pool-ledger.marker`. The operator makes it once, on the share, while the share is
+   mounted. Its content is not read, and a directory of that name is not a marker.
+2. The pool makes only the per-user default directory (`shared` false). It never makes a named
+   directory, and never makes the marker.
+3. `PoolLedger.append` writes nothing to a named directory that does not hold the marker. The row is
+   one that could not be written: it holds the month for the process (ADR-0434 decision 4) and is
+   logged once, as before. A row written there would land on the local disk, where the share's month
+   does not have it. The marker is looked for again after the write, so a share that goes in between
+   leaves the row counted as lost, though the row stays where it landed.
+4. `month_totals` records a missing marker as the first cause among those a read can find, ahead of a
+   file that cannot be read and a line that is not a booking. It looks before the read and again after
+   it, so a share that goes or comes in between is not trusted, whether what was read is a new month
+   or a file left underneath. What it can read is still counted, an unpriced booking among it, which
+   holds that account for the month as ADR-0434 says. The verdict is that of the last read, so a
+   directory marked later vouches at the next seating, unless this process has already lost a row to
+   it (decision 3). `hold` is unchanged and reads no file.
+5. The per-user default directory is unchanged: its first booking makes it, and it never vouches
+   (ADR-0434 decision 6).
+
+Alternatives rejected. Withholding the card only for a directory that is absent: the directory a share
+leaves behind is present and empty. Refusing a mount point as well: the probe above. A marker whose
+content a setting names, so that a marker copied elsewhere does not count: it adds a setting and a
+second provisioning step, and the case this decision is about does not need it. Asking the provider
+for the month's spend and comparing it with the ledger: it needs a credential the pool does not hold
+and a network call in the seating path, and the provider's own spend limit is the bound ADR-0434
+already relies on. Refusing a directory while it is empty: a new share and a new month look the same.
+
+Consequences. Whoever sets up a shared ledger makes the directory and the marker once. A deployment
+that already names a directory must add the marker: until it does, its runs write no rows there and
+the card is not seated. Runs on a directory without the marker therefore do not see each other's
+spend, and a promo account is steered off by each run's own count, in `dev`, `test` and `demo` runs
+too. A `prod` run whose named directory holds no marker is refused the card: when the card would be
+its first seat, the turn ends naming the account and the directory; once a promo account has served,
+its rows have been refused, so the card's reason is the lost row, and the one warning logged at the
+first loss names the marker. Nothing changes for the per-user default or for a pool that is off.
+
+Not claimed. That the marker proves the directory is the share: a marker made on the local disk under
+the mount point before the share was mounted, or copied to another directory, vouches. That a
+read-only share is refused when a session is seated: it holds the marker and vouches, and the first
+booking then fails and holds the month for the process. That a directory this user cannot search is
+told apart from one with no marker: both read as no marker. That a share which goes and comes back
+within one read or one write is caught. That a share that has gone stale, or whose read does not
+return, is survived: the check can block as the read can (ADR-0434, Not claimed). That the month's
+figure is complete: it is a floor, and the spend limit at the provider is still the bound.
+
+The proof. `tests/test_anthropic_pool_ring.py` pins: a named directory that is not there not
+vouching and not being made, and a row lost to it holding the month; the empty directory a share
+leaves behind not vouching and taking no row, and vouching once it holds the marker; a directory
+marked after a read vouching at the next read; a file in the directory's place, a name the system
+refuses and a marker that is a directory not vouching; the marker named ahead of a line that is not a
+booking; a share that goes or comes while the file is read, and one that goes while a row is written;
+a write the disk refuses in a marked directory holding the month; the per-user default still made by
+its first booking; and a `prod` run refused the card while the named directory is absent or unmarked,
+then seated once it is marked. Twelve one-line sabotages of `PoolLedger`, a write dropped without a
+word among them, each turn one or more of these red.
+With the tests as they stood before this change, 63 of 114 fail against it: they name a directory with
+no marker, and they now make the marker, as an operator does. On the real mount of the probe above,
+this code vouches for the share while it is mounted, and while it is not, for neither the mount point
+nor a directory inside it; a booking made then writes nothing to the directory left behind.
+
+## ADR-0440: a file a tool saves through a temp file keeps the permission bits it had
+
+Status: accepted. 2026-12-09. Follows ADR-0318, which refused `tempfile.mkstemp` for the observe and nudge
+staging files because it makes the file 0600 and `os.replace` carries that mode onto the target.
+
+Context. The edit, write_file, save_image, create_chart_image, create_pdf, create_docx and create_xlsx tools
+publish a file by writing the new bytes to a `tempfile.mkstemp` temp file beside it and renaming that over the
+target with `os.replace`, so a reader never sees half a file. `mkstemp` makes the temp file 0600, and the
+rename carries that mode onto the target. Measured 2026-12-09 on Linux 6.8 with Python 3.11.16 and umask 022,
+calling each tool's `execute` in a scratch directory: a file at 0755, 0644 or 0640 came out 0600 after each of
+the seven tools (21 of 21), and a file created by any of the six tools that can create one came out 0600 where
+a plain `open()` gives 0644 (6 of 6). The cost shows first on a script: edited once, it is no longer
+executable, and running it directly fails with exit status 126, the case
+`test_bash_126_names_the_chmod_escape` already gives the bash tool a hint for. It shows quietly on a file
+that was group-readable on purpose and went owner-only.
+
+Decision.
+1. `zakcode.tools.builtins._file_mode.match_target_mode(tmp_name, target)` sets the temp file's mode just
+   before the rename, and every `os.replace` that publishes a user's file calls it: `edit`, `write_file`,
+   `_write_image_artifact` (`save_image` and `create_chart_image`), `create_pdf` and
+   `_replace_with_artifact` (`create_docx` and `create_xlsx`).
+2. A target that exists: the temp file takes its permission bits, `st_mode & 0o777`. The set-id and sticky
+   bits are not carried. Writing to a file in place clears its set-id bits for an unprivileged process, and
+   the replacement is a new file owned by this process, which is not the file those bits were set on.
+3. A target that does not exist yet: the temp file takes the mode a plain `open(path, "w")` gives, which is
+   0o666 less the process umask. The mode is read off a probe file made beside the target with
+   `O_CREAT | O_EXCL` and mode 0o666, named `.zaktmp-mode-<hex>`, and removed again, so the umask and the
+   directory's default ACL apply as the kernel applies them to a new file.
+4. The step is best effort. A filesystem that refuses `chmod`, or a path that cannot be read, leaves the temp
+   file at 0600 and the save goes on, as it did before this change. No save that succeeded before fails now.
+5. On Windows the step does nothing. A mode there is the read-only attribute alone. A read-only target
+   already refuses the rename, and a read-only temp file made for a refused rename is one the cleanup cannot
+   delete, so carrying the attribute would strand a temp file where the old code left none.
+
+Rejected: `shutil.copymode(target, tmp)`, which carries the set-id and sticky bits too and has nothing to
+copy for a file that does not exist yet; reading the umask with `os.umask(0)` and putting it back, because
+the umask is process-wide and a thread that creates a file between the two calls gets no mask, so its file is
+made world-writable; reading it from `/proc/self/status`, which needs no probe but exists only on Linux 4.7
+and later and takes no account of a default ACL on the directory; creating the temp file with
+`os.open(..., 0o666)` in place of `mkstemp`, which gives a new file the right mode with no probe but needs
+its own random name and retry loop at every site that makes a temp file, and still needs the `chmod` for a
+file that exists; a fixed mode such as 0o644, which drops the executable bit and a deliberate 0o640; and
+writing the target in place, which gives up the atomic replace these tools exist to provide.
+
+Consequences. A file keeps its mode through an edit, a rewrite and a regenerated artifact: an executable
+script stays executable and a 0640 file stays 0640. A file a tool creates is no longer owner-only: it gets
+what `open()` gives, so under umask 022 it is readable by everyone, where it was 0600. That holds for a new
+file that is meant to be private, such as a `.env`; a file that already exists keeps its own mode, so a 0600
+`.env` stays 0600. Whether a name that looks like a secret should be created 0600 is a separate policy
+question, and this change does not answer it. A deployment that relied on the accidental 0600, knowingly or
+not, sets its umask: that is the one control over every file the process creates, and it now governs these
+too. The tool descriptions are unchanged. The cost is one `chmod` per save, and one create and one unlink
+beside the target when the file is new; neither happens on Windows. A crash between making the probe file
+and removing it leaves an empty `.zaktmp-mode-<hex>` file in the directory, as a crash leaves the `mkstemp`
+temp file; nothing sweeps either.
+
+Not claimed. That the owner, group, extended attributes or named ACL entries of the old file survive: the
+replacement is a new file, as before, so a hard link to the old file no longer sees the saved content. That
+anything changes on Windows: the step returns before it does anything there, so the code that runs is the
+code that ran before. That is reasoned from what a Windows mode is, and was not run on Windows here; CI's
+Windows cell, which runs the four cases below that are not skipped there, is the only check. That a
+filesystem which refuses `chmod` keeps the mode: there the step is skipped and the file stays 0600. That a
+saved file is readable by its owner: a file at 0000 or 0200 keeps that mode, where it became 0600 before, and
+a tool that reads the file back after the rename (create_pdf counts its pages, and each of the six tools that
+create a file records its artifact) then reports no page count or no artifact when an unprivileged user runs
+it. That is reasoned from the code and was probed as root, which reads any file; it was not run unprivileged.
+Writing the file in place keeps the mode the same way. The other writers in `src` that rename a temp file or
+a staged file into place (the session store, the status and say files, the ledgers, the skill-usage counts,
+the install swap and the staging files) write the product's own state, not a file a user asked a tool to
+save, and are not changed.
+
+The proof. `tests/test_tool_file_mode.py` has 45 cases. For each of the seven tools, a file at 0755, 0644 or
+0640 keeps that mode when it is replaced (21 cases). For each of the six that create files, a new file takes
+0o666 less the umask under umasks 022, 002 and 027 (18). The edit tool drops a setuid or setgid bit (2). A new
+file leaves no probe file in its directory (1), a save goes on when `chmod` is refused (1), and the step does
+nothing when the platform reads win32 and makes one `chmod` when it reads linux (2). Fourteen one-line
+sabotages, each run against the cases that guard the line it changes, turn all of those cases red: removing
+the `chmod` turns red 21 replace cases, 18 new-file cases and 2 set-id cases in three runs, and 42 of the 45
+over the whole file, the 42nd being the Windows gate's linux case, which expects the call; making the
+existing-file branch return 0600, 21; making the new-file branch return 0600, 18; carrying the set-id bits,
+2; leaving the probe file behind, 1; letting a refused `chmod` raise, 1; removing the Windows early return,
+1; and dropping the call from the edit site turns red the edit tool's 3 replace cases and 2 set-id cases (5),
+from `write_file` 6, from `save_image` and `create_chart_image` 12, from `create_pdf` 6, and from the Office
+helper 12. Before this change the measurement above read 0600 in 27 of 27 cases. The 49 test files that name
+these tools, their modules, the default registry or the atomic writer, this one among them, pass with it:
+1361 passed, 6 skipped (two Windows-only cases and four that need PowerShell, which the box lacks).
+
+## ADR-0442: the perception-intake line names a frame's slices, size and envelope id
+
+Status: accepted. 2026-12-10. Adds fields to two log lines; staging and delivery are unchanged.
+
+Context. A live proof run asks which parts of what the vessel sent the mind used, and `serve.log` could
+not answer. The one line per accepted frame counted slices (`slices`, `dropped`, `changed`) but named
+none, gave no size, and carried no key to the turn that took the frame: the delivery line named an
+envelope id the intake line never printed. An urgent delivery drains the whole queue into one perception,
+so which events it held could only be guessed from the order of the lines.
+
+Decision.
+- The `perception-intake` line gains four fields after `reports_shed`: `bytes` (the observation as
+  sent, as compact JSON in UTF-8), `eid` (the id of the staged envelope, the one the mind is shown and
+  the delivery line names; `-` for an urgent event), `changed_names` and `dropped_names` (the
+  sender's `changedSlices` and `droppedSlices`, comma-separated, `-` for none). An urgent frame's
+  line still ends with its event's identity.
+- A slice name is the sender's word, so a credential-shaped span in it is redacted, every character
+  outside `A-Z a-z 0-9 . _ : -` becomes `_`, a name is cut at 64 characters, and past 64 names the rest
+  are counted as `+N`. A name longer than 128 characters is logged as `_overlong_` without being
+  searched, because the redactor takes quadratic time on a long hyphenated string.
+- The two lists are what the sender said. A slice the receiver itself leaves out (to fit a carried
+  report, or beside an urgent event) is counted in `farewell_shed`, not named in `dropped_names`.
+- The urgent delivery line ends with `events=`, the events it drained as `logId#seq`.
+
+Consequences. A reader joins a frame to the turn that took it by `eid`, or by `events=` for an urgent
+one, and a reaction row to its frame by the `envelope=` it cites. A frame replaced before the mind read
+it has no delivery line of its own: what the receiver carries forward from it (its list of changes, a
+farewell's report) goes out under the newer frame's `eid`, and the newer line says so with
+`merged=True` or `farewell_carried=True`. A reader that matches the head of the line, or its fields
+through `reports_shed`, is unaffected; one that expected the line to end at `reports_shed` is not, nor is
+one that expected the urgent delivery line to end at `chars)`. The intake line is written after the wake,
+so a quick turn's delivery line can come before it: join by id, not by the order of the lines. An intake
+line grows by about 50 to 60 bytes plus the slice names, and the urgent delivery line by its list of
+events.
+
+Not claimed. That the mind used a slice. The line says what arrived; only the mind's own reaction row
+says what it made of it.
+
+## ADR-0443: a perception message carries what the vessel sent, and the runtime writes no summary of it
+
+Status: accepted. 2026-12-10. Replaces the narration that ADR-0328, ADR-0408 and ADR-0425 describe.
+
+Context. `render_observation` put a second-person summary between the frame and the slices, under
+"These perceptions just happened:": up to eight lines composed from the slices the runtime knew by
+name (urgent events, a body's farewell, the change list, where the body is, who is near and who is
+heard), plus a line naming the slices the vessel had to drop. To write it, the runtime had to know the
+vessel's slice shapes and decide what to say first, which three things to name and what to leave to
+the raw JSON below. The slices always followed in full, so the summary carried nothing a reader could
+not get from them; it chose an order and a wording on the reader's behalf. Where its idea of a shape
+was wrong, it stated something false as perception: field names reported as the people heard
+(ADR-0408) and as the people nearby, even in an empty census (ADR-0425).
+
+Decision.
+1. `render_observation` returns the frame and then the observation as indented JSON. No text composed
+   from the slices is added.
+2. When the envelope's `droppedSlices` list is not empty, it goes ahead of the slices on one line,
+   `droppedSlices: [...]`, JSON-encoded, so a partial picture is not read as a whole one and a name the
+   wire gave cannot start a line of its own.
+3. The narrator and its constants are removed. `_narrate_changes` stays for the one case that still
+   needs worded lines: merging two change lists of different shapes.
+
+Rejected: keeping the summary behind a setting, which adds a knob nothing has asked for; having the
+vessel write the same sentences, which moves the same choice to the other side of the wire. A host
+that finds a reader does better with a lead can ask for one deliberately, with its own wording.
+
+## ADR-0444: the status file counts a delegation's sub-agent model calls
+
+Status: accepted. 2026-12-10. Amends ADR-0266: a delegation's sub-agents no longer show only as the
+parent's `tool` state. Amends ADR-0276 decision 5 for a registered sub-agent's side calls.
+Related: ADR-0435 (a delegation's sub-agent steps reach the stream).
+
+Context. A `task` call is one tool call made of many model calls, each by a sub-agent that runs on a
+`Session` of its own. Every transition of the status writer is bound to the owning session (ADR-0266),
+so the sub-agent's model calls were no-ops there, and the file stayed at `state: tool`, `tool.name:
+task`, with nothing in it that moved, for as long as the delegation ran. Observed on 2026-12-02 on a
+session on a pod model: one delegation ran 3 h 35 min, and a monitor that reads the file called it stuck
+on ten checks in a row, ten minutes apart (it treats a tool held past two hours as stuck, since no step
+takes that long). The pod's access log showed the sub-agent calling the model throughout: 51 requests
+in the first 2 h 15 min, then 3 to 9 per 20 minutes, a call lasting about seven minutes. The delegation
+ended on its own. To an observer outside the process, a slow delegation and a hung one read the same.
+
+Decision.
+1. The file gains `delegation`: `null` unless sub-agents are running, and while they run `started_at`
+   (when the first began), `running` (how many), `model_calls` (calls started so far), `in_flight`
+   (calls out now), `last_call_started_at` and `last_call_ended_at` (`null` until one happened). The
+   sub-agents of one delegation run side by side, so the field totals them, and it goes back to `null`
+   when the last one ends. It holds counts and times only (ADR-0266's privacy rule) and adds about 170
+   bytes while it is set. The schema stays v1: a reader that does not know the key ignores it, as with
+   `plan` (ADR-0277).
+2. `StatusFileWriter.sub_agent(session_id)` is a context manager that registers a sub-agent's session
+   for the span of its block, and `SubAgentRunner.run` wraps the child's turn in it. While registered,
+   the child's model-call start and end, and its side calls (ADR-0276), are counted into the field
+   instead of being dropped. Nothing else the child does reaches the file: its turn, tool, plan and
+   wake-up transitions stay no-ops, so the parent's `state`, `turn`, `call` and `tool` are what they
+   were. A session that is not registered is handled as before. The block's `finally` makes the
+   sub-agent leave, and one that leaves with a call still counted open takes that call out of
+   `in_flight`. The loop ends each call in a `finally` of its own, so a cancelled delegation does
+   not take that path; the rule keeps the count true for a call whose end never came. The process
+   exiting and a swap of the top-level session (`/clear`, `/resume`) end every registration and
+   clear the field.
+3. The binding is unchanged: one owner, one file. A writer that was never started (`zakcode serve`
+   starts none) registers nothing and writes nothing.
+
+Alternatives rejected. A file per sub-agent: a sub-agent is not a process, an observer that takes the
+newest file as the process would take a sub-agent's for it, and the files would outlive it. The
+sub-agent writing the parent's `call`: the file would say the parent is in a model call while it is in
+a tool, and `call` has one slot where a delegation can have several calls out. One `last_activity_at`
+stamp: it cannot tell a model call out for 25 minutes (a cold full-context prefill on a GPU pod
+measured 20 to 25 minutes, ADR-0248) from 25 minutes of silence, and a reader must treat those two
+differently. Reusing the progress observer of ADR-0435: it reports tool calls, exists only on a
+streamed turn that attached a reporter, and says nothing of a model call that is out.
+
+Consequences. A monitor that treats a tool held past a limit as stuck can look at `delegation` first,
+to clear a delegation and not to convict one: a model call that began or ended within its quiet window,
+or a call out for less than the limit it already applies to any step, is a delegation at work, and the
+held tool is no reason to page it. The reverse does not follow: no call begun or ended within the
+window, and none out, shows no sub-agent calling the model, not that the delegation stopped (see Not
+claimed). So the monitor keeps its held-tool limit as its verdict, and uses the field only to hold back
+a page that a delegation still calling the model does not deserve. Where the file has no `delegation`
+key (a build older than this one) or the key reads `null` (no sub-agent running), it reads as before.
+`zakcode status --json` prints the field with the rest of the document; the human view is unchanged.
+The field follows the sub-agents, whatever the parent is doing: `/plan` runs one at the prompt, so
+`delegation` can be set while `state` is `idle`, and a reader that wants a delegation inside a held
+tool reads `tool` as well.
+
+Not claimed. That the sub-agent is getting anywhere: the field says a model call began or ended, not
+that its answer was any use. A call still out is as alive as its provider connection, which the file
+cannot see. Nothing reaches an installed build until it is rebuilt: sessions on earlier builds write no
+field. With several sub-agents running, `last_call_started_at` is the newest start among them: it
+says that some sub-agent began a call lately, not that each one did. Between two calls a sub-agent
+runs the batch of tool calls its last answer asked for, and the file does not show them (a
+sub-agent's tool transitions stay no-ops). A batch that holds a shell command or a write runs one
+call after another (`_execute_batch`), and the Bash and PowerShell tools hold one command for at
+most 600 s (`_MAX_TIMEOUT` in each; a TaskOutput call blocks for at most 600 s, `MAX_BLOCK_MS`), so
+a working sub-agent in a long batch reads `in_flight` 0 with stamps as old as the batch is long, and
+the file gives no bound on how long that can be. The wait before a retry is at most 120 s
+(`_RETRY_AFTER_CEILING`), and the retry is a counted call of its own. Registration is by session id,
+per process. A session id registered twice is one registration, and the first block to end removes
+it. The top-level session's own id is not refused, so registering it would count the parent's calls
+as a sub-agent's. Nothing in the runner does either: each sub-agent runs on a fresh session id, and
+the runner is the one caller of `sub_agent`. A registration after the process has exited is not
+refused either: it rewrites the file as `exited` with a field. A sub-agent of an in-process sibling
+agent, such as an isolated attempt of `best_of_attempts`, does register on the same writer, and
+counts into the field while its sibling's own turn stays dark. The counters assume one end for every
+start. A sub-agent runs the buffered loop, which ends each call in a `finally`; the streaming loop
+starts a call per attempt and some of its retry paths continue without an end, so counting its calls
+would leave `in_flight` too high. No sub-agent runs it.
+
+The proof. `tests/test_status_file.py::TestDelegation` (eighteen tests) holds the writer: the field
+empty until a sub-agent runs, a call counted while the `task` tool is the parent's state, the
+parent's own fields unmoved, the held-for clock (`since`) left alone and `updated_at` refreshed by
+each write, an unregistered session and the parent's own calls not counted, side calls counted,
+sub-agents totalled and the field ending with the last, the field opening at the first join and not
+at the tool's start, the stamps following the newest call of any sub-agent, a leaver taking its open
+call, a session registered twice keeping the calls it has out, an end with no start leaving
+`in_flight` at zero, a block that raises still ending, the field holding counts and times only, a
+writer never started ignoring registration, and the process exiting and a session swap each ending
+the field. `TestNeverRaises` runs a sub-agent's join, calls and leave with the writer's clock
+broken. `tests/test_subagent_status.py` (three tests) runs the real runner and a real child loop on
+a scripted provider and reads the parent's file while the child's call is out: the call shown, two
+sub-agents counted together, a cancelled delegation leaving no field and the parent's turn and tool
+as they were. Thirty-nine sabotages are each caught: the runner not registering its child, a call's
+start not counted, the latest start or end not recorded, the start stamp or the end stamp kept at
+the first call's, an end stamped only when no call is left out, `started_at` taken from the parent's
+`since`, an end that never lowers `in_flight`, `in_flight` going negative, the field kept after the
+last sub-agent leaves, a leaver keeping its open call, every join reopening the field, a writer
+never started registering a sub-agent, any session counted as a sub-agent, a sub-agent owning the
+file, whole or through any one of `set_idle`, `set_turn_start`, `leave_turn`, `set_tool_start`,
+`set_tool_end` and `set_wakeup` alone (the seven other owner checks are out of a sub-agent's reach:
+the call hooks take a registered id first, and the buffered loop sends no deltas), each of the four
+call hooks (model-call start and end, side-call start and end) turned off, a join, a call or a leave
+restarting `since`, a join, a call or a leave not refreshing `updated_at`, a second registration of
+one session resetting its count, the join or the leave able to raise, and the exit or the session
+swap keeping the field or the registry. Each was applied with the tests green before it, turned them
+red, was restored byte for byte and left them green.

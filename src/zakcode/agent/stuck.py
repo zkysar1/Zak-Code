@@ -69,12 +69,16 @@ def batch_signature(calls: list[ToolCall]) -> tuple[tuple[str, str], ...]:
     return tuple(call_signature(c) for c in calls)
 
 
-def lookup_rules(signature: Sequence[tuple[str, str]] | None) -> frozenset[str] | None:
+def lookup_rules(
+    signature: Sequence[tuple[str, str]] | None, *, refresh: bool = False
+) -> frozenset[str] | None:
     """The rules a batch asks ``read_rule`` for, when every call in it is a plain lookup (ADR-0391).
 
     Read from a :func:`batch_signature`, so the doom guard needs no state beyond the signature it
     already keeps. A plain lookup names a rule and does not set ``refresh``, which is an ask on
-    purpose. ``None`` for any other batch, an empty one, or an argument that does not parse.
+    purpose. ``refresh=True`` reads such an ask as a lookup too, for the lookup-only bound, which
+    counts only asks answered by a pointer (ADR-0426). ``None`` for any other batch, an empty one,
+    or an argument that does not parse.
     """
     if not signature:
         return None
@@ -87,7 +91,9 @@ def lookup_rules(signature: Sequence[tuple[str, str]] | None) -> frozenset[str] 
         except ValueError:
             return None
         rule = parsed.get("name") if isinstance(parsed, dict) else None
-        if not isinstance(rule, str) or not rule.strip() or parsed.get("refresh") is True:
+        if not isinstance(rule, str) or not rule.strip():
+            return None
+        if parsed.get("refresh") is True and not refresh:
             return None
         names.add(rule.strip())
     return frozenset(names)
@@ -218,8 +224,10 @@ def is_print_only(calls: Sequence[ToolCall], shell_tools: Collection[str]) -> bo
 #: (``RULE_POINTER``), the text being in the conversation or pinned in the system prompt. Each
 #: can name another rule, which the doom guard's repeat test (ADR-0391) cannot see, and the
 #: outcome signal skips a harness delivery. What was measured is recorded in ADR-0399. A first
-#: read, or a ``refresh=true`` ask, is not counted and never refused; the loop refuses only when
-#: every rule asked for would get a pointer. The completion that would be the ``plan_only_at``-th
+#: read, or a ``refresh=true`` ask the text goes out for, is not counted and never refused; a
+#: refresh answered by a pointer, the copy an earlier one sent still held (ADR-0413), is counted as
+#: a plain lookup is (ADR-0426). The loop refuses only when every rule asked for would get a
+#: pointer. The completion that would be the ``plan_only_at``-th
 #: in a row is refused unexecuted and climbs the ladder as a plan-only refusal does, on
 #: ``SIG_LOOKUP_ONLY``.
 SIG_LOOKUP_ONLY = "lookup-only"
@@ -485,12 +493,12 @@ class StuckTracker:
         return self._is_print_only(calls) and self._print_only_run >= self.plan_only_at - 1
 
     def lookup_only_due(self, calls: Sequence[ToolCall]) -> bool:
-        """Whether ``calls``, not yet executed, are plain ``read_rule`` lookups after
-        ``plan_only_at - 1`` completions in a row of lookups answered by pointers alone
-        (ADR-0399). The bound refuses them only when every rule they ask for would get a pointer
-        too, which the loop checks: the tracker does not hold the conversation."""
+        """Whether ``calls``, not yet executed, are ``read_rule`` lookups, ``refresh=true`` asks
+        among them (ADR-0426), after ``plan_only_at - 1`` completions in a row of lookups answered
+        by pointers alone (ADR-0399). The bound refuses them only when every rule they ask for would
+        get a pointer too, which the loop checks: the tracker does not hold the conversation."""
         return (
-            lookup_rules(batch_signature(list(calls))) is not None
+            lookup_rules(batch_signature(list(calls)), refresh=True) is not None
             and self._lookup_only_run >= self.plan_only_at - 1
         )
 
@@ -593,8 +601,8 @@ class StuckTracker:
             # ADR-0364: the bound answered this completion unexecuted. Its own signal alone, one
             # rung per refusal after the first, and nothing else counted (see SIG_PLAN_ONLY).
             # ADR-0373 refuses prints the same way, on their own count and signal, and ADR-0399
-            # rule lookups.
-            if lookup_rules(sig) is not None:
+            # rule lookups, refresh asks among them (ADR-0426).
+            if lookup_rules(sig, refresh=True) is not None:
                 self._lookup_only_run += 1
                 run, signal = self._lookup_only_run, SIG_LOOKUP_ONLY
             elif self._is_print_only(calls):
@@ -701,7 +709,7 @@ class StuckTracker:
         self._prev_sig = sig
         self._observe_plan_only(calls, by_id)
         self._print_only_run = self._print_only_run + 1 if self._is_print_only(calls) else 0
-        pointed = lookup_rules(sig) is not None and all(
+        pointed = lookup_rules(sig, refresh=True) is not None and all(
             (r := by_id.get(c.id)) is not None
             and not r.is_error
             and bool((r.data or {}).get(RULE_POINTER))
@@ -878,8 +886,8 @@ class StuckTracker:
             f"Not executed: this is response {self._lookup_only_run + 1} in a row that only asks "
             "read_rule for rules already in your context, with no other tool call between them. "
             f"Asking again for a rule you hold returns nothing new. {then} read_rule answers again "
-            "once another tool has run; refresh=true returns a rule's text only if you need its "
-            "exact wording."
+            "once another tool has run; refresh=true sends a rule's text again once, and while "
+            "that copy is in your context another refresh sends nothing new."
         )
 
     def nudge_message(self) -> str:

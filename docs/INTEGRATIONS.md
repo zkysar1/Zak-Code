@@ -103,7 +103,8 @@ down, and the cost budget is the hard bound. A `reason` that names a skill re-en
 (`Skill('orchestrate') with args='loop'`, `Skill(skill=…, args=…)`) is **delivered as
 that skill** (ADR-0187): the loop composes it — command frame with the reason folded in,
 page 1, plan steps — instead of relaying the instruction; after three such vetoes with no
-skill run between them the next ends the turn `veto_stall` and arms the autonomous-loop
+skill run and no lap of real work between them (ADR-0438: three successful calls, or one the
+turn had not made before) the next ends the turn `veto_stall` and arms the autonomous-loop
 sentinel wake-up when none is held. Any other reason is relayed as a `[harness] Hint:`
 line, unbounded.
 

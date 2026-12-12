@@ -31,7 +31,12 @@ from fastapi.testclient import TestClient
 import zakcode.server.app as app_module
 from zakcode.config import Settings
 from zakcode.server.app import OBSERVATION_MAX_CHARS, create_app
-from zakcode.session.observation_inbox import peek_observation, read_observation
+from zakcode.session.observation_inbox import (
+    envelope_id,
+    log_names,
+    peek_observation,
+    read_observation,
+)
 from zakcode.session.store import Session, SessionStore
 
 
@@ -517,6 +522,83 @@ def test_the_log_line_counts_the_slices_the_floor_shed_beside_a_carried_report(
         client.post("/observe", json=_envelope(kind="heartbeat", observation=big))
     (line,) = [r.getMessage() for r in caplog.records if "perception-intake" in r.getMessage()]
     assert "farewell_carried=True farewell_shed=1 reports_shed=0" in line, line
+
+
+def _intake_fields(caplog: pytest.LogCaptureFixture) -> list[dict[str, str]]:
+    """Every accepted frame's log line, as its ``key=value`` fields."""
+    lines = [r.getMessage() for r in caplog.records if "perception-intake" in r.getMessage()]
+    return [dict(token.split("=", 1) for token in line.split() if "=" in token) for line in lines]
+
+
+def test_the_log_line_names_a_frames_slices_its_size_and_the_id_the_mind_is_shown(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One line per frame says which slices moved, and joins to the turn that took the frame."""
+    client = _client(tmp_path)
+    observation: dict[str, object] = {"nearbyPerception": {"units": ["é"]}, "heardChats": []}
+    with caplog.at_level(logging.INFO, logger="zakcode.server"):
+        client.post("/observe", json=_envelope(kind="heartbeat"))
+        client.post(
+            "/observe",
+            json=_envelope(
+                kind="change",
+                observation=observation,
+                changedSlices=["nearbyPerception", "heardChats"],
+                droppedSlices=["terrainPerception"],
+            ),
+        )
+    first, second = _intake_fields(caplog)
+    assert first["changed_names"] == "-" and first["dropped_names"] == "-"
+    assert second["changed_names"] == "nearbyPerception,heardChats"
+    assert second["dropped_names"] == "terrainPerception"
+    compact = json.dumps(observation, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    assert second["bytes"] == str(len(compact.encode("utf-8"))), "bytes, not characters"
+    # The newest frame is the one the mind takes, under the id its line carries.
+    assert second["eid"] == envelope_id(read_observation(tmp_path / ".observation"))
+    assert first["eid"].startswith("env-") and first["eid"] != second["eid"]
+
+
+def test_a_slice_name_cannot_break_the_log_line_or_pose_as_a_field(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, logger="zakcode.server"):
+        _client(tmp_path).post(
+            "/observe",
+            json=_envelope(
+                changedSlices=["a b\nwake=delivered", "x,y"],
+                droppedSlices=["c d\neid=env-forged", "n" * 100],
+            ),
+        )
+    (fields,) = _intake_fields(caplog)
+    assert fields["changed_names"] == "a_b_wake_delivered,x_y"
+    assert fields["dropped_names"] == "c_d_eid_env-forged," + "n" * 64
+    assert fields["wake"] == "not-attempted"
+    assert log_names(["n"] * 70) == ",".join(["n"] * 64) + ",+6"
+    key = "sk-" + "FAKEfake0123456789abcd"
+    assert key not in log_names([f"api_key={key}"]), "redacted before the cleaning hides it"
+    # A long hyphenated name never reaches the redactor, whose time grows with its square.
+    assert log_names(["a-" * 10_000, "n" * 128]) == "_overlong_," + "n" * 64
+
+
+def test_a_frame_that_carries_a_report_logs_what_was_sent_under_the_staged_id(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The staged frame holds more than was sent: the line keeps the sender's names and size."""
+    client = _client(tmp_path)
+    client.post("/observe", json=_farewell("unit-1"))
+    sent = _envelope(kind="heartbeat")
+    with caplog.at_level(logging.INFO, logger="zakcode.server"):
+        client.post("/observe", json=sent)
+    (fields,) = _intake_fields(caplog)
+    staged = read_observation(tmp_path / ".observation")
+    assert staged is not None and "bodyReport" in staged["changedSlices"]
+    assert fields["farewell_carried"] == "True"
+    assert fields["changed_names"] == "-"
+    compact = json.dumps(
+        sent["observation"], ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    assert fields["bytes"] == str(len(compact.encode("utf-8")))
+    assert fields["eid"] == envelope_id(staged)
 
 
 def test_a_read_between_the_peek_and_the_write_cannot_deliver_a_carried_report_twice(
