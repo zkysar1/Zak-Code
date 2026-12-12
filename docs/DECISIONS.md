@@ -28282,8 +28282,8 @@ Decision.
 4. The receipt is "Plan complete — every step is terminal. " followed by the sentence. The per-call
    line keeps its first sentence and the step counts, and the sentence replaces "Answer the user's
    original request now". The bare-status rail keeps its status line, and the sentence replaces
-   "Re-read the user's ORIGINAL request". ADR-0205's and ADR-0208's silences are read first, as
-   before, and the bare-status rail is still asked once per turn.
+   "Re-read the user's ORIGINAL request". The per-call line still reads ADR-0205's and ADR-0208's
+   silences first; the bare-status rail never read them, and it is still asked once per turn.
 5. `_LOOP_COMPLETE_HINT` becomes `_PLAN_COMPLETE` plus `_LOOP_PASS`, with the same text, so the loop's
    words exist once.
 
