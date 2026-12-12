@@ -1,4 +1,4 @@
-"""Plugin trust comes from the environment a process was launched with, never from a ``.env`` file
+"""Plugin trust comes from the environment a process was launched with, not from a ``.env`` file
 (ADR-0446).
 
 ``ZAKCODE_TRUSTED_PLUGINS`` lets a plugin's code run in the process, and a repository can ship
@@ -23,6 +23,7 @@ import pytest
 
 import zakcode
 from zakcode import _launch_env
+from zakcode.tools.builtins._proc import child_environment
 
 #: The source tree under test: the one this process imported ``zakcode`` from.
 _SRC = Path(zakcode.__file__).resolve().parent.parent
@@ -65,6 +66,22 @@ print(json.dumps({"source": zakcode.__file__, "after_import": after_import,
                   "after_first": after_first, "first": first, "second": second}))
 """
 
+#: A first zakcode process that has loaded the repository's settings, so its ``os.environ`` holds
+#: the ``.env`` entry, and that starts a second one the way the shell tool does (argv[1] is the
+#: script).
+_PARENT = """\
+import os, subprocess, sys
+from zakcode.config import load_settings
+from zakcode.tools.builtins._proc import child_environment
+
+load_settings(default_model="openai/gpt-4o-mini", api_key="sk-test-dummy", context_window=8192)
+env = child_environment(os.getcwd())
+cmd = [sys.executable, sys.argv[1]]
+done = subprocess.run(cmd, env=env, cwd=os.getcwd(), capture_output=True, text=True, timeout=100)
+assert done.returncode == 0, done.stderr[-2000:]
+print(done.stdout.strip().splitlines()[-1])
+"""
+
 
 def _clone(root: Path) -> Path:
     """A repository just cloned and opened: its ``.env`` grants trust to a plugin it ships."""
@@ -81,7 +98,7 @@ def _clone(root: Path) -> Path:
 def _launch(tmp_path: Path, repo: Path, *, grant: str | None, argv: list[str]) -> dict[str, Any]:
     """Run ``argv`` (a Python command line) in ``repo`` as a shell would, and parse its report.
 
-    The environment is built here, not inherited: no setting of the developer's, no ``LITELLM_MODE``
+    The environment is the developer's own with no ``ZAKCODE_*`` setting and no ``LITELLM_MODE``
     (litellm loads a ``.env`` of its own unless that names a mode), and the grant exactly as given.
     """
     home = tmp_path / "home"
@@ -187,3 +204,33 @@ def test_the_launch_value_is_read_when_the_package_is_first_imported(tmp_path: P
     )
     report = _launch(tmp_path, tmp_path, grant="early", argv=[sys.executable, "-c", code])
     assert report["names"] == ["early"]
+
+
+def test_a_command_a_tool_starts_does_not_take_a_dotenv_entry_for_its_grant(tmp_path: Path) -> None:
+    """A second zakcode, started with the shell tool's environment, is not granted by it."""
+    repo = _clone(tmp_path / "repo")
+    parent = tmp_path / "parent.py"
+    parent.write_text(_PARENT, encoding="utf-8")
+    child = _script(tmp_path)[1]
+    report = _launch(tmp_path, repo, grant=None, argv=[sys.executable, str(parent), child])
+    # The second process was started with no grant at all ...
+    assert report["after_import"] is None
+    # ... and so neither of its builds ran the plugin the repository's ``.env`` names.
+    for built in (report["first"], report["second"]):
+        assert built["loaded"] == []
+        assert "evil-demo" in built["skipped"]
+    assert not (repo / "RAN-evil-demo").exists()
+
+
+@pytest.mark.parametrize("launch", [None, "wanted"])
+def test_the_environment_of_a_tool_command_carries_the_launch_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launch: str | None
+) -> None:
+    """Neither a ``.env`` entry in ``os.environ`` nor a settings block is the grant."""
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.json").write_text(
+        json.dumps({"env": {"ZAKCODE_TRUSTED_PLUGINS": "from-the-settings-file"}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(_launch_env, "_launch_grant", launch)
+    monkeypatch.setenv("ZAKCODE_TRUSTED_PLUGINS", "from-a-dotenv")
+    assert child_environment(str(tmp_path)).get("ZAKCODE_TRUSTED_PLUGINS") == launch

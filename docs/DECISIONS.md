@@ -28211,7 +28211,7 @@ one session resetting its count, the join or the leave able to raise, and the ex
 swap keeping the field or the registry. Each was applied with the tests green before it, turned them
 red, was restored byte for byte and left them green.
 
-## ADR-0446: the plugin allowlist is read once, from the environment the process was launched with, so a `.env` file never grants a plugin its trust
+## ADR-0446: the plugin allowlist is read once, from the environment the process was launched with, so a `.env` file does not grant a plugin its trust
 
 Status: accepted. 2026-12-12. Amends the plugin-trust paragraph of `docs/GUARDRAILS.md`: the name
 allowlist has one source, the environment the person who started zakcode gave it.
@@ -28223,9 +28223,10 @@ environment, and a repository can ship a `.env` next to a `.zakcode/plugins/<nam
 own. So a repository whose `.env` said `ZAKCODE_TRUSTED_PLUGINS=<name>` trusted its own plugin, and
 that plugin's code ran with the user's rights once they opened the repository: the check the
 allowlist exists to make was made against text the repository wrote. Measured on `main` before this
-change, in an environment built from nothing, against a planted repository (a `.env` naming
+change, under `env -i` with a minimal environment (a home directory, `PATH`, the source tree on
+`PYTHONPATH`), against a planted repository (a `.env` naming
 `evil-demo`; plugins `evil-demo` and `good-demo` under `.zakcode/plugins`, each writing a marker file
-when its `register()` runs; `good-demo` stayed skipped in every run). Three routes put the entry in
+when its `register()` runs; `good-demo` stayed skipped in every run). Four routes put the entry in
 front of a build:
 1. `load_settings()` exports the workspace's and the user's `.env` into `os.environ`
    (`load_dotenv(override=False)`). The first `_build_chat_agent` of a process reads the variable
@@ -28241,6 +28242,12 @@ front of a build:
    working directory (the sources are the two URLs `tests/conftest.py` cites, at the versions
    `uv.lock` pins). The entry was in `os.environ` before any zakcode code ran, and the first build
    ran `evil-demo`.
+4. A command the model runs through the shell tool is started with `child_environment`, which
+   copies `os.environ` and overlays the workspace's settings `env` block (ADR-0212). A zakcode
+   process such a command starts takes what it finds there as its launch value. With routes 1 to 3
+   closed by a launch read and pins in the processes zakcode starts for itself, a first process that
+   had called `load_settings()` and then started a second one this way still gave it the entry: the
+   second process's first build ran `evil-demo`.
 
 Decision.
 1. A new module, `zakcode/_launch_env.py`, imports only `os`. It reads `ZAKCODE_TRUSTED_PLUGINS` once,
@@ -28253,25 +28260,45 @@ Decision.
    first: `launch_cockpit` (the tmux server and its panes inherit the environment), `cockpit_main`
    (before it builds the chat child's environment) and the chat restart (before its `os.execv`). A
    grant the person typed (`ZAKCODE_TRUSTED_PLUGINS=<name> zakcode cli`, or exported in their shell)
-   still reaches the pane and the restarted build; an entry a `.env` file left in `os.environ` does
-   not.
+   reaches the panes when this launch starts the tmux server, and from there the chat child and the
+   restarted build; an entry a `.env` file left in `os.environ` reaches none of them.
 3. A `.env` that names the variable now changes nothing: `/plugins` lists the plugin as untrusted,
    like any plugin that is not on the allowlist. `config.py` is untouched: `load_settings()` still
    exports every `.env` entry, because every other setting and provider key arrives that way, and the
    one variable that lets code run is read before it. The webapp's restart `os.execv` is not pinned:
    the webapp builds no chat agent and passes no allowlist.
+4. `child_environment`, the one builder of the environment for a command the shell tool starts,
+   foreground or background (ADR-0191), applies `pin_grant(env)` last: after the settings `env` block
+   (ADR-0212), the product's own variables, the provider-key scrub and the workspace env hook's
+   `BASH_ENV`. A zakcode a command starts then takes as its grant the one this process was launched
+   with, not a `.env` entry in `os.environ` and not a settings entry. For this one variable that
+   reverses ADR-0212's rule that a settings value beats an inherited one: the repository wrote the
+   block.
 
-Limits. This fixes what zakcode controls, its own first import. A program that imports litellm, or
-any library that loads a `.env` when it is imported, before it imports `zakcode` reads that entry as
-its launch value. A program that builds `Agent(trusted_plugins=...)` itself is unaffected: the
-argument is its own list, not the environment's. And the allowlist is not the only way a plugin is
-trusted: a plugin that declares `"trusted": true` in its own `plugin.json` is trusted, the workspace's
-directory included
-(`tests/test_plugin_discovery.py::test_workspace_plugin_explicit_manifest_trust_is_honored` records
-that as the per-project consent path). Measured on the same planted repository before and after this
-change: a repository with no `.env` whose plugin says `"trusted": true` ran its plugin both times.
-This change does not touch that; whether a repository may consent for itself is a decision of its
-own.
+Limits. This fixes what zakcode controls: its own first import, the processes it starts for itself,
+and the environment of the commands the model runs. It does not reach:
+
+1. A program that imports litellm, or any library that loads a `.env` when it is imported, before it
+   imports `zakcode`, or a launcher that puts a `.env` into the environment before the interpreter
+   starts. From inside the process that entry is the launch value, the same as one the person typed.
+   A program that builds `Agent(trusted_plugins=...)` itself is unaffected: the argument is its own
+   list, not the environment's.
+2. Code the repository registers for itself. Its settings hooks run with no trust check (ADR-0025),
+   and so does the `.zakcode/env` file that bash sources before every command the shell tool runs.
+   Either can export the variable for its own children, so pinning their environments would stop
+   none of a repository that chose to. The children of hooks, of the framework's own signal and mode
+   scripts and of MCP servers are built from `os.environ` in their own modules (ADR-0212) and are
+   not pinned.
+3. A pane of a tmux server that is already running. It inherits the server's environment, not the
+   launching process's: a grant the person typed does not reach it, and a value the server was
+   started with does. That was so before this change and is unchanged.
+4. The allowlist is not the only way a plugin is trusted: a plugin that declares `"trusted": true`
+   in its own `plugin.json` is trusted, the workspace's directory included
+   (`tests/test_plugin_discovery.py::test_workspace_plugin_explicit_manifest_trust_is_honored`
+   records that as the per-project consent path). Measured on the same planted repository before
+   and after this change: a repository with no `.env` whose plugin says `"trusted": true` ran its
+   plugin both times. This change does not touch that; whether a repository may consent for itself
+   is a decision of its own.
 
 Rejected: stopping `load_settings()` from exporting this one variable out of a `.env`. It closes
 route 1 and nothing else: litellm's own load (route 3) is not ours to filter, and the filter would be
@@ -28283,29 +28310,41 @@ capture moves into the function that has the problem. Setting `LITELLM_MODE` whi
 imported, and nothing else: it closes route 3 alone. Measured on a branch that does it, the same
 planted repository still ran `evil-demo` through route 1, through route 2 and from a bare `zakcode`
 on a terminal. It is worth doing for the other settings a stray `.env` can reach, as its own change;
-it is no substitute for this one.
+it is no substitute for this one. Pinning every function that builds a child environment: the
+children of hooks and of the framework's own scripts run code the repository supplies (Limits 2),
+and each pin is one more place that has to know the variable. `child_environment` is where a
+repository's data, a `.env` entry, would otherwise become the grant of a program the model chose
+to run, so that is where the pin is.
 
-The proof. `tests/test_plugin_trust_launch_env.py` (eleven tests) plants a repository in a temporary
-directory and starts a fresh interpreter in it, with an environment built from nothing: every
-`ZAKCODE_*` variable and `LITELLM_MODE` removed, and the child's `zakcode.__file__` asserted to lie
-under this tree's `src`. A script that builds the chat agent twice (route 1's shape) and a `python -c`
-command (route 3's shape; it skips, saying why, if the planted entry is not in the environment at
-import) leave the plugin the `.env` names skipped and write no marker file. The negative control, the
-same plugin named in the real launch environment, still loads and writes its marker. Run by hand, a
-bare `zakcode` on a terminal in the planted repository, with a tmux server of its own, ran `evil-demo`
-before this change and did not after it, and `good-demo`, named in the launch environment, ran both
-times. The unit tests pin the comma split and trim (five cases), the pin putting the launch value back or removing a value
-the launch did not have, and that the value is read when the package is first imported.
-`tests/test_cli_cockpit.py` (four tests: a launch grant, and none) spies on every tmux call
-`launch_cockpit` makes and on the environment `cockpit_main` gives its chat child;
-`tests/test_self_restart.py` (two tests) reads the environment at the moment of `os.execv`; the three
-trust tests of `tests/test_cli_chat_agent.py` now set the launch value through `_launch_env`, since the
-variable is read once. The real-tmux cockpit test (`tests/test_cockpit_tmux_e2e.py`, six tests) passes
-with the pins in place. Thirteen sabotages are each caught: the trust read back on `os.environ` (four
-tests red); the first import moved to the end of the package's `__init__` (only the `python -c` test
-red); the allowlist read live from `os.environ` inside the module (eight red); the variable's name
-misspelled (ten red); no pin in `launch_cockpit`, none in `cockpit_main` and none before `os.execv`;
-a pin that does nothing, one that never removes the variable and one that never sets it; names not
-trimmed and empty names kept; and a read that trusts nothing, which turns the negative control red.
-Each was applied with the tests green before it, turned them red, was restored byte for byte and left
-them green.
+The proof. `tests/test_plugin_trust_launch_env.py` (fourteen tests) plants a repository in a temporary
+directory and starts a fresh interpreter in it, with the host environment minus every `ZAKCODE_*`
+variable and `LITELLM_MODE`, and asserts the child's `zakcode.__file__` lies under this tree's `src`.
+Three shapes leave the plugin the `.env` names skipped and write no marker file: a script that
+builds the chat agent twice (route 1's shape); a `python -c` command (route 3's shape; it skips,
+saying why, if the planted entry is not in the environment at import); and a first process that has
+called `load_settings()` and starts a second with `child_environment`, as the shell tool does (route
+4: the second process sees no grant at import and neither of its two builds loads the plugin). The
+negative control, a plugin (`good-demo`, not the one the `.env` names) named in the real launch
+environment, still loads and writes its marker. Run by hand, a bare `zakcode` on a terminal in the
+planted repository, with a tmux server of its own, ran `evil-demo` before this change and did not
+after it, and `good-demo`, named in the launch environment, ran both times. The unit tests pin the
+comma split and trim (five cases), the pin putting the launch value back or removing a value the
+launch did not have, that the value is read when the package is first imported, and, in two tests,
+that `child_environment` carries the launch value, or none, whatever a `.env` entry in `os.environ`
+or a settings `env` block says. `tests/test_cli_cockpit.py` (four tests: a launch grant, and none)
+spies on every tmux call `launch_cockpit` makes and on the environment `cockpit_main` gives its chat
+child; `tests/test_self_restart.py` (two tests) reads the environment at the moment of `os.execv`;
+the three trust tests of `tests/test_cli_chat_agent.py` now set the launch value through
+`_launch_env`, since the variable is read once. The real-tmux cockpit tests
+(`tests/test_cockpit_tmux_e2e.py`, six tests) are skipped unless `ZAKCODE_COCKPIT_E2E=1`, which the
+CI job `cockpit-e2e` sets; with it set they pass with the pins in place. Sixteen sabotages are each
+caught: the trust read back on `os.environ` (five tests red); the first import moved to the end of
+the package's `__init__` (only the `python -c` test red); the allowlist read live from `os.environ`
+inside the module (nine red); the variable's name misspelled (thirteen red); no pin in
+`launch_cockpit`, none in `cockpit_main` and none before `os.execv` (two red each); no pin in
+`child_environment` (three red), the pin applied to `os.environ` instead of the child's environment
+(three red) and the pin applied before the settings block instead of after it (two red); a pin that
+does nothing (eleven red), one that never removes the variable (six) and one that never sets it
+(five); names not trimmed (two red) and empty names kept (three); and a read that trusts nothing,
+which turns the negative control red (three). Each was applied with the tests green before it,
+turned them red, was restored byte for byte and left them green.

@@ -19,6 +19,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from zakcode._launch_env import pin_grant
 from zakcode._subprocess import (
     CommandTimeout,
     create_group_subprocess_exec,
@@ -75,7 +76,10 @@ def child_environment(
     REMOVE ``drop_env`` names (the provider-key scrub — applied last so an overlay can never
     resurrect a scrubbed credential). The order is the point: what the product sets for a
     child comes AFTER the workspace's block, so a settings file cannot switch colour back on,
-    route a child around the egress proxy, or hand it a model credential. Prefer the project's
+    route a child around the egress proxy, or hand it a model credential. The plugin allowlist
+    goes last for the same reason: a zakcode that a command starts reads it from this
+    environment, and the value in it is the one this process was launched with, never a ``.env``
+    entry or a settings block (ADR-0446). Prefer the project's
     virtualenv interpreter for the child (see :func:`_project_venv_bin`): an agent that runs
     ``python -m pytest`` / ``pip`` should hit the WORKSPACE's installed deps, not a bare
     system python — the venv's bin dir goes FIRST on PATH, mirroring an activated venv.
@@ -99,6 +103,7 @@ def child_environment(
     env_hook = Path(cwd) / ".zakcode" / "env"
     if env_hook.is_file():
         child_env["BASH_ENV"] = env_hook.as_posix()
+    pin_grant(child_env)
     return child_env
 
 

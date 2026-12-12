@@ -12,12 +12,14 @@ imported (this module is its first import), before either has run, and everythin
 trust asks this module, never ``os.environ``.
 
 A child process inherits ``os.environ`` and takes its own launch value from it, so a process that
-starts one puts the launch value back first (:func:`pin_grant_in_environment`).
+starts one puts the launch value back first (:func:`pin_grant_in_environment`), and the environment
+built for a command a tool starts carries it too (:func:`pin_grant`).
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import MutableMapping
 
 GRANT_VARIABLE = "ZAKCODE_TRUSTED_PLUGINS"
 
@@ -30,15 +32,23 @@ def launch_trusted_plugins() -> list[str]:
     return [name.strip() for name in (_launch_grant or "").split(",") if name.strip()]
 
 
+def pin_grant(env: MutableMapping[str, str]) -> None:
+    """Make ``env`` carry the launch value, or none when the launch had none.
+
+    For an environment built to hand to a child, after everything else that goes into it.
+    """
+    if _launch_grant is None:
+        env.pop(GRANT_VARIABLE, None)
+    else:
+        env[GRANT_VARIABLE] = _launch_grant
+
+
 def pin_grant_in_environment() -> None:
     """Make ``os.environ`` carry the launch value, or none when the launch had none.
 
     Call it before starting a process that will read the grant from its own environment.
     """
-    if _launch_grant is None:
-        os.environ.pop(GRANT_VARIABLE, None)
-    else:
-        os.environ[GRANT_VARIABLE] = _launch_grant
+    pin_grant(os.environ)
 
 
-__all__ = ["GRANT_VARIABLE", "launch_trusted_plugins", "pin_grant_in_environment"]
+__all__ = ["GRANT_VARIABLE", "launch_trusted_plugins", "pin_grant", "pin_grant_in_environment"]
