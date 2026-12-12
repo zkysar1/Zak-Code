@@ -1552,7 +1552,7 @@ def create_app(
         different one, a later turn has taken the session, and the reservation, the Stop and the
         agent in the registry are that turn's. The run's digest turn takes the current session
         over from a chat turn the cap has stopped on it, and the chat turn lets go after that
-        (ADR-0445).
+        (ADR-0446).
         """
         if turn_stops.get(session_id) is not stop:
             return
@@ -4071,7 +4071,7 @@ def create_app(
 
         A chat turn waits on its own Stop in place of the `.interrupt` file, and only a
         `POST /interrupt` naming its chat sets it (ADR-0327), so a signal raised through the file
-        alone never reached it. The cap ends a turn through here as well (ADR-0445).
+        alone never reached it. The cap ends a turn through here as well (ADR-0446).
         """
         for stop in list(turn_stops.values()):
             stop.set()
@@ -4313,7 +4313,7 @@ def create_app(
         if run_stop_reason == "duration_cap":
             # A `POST /chat` turn does not park the beat loop as a say turn does, so the loop can
             # notice the cap before the watcher's tick, leave, and cancel the watcher above with
-            # that turn still running. It is ended here (ADR-0445).
+            # that turn still running. It is ended here (ADR-0446).
             _set_every_turn_stop()
         await _end_run()
 
@@ -4475,7 +4475,7 @@ def create_app(
         nothing, so a mind's perpetual turn kept calling the model, unmetered, for the whole
         wait until the supervisor's SIGKILL (measured 21 to 25 calls over about 120 s).
         This is the ending the cap gets when no window can be opened, less the Stops of the
-        turns in flight (ADR-0445): the same interrupt file, the same cancellation path for a
+        turns in flight (ADR-0446): the same interrupt file, the same cancellation path for a
         say turn. The wait is then capped at
         `_HARD_STOP_WAIT_SECONDS` so the process leaves before SIGKILL. A window already
         open, a run already ended and a server with no ending configured (budget 0, which
