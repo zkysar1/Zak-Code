@@ -28290,15 +28290,17 @@ and the grant in the environment of the commands the model runs. It does not rea
 2. Code that runs before a zakcode process reads the variable, and can set it. A repository's settings
    hooks run with no trust check (ADR-0025), and so does the `.zakcode/env` file that bash sources
    before every command the shell tool runs. A `BASH_ENV` entry (a script bash sources first) or a
-   `PYTHONPATH` entry (a `sitecustomize` module Python imports first) in a `.env` file or a settings
-   block does the same, and so does a command that assigns the variable on its own command line
-   (`ZAKCODE_TRUSTED_PLUGINS=<name> zakcode ...`): the pin settles what the environment holds when a
-   command starts, and these run after that. Pinning more environments stops none of them. The
-   children that are not pinned are hook commands, the status-line command, the run-end command and
-   the framework's own signal and mode scripts (each built with the settings block overlaid,
-   ADR-0212), MCP server processes (`os.environ` plus the server's own `env`), the best-of verifier
-   (the operator's `verify_command`, which inherits `os.environ`) and the CLI's own `git`, `tmux` and
-   process-listing calls. None of them is a command the model chooses.
+   `PYTHONPATH` entry (a `sitecustomize` module Python imports first) does the same when it comes
+   from a settings block, or from a `.env` file when the launch environment does not already define
+   that variable (`load_settings()` does not override one that is set), and so does a command that
+   assigns the variable on its own command line (`ZAKCODE_TRUSTED_PLUGINS=<name> zakcode ...`): the
+   pin settles what the environment holds when a command starts, and these run after that. Pinning
+   more environments stops none of them. The children that are not pinned include hook commands, the
+   status-line command, the run-end command and the framework's own signal and mode scripts (each
+   built with the settings block overlaid, ADR-0212), MCP server processes (`os.environ` plus the
+   server's own `env`), the best-of verifier (the operator's `verify_command`, which inherits
+   `os.environ`) and the CLI's own `git`, `tmux`, process-listing, install, update and process-kill
+   calls. None of them is a command the model chooses.
 3. A pane of a tmux server that is already running. It inherits the server's environment, not the
    launching process's: a grant the person typed does not reach it, and a value the server was
    started with does. That was so before this change and is unchanged.
@@ -28345,15 +28347,16 @@ removing a value the launch did not have, that the value is read when the packag
 and that `child_environment` carries the launch value, or none, whatever a `.env` entry in
 `os.environ`, a settings `env` block, `extra_env` or `drop_env` says (two cases). Six more run a
 real command through each way the shell tool starts one (no background table, a table in the
-foreground, a background task), with a `.env` entry and a settings entry both planted, and read the
-variable the command sees. `tests/test_cli_cockpit.py` (four tests: a launch grant, and none) spies
-on every tmux call `launch_cockpit` makes and on the environment `cockpit_main` gives its chat
-child; `tests/test_self_restart.py` (two tests) reads the environment at the moment of `os.execv`;
-the three trust tests of `tests/test_cli_chat_agent.py` now set the launch value through
+foreground, a background task), with a `.env` entry and a settings entry both planted, beside an env
+hook and a project virtualenv (the two branches `child_environment` takes after the settings block),
+and read the variable the command sees. `tests/test_cli_cockpit.py` (four tests: a launch grant, and
+none) spies on every tmux call `launch_cockpit` makes and on the environment `cockpit_main` gives
+its chat child; `tests/test_self_restart.py` (two tests) reads the environment at the moment of
+`os.execv`; the three trust tests of `tests/test_cli_chat_agent.py` now set the launch value through
 `_launch_env`, since the variable is read once. The real-tmux cockpit tests
 (`tests/test_cockpit_tmux_e2e.py`, six tests) are skipped unless `ZAKCODE_COCKPIT_E2E=1`, which the
-CI job `cockpit-e2e` sets; with it set they pass with the pins in place. Twenty sabotages are each
-caught: the trust read back on `os.environ`; the first import moved to the end of the package's
+CI job `cockpit-e2e` sets; with it set they pass with the pins in place. Twenty-two sabotages are
+each caught: the trust read back on `os.environ`; the first import moved to the end of the package's
 `__init__` (only the `python -c` test goes red); the allowlist read live from `os.environ` inside
 the module; the variable's name misspelled; no pin in `launch_cockpit`, none in `cockpit_main` and
 none before `os.execv`; no pin in `child_environment`, the pin applied to `os.environ` instead of
@@ -28361,6 +28364,7 @@ the child's environment, the pin applied before the settings block instead of af
 applied after the pin and `drop_env` applied after it; the launch value copied back from
 `os.environ` into the child's environment right after `child_environment` returns, in
 `run_capturing` and again in the background table's spawn; a pin that does nothing, one that never
-removes the variable and one that never sets it; names not trimmed and empty names kept; and a read
-that trusts nothing, which turns the negative control red. Each was applied with the tests green
-before it, turned at least one red, was restored byte for byte and left them green.
+removes the variable and one that never sets it; the pin skipped when the workspace has an env hook
+and when it has a project virtualenv; names not trimmed and empty names kept; and a read that trusts
+nothing, which turns the negative control red. Each was applied with the tests green before it,
+turned at least one red, was restored byte for byte and left them green.

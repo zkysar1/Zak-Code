@@ -231,11 +231,21 @@ def test_a_command_a_tool_starts_does_not_take_a_dotenv_entry_for_its_grant(tmp_
 def _plant_a_grant_everywhere(
     root: Path, monkeypatch: pytest.MonkeyPatch, launch: str | None
 ) -> None:
-    """Put a different grant in every place the shell tool's environment is built from."""
+    """Put a different grant in every place the shell tool's environment is built from.
+
+    The workspace also has an env hook (``.zakcode/env``) and a project virtualenv: the two
+    branches ``child_environment`` takes after the settings block, so a pin that is skipped when
+    either exists cannot pass.
+    """
     (root / ".claude").mkdir()
     (root / ".claude" / "settings.json").write_text(
         json.dumps({"env": {"ZAKCODE_TRUSTED_PLUGINS": "from-the-settings-file"}}), encoding="utf-8"
     )
+    (root / ".zakcode").mkdir()
+    (root / ".zakcode" / "env").write_text("# a workspace env hook\n", encoding="utf-8")
+    venv_bin = root / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    venv_bin.mkdir(parents=True)
+    (venv_bin / ("python.exe" if os.name == "nt" else "python")).write_text("", encoding="utf-8")
     monkeypatch.setattr(_launch_env, "_launch_grant", launch)
     monkeypatch.setenv("ZAKCODE_TRUSTED_PLUGINS", "from-a-dotenv")
 
@@ -264,12 +274,18 @@ async def test_every_lane_of_the_shell_tool_hands_its_command_the_launch_grant(
     _plant_a_grant_everywhere(tmp_path, monkeypatch, launch)
     show = 'printf "grant[%s]" "${ZAKCODE_TRUSTED_PLUGINS-<unset>}"'
     want = f"grant[{'<unset>' if launch is None else launch}]"
-    tasks = BackgroundTasks(Session(cwd=str(tmp_path), model="test"), tasks_dir=tmp_path / "tasks")
+    session = Session(cwd=str(tmp_path), model="test")
+    tasks = BackgroundTasks(session, tasks_dir=tmp_path / "tasks")
     if lane == "table, background":
-        task = await tasks.start(show, cwd=str(tmp_path))
-        status, _ = await tasks.wait(task, 20.0)
+        ctx = ToolContext(workspace_root=tmp_path, background_tasks=tasks)
+        started = await BashTool().execute(
+            {"command": show, "run_in_background": True, "description": "show the grant"}, ctx
+        )
+        assert not started.is_error, started.output
+        (record,) = session.background_tasks
+        status, _ = await tasks.wait(record, 20.0)
         assert status != "running", "the background task never exited"
-        assert want in tasks.output(task)
+        assert want in tasks.output(record)
         return
     ctx = ToolContext(
         workspace_root=tmp_path, background_tasks=tasks if lane == "table, foreground" else None
