@@ -130,16 +130,15 @@ from zakcode.session.framework_stop import (
     retire_expired_sidecar_stop,
 )
 from zakcode.session.observation_inbox import (
-    EARLIER_FAREWELL_SLICE,
-    FAREWELL_SLICE,
+    EARLIER_UNREAD_SLICE,
     KIND_URGENT,
     OBSERVATION_STAGE_LOCK,
     PERCEPTION_RECEIVED_SIGNAL,
     RECEIVER_SLICES,
-    SHED_FAREWELL_SLICE,
+    SHED_UNREAD_SLICE,
     URGENT_SLICE,
     WAKING_KINDS,
-    carry_forward,
+    carry_unread,
     envelope_id,
     log_names,
     parse_urgent_event,
@@ -2581,12 +2580,12 @@ def create_app(
         overwritten rather than refused. ``superseded`` reports when that happened — a
         sustained true is the signal that the mind is not keeping up with its vessel.
 
-        Two slices are exempt from that, because neither is a reading of current state: they
-        are EVENTS, and an event overwritten before the mind reads it never happened as far
-        as the mind is concerned. ``changesPerception`` is a list of them: when this frame
-        supersedes an unread one, the pending list is carried forward (oldest first). A
-        farewell's ``bodyReport`` is the last word of a body that is gone: an unread one rides
-        forward through every later frame. Every other slice still takes the newest value.
+        The producer exempts parts from that by naming their slices in ``keepUntilRead``: they
+        are EVENTS rather than readings of current state, and an event overwritten before the
+        mind reads it never happened as far as the mind is concerned. When this frame supersedes
+        an unread one, each part that frame marked rides forward in ``earlierUnread``, oldest
+        first, until the mind reads it (:func:`carry_unread`, which knows no slice name). Every
+        unmarked slice takes the newest value.
 
         An ``urgent`` frame is the third case, and it does not use the slot at all. It carries
         ONE event the producer wants answered rather than merely seen (``urgentEvent``:
@@ -2651,7 +2650,7 @@ def create_app(
 
         root = Path(resolved_settings.workspace_root)
         target = root / ".observation"
-        # The receiver mints slice names of its own, for the reports it carries and the urgent
+        # The receiver mints slice names of its own, for the parts it holds and the urgent
         # events it queues (RECEIVER_SLICES). A producer cannot supply them: they are dropped
         # here, so whatever a staged file holds under those names was put there by the receiver
         # and not by a vessel.
@@ -2690,8 +2689,6 @@ def create_app(
                 OBSERVATION_MAX_CHARS,
             )
             superseded = False
-            merged_changes = False
-            farewell_carried = False
             observation: dict[str, Any] = {URGENT_SLICE: event}
             shed_slices = [name for name in incoming if name != URGENT_SLICE]
             urgent_log = (
@@ -2705,47 +2702,44 @@ def create_app(
                 superseded = target.exists()
                 root.mkdir(parents=True, exist_ok=True)
                 observation = incoming
-                merged_changes = False
-                farewell_carried = False
                 # PEEK the pending frame once: the carry and the sticky-kind logic below both need
                 # it, and only when superseding.
                 pending: dict[str, Any] | None = None
                 pending_observation: Any = None
                 if superseded:
-                    # Two EVENTS are not readings of current state, and plain latest-wins would lose
-                    # them: the change list (two envelopes can land inside one ReAct iteration) and
-                    # a farewell's report (a body's last word, which nothing follows and the vessel
-                    # will not repeat). Both ride forward under the receiver's floor, which governs
-                    # what it WRITES and not only what it accepts: a long supersession streak must
-                    # not grow the staged file past the cap the intake check applies to a payload.
-                    # Every OTHER slice stays latest-wins, because the newest reading of the world
-                    # IS the world. What the fit sheds, and in what order, is documented on
-                    # carry_forward and carry_farewell, and counted in the log line below. PEEK,
-                    # never read: consuming here would deliver that envelope to nobody, turning
-                    # exactly-once into exactly-never.
+                    # A part the producer marked is an event, and plain latest-wins would lose it:
+                    # two envelopes can land inside one ReAct iteration. The marked parts ride
+                    # forward under the receiver's floor, which governs what it WRITES and not only
+                    # what it accepts: a long supersession streak must not grow the staged file
+                    # past the cap the intake check applies to a payload. Every unmarked slice
+                    # stays latest-wins, because the newest reading of the world IS the world. What
+                    # the fit sheds, and in what order, is documented on carry_unread, and counted
+                    # in the log line below. PEEK, never read: consuming here would deliver that
+                    # envelope to nobody, turning exactly-once into exactly-never.
                     pending = peek_observation(target)
                     pending_observation = (pending or {}).get("observation")
-                    observation, merged_changes, farewell_carried = carry_forward(
-                        pending_observation, incoming, OBSERVATION_MAX_CHARS
+                    observation = carry_unread(
+                        pending, incoming, request.keepUntilRead, OBSERVATION_MAX_CHARS
                     )
                 # The incoming slices the floor cost this frame. The frame names which of its slices
                 # moved, and a name the fit shed must not still be listed as one.
                 shed_slices = [name for name in incoming if name not in observation]
                 changed_slices = [name for name in request.changedSlices if name not in shed_slices]
-                if farewell_carried:
-                    # The carried report is part of what this frame holds; naming it keeps
-                    # changedSlices true to the observation it describes.
-                    changed_slices += [
-                        name
-                        for name in (FAREWELL_SLICE, EARLIER_FAREWELL_SLICE, SHED_FAREWELL_SLICE)
-                        if name in observation and name not in changed_slices
-                    ]
+                # What the receiver holds is part of the frame too; naming it keeps changedSlices
+                # true to the observation it describes.
+                changed_slices += [
+                    name
+                    for name in (EARLIER_UNREAD_SLICE, SHED_UNREAD_SLICE)
+                    if name in observation and name not in changed_slices
+                ]
                 staged = {
                     "envelopeVersion": request.envelopeVersion,
                     "externalClientRef": ref,
                     "observedAt": request.observedAt,
                     "observation": observation,
-                    "droppedSlices": list(request.droppedSlices),
+                    # The slices of THIS frame the next carry must hold.
+                    "keepUntilRead": [name for name in request.keepUntilRead if name in incoming],
+                    "droppedSlices": list(dict.fromkeys(request.droppedSlices + shed_slices)),
                     # Staged alongside the payload so whatever reads this file can tell a narrowed
                     # CHANGE, or a body's FAREWELL, from a periodic full picture — the same
                     # distinction the wake below turns on, and useless to a reader that has to guess
@@ -2897,23 +2891,22 @@ def create_app(
         # `changed_names` and `dropped_names` are the sender's own two lists. An urgent
         # frame's line ends with the identity of its event and what the queue did with it.
         logger.info(
-            "perception-intake ref=%s kind=%s age_s=%s superseded=%s merged=%s "
-            "slices=%d dropped=%d changed=%d wake=%s mode=%s farewell_carried=%s "
-            "farewell_shed=%d reports_shed=%d bytes=%d eid=%s changed_names=%s "
+            "perception-intake ref=%s kind=%s age_s=%s superseded=%s "
+            "slices=%d dropped=%d changed=%d wake=%s mode=%s held=%d "
+            "slices_shed=%d parts_shed=%d bytes=%d eid=%s changed_names=%s "
             "dropped_names=%s%s",
             ref,
             request.kind or "-",
             age,
             superseded,
-            merged_changes,
             len(observation),
             len(request.droppedSlices),
             len(request.changedSlices),
             wake,
             mode or "-",
-            farewell_carried,
+            len(observation.get(EARLIER_UNREAD_SLICE, [])),
             len(shed_slices),
-            observation.get(SHED_FAREWELL_SLICE, 0),
+            observation.get(SHED_UNREAD_SLICE, 0),
             len(payload.encode("utf-8", "surrogatepass")),
             eid or "-",
             log_names(request.changedSlices),

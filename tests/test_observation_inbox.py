@@ -21,22 +21,19 @@ from pathlib import Path
 import pytest
 
 from zakcode.session.observation_inbox import (
-    EARLIER_FAREWELL_SLICE,
-    FAREWELL_SLICE,
+    EARLIER_UNREAD_SLICE,
     KIND_CHANGE,
     KIND_FAREWELL,
     KIND_HEARTBEAT,
     KIND_URGENT,
     OBSERVATION_ENVELOPE_VERSION,
     RECEIVER_SLICES,
-    SHED_FAREWELL_SLICE,
+    SHED_UNREAD_SLICE,
     URGENT_DROPPED_SLICE,
     URGENT_EVENTS_SLICE,
     WAKING_KINDS,
-    carry_farewell,
-    carry_forward,
+    carry_unread,
     envelope_id,
-    merge_changes,
     observation_path,
     observation_pending,
     peek_observation,
@@ -211,7 +208,7 @@ def _every_slice() -> dict[str, object]:
         "spatialPerception": {"place": "the library", "movementState": "walking"},
         "unitPerception": {"characterSummaries": [{"ayoKey": "unit-7", "name": "Mira"}]},
         "communicationPerception": {"heardChats": [{"sender": "Tovan", "text": "hello"}]},
-        FAREWELL_SLICE: {"unitKey": "unit-3", "endedBy": "deactivation"},
+        "bodyReport": {"unitKey": "unit-3", "endedBy": "deactivation"},
         URGENT_EVENTS_SLICE: [{"urgentKind": "spoken-to", "logId": "log-a", "seq": 1}],
         URGENT_DROPPED_SLICE: 2,
     }
@@ -227,13 +224,13 @@ def test_the_message_is_the_frame_then_the_slices_and_nothing_else() -> None:
     assert rendered == f"{envelope['frame']}{raw}"
 
 
-# ── the change-merge path ────────────────────────────────────────────────────
+# ── the carry path ───────────────────────────────────────────────────────────
 
 
 def test_peek_reads_without_consuming_while_read_consumes(tmp_path: Path) -> None:
     """The one axis the two readers differ on, and the property the merge rests on.
 
-    ``POST /observe`` peeks an unread envelope to carry its change list forward. If that peek
+    ``POST /observe`` peeks an unread envelope to carry its marked parts forward. If that peek
     consumed, the envelope would be delivered to NOBODY — exactly-once turned into
     exactly-never — so this asymmetry is load-bearing rather than stylistic.
     """
@@ -258,32 +255,6 @@ def test_peek_refuses_a_foreign_version_but_leaves_it_on_disk(tmp_path: Path) ->
     _stage(tmp_path, _envelope(envelopeVersion=OBSERVATION_ENVELOPE_VERSION + 1))
     assert peek_observation(path) is None, "same version guard as the consuming read"
     assert observation_pending(path), "but the peek is not the thing that clears it"
-
-
-def test_merge_changes_is_identity_when_either_side_is_empty() -> None:
-    """The common case by far: most frames carry no changes at all, and the merge must not
-    invent a slice or wrap a lone list in anything."""
-    assert merge_changes(None, ["b changed"]) == ["b changed"]
-    assert merge_changes(["a changed"], None) == ["a changed"]
-    assert merge_changes([], ["b changed"]) == ["b changed"]
-    assert merge_changes(None, None) is None
-
-
-def test_merge_changes_normalises_mixed_shapes_to_worded_lines() -> None:
-    """The merge accepts a mapping of rows or a list of worded lines, so both can meet. A
-    list cannot hold a mapping's rows, so the merge falls back to the worded-line form, the
-    only representation that carries both."""
-    merged = merge_changes(
-        {"brief.md": {"previousBytes": 812, "bytes": 1204}}, ["notes.md changed"]
-    )
-    assert merged == ["brief.md changed, 812 -> 1,204 bytes", "notes.md changed"]
-
-
-def test_merge_changes_keeps_a_row_it_cannot_widen() -> None:
-    """A row without a readable byte pair is passed through as it arrived: guessing a span
-    would invent a perception, which is worse than reporting a narrower true one."""
-    merged = merge_changes({"brief.md": {"note": "touched"}}, {"brief.md": {"bytes": 900}})
-    assert merged == {"brief.md": {"bytes": 900}}
 
 
 def test_envelope_id_is_recomputable_from_the_same_envelope() -> None:
@@ -351,10 +322,6 @@ def _report(**over: object) -> dict[str, object]:
     return report
 
 
-def _farewell(report: dict[str, object] | None = None, **over: object) -> dict[str, object]:
-    return _envelope(kind=KIND_FAREWELL, observation={FAREWELL_SLICE: report or _report()}, **over)
-
-
 def _chars(observation: dict[str, object]) -> int:
     """The size the route's floor measures."""
     return len(json.dumps(observation, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
@@ -390,169 +357,153 @@ def test_the_staged_kind_is_sticky_in_the_order_a_mind_can_least_afford_to_lose(
     assert staged_kind(incoming, pending) == expected
 
 
-def test_carry_farewell_is_identity_when_no_report_is_unread() -> None:
-    fresh = {"nearbyPerception": {"units": ["a"]}}
-    assert carry_farewell(None, fresh, 16384) is fresh
-    assert carry_farewell("junk", fresh, 16384) is fresh
-    assert carry_farewell({"nearbyPerception": {}}, fresh, 16384) is fresh
-    assert carry_farewell({FAREWELL_SLICE: "junk"}, fresh, 16384) is fresh
+# ── carry_unread: what the sender marked, held under the one floor ─────────────────────────
 
 
-def test_a_frame_that_is_not_a_farewell_keeps_the_unread_report_and_stays_latest_wins() -> None:
-    unread = _report()
-    pending = {FAREWELL_SLICE: unread, "nearbyPerception": {"units": ["old"]}}
-    incoming = {"nearbyPerception": {"units": ["new"]}}
-    carried = carry_farewell(pending, incoming, 16384)
-    assert carried == {FAREWELL_SLICE: unread, "nearbyPerception": {"units": ["new"]}}
-    assert incoming == {"nearbyPerception": {"units": ["new"]}}, "the caller's map is not mutated"
+def _held(name: str, value: object, at: str = "t0") -> dict[str, object]:
+    """One held part the way the receiver writes it."""
+    return {"slice": name, "observedAt": at, "value": value}
 
 
-def test_a_second_farewell_moves_the_unread_report_to_the_earlier_list_oldest_first() -> None:
-    first, second, third = (_report(unitKey=f"unit-{n}") for n in (1, 2, 3))
-    after_second = carry_farewell({FAREWELL_SLICE: first}, {FAREWELL_SLICE: second}, 16384)
-    assert after_second == {FAREWELL_SLICE: second, EARLIER_FAREWELL_SLICE: [first]}
-    after_third = carry_farewell(after_second, {FAREWELL_SLICE: third}, 16384)
-    assert after_third == {FAREWELL_SLICE: third, EARLIER_FAREWELL_SLICE: [first, second]}
+def _unread(
+    observation: object, keep: object = ("cuePerception",), at: str = "t1"
+) -> dict[str, object]:
+    """A staged envelope nobody has read yet, with its mark."""
+    return {"observation": observation, "keepUntilRead": list(keep), "observedAt": at}  # type: ignore[call-overload]
 
 
-def test_the_same_body_reporting_twice_is_one_body_and_the_newest_report_stands() -> None:
-    old, new = _report(endedAt="2026-10-27T16:40:00Z"), _report(endedAt="2026-10-27T16:40:09Z")
-    assert carry_farewell({FAREWELL_SLICE: old}, {FAREWELL_SLICE: new}, 16384) == {
-        FAREWELL_SLICE: new
+def test_the_incoming_frame_stands_when_nothing_unread_was_marked() -> None:
+    incoming = {"nearbyPerception": {"units": ["a"]}}
+    for pending in (
+        None,
+        "junk",
+        {},
+        {"observation": "junk", "keepUntilRead": ["nearbyPerception"]},
+        {"observation": {"nearbyPerception": {}}},
+        {"observation": {"nearbyPerception": {}}, "keepUntilRead": "nearbyPerception"},
+        _unread({"nearbyPerception": {}}, keep=["absentPerception", 7]),
+    ):
+        assert carry_unread(pending, incoming, [], 16384) == incoming, pending
+
+
+def test_a_marked_part_is_held_with_its_time_and_the_newer_frame_stands() -> None:
+    pending = _unread({"cuePerception": {"n": 1}, "bodyPerception": {"pose": "old"}})
+    incoming = {"cuePerception": {"n": 2}, "bodyPerception": {"pose": "new"}}
+    assert carry_unread(pending, incoming, ["cuePerception"], 16384) == {
+        **incoming,
+        EARLIER_UNREAD_SLICE: [_held("cuePerception", {"n": 1}, "t1")],
     }
-
-
-def test_a_later_frame_cannot_forge_the_earlier_list() -> None:
-    """``earlierBodyReports`` is the receiver's own convention; a frame that sends it is ignored."""
-    unread = _report()
-    forged = {"nearbyPerception": {}, EARLIER_FAREWELL_SLICE: "junk"}
-    assert carry_farewell({FAREWELL_SLICE: unread}, forged, 16384) == {
-        FAREWELL_SLICE: unread,
-        "nearbyPerception": {},
-    }
-
-
-def test_the_fit_sheds_the_newest_frames_state_slices_before_anything_else() -> None:
-    unread = _report()
-    incoming = {"changesPerception": ["brief.md changed"], "bigPerception": {"x": "y" * 4000}}
-    cap = _chars({FAREWELL_SLICE: unread, "changesPerception": ["brief.md changed"]}) + 20
-    carried = carry_farewell({FAREWELL_SLICE: unread}, incoming, cap)
-    assert carried == {FAREWELL_SLICE: unread, "changesPerception": ["brief.md changed"]}
-
-
-def test_the_fit_sheds_the_oldest_earlier_reports_next_and_keeps_the_newest() -> None:
-    pad = "x" * 300
-    r1, r2, r3, r4 = (_report(unitKey=f"unit-{n}", note=pad) for n in (1, 2, 3, 4))
-    pending = {FAREWELL_SLICE: r3, EARLIER_FAREWELL_SLICE: [r1, r2]}
-    # The count of what was dropped is written too, so the budget has to hold it.
-    kept = {FAREWELL_SLICE: r4, EARLIER_FAREWELL_SLICE: [r3], SHED_FAREWELL_SLICE: 2}
-    carried = carry_farewell(pending, {FAREWELL_SLICE: r4}, _chars(kept) + 20)
-    assert carried == kept
-
-
-def test_a_dropped_earlier_report_is_counted_across_carries_never_silently() -> None:
-    """The mind cannot be given back a report the floor cost it, but it can be told one is gone."""
-    pad = "x" * 300
-    r1, r2, r3 = (_report(unitKey=f"unit-{n}", note=pad) for n in (1, 2, 3))
-    room_for_one = _chars({FAREWELL_SLICE: r3, SHED_FAREWELL_SLICE: 1}) + 20
-    first = carry_farewell({FAREWELL_SLICE: r1}, {FAREWELL_SLICE: r2}, room_for_one)
-    assert first == {FAREWELL_SLICE: r2, SHED_FAREWELL_SLICE: 1}
-    second = carry_farewell(first, {FAREWELL_SLICE: r3}, room_for_one)
-    assert second == {FAREWELL_SLICE: r3, SHED_FAREWELL_SLICE: 2}
-
-
-def test_a_report_superseded_by_the_same_body_is_not_counted_as_dropped() -> None:
-    """A, B, A: the second A replaces the first (one body, one report); B is the earlier body."""
-    a1, b, a2 = (
-        _report(unitKey="unit-a", endedAt="2026-10-27T16:40:00Z"),
-        _report(unitKey="unit-b"),
-        _report(unitKey="unit-a", endedAt="2026-10-27T16:40:09Z"),
+    assert incoming == {"cuePerception": {"n": 2}, "bodyPerception": {"pose": "new"}}, (
+        "the caller's map is not mutated"
     )
-    after_b = carry_farewell({FAREWELL_SLICE: a1}, {FAREWELL_SLICE: b}, 16384)
-    after_a = carry_farewell(after_b, {FAREWELL_SLICE: a2}, 16384)
-    assert after_a == {FAREWELL_SLICE: a2, EARLIER_FAREWELL_SLICE: [b]}
+
+
+def test_an_unmarked_slice_is_latest_wins_whatever_its_name() -> None:
+    """The receiver knows no slice name: without a mark, even a change list or a farewell's
+    report is replaced by the newer frame."""
+    pending = _unread({"changesPerception": ["a changed"], "bodyReport": _report()}, keep=[])
+    incoming = {"nearbyPerception": {}}
+    assert carry_unread(pending, incoming, [], 16384) == incoming
+
+
+def test_held_parts_stay_oldest_first_across_carries() -> None:
+    first = carry_unread(
+        _unread({"cuePerception": "one"}), {"cuePerception": "two"}, ["cuePerception"], 16384
+    )
+    second = carry_unread(
+        _unread(first, at="t2"), {"cuePerception": "three"}, ["cuePerception"], 16384
+    )
+    assert second == {
+        "cuePerception": "three",
+        EARLIER_UNREAD_SLICE: [
+            _held("cuePerception", "one", "t1"),
+            _held("cuePerception", "two", "t2"),
+        ],
+    }
+
+
+def test_the_fit_sheds_the_newer_frames_unmarked_slices_first_largest_first() -> None:
+    pending = _unread({"cuePerception": "heard"})
+    incoming = {
+        "bigPerception": {"x": "y" * 4000},
+        "smallPerception": {"x": "y" * 10},
+        "markedPerception": "m" * 4000,
+    }
+    wanted = {
+        "smallPerception": incoming["smallPerception"],
+        "markedPerception": incoming["markedPerception"],
+        EARLIER_UNREAD_SLICE: [_held("cuePerception", "heard", "t1")],
+    }
+    carried = carry_unread(pending, incoming, ["markedPerception"], _chars(wanted) + 20)
+    assert carried == wanted
+
+
+def test_then_the_oldest_held_parts_go_and_each_is_counted_across_carries() -> None:
+    pad = "x" * 300
+    held = [_held("cuePerception", f"{n}-{pad}", f"t{n}") for n in (1, 2)]
+    pending = _unread({"cuePerception": f"3-{pad}", EARLIER_UNREAD_SLICE: held}, at="t3")
+    wanted = {
+        "cuePerception": "four",
+        EARLIER_UNREAD_SLICE: [_held("cuePerception", f"3-{pad}", "t3")],
+        SHED_UNREAD_SLICE: 2,
+    }
+    first = carry_unread(pending, {"cuePerception": "four"}, ["cuePerception"], _chars(wanted) + 20)
+    assert first == wanted
+    second = carry_unread(
+        _unread(first, at="t4"), {"cuePerception": "five"}, ["cuePerception"], 16384
+    )
+    assert second[SHED_UNREAD_SLICE] == 2, "the count survives a later carry"
+
+
+def test_no_slice_is_given_up_for_a_part_that_cannot_fit_anyway() -> None:
+    incoming = {"bigPerception": {"x": "y" * 3000}, "markedPerception": "m" * 4000}
+    carried = carry_unread(
+        _unread({"cuePerception": "x" * 5000}),
+        incoming,
+        ["markedPerception"],
+        _chars(incoming) + 100,
+    )
+    assert carried == {**incoming, SHED_UNREAD_SLICE: 1}
+
+
+def test_a_part_that_cannot_fit_does_not_push_out_an_older_one_that_can() -> None:
+    older = [_held("cuePerception", "small", "t1")]
+    pending = _unread({"cuePerception": "x" * 5000, EARLIER_UNREAD_SLICE: older}, at="t2")
+    incoming = {"nearbyPerception": {}}
+    assert carry_unread(pending, incoming, [], 1000) == {
+        **incoming,
+        EARLIER_UNREAD_SLICE: older,
+        SHED_UNREAD_SLICE: 1,
+    }
+
+
+def test_the_newer_frames_marked_parts_are_never_shed_and_the_count_gives_way_last() -> None:
+    newest = {"markedPerception": "m" * 200}
+    cap = _chars(newest) + 5
+    carried = carry_unread(
+        _unread({"cuePerception": "old" * 50}), newest, ["markedPerception"], cap
+    )
+    assert carried == newest
+    assert _chars(carried) <= cap
 
 
 @pytest.mark.parametrize("junk", [True, False, -3, 0, "9", 2.5, None, [4]])
 def test_a_count_the_receiver_did_not_write_is_not_trusted(junk: object) -> None:
-    pending = {FAREWELL_SLICE: _report(), SHED_FAREWELL_SLICE: junk}
-    carried = carry_farewell(pending, {"nearbyPerception": {}}, 16384)
-    assert SHED_FAREWELL_SLICE not in carried
+    pending = _unread({"cuePerception": "one", SHED_UNREAD_SLICE: junk})
+    carried = carry_unread(pending, {"nearbyPerception": {}}, [], 16384)
+    assert SHED_UNREAD_SLICE not in carried
 
 
-def test_the_count_gives_way_last_when_the_newest_report_leaves_no_room_for_it() -> None:
-    """A report that fits alone is never pushed over the floor by the count of what was dropped."""
-    older, newest = _report(unitKey="unit-1"), _report(unitKey="unit-2")
-    cap = _chars({FAREWELL_SLICE: newest}) + 5
-    carried = carry_farewell({FAREWELL_SLICE: older}, {FAREWELL_SLICE: newest}, cap)
-    assert carried == {FAREWELL_SLICE: newest}
-    assert _chars(carried) <= cap
+def test_a_mark_cannot_name_the_receivers_own_slices() -> None:
+    held = [_held("cuePerception", "one")]
+    pending = _unread({EARLIER_UNREAD_SLICE: held}, keep=[EARLIER_UNREAD_SLICE])
+    assert carry_unread(pending, {}, [], 16384) == {EARLIER_UNREAD_SLICE: held}
 
 
 def test_the_slices_the_receiver_mints_are_named_in_one_place() -> None:
     assert set(RECEIVER_SLICES) == {
-        EARLIER_FAREWELL_SLICE,
-        SHED_FAREWELL_SLICE,
+        EARLIER_UNREAD_SLICE,
+        SHED_UNREAD_SLICE,
         URGENT_EVENTS_SLICE,
         URGENT_DROPPED_SLICE,
     }
-
-
-# ── carry_forward: both EVENTS under the one floor ─────────────────────────────────────────
-
-
-def test_carry_forward_is_identity_when_nothing_unread_has_anything_to_carry() -> None:
-    incoming = {"nearbyPerception": {"units": ["a"]}}
-    for pending in (None, "junk", {}, {"nearbyPerception": {}}, {FAREWELL_SLICE: "junk"}):
-        assert carry_forward(pending, incoming, 16384) == (incoming, False, False), pending
-
-
-def test_carry_forward_merges_an_unread_change_list_oldest_first() -> None:
-    pending = {"changesPerception": ["a changed"], "nearbyPerception": {"units": ["old"]}}
-    incoming = {"changesPerception": ["b changed"], "nearbyPerception": {"units": ["new"]}}
-    assert carry_forward(pending, incoming, 16384) == (
-        {"changesPerception": ["a changed", "b changed"], "nearbyPerception": {"units": ["new"]}},
-        True,
-        False,
-    )
-
-
-def test_carry_forward_carries_both_events_when_they_fit_together() -> None:
-    unread = _report()
-    pending = {FAREWELL_SLICE: unread, "changesPerception": ["a changed"]}
-    incoming = {"changesPerception": ["b changed"]}
-    assert carry_forward(pending, incoming, 16384) == (
-        {FAREWELL_SLICE: unread, "changesPerception": ["a changed", "b changed"]},
-        True,
-        True,
-    )
-
-
-def test_carry_forward_keeps_the_report_and_the_newest_list_when_the_merge_will_not_fit() -> None:
-    """The merged list fits alone but not beside the report. Merging first and fitting after
-    would shed it whole; the newest frame's own list, which does fit beside the report, stands."""
-    unread = _report()
-    pending = {FAREWELL_SLICE: unread, "changesPerception": ["a" * 400]}
-    incoming = {"changesPerception": ["b changed"]}
-    cap = _chars({FAREWELL_SLICE: unread, "changesPerception": ["b changed"]}) + 100
-    merged_alone = {"changesPerception": ["a" * 400, "b changed"]}
-    assert _chars(merged_alone) <= cap < _chars({FAREWELL_SLICE: unread, **merged_alone})
-    assert carry_forward(pending, incoming, cap) == (
-        {FAREWELL_SLICE: unread, "changesPerception": ["b changed"]},
-        False,
-        True,
-    )
-
-
-def test_carry_forward_drops_an_unfittable_merge_when_there_is_no_report_to_protect() -> None:
-    pending = {"changesPerception": ["a" * 400]}
-    incoming = {"changesPerception": ["b changed"]}
-    assert carry_forward(pending, incoming, 100) == (incoming, False, False)
-
-
-def test_the_fit_sheds_the_change_list_last_and_never_the_newest_report() -> None:
-    unread = _report()
-    incoming = {"changesPerception": ["c" * 500]}
-    cap = _chars({FAREWELL_SLICE: unread}) + 20
-    assert carry_farewell({FAREWELL_SLICE: unread}, incoming, cap) == {FAREWELL_SLICE: unread}
-    assert carry_farewell({FAREWELL_SLICE: unread}, incoming, 10) == {FAREWELL_SLICE: unread}
