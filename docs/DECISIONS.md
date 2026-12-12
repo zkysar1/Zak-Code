@@ -16289,6 +16289,9 @@ called or the session id does not match).
 **Amended by ADR-0277 (2026-10-03):** the file also carries `plan`, the step to work on and when
 the plan last moved.
 
+**Amended by ADR-0444 (2026-12-10):** the file also carries `delegation`, the model calls of the
+sub-agents a `task` call runs, so a delegation no longer shows only as the parent's `tool` state.
+
 **Amended 2026-10-04 (a resumed session says how its last turn ended).** A process that resumes a
 session, as a build restart does, used to start its file with `last_turn: null`, so a restarted
 session that sat stopped at its prompt no longer said how its last turn had ended. It now carries
@@ -16908,6 +16911,9 @@ any other function: structured output's one caller, the server's raw `/complete`
 its call for no session, and the test checks that it reads no name that says session. The two
 options above are listed as library-only, and the test checks that nothing outside
 `zakcode/__init__.py` names them.
+
+**Amended by ADR-0444 (2026-12-10):** decision 5 holds for the file's own fields. The side calls of a
+sub-agent registered for a delegation are counted into `delegation`, as its other model calls are.
 
 ## ADR-0277: the status file says where the plan stands and when it last moved
 
@@ -26726,6 +26732,51 @@ armed spend gate and a pool seat keeping the stream (the seat found behind wrapp
 after a failover, to a seat and away from one); prose cut off at the output limit not continued,
 streamed and buffered, and a cut-off first answer still continued.
 
+## ADR-0422: a rule-lookup loop a turn-end hook keeps sending back is compacted, then ended
+
+Status: accepted. 2026-11-28. Adds a fence to the turn-end veto; amends nothing else.
+
+Context. Two guards stop a loop of `read_rule` asks for rules the model already holds: the doom
+guard (the same batch three times, ADR-0391) and the lookup-only bound with the stuck ladder behind
+it (ADR-0399). A loop run by a framework whose turn-end hook refuses every stop sends each of those
+stops back, and every honoured veto resets both guards, so the loop starts over two asks later. The
+ADR-0187 fence does not count these vetoes: it counts only a reason that names a skill re-entry,
+and a skill call starts it over. Measured 2026-11-28 on one worker session's transcript: one pinned
+rule asked for 16 times in 37 minutes, in the shape "two pointer answers, a doom-loop stop the hook
+sent back" five times over, until the model ran a command. On the same sessions about one call in
+seven was a rule ask answered by a pointer, at 44 to 62 seconds of model time each, and the asks
+in a stretch between two compactions grew with the stretch's length.
+
+Decision.
+- `_fire_turn_end` takes `lookup`: the doom-loop sites pass whether the repeated batch was plain
+  lookups, the stuck sites whether the lookup-only bound fired. A veto of such a stop counts.
+- A work call that is not `read_rule` (ADR-0196's count, a lookup left out) starts the count over,
+  and so does a new turn.
+- At the second counted veto the loop goes on as before, and the next call's compaction check
+  compacts whatever the size, saying why in its notice.
+- At the second counted veto after that compaction, still with no work call between, the veto is
+  refused and the turn ends as `veto_stall` with the ADR-0187 net behind it.
+- The count marks the compaction when it asks for it, not when one runs: with no compactor, or a
+  compaction that fails, the second trip still ends the turn, since nothing changed the context the
+  loop runs on. A compaction asked for that has not run when the turn ends goes with the turn.
+
+Alternatives rejected. Ending the turn at the first trip: an unattended session continues a doom
+loop's end only with plan steps open and once in a row (ADR-0090), and a `stuck` end is not
+compacted on resume, so the turn could end at a prompt with the same context. Folding these vetoes
+into the ADR-0187 count: its reason test and its reset belong to a skill re-entry, which a lookup
+loop need not involve. Keeping the guards' counts across a veto: the loop would be refused sooner,
+and a refused ask is still a model call.
+
+Consequences. A lookup loop on a vetoing hook costs two cycles and one compaction before it goes
+on, and at most one more pair of cycles before the turn ends. Not measured: whether the compaction
+ends the loop; a trial on a running session is how it will be. A loop that puts a successful
+command between its asks is not counted; a failed call is no work, so it does not start the count
+over. Pinned in `tests/test_lookup_veto_fence.py`, both turn paths: the compaction after two vetoes
+of a doom-loop lookup stop and of a stuck lookup stop, the `veto_stall` end after two more, the
+count started over by a work call and by a new turn, a second compaction after a work call and in a
+new turn, the turn ended with no compactor, an asked-for compaction dropped with its turn, and a
+doom loop of failing calls that is not counted.
+
 ## ADR-0423: a compaction drops the rule lookups a request does not carry
 
 Status: accepted. 2026-11-28. Follows ADR-0400 on the compaction side, and changes the last
@@ -27792,7 +27843,7 @@ fifteen minutes on this build; a live run is the check. Open PRs #937 and #971 a
 this one for rule-lookup loops (ADR-0422); the two count different stops and touch different state. #971
 replaces #937 (https://github.com/zkysar1/Zak-Code/pull/971).
 
-Tests. `tests/test_veto_stall_work_lap.py`, sixteen cases. Fourteen cover the reset, on the buffered and
+Tests. `tests/test_veto_stall_work_lap.py`, twenty-two cases. Fourteen cover the reset, on the buffered and
 the streaming path: a lap of
 three calls all made before, and a lap of one new call, never end a turn that is refused seven times;
 one repeated call a lap ends it at the fourth refusal with the lap's size in the note; two empty laps,
@@ -27804,6 +27855,17 @@ the refusal, the turn's calls not cleared on the buffered path or on the streami
 counted. Against main's source with only the constant added so the file imports, all fourteen fail. Two
 cover the ceiling: with it lowered to three, a model that makes one new call a lap is ended `veto_stall`;
 with it raised to twenty, five laps of two new calls each start the count over and the turn completes.
+Six cases added after the first sixteen fix what those leave open, from two tests that each run on the
+buffered and the streaming path. Four write the size of a lap of work out, three calls as work and two
+as not, and do not read it from the constant: a turn of laps of three repeated calls is refused seven
+times and completes at the eighth consultation, where the hook stands down, and a turn of laps of two
+repeated calls ends `veto_stall` at the fourth. Two fix the start of a turn: after a turn
+that used its resets, the next one carries no mark of the lap and has the whole ceiling (lowered to two,
+it takes six consultations to end the second turn: the empty lap, the two resets and three more). Eight
+sabotages are caught by these six and by none of the first sixteen: the size made two or four, and each
+of the three lines that clear the lap's work mark, its new-call mark and the count of resets when a turn
+starts, on the buffered path and on the streaming path. The two that clear the turn's calls when a turn
+starts are caught by the first sixteen and by none of these six.
 
 ## ADR-0439: a ledger directory named for sharing vouches only while it holds the ledger's marker file
 
@@ -28011,7 +28073,145 @@ events.
 Not claimed. That the mind used a slice. The line says what arrived; only the mind's own reaction row
 says what it made of it.
 
-## ADR-0444: the spend gate counts a stream that did not finish, and a price that is not finite is no price
+## ADR-0443: a perception message carries what the vessel sent, and the runtime writes no summary of it
+
+Status: accepted. 2026-12-10. Replaces the narration that ADR-0328, ADR-0408 and ADR-0425 describe.
+
+Context. `render_observation` put a second-person summary between the frame and the slices, under
+"These perceptions just happened:": up to eight lines composed from the slices the runtime knew by
+name (urgent events, a body's farewell, the change list, where the body is, who is near and who is
+heard), plus a line naming the slices the vessel had to drop. To write it, the runtime had to know the
+vessel's slice shapes and decide what to say first, which three things to name and what to leave to
+the raw JSON below. The slices always followed in full, so the summary carried nothing a reader could
+not get from them; it chose an order and a wording on the reader's behalf. Where its idea of a shape
+was wrong, it stated something false as perception: field names reported as the people heard
+(ADR-0408) and as the people nearby, even in an empty census (ADR-0425).
+
+Decision.
+1. `render_observation` returns the frame and then the observation as indented JSON. No text composed
+   from the slices is added.
+2. When the envelope's `droppedSlices` list is not empty, it goes ahead of the slices on one line,
+   `droppedSlices: [...]`, JSON-encoded, so a partial picture is not read as a whole one and a name the
+   wire gave cannot start a line of its own.
+3. The narrator and its constants are removed. `_narrate_changes` stays for the one case that still
+   needs worded lines: merging two change lists of different shapes.
+
+Rejected: keeping the summary behind a setting, which adds a knob nothing has asked for; having the
+vessel write the same sentences, which moves the same choice to the other side of the wire. A host
+that finds a reader does better with a lead can ask for one deliberately, with its own wording.
+
+## ADR-0444: the status file counts a delegation's sub-agent model calls
+
+Status: accepted. 2026-12-10. Amends ADR-0266: a delegation's sub-agents no longer show only as the
+parent's `tool` state. Amends ADR-0276 decision 5 for a registered sub-agent's side calls.
+Related: ADR-0435 (a delegation's sub-agent steps reach the stream).
+
+Context. A `task` call is one tool call made of many model calls, each by a sub-agent that runs on a
+`Session` of its own. Every transition of the status writer is bound to the owning session (ADR-0266),
+so the sub-agent's model calls were no-ops there, and the file stayed at `state: tool`, `tool.name:
+task`, with nothing in it that moved, for as long as the delegation ran. Observed on 2026-12-02 on a
+session on a pod model: one delegation ran 3 h 35 min, and a monitor that reads the file called it stuck
+on ten checks in a row, ten minutes apart (it treats a tool held past two hours as stuck, since no step
+takes that long). The pod's access log showed the sub-agent calling the model throughout: 51 requests
+in the first 2 h 15 min, then 3 to 9 per 20 minutes, a call lasting about seven minutes. The delegation
+ended on its own. To an observer outside the process, a slow delegation and a hung one read the same.
+
+Decision.
+1. The file gains `delegation`: `null` unless sub-agents are running, and while they run `started_at`
+   (when the first began), `running` (how many), `model_calls` (calls started so far), `in_flight`
+   (calls out now), `last_call_started_at` and `last_call_ended_at` (`null` until one happened). The
+   sub-agents of one delegation run side by side, so the field totals them, and it goes back to `null`
+   when the last one ends. It holds counts and times only (ADR-0266's privacy rule) and adds about 170
+   bytes while it is set. The schema stays v1: a reader that does not know the key ignores it, as with
+   `plan` (ADR-0277).
+2. `StatusFileWriter.sub_agent(session_id)` is a context manager that registers a sub-agent's session
+   for the span of its block, and `SubAgentRunner.run` wraps the child's turn in it. While registered,
+   the child's model-call start and end, and its side calls (ADR-0276), are counted into the field
+   instead of being dropped. Nothing else the child does reaches the file: its turn, tool, plan and
+   wake-up transitions stay no-ops, so the parent's `state`, `turn`, `call` and `tool` are what they
+   were. A session that is not registered is handled as before. The block's `finally` makes the
+   sub-agent leave, and one that leaves with a call still counted open takes that call out of
+   `in_flight`. The loop ends each call in a `finally` of its own, so a cancelled delegation does
+   not take that path; the rule keeps the count true for a call whose end never came. The process
+   exiting and a swap of the top-level session (`/clear`, `/resume`) end every registration and
+   clear the field.
+3. The binding is unchanged: one owner, one file. A writer that was never started (`zakcode serve`
+   starts none) registers nothing and writes nothing.
+
+Alternatives rejected. A file per sub-agent: a sub-agent is not a process, an observer that takes the
+newest file as the process would take a sub-agent's for it, and the files would outlive it. The
+sub-agent writing the parent's `call`: the file would say the parent is in a model call while it is in
+a tool, and `call` has one slot where a delegation can have several calls out. One `last_activity_at`
+stamp: it cannot tell a model call out for 25 minutes (a cold full-context prefill on a GPU pod
+measured 20 to 25 minutes, ADR-0248) from 25 minutes of silence, and a reader must treat those two
+differently. Reusing the progress observer of ADR-0435: it reports tool calls, exists only on a
+streamed turn that attached a reporter, and says nothing of a model call that is out.
+
+Consequences. A monitor that treats a tool held past a limit as stuck can look at `delegation` first,
+to clear a delegation and not to convict one: a model call that began or ended within its quiet window,
+or a call out for less than the limit it already applies to any step, is a delegation at work, and the
+held tool is no reason to page it. The reverse does not follow: no call begun or ended within the
+window, and none out, shows no sub-agent calling the model, not that the delegation stopped (see Not
+claimed). So the monitor keeps its held-tool limit as its verdict, and uses the field only to hold back
+a page that a delegation still calling the model does not deserve. Where the file has no `delegation`
+key (a build older than this one) or the key reads `null` (no sub-agent running), it reads as before.
+`zakcode status --json` prints the field with the rest of the document; the human view is unchanged.
+The field follows the sub-agents, whatever the parent is doing: `/plan` runs one at the prompt, so
+`delegation` can be set while `state` is `idle`, and a reader that wants a delegation inside a held
+tool reads `tool` as well.
+
+Not claimed. That the sub-agent is getting anywhere: the field says a model call began or ended, not
+that its answer was any use. A call still out is as alive as its provider connection, which the file
+cannot see. Nothing reaches an installed build until it is rebuilt: sessions on earlier builds write no
+field. With several sub-agents running, `last_call_started_at` is the newest start among them: it
+says that some sub-agent began a call lately, not that each one did. Between two calls a sub-agent
+runs the batch of tool calls its last answer asked for, and the file does not show them (a
+sub-agent's tool transitions stay no-ops). A batch that holds a shell command or a write runs one
+call after another (`_execute_batch`), and the Bash and PowerShell tools hold one command for at
+most 600 s (`_MAX_TIMEOUT` in each; a TaskOutput call blocks for at most 600 s, `MAX_BLOCK_MS`), so
+a working sub-agent in a long batch reads `in_flight` 0 with stamps as old as the batch is long, and
+the file gives no bound on how long that can be. The wait before a retry is at most 120 s
+(`_RETRY_AFTER_CEILING`), and the retry is a counted call of its own. Registration is by session id,
+per process. A session id registered twice is one registration, and the first block to end removes
+it. The top-level session's own id is not refused, so registering it would count the parent's calls
+as a sub-agent's. Nothing in the runner does either: each sub-agent runs on a fresh session id, and
+the runner is the one caller of `sub_agent`. A registration after the process has exited is not
+refused either: it rewrites the file as `exited` with a field. A sub-agent of an in-process sibling
+agent, such as an isolated attempt of `best_of_attempts`, does register on the same writer, and
+counts into the field while its sibling's own turn stays dark. The counters assume one end for every
+start. A sub-agent runs the buffered loop, which ends each call in a `finally`; the streaming loop
+starts a call per attempt and some of its retry paths continue without an end, so counting its calls
+would leave `in_flight` too high. No sub-agent runs it.
+
+The proof. `tests/test_status_file.py::TestDelegation` (eighteen tests) holds the writer: the field
+empty until a sub-agent runs, a call counted while the `task` tool is the parent's state, the
+parent's own fields unmoved, the held-for clock (`since`) left alone and `updated_at` refreshed by
+each write, an unregistered session and the parent's own calls not counted, side calls counted,
+sub-agents totalled and the field ending with the last, the field opening at the first join and not
+at the tool's start, the stamps following the newest call of any sub-agent, a leaver taking its open
+call, a session registered twice keeping the calls it has out, an end with no start leaving
+`in_flight` at zero, a block that raises still ending, the field holding counts and times only, a
+writer never started ignoring registration, and the process exiting and a session swap each ending
+the field. `TestNeverRaises` runs a sub-agent's join, calls and leave with the writer's clock
+broken. `tests/test_subagent_status.py` (three tests) runs the real runner and a real child loop on
+a scripted provider and reads the parent's file while the child's call is out: the call shown, two
+sub-agents counted together, a cancelled delegation leaving no field and the parent's turn and tool
+as they were. Thirty-nine sabotages are each caught: the runner not registering its child, a call's
+start not counted, the latest start or end not recorded, the start stamp or the end stamp kept at
+the first call's, an end stamped only when no call is left out, `started_at` taken from the parent's
+`since`, an end that never lowers `in_flight`, `in_flight` going negative, the field kept after the
+last sub-agent leaves, a leaver keeping its open call, every join reopening the field, a writer
+never started registering a sub-agent, any session counted as a sub-agent, a sub-agent owning the
+file, whole or through any one of `set_idle`, `set_turn_start`, `leave_turn`, `set_tool_start`,
+`set_tool_end` and `set_wakeup` alone (the seven other owner checks are out of a sub-agent's reach:
+the call hooks take a registered id first, and the buffered loop sends no deltas), each of the four
+call hooks (model-call start and end, side-call start and end) turned off, a join, a call or a leave
+restarting `since`, a join, a call or a leave not refreshing `updated_at`, a second registration of
+one session resetting its count, the join or the leave able to raise, and the exit or the session
+swap keeping the field or the registry. Each was applied with the tests green before it, turned them
+red, was restored byte for byte and left them green.
+
+## ADR-0445: the spend gate counts a stream that did not finish, and a price that is not finite is no price
 
 Status: accepted. 2026-12-10.
 
@@ -28056,3 +28256,4 @@ Not claimed. That the figure for a cut stream that had reported usage is the who
 reported by then. That a call that failed, stalled or was cancelled before its first chunk was not billed.
 That a session already saved with a `null` price loads: nothing here repairs one. That a price in litellm's
 own map is finite: only the reply's `response_cost` is read through `_coerce_cost`.
+

@@ -24,7 +24,7 @@ Once armed:
   ``/run/stop`` are never refused, and the process never exits: a tripped Mind stays up and
   answers each turn with the refusal.
 * :meth:`SpendGate.charge` adds each answered call's cost, and the cost of a stream that sent a
-  chunk and did not finish: the usage it had reported, else one unpriced call (ADR-0444). When
+  chunk and did not finish: the usage it had reported, else one unpriced call (ADR-0445). When
   ``spent`` first reaches ``cap - reserve`` it calls the soft-trip hook ONCE, and the app starts
   the run's graceful ending with reason ``mind_budget_cap``. The reserve is what that ending may
   spend.

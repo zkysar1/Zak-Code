@@ -402,6 +402,35 @@ class AgentLike(Protocol):
     ) -> AsyncIterator[AgentEvent]: ...
 
 
+async def _cancel_and_wait(*tasks: asyncio.Task[Any]) -> None:
+    """Cancel each task still running and wait for them to end.
+
+    A cancellation of the caller is never lost:
+
+    - ``await task`` raises ``CancelledError`` both when the task ends cancelled and when the
+      caller is cancelled while it waits, so suppressing it can swallow the caller's own
+      cancellation. ``asyncio.wait`` raises only for the caller, and stops waiting then.
+    - An error a task raises while ending is raised here, unless the caller is being
+      cancelled. It would then replace the ``CancelledError``, and an ``except Exception``
+      further up would keep the caller running.
+    """
+    running = [task for task in tasks if not task.done()]
+    if not running:
+        return
+    for task in running:
+        task.cancel()
+    await asyncio.wait(running)
+    for task in running:
+        error = None if task.cancelled() else task.exception()
+        if error is None:
+            continue
+        caller = asyncio.current_task()
+        if caller is not None and caller.cancelling():
+            logger.warning("a task failed while its cancelled caller ended it", exc_info=error)
+            raise asyncio.CancelledError from error
+        raise error
+
+
 async def _release_agent(agent: Any) -> None:
     """Tear down a finished per-request/connection agent's loop-owned resources.
 
@@ -3228,9 +3257,7 @@ def create_app(
                     {turn, watcher}, return_when=asyncio.FIRST_COMPLETED
                 )
                 if watcher in done and not turn.done():
-                    turn.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await turn
+                    await _cancel_and_wait(turn)
                     # A Stop that lands after the turn's done frame (as the turn saves) stops
                     # nothing: the done frame already ended it, and an "interrupted" after it was
                     # drawn on the page as a second end, a footer of nothing.
@@ -3243,11 +3270,7 @@ def create_app(
                 elif turn in done:
                     turn.result()  # surface a turn exception to the except below
             finally:
-                for t in (turn, watcher):
-                    if not t.done():
-                        t.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await t
+                await _cancel_and_wait(turn, watcher)
         except Exception as exc:  # noqa: BLE001 — the consumer loop must survive a failed turn
             logger.exception("say consumer: turn failed for session %s", session.id)
             # A user_message was already published; without a terminal frame every

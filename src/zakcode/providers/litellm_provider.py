@@ -1418,7 +1418,7 @@ class LiteLLMProvider(Provider):
     def _coerce_cost(value: Any) -> float:
         """Coerce a cost to a finite, non-negative float; junk -> 0.0, never raises.
 
-        NaN and infinity are junk (ADR-0444). Kept, they turn every sum they join non-finite, and a
+        NaN and infinity are junk (ADR-0445). Kept, they turn every sum they join non-finite, and a
         saved session writes them as ``null``, which it cannot load again. A 0.0 here sends the
         call to the price-map fallback, and to ``cost_unpriced`` when the model has no price.
         """
@@ -3186,7 +3186,7 @@ class LiteLLMProvider(Provider):
             # A stream that has sent a first chunk is counted however it ended, whether its reader
             # stopped early or the connection broke. Neither reaches the counting below, and the
             # account may have been billed for it. The spend gate counts it at the usage it had
-            # reported, else as an unpriced call (ADR-0444). The pool books it the same way, at
+            # reported, else as an unpriced call (ADR-0445). The pool books it the same way, at
             # that usage or unpriced, which holds a card-billed account for the month. Both are
             # counted before the close below, so neither depends on how that close behaves: one
             # that waited and let a cancel out would drop whatever came after it.

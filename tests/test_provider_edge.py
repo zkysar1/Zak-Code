@@ -532,7 +532,7 @@ def test_extract_cost_unknown_model_stays_zero() -> None:
     ],
 )
 def test_extract_cost_not_finite_is_no_cost(junk: Any) -> None:
-    # A NaN or infinite price is not a price (ADR-0444). This model has none in the price map
+    # A NaN or infinite price is not a price (ADR-0445). This model has none in the price map
     # either, so the call reads unpriced, as one with no response_cost does.
     usage = LiteLLMProvider._extract_usage(
         _FakeResponse(
