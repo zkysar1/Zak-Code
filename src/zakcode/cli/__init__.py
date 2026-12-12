@@ -38,10 +38,10 @@ from rich.text import Text
 from zakcode import __version__
 from zakcode.background import prepare_restart
 from zakcode.build_info import (
-    build_commit,
     build_dir,
     build_url,
     install_changed,
+    running_build,
     version_line,
 )
 from zakcode.cli._glyphs import enable_utf8, resolve_glyphs
@@ -1456,8 +1456,13 @@ def _announce_resume(console: Console, agent: Any) -> None:
     2026-08-26 field collapse resumed an old-build transcript on a process that was itself
     still the old build. The human is told why in one line. Must run on the session event
     loop (the compaction is a provider call that shares the loop every later turn uses).
+
+    The build compared is :func:`running_build`, the reading the loop stamps the document
+    with when it saves (ADR-0034). ``build_commit`` is ``None`` on an install from a local
+    path, whose label is its checkout's HEAD: read here, it made every such resume look
+    like another build's, and compacted a transcript this same build had written.
     """
-    notice = agent.session.resume_notice(running_build=build_commit())
+    notice = agent.session.resume_notice(running_build=running_build())
     if notice is None:
         return
     notice_warn(console, notice)
@@ -1535,9 +1540,9 @@ def _hold_sentinel_if_provider_down(console: Console, agent: Any, slot: Any) -> 
 def _loop_sentinel_turn(console: Console, agent: Any) -> str | None:
     """The turn that resolves a fired autonomous-loop sentinel (ADR-0187): the skill the
     session's last hook-named re-entry ran (``Session.loop_skill``), composed by the
-    harness — after a ``veto_stall``'s context is compacted, as a collapsed turn's is —
-    or ``None`` when no such skill is known, in which case the sentinel fires as the prose
-    line it always did (ADR-0094)."""
+    harness — after the context of a ``veto_stall`` or a ``degenerated`` end (ADR-0414) is
+    compacted, as a collapsed turn's is — or ``None`` when no such skill is known, in which
+    case the sentinel fires as the prose line it always did (ADR-0094)."""
     from zakcode.wakeup import LOOP_WAKE_NOTE
 
     session = getattr(agent, "session", None)
@@ -1545,7 +1550,7 @@ def _loop_sentinel_turn(console: Console, agent: Any) -> str | None:
     if not spec:
         return None
     name, _, args = spec.partition(" ")
-    if getattr(session, "last_stop_reason", "") == "veto_stall":
+    if getattr(session, "last_stop_reason", "") in ("veto_stall", "degenerated"):
         _announce_resume(console, agent)  # the stalled context is compacted, as on a resume
     return _harness_skill_turn(agent, name, args.strip(), LOOP_WAKE_NOTE)
 
@@ -1713,14 +1718,18 @@ def _continue_after_collapse(
 ) -> int:
     """After a turn: queue the continuation of an unattended session whose turn collapsed
     with plan steps open (ADR-0090) — once in a row; a second collapse ends at the prompt
-    for the operator to see. Returns the updated count of continuations in a row."""
+    for the operator to see. A ``degenerated`` end left at the prompt that way, or with no
+    open plan to continue, leaves the loop's stall net behind it (ADR-0414). Returns the
+    updated count of continuations in a row."""
     stop_reason = getattr(done, "stop_reason", None)
     if stop_reason not in _KICK_STOP_REASONS:
         return 0
     if kicks >= 1:
+        _arm_collapse_net(console, agent, stop_reason)
         return kicks
     kick = _unattended_continuation(agent, restarted=None, stop_reason=stop_reason)
     if kick is None:
+        _arm_collapse_net(console, agent, stop_reason)
         return kicks
     _announce_resume(console, agent)  # the collapsed context is compacted, as on a resume
     notice_info(
@@ -1730,6 +1739,26 @@ def _continue_after_collapse(
     )
     mux.queue.put(("harness", kick))
     return kicks + 1
+
+
+def _arm_collapse_net(console: Console, agent: Any, stop_reason: str) -> None:
+    """Arm the loop's stall net behind an unattended ``degenerated`` end the REPL leaves at
+    its prompt (ADR-0414). No turn-end hook may veto that stop (ADR-0018), so nothing else
+    would bring the session back; every other collapse reaches the hooks, which own the
+    re-entry, and an attended session is its operator's."""
+    if stop_reason != "degenerated":
+        return
+    loop = getattr(agent, "loop", None)
+    unattended = getattr(loop, "unattended", None)
+    arm = getattr(loop, "arm_collapse_net", None)
+    if unattended is None or arm is None or not unattended():
+        return
+    if arm():
+        notice_info(
+            console,
+            f"unattended session: the turn ended 'degenerated' and nothing will continue it "
+            f"{GLYPHS['dash']} armed the loop's stall net (ADR-0414)",
+        )
 
 
 def _restart_args(argv: list[str], session_id: str) -> list[str]:
@@ -3957,6 +3986,10 @@ def chat(
             continue
         line = value or ""
         via_say = kind == "say"
+        # A line the harness composed (a due wake-up, a finished background command's report, a
+        # continuation kick) reaches this door as ("harness", line), and its turn is stored as the
+        # harness's own (ADR-0432). A typed or said line passes no keyword and stays "said".
+        turn_kw: dict[str, Any] = {"written_by": "harness"} if kind == "harness" else {}
         if line.strip() and (via_say or not framed):
             # Echo input that never appeared in a frame — an injected say (with
             # provenance), the harness's own continuation (ADR-0090), or a line typed
@@ -4239,7 +4272,7 @@ def chat(
         try:
             _run_streamed_turn(
                 console,
-                functools.partial(agent.astream_turn, stripped),
+                functools.partial(agent.astream_turn, stripped, **turn_kw),
                 renderer,
                 interrupt_file=interrupt_fp,
                 served_stop=mux.served_stop,

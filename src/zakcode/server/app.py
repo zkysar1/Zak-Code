@@ -79,7 +79,7 @@ from zakcode.events import AgentEvent
 from zakcode.hooks import HookEvent, HookManager, LifecyclePayload
 from zakcode.hooks.settings_loader import SettingsHooks
 from zakcode.knowledge import okf_bundle, read_knowledge_bundle
-from zakcode.messages import Message
+from zakcode.messages import Message, WrittenBy
 from zakcode.permissions import PermissionOutcome, PermissionPrompter, PermissionRequest
 from zakcode.providers.base import Provider, ProviderError
 from zakcode.providers.spend_gate import STOP_REASON as SPEND_STOP_REASON
@@ -140,6 +140,8 @@ from zakcode.session.observation_inbox import (
     URGENT_SLICE,
     WAKING_KINDS,
     carry_forward,
+    envelope_id,
+    log_names,
     parse_urgent_event,
     peek_observation,
     stage_urgent,
@@ -392,7 +394,41 @@ class AgentLike(Protocol):
     session: Session
 
     async def arun_turn(self, user_text: str) -> TurnResult: ...
-    def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]: ...
+
+    # ``written_by`` (ADR-0432) is passed only for a turn the server composed itself, so an agent
+    # written before the mark, which takes the text alone, still serves every other turn.
+    def astream_turn(
+        self, user_text: str, *, written_by: WrittenBy = ...
+    ) -> AsyncIterator[AgentEvent]: ...
+
+
+async def _cancel_and_wait(*tasks: asyncio.Task[Any]) -> None:
+    """Cancel each task still running and wait for them to end.
+
+    A cancellation of the caller is never lost:
+
+    - ``await task`` raises ``CancelledError`` both when the task ends cancelled and when the
+      caller is cancelled while it waits, so suppressing it can swallow the caller's own
+      cancellation. ``asyncio.wait`` raises only for the caller, and stops waiting then.
+    - An error a task raises while ending is raised here, unless the caller is being
+      cancelled. It would then replace the ``CancelledError``, and an ``except Exception``
+      further up would keep the caller running.
+    """
+    running = [task for task in tasks if not task.done()]
+    if not running:
+        return
+    for task in running:
+        task.cancel()
+    await asyncio.wait(running)
+    for task in running:
+        error = None if task.cancelled() else task.exception()
+        if error is None:
+            continue
+        caller = asyncio.current_task()
+        if caller is not None and caller.cancelling():
+            logger.warning("a task failed while its cancelled caller ended it", exc_info=error)
+            raise asyncio.CancelledError from error
+        raise error
 
 
 async def _release_agent(agent: Any) -> None:
@@ -1318,6 +1354,7 @@ def create_app(
                     text=safe_projection.redact(text),
                     at=epoch(message.created_at),
                     hook=None if hook is None else safe_projection.redact(hook),
+                    written_by=message.written_by if message.role == "user" else None,
                 )
             )
         ends_at(len(messages))
@@ -2470,6 +2507,7 @@ def create_app(
             "observation_intake": dict(_observation_stats),
             # The per-Mind spend gate. `armed` false means no budget has been
             # pushed, and nothing is refused; the vessel pushes again when it reads that.
+            # `pushed` false means no push has been accepted by THIS process yet, armed or not.
             "spend_gate": get_gate().snapshot(),
         }
 
@@ -2623,6 +2661,9 @@ def create_app(
             if name not in RECEIVER_SLICES
         }
         urgent_log = ""
+        # The staged envelope's id. It stays None for an urgent event: the queue's id changes
+        # with every event that joins it, so the delivery line lists its events instead.
+        eid: str | None = None
         if request.kind == KIND_URGENT:
             # AN URGENT FRAME IS AN EVENT, NOT A READING, so it never takes the single slot below
             # and never replaces what is in it. Latest-wins is right for a reading because the
@@ -2728,6 +2769,7 @@ def create_app(
                     "frame": OBSERVATION_FRAME.format(observed_at=request.observedAt),
                 }
                 write_text_atomic(target, json.dumps(staged, ensure_ascii=False) + "\n")
+                eid = envelope_id(staged)
         # THE FRAME IS ON DISK BEFORE THE AGENT IS TOLD TO LOOK. A wake that overtakes its
         # own payload wakes a loop to an empty inbox, which is worse than not waking it.
         #
@@ -2849,12 +2891,16 @@ def create_app(
         # One line per accepted frame. `perception-intake` is the marker a log filter
         # anchors on and no sibling line emits it; an unparseable observedAt logs
         # age=None rather than a fabricated number, so a broken clock or a changed
-        # envelope shape is visible here instead of silently reading as fresh. An urgent frame's
-        # line ends with the identity of its event and what the queue did with it.
+        # envelope shape is visible here instead of silently reading as fresh. `bytes` is the
+        # observation as sent, in compact JSON. `eid` is the id the mind is shown and the
+        # delivery line names, so a reader can join a frame to the turn that took it;
+        # `changed_names` and `dropped_names` are the sender's own two lists. An urgent
+        # frame's line ends with the identity of its event and what the queue did with it.
         logger.info(
             "perception-intake ref=%s kind=%s age_s=%s superseded=%s merged=%s "
             "slices=%d dropped=%d changed=%d wake=%s mode=%s farewell_carried=%s "
-            "farewell_shed=%d reports_shed=%d%s",
+            "farewell_shed=%d reports_shed=%d bytes=%d eid=%s changed_names=%s "
+            "dropped_names=%s%s",
             ref,
             request.kind or "-",
             age,
@@ -2868,6 +2914,10 @@ def create_app(
             farewell_carried,
             len(shed_slices),
             observation.get(SHED_FAREWELL_SLICE, 0),
+            len(payload.encode("utf-8", "surrogatepass")),
+            eid or "-",
+            log_names(request.changedSlices),
+            log_names(request.droppedSlices),
             urgent_log,
         )
         return {
@@ -3111,7 +3161,9 @@ def create_app(
     #: The line the process this one replaced set aside; the consumer runs it before any say.
     pending_resume = resume_turn
 
-    async def _run_turn_for_say(text: str, *, wakeup: bool = False, verbatim: bool = False) -> None:
+    async def _run_turn_for_say(
+        text: str, *, wakeup: bool = False, verbatim: bool = False, harness_line: bool = False
+    ) -> None:
         nonlocal last_turn_stop_reason, restart_carry
         sid = _current_session_id()
         session: Session | None = None
@@ -3179,7 +3231,13 @@ def create_app(
                 from zakcode.events import AgentDone as _AgentDone
 
                 assert agent is not None
-                async for event in agent.astream_turn(message):
+                # A wake-up, a task notification, a line set aside for a restart and the idle
+                # nudge's line are the harness's own turns, not something said (ADR-0432); only
+                # they say so.
+                turn_kw: dict[str, Any] = (
+                    {"written_by": "harness"} if wakeup or verbatim or harness_line else {}
+                )
+                async for event in agent.astream_turn(message, **turn_kw):
                     with contextlib.suppress(Exception):
                         bus.publish(event)
                     # Capture the turn's stop_reason for the DONE check.
@@ -3199,9 +3257,7 @@ def create_app(
                     {turn, watcher}, return_when=asyncio.FIRST_COMPLETED
                 )
                 if watcher in done and not turn.done():
-                    turn.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await turn
+                    await _cancel_and_wait(turn)
                     # A Stop that lands after the turn's done frame (as the turn saves) stops
                     # nothing: the done frame already ended it, and an "interrupted" after it was
                     # drawn on the page as a second end, a footer of nothing.
@@ -3214,11 +3270,7 @@ def create_app(
                 elif turn in done:
                     turn.result()  # surface a turn exception to the except below
             finally:
-                for t in (turn, watcher):
-                    if not t.done():
-                        t.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await t
+                await _cancel_and_wait(turn, watcher)
         except Exception as exc:  # noqa: BLE001 — the consumer loop must survive a failed turn
             logger.exception("say consumer: turn failed for session %s", session.id)
             # A user_message was already published; without a terminal frame every
@@ -3392,9 +3444,11 @@ def create_app(
             await _run_turn_for_say(line, verbatim=True)
             return True
         text = read_say(say_path(resolved_settings.workspace_root))
+        harness_line = False
         if text is None:
             if _nudge_pending():
                 text = IDLE_NUDGE_LINE
+                harness_line = True
             else:
                 # ADR-0191: a background command that exited is reported first, as the
                 # harness's own line (Claude Code's <task-notification>), at this door.
@@ -3409,7 +3463,7 @@ def create_app(
                     return False
                 await _run_turn_for_say(fired, wakeup=True)
                 return True
-        await _run_turn_for_say(text)
+        await _run_turn_for_say(text, harness_line=harness_line)
         return True
 
     # ── bounded runs ─────────────────────────────────────────────────────────────
@@ -3534,7 +3588,8 @@ def create_app(
             run_stop_reason,
         )
         try:
-            await asyncio.wait_for(_run_turn_for_say(message), timeout=budget)
+            # The digest prompt is the server's own line, not one a person sent (ADR-0432).
+            await asyncio.wait_for(_run_turn_for_say(message, harness_line=True), timeout=budget)
         except TimeoutError:
             logger.warning("consolidation turn exceeded its %.0fs reserve", budget)
         except Exception as exc:  # noqa: BLE001 — fail-open; see the docstring

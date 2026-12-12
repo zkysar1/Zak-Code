@@ -20,14 +20,24 @@ The policy, in the order a call meets it:
   not invalid, exhausted or cooling down, a card account has a monthly cap it is under, and a promo
   account is under the steer-off fraction of its credit (new sessions only).
 * **sticky**: a live session never moves because of the steer-off line.
-* **credit refusal** (HTTP 402 ``billing_error``, or a 400 saying the balance is too low): the
-  account is spent until the next month, the session moves to the next eligible account and the
-  request is sent once more there. A refused call costs nothing, so reactive failover is cheap.
+* **credit refusal** (HTTP 402 ``billing_error``, a 400 saying the balance is too low, or the 400
+  the API returns when usage reaches a spend limit the account's owner set, whose message starts
+  "You have reached your specified API usage limits" or, for a workspace limit, "You have reached
+  your specified workspace API usage limits", per
+  https://platform.claude.com/docs/en/api/rate-limits): the account is spent until the next month,
+  the session moves to the next eligible account and the request is sent once more there. A refused
+  call costs nothing, so reactive failover is cheap.
 * **429**: the same account, after ``retry-after``. Three 429s inside a minute cool the account
   down for NEW sessions only.
 * **401 / 403**: the account is invalid until restart, an alert is logged, the session moves.
 * **529 / 5xx**: backoff on the same account. Another org does not cure a provider-wide fault.
 * **ledger**: one row per call, which is what steers a new session off an account near its credit.
+* **vouching**: a card-billed account is seated only while the ledger can vouch for the month's
+  spend: its directory is one the operator named for sharing and it holds the ledger's marker file,
+  this process has read the month's file and it reads, every row of it is a booking, no call on the
+  account was booked at zero for want of a price, and no row of this process has failed to be
+  written this month. A figure that may be short fails closed, as a missing cap does. A promo
+  account is not held by any of it. No row is written to a named directory without the marker.
 
 Three layers: :class:`Pool` is the decision engine (state and rules, no I/O and no clock of its
 own); :class:`PoolLedger` writes the rows; :class:`PoolRuntime` and :class:`AnthropicPoolRing` are
@@ -43,6 +53,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -184,6 +195,8 @@ class Pool:
         env_present: list[str] | set[str],
         state: Mapping[str, Any] | None = None,
         now: datetime | None = None,
+        *,
+        card_hold: Callable[[str, datetime], str | None] | None = None,
     ) -> None:
         state = state or {}
         runtime = state.get("members", {})
@@ -193,6 +206,9 @@ class Pool:
         self._reset_grace: Mapping[str, Any] = registry["reset_grace"]
         #: Slot numbers whose key variable is non-empty in the environment.
         self.env_present: set[str] = set(env_present)
+        #: Why a card-billed account's month figure is not to be trusted (given the account id and
+        #: the time), or None when it is. The wiring supplies it: this class does no I/O.
+        self.card_hold = card_hold
         self.members: dict[str, MemberState] = {
             m["id"]: MemberState(m, runtime.get(m["id"])) for m in registry["members"]
         }
@@ -251,6 +267,9 @@ class Pool:
             # Fail closed: real card money is never spent without a cap.
             if member.monthly_cap_usd is None:
                 return "card billing with no monthly cap set"
+            # Fail closed on a month figure nobody can vouch for, as on a missing cap.
+            if self.card_hold is not None and (held := self.card_hold(member.id, now)) is not None:
+                return f"card billing and the month's spend cannot be vouched for: {held}"
             if member.spend_mtd >= member.monthly_cap_usd:
                 return "card billing at its monthly cap"
         if (
@@ -272,11 +291,23 @@ class Pool:
 
     @staticmethod
     def is_credit_refusal(status: int, error_type: str | None, message: str | None) -> bool:
-        """Rule 4: a 402 ``billing_error``, or a 400 whose text says the balance is too low."""
+        """Rule 4: a 402 ``billing_error``; or a 400 whose text says the balance is too low, or
+        that usage reached a spend limit the account's owner set.
+
+        The spend-limit message holds "reached your specified" and "api usage limit" once
+        lower-cased, in the organization form and the workspace form alike
+        (https://platform.claude.com/docs/en/api/rate-limits, "Setting your own spend limit"). A 400
+        that holds only one of the two phrases is an ordinary request error and moves nothing. The
+        tier's own monthly cap answers with a 429 and another message (the same page, "Reaching
+        your spend cap"); it is not a credit refusal here.
+        """
         if status == _STATUS_CREDIT_JSON and error_type == "billing_error":
             return True
-        return (
-            status == 400 and bool(message) and "credit balance is too low" in str(message).lower()
+        if status != 400 or not message:
+            return False
+        text = str(message).lower()
+        return "credit balance is too low" in text or (
+            "reached your specified" in text and "api usage limit" in text
         )
 
     # -- the API ----------------------------------------------------------------------------
@@ -425,6 +456,12 @@ def load_registry(path: Path | str | None = None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------------------
 
 
+#: The file a directory named for sharing must hold before its ledger is trusted. The operator makes
+#: it once, on the share: a share that is not mounted leaves an empty directory behind, which this
+#: ledger could not tell from a new one, and that directory does not hold this file.
+LEDGER_MARKER = "anthropic-pool-ledger.marker"
+
+
 class PoolLedger:
     """One JSON row per call, in ``anthropic-pool-ledger-YYYY-MM.jsonl`` under ``directory``.
 
@@ -432,52 +469,167 @@ class PoolLedger:
     deleted. Several processes on a machine append to the same file; the totals a new session is
     seated by are read back from it, which is how an account several processes are draining is seen
     to be near its credit by all of them.
+
+    :meth:`hold` says whether the totals can be trusted, and a card-billed account is seated only
+    when they can. The ledger keeps no lock of its own: :class:`PoolRuntime` calls it with the
+    pool's lock held, so no seating falls between a call's booking and its row.
     """
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, *, shared: bool = True) -> None:
         self.directory = directory
+        #: False for the per-user default directory, which no other user's run writes to: the
+        #: month counted in it leaves out every run that has another. True when the caller named
+        #: the directory, which is the operator's word that every run on these keys writes there.
+        self.shared = shared
         self._warned = False
+        #: Months (``YYYY-MM``) in which a row could not be written, or a call could not be booked.
+        #: A row is not tried again, so the file stays short of it whatever is written after.
+        self._unwritten: set[str] = set()
+        #: Month -> why its file could not be vouched for when it was last read.
+        self._unvouched: dict[str, str] = {}
+        #: Month -> the accounts with a call booked at zero because it could not be priced.
+        self._unpriced: dict[str, set[str]] = {}
+        #: Months whose file this process has read. A month it has not read has no figure of the
+        #: file's to go by, whatever this process counted itself.
+        self._read: set[str] = set()
 
     def path_for(self, moment: datetime) -> Path:
         return self.directory / f"anthropic-pool-ledger-{moment:%Y-%m}.jsonl"
 
     def append(self, row: Mapping[str, Any], moment: datetime) -> None:
-        """Add one row. A ledger that cannot be written is said so ONCE, and the call goes on:
-        the call already happened and was billed, and refusing its result would not unbill it."""
-        line = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
+        """Add one row. A ledger that cannot be written, whatever the reason, is said so ONCE, and
+        the call goes on: the call already happened and was billed, and refusing its result would
+        not unbill it. What it could not record is remembered, and :meth:`hold` reports it."""
+        month = f"{moment:%Y-%m}"
+        member = row.get("member")
+        if row.get("unpriced") is True and isinstance(member, str):
+            self._unpriced.setdefault(month, set()).add(member)
         try:
-            self.directory.mkdir(parents=True, exist_ok=True)
+            line = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
+            if not self.shared:  # a directory the caller named is theirs to make
+                self.directory.mkdir(parents=True, exist_ok=True)
+            self._expect_marker()
             fd = os.open(self.path_for(moment), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
                 os.write(fd, line)
             finally:
                 os.close(fd)
-        except OSError as exc:
+            self._expect_marker()  # the share may have gone while the row was written
+        except Exception as exc:  # noqa: BLE001 — a lost row, whatever the cause, holds the month
+            self._unwritten.add(month)
             if not self._warned:
                 self._warned = True
                 logger.warning(
                     "anthropic pool ledger %s was not written (%s); month-to-date spend "
-                    "will read low",
+                    "will read low, and no new session is seated on a card-billed account "
+                    "this month",
                     self.directory,
                     exc,
                 )
 
+    def lose(self, moment: datetime) -> None:
+        """Remember that a call of the month ``moment`` falls in could not be booked at all. Its row
+        was never made, so the file reads short of it as it does of a row that could not be written,
+        and :meth:`hold` reports it the same way."""
+        self._unwritten.add(f"{moment:%Y-%m}")
+
+    def hold(self, member_id: str, moment: datetime) -> str | None:
+        """Why the month's figure for ``member_id`` is not to be trusted, or None when it is.
+
+        Reads no file. It reports, in this order: that the directory was not named for sharing; a
+        row of this process that could not be written, or a call that could not be booked; what
+        the last :meth:`month_totals` of the month found; a call on this account booked at zero
+        because it could not be priced; and that this process has not read the month's file at
+        all.
+        """
+        month = f"{moment:%Y-%m}"
+        if not self.shared:
+            return (
+                "the ledger directory is this user's own default, not one named for sharing "
+                "(set anthropic_pool_ledger_dir)"
+            )
+        if month in self._unwritten:
+            return "a row could not be written to the ledger this month"
+        if month in self._unvouched:
+            return self._unvouched[month]
+        if member_id in self._unpriced.get(month, ()):
+            return (
+                "a call on this account was booked at zero because it could not be priced "
+                "(for example its model has no price, or its stream ended before its usage came)"
+            )
+        if month not in self._read:
+            return "the month's ledger file has not been read by this process"
+        return None
+
     def month_totals(self, moment: datetime) -> dict[str, float]:
-        """Estimated dollars per account over the month ``moment`` falls in. A row that is not
-        readable counts for nothing."""
+        """Estimated dollars per account over the month ``moment`` falls in.
+
+        A row that is not a booking counts for nothing: it is not valid JSON, its member is not a
+        name or it has no ``est_usd``, or its spend is not a JSON number that is finite and at
+        least zero. Like a file that cannot be read, it leaves the month without a figure to
+        trust, and this read records that for :meth:`hold`. So does a directory the caller named
+        that does not hold the marker (:meth:`_unmarked`). A month with no file yet, in a directory
+        that holds it, has nothing booked and nothing missing.
+        """
+        month = f"{moment:%Y-%m}"
         totals: dict[str, float] = {}
+        unpriced: set[str] = set()
+        unvouched: str | None = self._unmarked() if self.shared else None
         try:
             text = self.path_for(moment).read_text(encoding="utf-8")
-        except OSError:
-            return totals
+        except FileNotFoundError:
+            text = ""
+        except (OSError, ValueError):  # a byte that is not UTF-8 raises a ValueError
+            text = ""
+            unvouched = unvouched or "the month's ledger file cannot be read"
+        if self.shared:  # the share may have gone while the file was read
+            unvouched = self._unmarked() or unvouched
         for line in text.splitlines():
+            if not line.strip():
+                continue
             try:
                 row = json.loads(line)
                 member = row["member"]
-                totals[member] = totals.get(member, 0.0) + float(row["est_usd"])
-            except (ValueError, KeyError, TypeError):
+                booked = row["est_usd"]
+                # A JSON number only: float() would also read "5.0", "1e2" and true.
+                spend = float(booked) if type(booked) in (int, float) else math.nan
+            except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+                member, spend = None, math.nan  # a line that raises is not a booking
+            if not isinstance(member, str) or not member or not math.isfinite(spend) or spend < 0:
+                unvouched = unvouched or "a row of the month's ledger file is not a booking"
                 continue
+            totals[member] = totals.get(member, 0.0) + spend
+            if row.get("unpriced") is True:
+                unpriced.add(member)
+        if unvouched is None:
+            self._unvouched.pop(month, None)
+        else:
+            self._unvouched[month] = unvouched
+        self._unpriced.setdefault(month, set()).update(unpriced)
+        self._read.add(month)
         return totals
+
+    def _unmarked(self) -> str | None:
+        """Why a directory the caller named cannot vouch for the month, or None when it holds the
+        marker.
+
+        The pool never makes such a directory or its marker. A share that is not mounted leaves an
+        empty directory where it was, and an empty directory is also what a new ledger looks like,
+        so only a file the share itself holds can tell the two apart.
+        """
+        if os.path.isfile(self.directory / LEDGER_MARKER):
+            return None
+        return (
+            f"the ledger directory named for sharing, {self.directory}, holds no {LEDGER_MARKER} "
+            "(it is not there, its share is not mounted, or it was never made the ledger: make "
+            "that file once, on the share)"
+        )
+
+    def _expect_marker(self) -> None:
+        """Raise when a directory the caller named holds no marker: a row written there is a row
+        the share does not have."""
+        if self.shared and self._unmarked() is not None:
+            raise FileNotFoundError(f"{LEDGER_MARKER} is not there")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -555,7 +707,7 @@ class PoolRuntime:
         self.env = env
         self.ledger = ledger
         self._clock = clock
-        self.pool = Pool(registry, self._slots_with_keys(), {}, clock())
+        self.pool = Pool(registry, self._slots_with_keys(), {}, clock(), card_hold=self._card_hold)
         #: The most account moves one call may make: each move marks an account spent or invalid,
         #: so a chain ends by itself, and this only bounds a chain nothing else would end.
         self.hop_limit = len(registry["members"]) + 1
@@ -577,6 +729,37 @@ class PoolRuntime:
     def now(self) -> datetime:
         return self._clock()
 
+    def _card_hold(self, member_id: str, now: datetime) -> str | None:
+        """Why the month's spend on a card-billed account is not to be trusted, or None."""
+        if self.ledger is None:
+            return "no ledger is kept, so the month is counted by this process alone"
+        return self.ledger.hold(member_id, now)
+
+    def _note_card_seat(self, member_id: str) -> None:
+        """Say so when a session is seated on a card-billed account, with the month's spend so far.
+
+        The cap stops new sessions only, so this figure is what a reader of the log has to go by.
+        """
+        member = self.pool.members[member_id]
+        if member.billing == "card-refill":
+            logger.warning(
+                "anthropic pool: a session was seated on %s (slot %s), which is billed to a card; "
+                "its spend this month is %.2f USD against a cap of %s USD",
+                member.id,
+                member.slot,
+                member.spend_mtd,
+                member.monthly_cap_usd,
+            )
+
+    def _read_ledger(self, now: datetime) -> None:
+        """Take the month's file into the pool's figures, and its verdict into the card's hold.
+
+        Every route that puts a session on an account reads it first: a new session's seating, and
+        a refusal that moves a live one. The pool's lock is held by the caller.
+        """
+        if self.ledger is not None:
+            self.pool.raise_spend_to(self.ledger.month_totals(now), now)
+
     def credentials_for(self, ring: AnthropicPoolRing) -> PoolCredentials:
         """The account ``ring``'s session is on, seating it first when it has no seat."""
         with self.pool.lock:
@@ -584,14 +767,14 @@ class PoolRuntime:
             seat = ring.member
             if seat is None:
                 self.pool.env_present = self._slots_with_keys()
-                if self.ledger is not None:
-                    self.pool.raise_spend_to(self.ledger.month_totals(now), now)
+                self._read_ledger(now)
                 seat = self.pool.assign(ring.session_id, ring.use, now).member
                 if seat == NO_MEMBER:
                     raise PoolEmpty(
                         f"no Anthropic pool account can serve use {ring.use!r}: "
                         f"{self.pool.unavailable(ring.use, now, new_session=True)}"
                     )
+                self._note_card_seat(seat)
             member = self.pool.members[seat]
             return PoolCredentials(
                 member=member.id,
@@ -620,6 +803,10 @@ class PoolRuntime:
                 if (credit or facts.status in _AUTH_STATUSES) and seated is not None:
                     return Decision(member=seated, retry=True, moved=True)
                 return None
+            if credit or facts.status in _AUTH_STATUSES:
+                # This refusal moves the session, and where it goes is decided on the month as it is
+                # now: the session may be hours old, and other runs have booked since it was seated.
+                self._read_ledger(now)
             decision = self.pool.handle_response(
                 ring.session_id,
                 facts.status,
@@ -644,32 +831,67 @@ class PoolRuntime:
                     facts.status,
                     decision.member,
                 )
+            if decision.moved and decision.member != NO_MEMBER:
+                self._note_card_seat(decision.member)
             return decision
 
     def record(self, ring: AnthropicPoolRing, used: str, usage: Usage, model: str) -> None:
-        """A call succeeded on ``used``: clear the retry run, count the spend, write the row."""
+        """A call succeeded on ``used``: clear the retry run, count the spend, write the row.
+
+        The row is written before the pool's lock is let go, so a session seated next sees what
+        this call booked: a call booked unpriced, or a row that could not be written. A booking
+        that fails at any step is logged and the call goes on, as a row that cannot be written
+        does: the call already happened and was billed, so what it cost is not in the month's
+        figure, and the month is held. A failed booking does not raise out of it, and so cannot
+        replace what ended a stream, with one exception: a logging handler whose ``emit`` raises
+        lets its error out, because a failed booking is logged here before the month is held, and
+        that failure then leaves the card unheld (a row the ledger itself could not write is held
+        before it is logged). Two other things pass through: the clock it reads first, whose
+        default is ``datetime.now``, and a BaseException such as KeyboardInterrupt.
+        """
         with self.pool.lock:
             now = self._clock()
-            if ring.member == used:
-                self.pool.handle_response(ring.session_id, 200, now)
-            cost = 0.0 if usage.cost_unpriced else usage.cost_usd
-            self.pool.add_spend(used, cost, now)
-        if self.ledger is not None:
-            written = usage.cache_creation_tokens
-            row: dict[str, Any] = {
-                "ts": format_iso(now),
-                "member": used,
-                "model": model.removeprefix("anthropic/"),
-                "input_uncached": max(usage.prompt_tokens - usage.cache_read_tokens - written, 0),
-                "cache_read": usage.cache_read_tokens,
-                "cache_write": written,
-                "output": usage.completion_tokens,
-                "est_usd": cost,
-                "session": ring.session_id,
-            }
-            if usage.cost_unpriced:
-                row["unpriced"] = True
-            self.ledger.append(row, now)
+            try:
+                if ring.member == used:
+                    self.pool.handle_response(ring.session_id, 200, now)
+                # A price is a finite number above zero, and nothing else is one. No call on a pool
+                # account is free, so one that came to zero was not priced (the model has no price,
+                # the answer reported no usage, or only a total that no price is computed from), and
+                # a NaN, an infinite or a negative figure is no price at all: counted into the
+                # month, a NaN would make the account's figure NaN, which no cap is ever reached by.
+                # Each is booked at zero and said to be unpriced, and that is what holds the card.
+                unpriced = usage.cost_unpriced or not (
+                    math.isfinite(usage.cost_usd) and usage.cost_usd > 0
+                )
+                cost = 0.0 if unpriced else usage.cost_usd
+                self.pool.add_spend(used, cost, now)
+                if self.ledger is not None:
+                    written = usage.cache_creation_tokens
+                    row: dict[str, Any] = {
+                        "ts": format_iso(now),
+                        "member": used,
+                        "model": model.removeprefix("anthropic/"),
+                        "input_uncached": max(
+                            usage.prompt_tokens - usage.cache_read_tokens - written, 0
+                        ),
+                        "cache_read": usage.cache_read_tokens,
+                        "cache_write": written,
+                        "output": usage.completion_tokens,
+                        "est_usd": cost,
+                        "session": ring.session_id,
+                    }
+                    if unpriced:
+                        row["unpriced"] = True
+                    self.ledger.append(row, now)
+            except Exception:  # noqa: BLE001 - a lost booking holds the month
+                logger.exception(
+                    "anthropic pool: a call on %s could not be booked; month-to-date spend "
+                    "will read low, and no new session is seated on a card-billed account "
+                    "this month",
+                    used,
+                )
+                if self.ledger is not None:
+                    self.ledger.lose(now)
 
     def release(self, session_id: str) -> None:
         self.pool.forget(session_id)
@@ -735,7 +957,7 @@ class AnthropicPoolRing:
 # One runtime per process
 # ---------------------------------------------------------------------------------------------
 
-_RUNTIMES: dict[tuple[str, str], PoolRuntime] = {}
+_RUNTIMES: dict[tuple[str, str, bool], PoolRuntime] = {}
 _RUNTIMES_LOCK = threading.Lock()
 
 
@@ -754,18 +976,19 @@ def runtime_for(settings: Any, env: Mapping[str, str] | None = None) -> PoolRunt
     from zakcode.config import zakcode_home  # lazy: config imports this package
 
     registry_path = getattr(settings, "anthropic_pool_registry", None) or DEFAULT_REGISTRY_PATH
-    ledger_dir = getattr(settings, "anthropic_pool_ledger_dir", None) or (
-        zakcode_home() / "anthropic-pool"
-    )
+    named = getattr(settings, "anthropic_pool_ledger_dir", None)
+    ledger_dir = named or (zakcode_home() / "anthropic-pool")
 
     def build(environment: Mapping[str, str]) -> PoolRuntime:
         return PoolRuntime(
-            load_registry(registry_path), env=environment, ledger=PoolLedger(Path(ledger_dir))
+            load_registry(registry_path),
+            env=environment,
+            ledger=PoolLedger(Path(ledger_dir), shared=bool(named)),
         )
 
     if env is not None:
         return build(env)
-    key = (str(registry_path), str(ledger_dir))
+    key = (str(registry_path), str(ledger_dir), bool(named))
     with _RUNTIMES_LOCK:
         if key not in _RUNTIMES:
             _RUNTIMES[key] = build(os.environ)

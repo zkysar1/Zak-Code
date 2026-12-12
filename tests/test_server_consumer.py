@@ -55,7 +55,9 @@ class _FakeAgent:
         self.session = session
         self._gate = gate
 
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    async def astream_turn(
+        self, user_text: str, *, written_by: str = "said"
+    ) -> AsyncIterator[AgentEvent]:
         self.session.add_message(Message.user(user_text))
         if self._gate is not None:
             await self._gate.wait()
@@ -633,7 +635,9 @@ class _TimingAgent:
         self._seen = seen
         self._t0 = t0
 
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    async def astream_turn(
+        self, user_text: str, *, written_by: str = "said"
+    ) -> AsyncIterator[AgentEvent]:
         self._seen.append((user_text, time.monotonic() - self._t0))
         self.session.add_message(Message.user(user_text))
         self.session.add_message(Message.assistant_text("ok"))
@@ -883,7 +887,9 @@ class _SlowAgent:
         self._seen = seen
         self._delay = delay
 
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    async def astream_turn(
+        self, user_text: str, *, written_by: str = "said"
+    ) -> AsyncIterator[AgentEvent]:
         self._seen.append(user_text)
         await asyncio.sleep(self._delay)
         self.session.add_message(Message.assistant_text("ok"))
@@ -1044,7 +1050,9 @@ class _InterruptibleAgent:
         self._delay = delay
         self._digest = digest_message
 
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    async def astream_turn(
+        self, user_text: str, *, written_by: str = "said"
+    ) -> AsyncIterator[AgentEvent]:
         self._seen.append(user_text)
         if user_text != self._digest:
             await asyncio.sleep(self._delay)
@@ -1143,7 +1151,9 @@ def test_the_deadline_watcher_cannot_interrupt_the_digest_turn(tmp_path: Path) -
     class _WatcherObservingAgent(_InterruptibleAgent):
         """Records the deadline watcher's state from INSIDE the digest turn."""
 
-        async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+        async def astream_turn(
+            self, user_text: str, *, written_by: str = "said"
+        ) -> AsyncIterator[AgentEvent]:
             if user_text == "wrap up":
                 app_obj = holder["app"]
                 task = app_obj.state.deadline_watcher  # type: ignore[union-attr]
@@ -1152,7 +1162,7 @@ def test_the_deadline_watcher_cannot_interrupt_the_digest_turn(tmp_path: Path) -
                 # means the watcher can no longer reach its fire branch.
                 alive = task.cancelling() == 0 and not task.done()
                 watcher_state.append("alive" if alive else "cancelled")
-            async for event in super().astream_turn(user_text):
+            async for event in super().astream_turn(user_text, written_by=written_by):
                 yield event
 
     settings = Settings(

@@ -1,7 +1,9 @@
 """Live decomposition eval — does the planning GUIDANCE actually make a real model author
 checkable, decomposed plans?
 
-SKIPPED by default (costs money / needs a model), same gate as the live smoke tests:
+SKIPPED by default (costs money / needs a model), same gate as the live smoke tests. Set
+LIVE_TESTS and ZAKCODE_LIVE_MODEL in the environment: litellm loads no ``.env`` while the suite
+imports it.
 
     LIVE_TESTS=1 uv run pytest tests/test_live_decomposition.py -v
     ZAKCODE_LIVE_MODEL=openai/gpt-4o-mini    (default; needs OPENAI_API_KEY + quota)
