@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
+from zakcode import _launch_env
 from zakcode.cli import ConsolePermissionPrompter, _build_chat_agent
 
 _PLUGIN_BODY = """\
@@ -29,6 +30,15 @@ def _write_plugin(workspace: Path, name: str) -> None:
     pdir.mkdir(parents=True)
     (pdir / "plugin.json").write_text(json.dumps({"name": name}), encoding="utf-8")
     (pdir / "plugin.py").write_text(_PLUGIN_BODY, encoding="utf-8")
+
+
+def _launched_with(monkeypatch: pytest.MonkeyPatch, grant: str | None) -> None:
+    """Make the process look as if it was started with ``ZAKCODE_TRUSTED_PLUGINS=grant`` (ADR-0446).
+
+    The grant is read once, when ``zakcode`` is imported, so setting the variable in a test would
+    not reach it.
+    """
+    monkeypatch.setattr(_launch_env, "_launch_grant", grant)
 
 
 def _overrides(tmp_path: Path) -> dict[str, object]:
@@ -124,7 +134,7 @@ def test_untrusted_plugin_not_runnable_by_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_plugin(tmp_path, "p")
-    monkeypatch.delenv("ZAKCODE_TRUSTED_PLUGINS", raising=False)
+    _launched_with(monkeypatch, None)
     agent = _build_chat_agent(ConsolePermissionPrompter(Console()), _overrides(tmp_path))
     assert agent.plugin_report is not None
     assert "p" in agent.plugin_report.skipped  # untrusted → not loaded
@@ -135,7 +145,7 @@ def test_trusted_plugin_command_is_dispatchable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_plugin(tmp_path, "p")
-    monkeypatch.setenv("ZAKCODE_TRUSTED_PLUGINS", "p")
+    _launched_with(monkeypatch, "p")
     agent = _build_chat_agent(ConsolePermissionPrompter(Console()), _overrides(tmp_path))
     assert agent.plugin_report is not None
     assert agent.plugin_report.loaded == ["p"]
@@ -151,7 +161,7 @@ def test_trusted_plugins_env_is_comma_split(
 ) -> None:
     _write_plugin(tmp_path, "a")
     _write_plugin(tmp_path, "b")
-    monkeypatch.setenv("ZAKCODE_TRUSTED_PLUGINS", " a , b ")  # whitespace tolerated
+    _launched_with(monkeypatch, " a , b ")  # whitespace tolerated
     agent = _build_chat_agent(ConsolePermissionPrompter(Console()), _overrides(tmp_path))
     assert agent.plugin_report is not None
     # comma-split + whitespace-trim ⇒ both names are TRUSTED, so neither is skipped as

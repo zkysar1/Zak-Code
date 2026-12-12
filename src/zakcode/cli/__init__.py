@@ -36,6 +36,7 @@ from rich.table import Table
 from rich.text import Text
 
 from zakcode import __version__
+from zakcode._launch_env import launch_trusted_plugins, pin_grant_in_environment
 from zakcode.background import prepare_restart
 from zakcode.build_info import (
     build_dir,
@@ -1847,6 +1848,7 @@ def _restart_into_new_build(console: Console, agent: Any) -> None:
     get_writer().set_restarting()  # the fresh process's first write replaces this (ADR-0266)
     sys.stdout.flush()
     sys.stderr.flush()
+    pin_grant_in_environment()  # the new build gets the plugin-trust grant this one launched with
     try:
         os.execv(sys.executable, _exec_argv([sys.executable, "-m", "zakcode", *args]))
     except OSError as exc:
@@ -3434,15 +3436,14 @@ def _build_chat_agent(
 
     One builder for both the initial session and ``/clear`` so they never drift.
     ``enable_rules`` mirrors the ``--no-rules`` chat flag (on by default). Trusted plugins
-    come from ``ZAKCODE_TRUSTED_PLUGINS`` (comma-separated names); a discovered plugin runs
-    only if it is named there (else it is listed by ``/plugins`` as skipped/untrusted).
+    come from ``ZAKCODE_TRUSTED_PLUGINS`` (comma-separated names) as the process was launched
+    with it, never from a ``.env`` file (ADR-0446); a discovered plugin runs only if it is
+    named there (else it is listed by ``/plugins`` as skipped/untrusted).
     """
     from zakcode import Agent
     from zakcode.session.store import SessionStore
 
-    trusted = [
-        n.strip() for n in os.environ.get("ZAKCODE_TRUSTED_PLUGINS", "").split(",") if n.strip()
-    ]
+    trusted = launch_trusted_plugins()
     # The transcript store (~/.zakcode/sessions): persists every turn so -s can resume it later.
     store = SessionStore()
     session = store.load(session_id) if session_id else None
