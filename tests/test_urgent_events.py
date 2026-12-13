@@ -679,7 +679,11 @@ class _SleepSpy:
             await sys.modules["asyncio"].sleep(delay)
         finally:
             self.waits.append(
-                {"delay": delay, "stamp_before": before, "stamp_after": self._loop._urgent_delivered_at}
+                {
+                    "delay": delay,
+                    "stamp_before": before,
+                    "stamp_after": self._loop._urgent_delivered_at,
+                }
             )
 
     def __getattr__(self, name: str) -> Any:

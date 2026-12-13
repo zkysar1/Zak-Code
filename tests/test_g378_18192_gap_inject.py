@@ -1,8 +1,8 @@
-"""Verification for g-378-18192: the first-delivery control survives slow runners and catches the mutation.
+"""Verification for g-378-18192: the first-delivery control survives slow runners.
 
-Two scenarios against the same control that now reads the WAIT the production code makes
-(``asyncio.sleep`` bracketed by the production stamp) instead of the wall clock between
-provider calls:
+It also catches the mutation. Two scenarios against the same control, which now reads the
+WAIT the production code makes (``asyncio.sleep`` bracketed by the production stamp)
+instead of the wall clock between provider calls:
 
 - scenario 1 (the flake's shape): each provider call burns 0.7 s of delivery work —
   more than the CI runner ever measured (0.562–0.672 s, run 48603150824) — and the
@@ -30,11 +30,11 @@ import pytest
 import zakcode.agent.loop as loop_module
 from tests.test_loop_observation import _DONE, _all_text, _loop
 from tests.test_urgent_events import (
+    _event,
+    _perceived,
     _SleepSpy,
     _StageUrgent,
     _Timed,
-    _event,
-    _perceived,
     _urgent_call,
 )
 from zakcode.providers.base import LLMResult
@@ -76,8 +76,10 @@ def _control_asserts(spy: _SleepSpy) -> None:
 
 
 @pytest.mark.asyncio
-async def test_control_survives_a_slow_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Scenario 1: 0.7 s of delivery work per call — the flake's shape — and the control still passes."""
+async def test_control_survives_a_slow_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario 1: 0.7 s of delivery work per call (the flake's shape); the control still passes."""
     monkeypatch.setattr(loop_module, "_URGENT_INTERVAL_S", 0.3)
     provider = _SlowTimed([_urgent_call(1), _urgent_call(2), _DONE], delay=0.7)
     loop, session = _loop(
@@ -113,7 +115,7 @@ async def test_control_survives_a_slow_runner(tmp_path: Path, monkeypatch: pytes
 async def test_control_catches_a_first_delivery_that_waits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Scenario 2: mutate the delivery code so the FIRST delivery waits out the bound — control must fail."""
+    """Scenario 2: mutate delivery so the FIRST delivery waits out the bound; control must fail."""
     monkeypatch.setattr(loop_module, "_URGENT_INTERVAL_S", 0.3)
 
     # The mutation, applied at the ONE production read the wait is computed from:
