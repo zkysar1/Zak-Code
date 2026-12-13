@@ -127,7 +127,16 @@ class UseSkillTool(Tool):
             skill_args = ""
         # Pass the invoking turn's prompt so the selection signal is attributed to THIS caller
         # (a sub-agent's task, not the parent's originating turn).
-        load = await resolver.load(name, query=ctx.caller_query, args=skill_args)
+        # A resolver that can use the caller's own conversation check is given it (ADR-0430): a
+        # sub-agent shares its parent's resolver, so only the loop making this call can say what
+        # its conversation holds. Any other resolver is called as before.
+        load_with_context = getattr(resolver, "load_with_context", None)
+        if ctx.in_context is not None and callable(load_with_context):
+            load = await load_with_context(
+                name, query=ctx.caller_query, args=skill_args, in_context=ctx.in_context
+            )
+        else:
+            load = await resolver.load(name, query=ctx.caller_query, args=skill_args)
         if not load.found:
             available = ", ".join(resolver.names()) or "(none discovered)"
             return ToolResult.error(
@@ -157,7 +166,7 @@ class UseSkillTool(Tool):
             # taken for a body was sent on with a body's hint — or, paged, back through the
             # pager, where a model on section 2 was told it held SECTION 1 of a new plan.
             return ToolResult.ok(
-                load.body, data={"skill": load.name, "pointer": True}, verbatim=True
+                load.body, data={"skill": load.name, "pointer": True, **extra}, verbatim=True
             )
         pages = (
             ctx.skill_pages_for(load.name, load.body)

@@ -1,12 +1,14 @@
-"""ADR-0237: a plan advance rides with the next step's first call, in one response.
+"""ADR-0237, ADR-0416: a plan advance rides with the next step's first call, never alone.
 
 A response that only updates the plan costs a whole model call, and on a slow backend it is the
 most expensive kind (measured 2026-09-23 on the 131k P40 pod: 17.8 and 22.3 percent of the two
-worker sessions' model time). Nothing told the model it could pair the update with the work, so it
-rarely did. These tests pin the one sentence that now says so on every surface the model reads
-about the plan, the batch mechanics that make the pairing safe (the plan runs first, so the work
-is credited to the step it starts), and the one exception: a paged skill's section, whose next
-section arrives only in the reply to the update.
+worker sessions' model time). ADR-0237 asked the model to pair the update with the work in one
+response; ADR-0416 moved the close inside the call itself, as its ``step_done`` argument (pinned
+in test_plan_step_done.py). These tests pin the one sentence that says so on every surface the
+model reads about the plan (``PLAN_ADVANCE``), the batch mechanics of a response that still pairs
+update_plan with work (the plan runs first, so the work is credited to the step it starts), and
+the one exception: a paged skill's section, whose next section arrives only in the reply to the
+update.
 """
 
 from __future__ import annotations
@@ -134,8 +136,9 @@ async def test_the_receipt_of_a_plan_update_says_it_too() -> None:
 async def test_a_paired_response_credits_the_work_to_the_step_the_batch_leaves_current(
     tmp_path: Path, streaming: bool, order: str, credited: str
 ) -> None:
-    # Why the sentence says "update_plan first": a call's evidence belongs to the step that is
-    # current when it runs (ADR-0110), and a batch runs in order.
+    # Why a response that pairs update_plan with work sends the plan first, as the system prompt
+    # still says of the first plan: a call's evidence belongs to the step that is current when it
+    # runs (ADR-0110), and a batch runs in order.
     advance, work = _plan("done", "in_progress"), _write()
     paired = _batch(advance, work) if order == "plan first" else _batch(work, advance)
     registry = ToolRegistry()

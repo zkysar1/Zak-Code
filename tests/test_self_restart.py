@@ -24,6 +24,7 @@ from rich.console import Console
 
 import zakcode.build_info as bi
 import zakcode.cli as cli
+from zakcode import _launch_env
 from zakcode.cli import _InputMux, _restart_args
 from zakcode.session.store import Session, SessionStore
 
@@ -263,6 +264,24 @@ def test_restart_stamps_the_session_then_execs_with_it_pinned(
     loaded = store.load(agent.session.id)
     assert loaded.build == "new-build"
     assert loaded.resume_notice(running_build="new-build") is None
+
+
+@pytest.mark.parametrize("launched", ["wanted", None])
+def test_restart_hands_the_new_build_the_grant_this_one_launched_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launched: str | None
+) -> None:
+    """The new build starts in this environment, so a ``.env`` entry left in it must not become a
+    plugin-trust grant there (ADR-0448)."""
+    agent, _ = _agent(tmp_path)
+    monkeypatch.setattr(cli, "install_changed", lambda: ("old-build", "new-build"))
+    monkeypatch.setattr(_launch_env, "_launch_grant", launched)
+    monkeypatch.setenv("ZAKCODE_TRUSTED_PLUGINS", "planted")  # what a workspace .env left behind
+    at_exec: list[str | None] = []
+    grant = "ZAKCODE_TRUSTED_PLUGINS"
+    monkeypatch.setattr(cli.os, "execv", lambda path, argv: at_exec.append(os.environ.get(grant)))
+    monkeypatch.setattr(cli.sys, "argv", ["zakcode", "cli"])
+    cli._restart_into_new_build(_console(), agent)
+    assert at_exec == [launched]
 
 
 def test_restart_hands_execv_its_argv_through_the_windows_quoting(
@@ -713,6 +732,42 @@ def test_after_a_collapse_the_continuation_is_queued_once_in_a_row(
     assert mux.queue.empty()
 
 
+def test_a_degenerated_end_left_at_the_prompt_arms_the_loops_stall_net(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-0414: no turn-end hook may veto ``degenerated``, so the REPL's one continuation is
+    all that brings the session back. When it is spent, or there is no open plan for it to
+    continue, the stall net goes behind the session instead of nothing."""
+    monkeypatch.setattr(cli, "_announce_resume", lambda console, a: None)
+    armed: list[str] = []
+
+    def with_net(**kw: Any) -> SimpleNamespace:
+        agent = _unattended_agent(tmp_path, **kw)
+        agent.loop.arm_collapse_net = lambda: armed.append("net") is None
+        return agent
+
+    mux = SimpleNamespace(queue=queue.Queue())
+    degenerated = SimpleNamespace(stop_reason="degenerated")
+    agent = with_net()
+    # The first collapse is continued once, as before, and arms nothing.
+    assert cli._continue_after_collapse(_console(), agent, mux, degenerated, 0) == 1
+    assert mux.queue.get_nowait()[0] == "harness" and armed == []
+    # The second in a row ends at the prompt, now with the net behind it.
+    assert cli._continue_after_collapse(_console(), agent, mux, degenerated, 1) == 1
+    assert mux.queue.empty() and armed == ["net"]
+    # With no open plan there is no continuation at all, so the first one arms it.
+    finished = with_net(statuses=("done", "done"))
+    assert cli._continue_after_collapse(_console(), finished, mux, degenerated, 0) == 0
+    assert mux.queue.empty() and armed == ["net", "net"]
+    # A collapse a turn-end hook may veto is the hooks' to continue, and an attended
+    # session is its operator's: neither arms the net.
+    doom = SimpleNamespace(stop_reason="doom_loop")
+    assert cli._continue_after_collapse(_console(), agent, mux, doom, 1) == 1
+    attended = with_net(unattended=False)
+    assert cli._continue_after_collapse(_console(), attended, mux, degenerated, 1) == 1
+    assert armed == ["net", "net"]
+
+
 @pytest.fixture(autouse=True)
 def _no_restart_marker(monkeypatch: pytest.MonkeyPatch) -> None:
     """``_restart_into_new_build`` sets the ADR-0090 marker for the process it execs into;
@@ -790,9 +845,12 @@ def test_the_loop_sentinel_resolves_to_the_last_hook_named_skill(tmp_path: Path)
     assert compactions == []  # a healthy session's context is kept
 
 
-def test_the_loop_sentinel_compacts_a_stalled_turns_context_first(tmp_path: Path) -> None:
+@pytest.mark.parametrize("ended", ["veto_stall", "degenerated"])
+def test_the_loop_sentinel_compacts_a_stalled_turns_context_first(
+    tmp_path: Path, ended: str
+) -> None:
     agent, calls, compactions = _composing_agent(
-        tmp_path, loop_skill="orchestrate loop", last_stop_reason="veto_stall"
+        tmp_path, loop_skill="orchestrate loop", last_stop_reason=ended
     )
     line = cli._loop_sentinel_turn(_console(), agent)
     assert line is not None and calls == [("orchestrate", "loop", "harness")]

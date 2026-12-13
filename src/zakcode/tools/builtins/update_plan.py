@@ -36,21 +36,39 @@ _MAX_DEPTH = 3
 
 _STATUS_VALUES = ["pending", "in_progress", "done", "blocked", "cancelled"]
 
-#: How the plan advances (ADR-0237): in the response that starts the next step, never in one of
-#: its own. Every model call is a round trip, and on a slow backend a response that only
-#: updates the plan is the most expensive kind: measured 2026-09-23 on the 131k P40 pod, it took
-#: 17.8 and 22.3 percent of the two worker sessions' model time (median 104 and 146 seconds,
-#: against 38 and 35 for a work call), and on one session 43 of 53 such calls in a day were
-#: followed by a response that only ran Bash, which they could have ridden with. The plan goes
-#: FIRST in the batch because a call's evidence belongs to the step current when it runs
-#: (ADR-0110), and the batch runs in order (update_plan is NEVER_PARALLEL). One sentence, said by
-#: the tool description, this tool's receipt, the system prompt and the plan the loop re-shows
-#: each call, so the model reads the same rule everywhere it looks. A paged skill's section is
-#: the exception, and its page says so: the next section arrives only in the reply to the update.
+#: How the plan advances (ADR-0237, ADR-0416): inside the next step's first call, never in a
+#: response of its own. Every model call is a round trip, and on a slow backend a response that
+#: only updates the plan is the most expensive kind: measured 2026-09-23 on the 131k P40 pod, it
+#: took 17.8 and 22.3 percent of the two worker sessions' model time (median 104 and 146 seconds,
+#: against 38 and 35 for a work call). ADR-0237 asked the model to pair ``update_plan`` with the
+#: work in one response; measured 2026-11-27 on eleven worker sessions of one 27B model, not one
+#: of 108 update_plan calls shared a response with another call. So the close rides INSIDE the
+#: call (ADR-0416): any tool but the plan's takes an optional ``step_done``, which the harness
+#: applies before the call runs (the call's evidence is credited to the step it starts, ADR-0110).
+#: One sentence, said by the tool description, this tool's receipt, the system prompt and the plan
+#: the loop re-shows each call, so the model reads the same rule everywhere it looks. A paged
+#: skill's section is the exception, and its page says so: the next section arrives only in the
+#: reply to an update_plan call.
 PLAN_ADVANCE = (
-    "in the same response as the next step's first call, update_plan first: a response that "
-    "only updates the plan costs a whole model call"
+    'by adding "step_done": "<what it produced>" to the next step\'s first call, on any tool: '
+    "a response that only updates the plan costs a whole model call"
 )
+
+#: The tools that edit or read the plan itself (ADR-0110 / ADR-0111): their calls are never a
+#: step's evidence, and (ADR-0416) they never take ``step_done``.
+PLAN_TOOL_NAMES = frozenset({"update_plan", "plan", "todo", "plan_recall", "plan_history"})
+
+#: The argument that closes the plan's current step inside another call (ADR-0416), and the
+#: schema property that declares it. A backend builds its tool-call grammar from the schema, so
+#: the property must be declared on every tool that may carry it or the model cannot emit it.
+STEP_DONE_ARG = "step_done"
+STEP_DONE_PROPERTY: dict[str, Any] = {
+    "type": "string",
+    "description": (
+        "Optional. Closes the plan's current step before this call runs and starts the next: "
+        "what the finished step produced."
+    ),
+}
 
 #: The short form (ADR-0388): close the current step and start the next without resending the
 #: plan. Measured 2026-11-17 on ten 27B worker sessions behind one pod: the
@@ -69,16 +87,22 @@ PLAN_ADVANCE = (
 #: writes.
 PLAN_ADVANCE_CALL = '{"advance": {"outcome": "<what the step produced>"}}'
 PLAN_SHORT_FORM = (
-    f"To close the current step and start the next, call update_plan with {PLAN_ADVANCE_CALL} "
-    "instead of the whole plan."
+    "To close the current step with no other call to make, call update_plan with "
+    f"{PLAN_ADVANCE_CALL} instead of the whole plan."
 )
 
 #: Next-step rail: after planning, the model should act on the current step, not re-plan. The
 #: short form leads (ADR-0388 amendment); the whole plan is for changing the steps.
 _PLANNED_HINT = (
-    "Plan updated. Now do the step marked '<- current'. When it is done, close it with "
-    f"update_plan {PLAN_ADVANCE_CALL} {PLAN_ADVANCE}. Send the whole plan only to add, split, "
-    "drop or reorder steps."
+    "Plan updated. Now do the step marked '<- current'. When it is done, close it "
+    f"{PLAN_ADVANCE}. Send the whole plan only to add, split, drop or reorder steps."
+)
+
+#: What the receipt of an ``advance`` adds (ADR-0416 amendment): the model was shown both calls
+#: after every update and kept writing the one it already wrote, a response of its own.
+STEP_DONE_NUDGE = (
+    "A response that only closes a step costs a whole model call: next time, put "
+    '"step_done": "<what it produced>" on the next step\'s first call.'
 )
 
 #: Verdict rail (ADR-0108): the call that closes the LAST step is the one moment the harness
@@ -91,23 +115,59 @@ _COMPLETE_HINT = (
     "with the conclusion or verdict, then the evidence the steps produced."
 )
 
+#: How this tool's receipt opens when the plan was a pass of other work (ADR-0447): the pass
+#: sentence below follows it.
+_PLAN_COMPLETE = "Plan complete — every step is terminal. "
+
 #: Verdict rail for a session that runs a loop (ADR-0392). A turn-end hook has named the skill
 #: that re-enters this session's loop (``Session.loop_skill``, ADR-0187), so a finished plan was
 #: one pass of that loop and no request is waiting on it. Served loop sessions given the rail
 #: above went looking for one: they added steps to deliver a final verdict on "the original
 #: request" and re-read rules about answering it. This rail names the loop and says nothing about
 #: a request or a verdict, because those words were what the sessions acted on.
-_LOOP_COMPLETE_HINT = (
-    "Plan complete — every step is terminal. This session runs the /{skill} loop, so the plan was "
-    "one pass of it, not a deliverable: do not report that it is finished. Do what /{skill} says "
+_LOOP_PASS = (
+    "This session runs the /{skill} loop, so the plan was one pass of it, not a deliverable: do "
+    "not report that it is finished. Do what /{skill} says comes next — its next step, its "
+    "re-entry or its close."
+)
+
+#: Verdict rail for a plan finished in a typed ``/<skill>`` turn (ADR-0447). The turn's "request"
+#: is a command, not a question: an unattended session opened by a typed skill kept that anchor
+#: for the whole turn, every finished plan was told to answer it, and the session answered that
+#: the skill had succeeded and ended its turn instead of going on with the work the skill had
+#: handed it.
+#: The rail names the skill, says nothing about a request or a verdict (ADR-0392's reason), and
+#: allows for the skill having handed over to another.
+_SKILL_PASS = (
+    "This turn runs the /{skill} skill, so the plan was one pass of its work, not a deliverable: "
+    "do not report that it is finished. Do what /{skill}, or the skill it handed over to, says "
     "comes next — its next step, its re-entry or its close."
 )
 
 
+def finished_plan_pass(loop_skill: str, network: TaskNetwork | None) -> str:
+    """What a finished plan's rails say when the plan was one pass of other work (ADR-0447): the
+    loop's sentence once a turn-end hook has named the session's loop (ADR-0392), the skill's when
+    the plan was anchored by a typed ``/<skill>`` turn, else ``""``: the plan answers a person's
+    request (ADR-0108). ONE reading, shared by this tool's receipt and the loop's two finished-plan
+    rails, so the three cannot disagree. A named loop wins: it is the hook's word for what comes
+    next."""
+    loop = str(loop_skill or "").split()
+    if loop:
+        return _LOOP_PASS.format(skill=loop[0])
+    skill = network.context.skill.split() if network is not None else []
+    if skill:
+        return _SKILL_PASS.format(skill=skill[0])
+    return ""
+
+
 def _complete_hint(ctx: ToolContext) -> str:
-    """The verdict rail for this session: the loop's once a hook has named one (ADR-0392)."""
-    loop = (ctx.loop_skill() if ctx.loop_skill is not None else "").split()
-    return _LOOP_COMPLETE_HINT.format(skill=loop[0]) if loop else _COMPLETE_HINT
+    """The verdict rail for this session: the loop's once a hook has named one (ADR-0392), the
+    skill's in a typed skill turn (ADR-0447), else the request's (ADR-0108)."""
+    passed = finished_plan_pass(
+        ctx.loop_skill() if ctx.loop_skill is not None else "", ctx.task_network
+    )
+    return _PLAN_COMPLETE + passed if passed else _COMPLETE_HINT
 
 
 #: Challenge rail (ADR-0116): the harness just REOPENED a step the model closed on a null
@@ -445,7 +505,7 @@ class UpdatePlanTool(Tool):
             # advance never gets here with the board empty: it is refused first, ADR-0388.)
             return self._finished_resend(built)
         events = network.log_folded + len(network.log)
-        advisories = ignored + network.replace_from_author(built)
+        advisories = ignored + network.replace_from_author(built, resend=submitted == prior_author)
         network.last_author_signature = submitted
         network.last_author_fields = fields
 
@@ -473,8 +533,19 @@ class UpdatePlanTool(Tool):
                 # instead of the rail it ignores (arm M). The trigger is the EVIDENCE, not a
                 # setting: with nothing worked this falls through to the plain unchanged receipt,
                 # which is what keeps an always-on advance from inventing progress.
-                return self._autoadvance(network, current, _complete_hint(ctx))
+                # The FIRST such resend only asks (ADR-0168 amended): one resend is often a model
+                # restating its plan after a call that did not finish the step, and "has evidence"
+                # is not "done". The second, with the same step still current, is the loop.
+                if network.advance_offered_step == current.id:
+                    network.advance_offered_step = ""
+                    return self._autoadvance(network, current, _complete_hint(ctx))
+                network.advance_offered_step = current.id
+                offered = self._unchanged(network, finished, total, _complete_hint(ctx))
+                assert offered.data is not None
+                offered.data["advance_offered"] = True
+                return offered
             return self._unchanged(network, finished, total, _complete_hint(ctx))
+        network.advance_offered_step = ""
         if closed_on_outcome:
             # ADR-0254: say what was read, in the receipt the model gets back — a harness that
             # closes a step on the model's behalf tells the model so, and names the contract it
@@ -508,7 +579,9 @@ class UpdatePlanTool(Tool):
             # ADR-0388: the short form names the step it closed. The model never sent the plan,
             # so this line is how it learns WHICH step the advance closed — the one the plan
             # marked current, which need not be the one the model had in mind.
-            output = f"Step {closed.id} done ({clip(closed.title, 60)!r}). {output}"
+            output = (
+                f"Step {closed.id} done ({clip(closed.title, 60)!r}). {output} {STEP_DONE_NUDGE}"
+            )
         if advisories:
             output += "\n\nNotes:\n" + "\n".join(f"- {a}" for a in advisories)
         if deficiencies:
@@ -661,10 +734,12 @@ class UpdatePlanTool(Tool):
             f"{clip(current.title, 80)}. Nothing was updated — this is the plan already in force."
         )
         # No "you recorded an outcome but left the status" prefix here any more: since ADR-0202
-        # made the advance unconditional, a current step carrying an outcome is ADVANCED rather
-        # than answered with this rail. ``current()`` only ever returns a pending or in_progress
-        # leaf, which is exactly the set the advance fires on, so that branch became unreachable.
-        # What reaches this rail is a plan nobody has worked on yet — hence one hint, not two.
+        # made the advance unconditional, a current step carrying an outcome is ADVANCED (on its
+        # second unchanged resend, after one ask: ADR-0168 amended) rather than answered with a
+        # prefix naming it. ``current()`` only ever returns a pending or in_progress leaf, which
+        # is exactly the set the advance fires on, so that branch became unreachable. What reaches
+        # this rail is a plan nobody has worked on yet, or a worked step's one ask before the
+        # advance — hence one hint, not two.
         return ToolResult.ok(output, data=data, hint=_UNCHANGED_HINT.format(id=current.id))
 
     @staticmethod

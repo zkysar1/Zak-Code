@@ -6,7 +6,7 @@ a description or a query. Pod credentials are sourced from /etc/zakcode/.env by 
 read from the environment here -- never printed.
 
 Identical extraction, rendering, scoring, clustering and bootstrap as the 420-query ayoai-mind
-run, so the two are directly comparable.
+run, so a run on the same model is directly comparable.
 """
 import json, os, random, re, urllib.request
 from collections import Counter
@@ -164,17 +164,17 @@ def main():
     env = _dotenv()
     base = env["ZAKCODE_API_BASE"]
     key = env["ZAKCODE_API_KEY"]
-    # Pinned to the SAME model the ayoai-mind runs used, so the replication is comparable. Read
+    # Pinned to ONE model, so a replication compares only with runs on that model. Read
     # from config where possible, but never let a config-parse difference silently change the
     # model under a comparison -- that would make the two runs incomparable without saying so.
-    model = "zds-qwen3.6-35b"
+    model = "zds-qwen3.8-27b"
     cfg_model = None
     try:
         cfg_model = json.loads(env["ZAKCODE_ZAKPICK_MODELS"])["deep_code"]["model"]
     except Exception:
         pass
     if cfg_model and cfg_model != model:
-        raise SystemExit("MODEL MISMATCH: config says %r, the ayoai-mind runs used %r. Refusing "
+        raise SystemExit("MODEL MISMATCH: config says %r, this script pins %r. Refusing "
                          "to report a comparison across different models." % (cfg_model, model))
     cat = entries()
     qmap = {n: qs for n, _, p in cat if len(qs := queries_for(p, n)) == 3}

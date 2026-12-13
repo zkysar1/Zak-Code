@@ -343,7 +343,8 @@ def test_without_labels_the_chat_is_unchanged(monkeypatch: pytest.MonkeyPatch) -
 
 def test_an_empty_mapping_prints_what_no_setting_prints(monkeypatch: pytest.MonkeyPatch) -> None:
     def _stable(text: str) -> str:
-        text = re.sub(r"\(\d\d:\d\d\)", "(hh:mm)", text)
+        # Every clock stamp, the status line's "· HH:MM" too: two renders can straddle a minute.
+        text = re.sub(r"\b\d\d:\d\d\b", "hh:mm", text)
         return re.sub(r"\b[0-9a-f]{32}\b", "<session>", text)
 
     assert _stable(_chat(monkeypatch, {})) == _stable(_chat(monkeypatch, None))

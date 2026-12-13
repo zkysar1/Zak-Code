@@ -571,6 +571,71 @@ async def test_loop_difficulty_classifier_quick_routes_cheap(tmp_path: Path) -> 
     assert result.routed_category == "quick_code"
 
 
+async def test_loop_records_the_difficulty_verdict_on_the_trace(tmp_path: Path) -> None:
+    # ADR-0429: each consult is one "classify" trace event, and the same trace's "stop" event says
+    # whether the latch overruled it, so a trace file is one labelled example for a no-model
+    # classifier. Buffered path.
+    from zakcode.agent.loop import AgentLoop
+    from zakcode.providers.routing import DifficultyVerdict
+    from zakcode.session.store import Session
+    from zakcode.tools.base import ToolRegistry
+
+    cheap = _ScriptedText("cheap answered")
+    strong = _ScriptedText("strong answered")
+
+    async def classifier(user_text: str, context_frac: float) -> DifficultyVerdict:
+        return DifficultyVerdict("quick_code")
+
+    loop = AgentLoop(
+        strong,
+        ToolRegistry(),
+        Session(cwd=str(tmp_path), model="t"),
+        main_provider_for=lambda c: cheap if c == "quick_code" else strong,
+        difficulty_classifier=classifier,
+        max_iterations=3,
+    )
+    result = await loop.arun_turn("fix the typo on line 5")
+    (event,) = result.trace.of_kind("classify")
+    assert event.detail == "quick_code"
+    assert event.data["category"] == "quick_code" and event.data["source"] == "model"
+    assert event.data["skill"] is None
+    assert event.data["request_chars"] == len("fix the typo on line 5")
+    assert 0.0 <= event.data["context_frac"] < 1.0
+    (stop,) = result.trace.of_kind("stop")
+    assert stop.data["escalated"] is False  # the label: the quick pick stood
+
+
+async def test_streaming_path_records_the_difficulty_verdict(tmp_path: Path) -> None:
+    # ADR-0429, streaming twin (the CLI's production path), with a fail-up verdict.
+    from zakcode.agent.loop import AgentLoop
+    from zakcode.events import AgentDone
+    from zakcode.providers.routing import DifficultyVerdict
+    from zakcode.session.store import Session
+    from zakcode.tools.base import ToolRegistry
+
+    cheap = _ScriptedText("done")
+    strong = _ScriptedText("done")
+
+    async def classifier(user_text: str, context_frac: float) -> DifficultyVerdict:
+        return DifficultyVerdict("deep_code", source="provider_error")
+
+    loop = AgentLoop(
+        cheap,
+        ToolRegistry(),
+        Session(cwd=str(tmp_path), model="t"),
+        main_provider_for=lambda c: cheap if c == "quick_code" else strong,
+        difficulty_classifier=classifier,
+        max_iterations=3,
+    )
+    done = None
+    async for ev in loop.astream_turn("add pdf support"):
+        if isinstance(ev, AgentDone):
+            done = ev
+    assert done is not None
+    (event,) = done.trace.of_kind("classify")
+    assert event.data["category"] == "deep_code" and event.data["source"] == "provider_error"
+
+
 def _classify_stub(json_text: str) -> _ScriptedText:
     """A provider that returns a fixed JSON body (the classify side-call's verdict)."""
     return _ScriptedText(json_text)
@@ -601,7 +666,8 @@ async def test_agent_classify_difficulty_long_skips_the_call(
     stub = _classify_stub('{"difficulty": "quick"}')
     monkeypatch.setattr(agent, "_resolve_task_provider", lambda c: (stub, "classify/m"))
     # A long request fast-paths to deep_code with NO model call (length only escalates UP).
-    assert (await agent._classify_difficulty("x" * 2000, 0.0)).category == "deep_code"
+    verdict = await agent._classify_difficulty("x" * 2000, 0.0)
+    assert verdict.category == "deep_code" and verdict.source == "fast_path"  # ADR-0429
     assert stub.calls == 0
 
 
@@ -626,7 +692,8 @@ async def test_agent_classify_difficulty_fails_up_on_error(
 
     monkeypatch.setattr(agent, "_resolve_task_provider", lambda c: (_Raises(), "classify/m"))
     # A provider error during classification FAILS UP to the reliable coder, never crashes.
-    assert (await agent._classify_difficulty("add pdf support", 0.0)).category == "deep_code"
+    verdict = await agent._classify_difficulty("add pdf support", 0.0)
+    assert verdict.category == "deep_code" and verdict.source == "provider_error"  # ADR-0429
 
 
 async def test_agent_classify_difficulty_fails_up_on_garbage(
@@ -636,7 +703,8 @@ async def test_agent_classify_difficulty_fails_up_on_garbage(
     garbage = _classify_stub("I think this is a deep task, but here is prose, not JSON.")
     monkeypatch.setattr(agent, "_resolve_task_provider", lambda c: (garbage, "classify/m"))
     # Output that never validates as the schema also fails up to deep_code.
-    assert (await agent._classify_difficulty("add pdf support", 0.0)).category == "deep_code"
+    verdict = await agent._classify_difficulty("add pdf support", 0.0)
+    assert verdict.category == "deep_code" and verdict.source == "invalid_output"  # ADR-0429
 
 
 # ── Phase 1: per-model cost attribution ──────────────────────────────────────────

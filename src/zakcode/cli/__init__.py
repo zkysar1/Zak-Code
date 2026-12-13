@@ -36,6 +36,7 @@ from rich.table import Table
 from rich.text import Text
 
 from zakcode import __version__
+from zakcode._launch_env import launch_trusted_plugins, pin_grant_in_environment
 from zakcode.background import prepare_restart
 from zakcode.build_info import (
     build_dir,
@@ -1540,9 +1541,9 @@ def _hold_sentinel_if_provider_down(console: Console, agent: Any, slot: Any) -> 
 def _loop_sentinel_turn(console: Console, agent: Any) -> str | None:
     """The turn that resolves a fired autonomous-loop sentinel (ADR-0187): the skill the
     session's last hook-named re-entry ran (``Session.loop_skill``), composed by the
-    harness — after a ``veto_stall``'s context is compacted, as a collapsed turn's is —
-    or ``None`` when no such skill is known, in which case the sentinel fires as the prose
-    line it always did (ADR-0094)."""
+    harness — after the context of a ``veto_stall`` or a ``degenerated`` end (ADR-0414) is
+    compacted, as a collapsed turn's is — or ``None`` when no such skill is known, in which
+    case the sentinel fires as the prose line it always did (ADR-0094)."""
     from zakcode.wakeup import LOOP_WAKE_NOTE
 
     session = getattr(agent, "session", None)
@@ -1550,7 +1551,7 @@ def _loop_sentinel_turn(console: Console, agent: Any) -> str | None:
     if not spec:
         return None
     name, _, args = spec.partition(" ")
-    if getattr(session, "last_stop_reason", "") == "veto_stall":
+    if getattr(session, "last_stop_reason", "") in ("veto_stall", "degenerated"):
         _announce_resume(console, agent)  # the stalled context is compacted, as on a resume
     return _harness_skill_turn(agent, name, args.strip(), LOOP_WAKE_NOTE)
 
@@ -1705,14 +1706,18 @@ def _continue_after_collapse(
 ) -> int:
     """After a turn: queue the continuation of an unattended session whose turn collapsed
     with plan steps open (ADR-0090) — once in a row; a second collapse ends at the prompt
-    for the operator to see. Returns the updated count of continuations in a row."""
+    for the operator to see. A ``degenerated`` end left at the prompt that way, or with no
+    open plan to continue, leaves the loop's stall net behind it (ADR-0414). Returns the
+    updated count of continuations in a row."""
     stop_reason = getattr(done, "stop_reason", None)
     if stop_reason not in _KICK_STOP_REASONS:
         return 0
     if kicks >= 1:
+        _arm_collapse_net(console, agent, stop_reason)
         return kicks
     kick = _unattended_continuation(agent, restarted=None, stop_reason=stop_reason)
     if kick is None:
+        _arm_collapse_net(console, agent, stop_reason)
         return kicks
     _announce_resume(console, agent)  # the collapsed context is compacted, as on a resume
     notice_info(
@@ -1722,6 +1727,26 @@ def _continue_after_collapse(
     )
     mux.queue.put(("harness", kick))
     return kicks + 1
+
+
+def _arm_collapse_net(console: Console, agent: Any, stop_reason: str) -> None:
+    """Arm the loop's stall net behind an unattended ``degenerated`` end the REPL leaves at
+    its prompt (ADR-0414). No turn-end hook may veto that stop (ADR-0018), so nothing else
+    would bring the session back; every other collapse reaches the hooks, which own the
+    re-entry, and an attended session is its operator's."""
+    if stop_reason != "degenerated":
+        return
+    loop = getattr(agent, "loop", None)
+    unattended = getattr(loop, "unattended", None)
+    arm = getattr(loop, "arm_collapse_net", None)
+    if unattended is None or arm is None or not unattended():
+        return
+    if arm():
+        notice_info(
+            console,
+            f"unattended session: the turn ended 'degenerated' and nothing will continue it "
+            f"{GLYPHS['dash']} armed the loop's stall net (ADR-0414)",
+        )
 
 
 def _restart_args(argv: list[str], session_id: str) -> list[str]:
@@ -1823,6 +1848,7 @@ def _restart_into_new_build(console: Console, agent: Any) -> None:
     get_writer().set_restarting()  # the fresh process's first write replaces this (ADR-0266)
     sys.stdout.flush()
     sys.stderr.flush()
+    pin_grant_in_environment()  # the new build gets the plugin-trust grant this one launched with
     try:
         os.execv(sys.executable, _exec_argv([sys.executable, "-m", "zakcode", *args]))
     except OSError as exc:
@@ -3410,15 +3436,14 @@ def _build_chat_agent(
 
     One builder for both the initial session and ``/clear`` so they never drift.
     ``enable_rules`` mirrors the ``--no-rules`` chat flag (on by default). Trusted plugins
-    come from ``ZAKCODE_TRUSTED_PLUGINS`` (comma-separated names); a discovered plugin runs
-    only if it is named there (else it is listed by ``/plugins`` as skipped/untrusted).
+    come from ``ZAKCODE_TRUSTED_PLUGINS`` (comma-separated names) as the process was launched
+    with it, never from a ``.env`` file (ADR-0448); a discovered plugin runs only if it is
+    named there (else it is listed by ``/plugins`` as skipped/untrusted).
     """
     from zakcode import Agent
     from zakcode.session.store import SessionStore
 
-    trusted = [
-        n.strip() for n in os.environ.get("ZAKCODE_TRUSTED_PLUGINS", "").split(",") if n.strip()
-    ]
+    trusted = launch_trusted_plugins()
     # The transcript store (~/.zakcode/sessions): persists every turn so -s can resume it later.
     store = SessionStore()
     session = store.load(session_id) if session_id else None
@@ -3949,6 +3974,10 @@ def chat(
             continue
         line = value or ""
         via_say = kind == "say"
+        # A line the harness composed (a due wake-up, a finished background command's report, a
+        # continuation kick) reaches this door as ("harness", line), and its turn is stored as the
+        # harness's own (ADR-0432). A typed or said line passes no keyword and stays "said".
+        turn_kw: dict[str, Any] = {"written_by": "harness"} if kind == "harness" else {}
         if line.strip() and (via_say or not framed):
             # Echo input that never appeared in a frame — an injected say (with
             # provenance), the harness's own continuation (ADR-0090), or a line typed
@@ -4231,7 +4260,7 @@ def chat(
         try:
             _run_streamed_turn(
                 console,
-                functools.partial(agent.astream_turn, stripped),
+                functools.partial(agent.astream_turn, stripped, **turn_kw),
                 renderer,
                 interrupt_file=interrupt_fp,
                 served_stop=mux.served_stop,

@@ -291,6 +291,70 @@
     ]
   },
   {
+    "name": "console_spend_limit_400_same_as_402",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 400,
+        "message": "You have reached your specified API usage limits. You will regain access on 2026-11-01 at 00:00 UTC.",
+        "expect": {
+          "member": "acct-03", "retry": true, "moved": true, "alert": false,
+          "state_after": {
+            "acct-02": {"exhausted_until": "2026-11-01T00:00:00Z"}
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "console_workspace_spend_limit_400_same_as_402",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 400,
+        "message": "You have reached your specified workspace API usage limits. You will regain access on 2026-11-01 at 00:00 UTC.",
+        "expect": {
+          "member": "acct-03", "retry": true, "moved": true, "alert": false,
+          "state_after": {
+            "acct-02": {"exhausted_until": "2026-11-01T00:00:00Z"}
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "usage_limit_wording_without_the_spend_limit_phrase_no_action",
+    "rule": [8],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 400,
+        "message": "Your request exceeds the API usage limits of this model.",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
     "name": "credit_refusal_within_grace_sets_recheck",
     "rule": [4],
     "now": "2026-10-01T06:00:00Z",

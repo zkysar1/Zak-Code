@@ -45,7 +45,9 @@ class _PerpetualAgent:
         self._turns = turns
         self._hang_on = hang_on
 
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    async def astream_turn(
+        self, user_text: str, *, written_by: str = "said"
+    ) -> AsyncIterator[AgentEvent]:
         self._turns.append(user_text)
         self.session.add_message(Message.user(user_text))
         if user_text in self._hang_on:
