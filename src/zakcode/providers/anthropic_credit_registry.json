@@ -47,6 +47,6 @@
     {"id": "acct-09", "slot": "09", "rank": 8,  "billing": "promo",       "credit_usd": 200, "use": ["dev", "test", "demo"], "status": "active"},
     {"id": "acct-10", "slot": "10", "rank": 9,  "billing": "promo",       "credit_usd": 200, "use": ["dev", "test", "demo"], "status": "active"},
     {"id": "acct-11", "slot": "11", "rank": 10, "billing": "promo",       "credit_usd": 200, "use": ["dev", "test", "demo"], "status": "active"},
-    {"id": "acct-00", "slot": "00", "rank": 99, "billing": "card-refill", "monthly_cap_usd": 95, "use": ["prod"], "status": "active"}
+    {"id": "acct-00", "slot": "00", "rank": 99, "billing": "card-refill", "monthly_cap_usd": 375, "use": ["prod"], "status": "active"}
   ]
 }

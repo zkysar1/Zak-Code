@@ -1247,7 +1247,7 @@ def test_a_move_after_a_month_rolled_reads_the_new_months_file(
     ("written_since", "moves"),
     [
         ("", True),
-        (json.dumps({"member": "acct-00", "est_usd": 200.0}) + "\n", False),
+        (json.dumps({"member": "acct-00", "est_usd": 500.0}) + "\n", False),
         ("not json\n", False),
     ],
     ids=[
@@ -1756,7 +1756,7 @@ async def test_a_session_seated_on_the_card_account_says_so_with_the_months_spen
     # Once for the session's seating, not once per call.
     assert [r.getMessage() for r in caplog.records if "billed to a card" in r.getMessage()] == [
         "anthropic pool: a session was seated on acct-00 (slot 00), which is billed to a card; "
-        "its spend this month is 12.50 USD against a cap of 95 USD"
+        "its spend this month is 12.50 USD against a cap of 375 USD"
     ]
     assert "key-00" not in caplog.text
 
