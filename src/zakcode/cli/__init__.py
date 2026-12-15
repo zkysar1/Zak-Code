@@ -1674,17 +1674,19 @@ def _restart_now(done: Any, mux: Any, agent: Any) -> bool:
     a new model call, and the build it had been told to leave kept running.
 
     A typed-ahead line is the one door still served first: it lives only in this process's
-    queue and would die with the exec. Every other door persists — the wake-up on the
+    queue and would die with the exec. A line typed during the turn is handed to the running
+    agent, and the REPL moves it onto that queue when the turn ends, before this is asked.
+    Every other door persists — the wake-up on the
     session, a say in its file, an exit note on the task record — and reaches the fresh
     process through its own doors.
 
     Any other turn end restarts first too while a newer build is installed (ADR-0406): an
     operator's interrupt, a collapse, a finished answer. Its idle wait served the same doors
     ahead of the same 5 s probe, so a session that never sat idle with nothing waiting never
-    took the build. Measured 2026-11-25 on worker sessions mid-way through one long task
+    took the build. Measured 2026-11-25 on unattended sessions mid-way through one long task
     with a build installed under them: an operator's interrupt meant to move each onto it
     opened a new turn on the old build at once whenever a wake-up had come due or a
-    background command had exited during the task (8 of 11 sessions held an overdue
+    background command had exited during the task (8 of 11 sampled sessions held an overdue
     wake-up), and one session took three interrupts to move. A say held back from a
     permission prompt lives only in this process too, so it is served first like a typed
     line.
@@ -1701,12 +1703,14 @@ def _after_turn(console: Console, agent: Any, mux: _InputMux, done: Any, kicks: 
     """What the REPL does between a turn's end and its next input. Returns the updated count
     of continue-once kicks in a row (ADR-0090).
 
-    A restart the turn ended for comes FIRST (:func:`_restart_now`), before the kick is
-    queued and before any door is consulted: either would run one more turn on the build
-    being left behind. A successful exec never returns here. When the exec failed or nothing
-    had changed, the REPL goes on as it does after that stop reason with no restart pending:
-    the kick after a collapse, nothing after any other end; the idle probe tries the new
-    build again at the next idle prompt.
+    A restart comes FIRST (:func:`_restart_now`): one the turn ended for, or any turn end while
+    a newer build is installed (ADR-0406). It is taken before the kick is queued and before
+    any door is consulted: either would run one more turn on the build being left behind. A
+    successful exec never returns here. When the exec failed or nothing had changed, the REPL
+    goes on as it does after that stop reason with no restart pending: the kick after a
+    collapse, nothing after any other end; the idle probe tries the new build again at the next
+    idle prompt. The caller has ended the mux's turn first, so a line typed during the turn is
+    on the queue and holds the restart back.
     """
     if _restart_now(done, mux, agent):
         _restart_into_new_build(console, agent)
@@ -4281,6 +4285,10 @@ def chat(
             # Cosmetic Claude Code statusLine (opt-in; no-op unless configured). After the
             # turn, in-process only — it never gated or slowed the turn that just ran.
             _maybe_render_status_line(console, agent)
+            # A line typed during the turn is still in the agent: move it onto the queue first,
+            # so the restart below sees it and serves it before the exec that would drop it.
+            # The `finally` runs end_turn again, which finds nothing left to take.
+            mux.end_turn()
             # A restart this turn ended for (ADR-0099, ADR-0101), or any turn end while a newer
             # build is installed (ADR-0406), is taken here, before any door is consulted or any
             # continue-once kick is queued; see _after_turn.

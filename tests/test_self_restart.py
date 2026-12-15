@@ -261,6 +261,80 @@ def test_input_held_only_in_this_process_is_served_before_any_other_restart(
             assert cli._restart_now(done, mux, _NOTHING_SET_ASIDE) is False, done
 
 
+def test_a_line_typed_during_the_last_model_call_is_served_before_the_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A line typed while a turn runs is handed to the running agent, which holds it in this
+    process until the turn ends. The REPL moves it onto the mux queue when the turn ends, and
+    the restart must look only after that: an exec before it drops the line with the process.
+    Driven through the real REPL with a stand-in agent wired to the mux as the REPL wires it,
+    a newer build installed throughout. The line runs as a turn on the build it was typed
+    under, and the restart comes after it."""
+    import asyncio
+    from collections.abc import AsyncIterator
+
+    import zakcode
+    from tests.test_cli_chat import FakeAgent, runner
+    from zakcode.events import AgentEvent
+
+    in_last_call, next_turn = threading.Event(), threading.Event()
+    seen_at_restart: list[tuple[list[str], list[str]]] = []
+    built: list[FakeAgent] = []
+
+    class _TypingAgent(FakeAgent):
+        def __init__(self, **overrides: object) -> None:
+            super().__init__(**overrides)
+            self.typed: list[str] = []
+            self.handed = threading.Event()
+            built.append(self)
+
+        def inject_user_line(self, text: str) -> None:
+            self.typed.append(text)
+            self.handed.set()
+
+        def take_typed_lines(self) -> list[str]:
+            taken, self.typed = self.typed, []
+            return taken
+
+        async def _gen(self) -> AsyncIterator[AgentEvent]:
+            if len(self.turns) == 1:
+                in_last_call.set()
+                for _ in range(250):  # 5 s at most
+                    if self.handed.is_set():
+                        break
+                    await asyncio.sleep(0.02)
+            else:
+                next_turn.set()
+            async for event in super()._gen():
+                yield event
+
+    def restart(console: Console, agent: Any) -> None:
+        seen_at_restart.append((list(agent.turns), list(agent.typed)))
+        raise SystemExit(0)
+
+    def keyboard() -> Any:
+        yield "fix the bug"
+        in_last_call.wait(timeout=5)
+        yield "and the README too"
+        next_turn.wait(timeout=5)
+        threading.Event().wait(timeout=5)  # nothing more is typed: the restart ends the REPL
+        yield "/exit"
+
+    keys = keyboard()
+    monkeypatch.setattr(zakcode, "Agent", _TypingAgent)
+    monkeypatch.setattr(cli, "_read_stdin_line", lambda: next(keys))
+    monkeypatch.setattr(cli, "install_changed", lambda: ("old-build", "new-build"))
+    monkeypatch.setattr(cli, "_restart_into_new_build", restart)
+    monkeypatch.setenv("ZAKCODE_WORKSPACE_ROOT", str(tmp_path))
+
+    result = runner.invoke(cli.app, ["cli"])
+
+    assert result.exit_code == 0, result.stdout
+    # One restart, and by then both lines had run as turns and none was left in the agent.
+    assert seen_at_restart == [(["fix the bug", "and the README too"], [])]
+    assert built[-1].typed == []
+
+
 # ── the handoff ──────────────────────────────────────────────────────────────
 
 
@@ -650,7 +724,7 @@ def test_a_stop_hook_restart_is_taken_before_a_due_wakeup(
 def test_an_interrupted_turn_restarts_before_a_due_wakeup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Field incident (2026-11-25): an operator interrupted a worker session mid-way through
+    """Field incident (2026-11-25): an operator interrupted an unattended session mid-way through
     a long task to move it onto a build installed under it. The turn ended, the REPL served
     the wake-up that had come due during the task, and a new turn ran on the old build. The
     restart is taken as the turn ends now (ADR-0406); the wake-up waits on the saved session
