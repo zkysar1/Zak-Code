@@ -1,4 +1,4 @@
-"""Verification for g-378-18192: the first-delivery control survives slow runners.
+"""Verification: the first-delivery control survives slow runners.
 
 It also catches the mutation. Two scenarios against the same control, which now reads the
 WAIT the production code makes (``asyncio.sleep`` bracketed by the production stamp)
