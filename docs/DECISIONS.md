@@ -27062,8 +27062,9 @@ Amended 2026-11-30 (ADR-0431, after this ADR's review). `escalated` alone is not
 `deep_code` with `escalated` false, and only a later `route` event to `deep_code` shows it. So a
 quick verdict was overruled when `stop.escalated` is true or a later `route` event names
 `deep_code`; the two are different labels (a struggle signal against a context that grew), and a
-reader keeps them apart. A trace file's `turn_<n>` counts the trace files already on disk, so it
-matches the session's turn order only when tracing was on from the session's first turn. A
+reader keeps them apart. A trace file's `turn_<n>` numbers on from the highest `turn_<n>` already on
+disk, so it matches the session's turn order only when tracing was on from the session's first
+turn. A
 `context_frac` of 1.0 can mean the window was unknown or the token count failed, not a full
 window; a reader drops those rows or treats the value as missing.
 
@@ -27210,6 +27211,16 @@ The proof. `tests/test_finish_rails.py` pins a flagged plan review's `review` ev
 `source="model"`, the issues' length), an unparseable verdict's `review` event (`approved`,
 `source="error"`), and the streaming twin's flag. `tests/test_judge.py` pins `source` on an answer, on
 the fail-open path, and on a vote, which is `"error"` only when every judge failed.
+
+Amended 2026-12-16 (after this ADR's two reviews). Only the plan review's flag seeds a step. A
+completion-review flag goes back to the model as a nudge message and seeds none, so its `review`
+event carries `issues_chars` and no label: the session's messages hold its text, and nothing records
+whether the gap was real. The Consequences above, which name the seeded step as a flag's label, hold
+for `gate="plan_review"` only. `tests/test_recipe.py` now pins the completion review's `review` event
+too: a flag (`gate="completion_review"`, `source="model"`, the issues' length), an approval, a
+fail-open approval (`source="error"`) and the streaming twin's flag. `tests/test_judge.py` also pins
+a vote whose first judge failed and whose others answered (`"model"`), and `n=0`, which is clamped to
+one judge, so its source is that judge's.
 
 ## ADR-0432: a stored user message says who wrote it, and the transcript returns that
 
