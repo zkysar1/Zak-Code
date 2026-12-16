@@ -94,12 +94,14 @@ async def test_binary_judge_reject_carries_issues() -> None:
 async def test_binary_judge_approve() -> None:
     v, _ = await binary_judge(_Provider(_v(True)), criteria="c", artifact="a")
     assert v.approved is True and v.issues == ""
+    assert v.source == "model"  # ADR-0431: a judge answered
 
 
 async def test_binary_judge_fails_open_on_non_json() -> None:
     # A judge that can't return a valid verdict ABSTAINS by approving — it never traps the caller.
     v, u = await binary_judge(_Provider("sure, looks fine to me"), criteria="c", artifact="a")
     assert v.approved is True
+    assert v.source == "error"  # ADR-0431: the approval is the fail-open default, not an answer
     assert u.total_tokens == 0  # the fail path reports no spend
 
 
@@ -132,6 +134,17 @@ async def test_vote_binary_majority_approves() -> None:
     prov = _Provider([_v(True), _v(True), _v(False, "minor")])
     v, _ = await vote_binary(prov, criteria="c", artifact="a", n=3)
     assert v.approved is True  # 2 of 3 approve
+    assert v.source == "model"
+
+
+async def test_vote_binary_is_an_error_only_when_every_judge_failed() -> None:
+    # ADR-0431: a vote of judges that all failed open approves, but no judge answered.
+    v, _ = await vote_binary(_Provider("not json"), criteria="c", artifact="a", n=3)
+    assert v.approved is True and v.source == "error"
+    v, _ = await vote_binary(
+        _Provider([_v(True), "not json", "not json"]), criteria="c", artifact="a"
+    )
+    assert v.approved is True and v.source == "model"  # failed judges approve; one answered
 
 
 # ── vote_pairwise (N-judge majority winner) ──────────────────────────────────
