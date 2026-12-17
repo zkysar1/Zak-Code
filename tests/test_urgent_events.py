@@ -498,7 +498,7 @@ def test_a_slice_beside_the_event_is_not_kept_and_is_counted(
     assert list(_queue(tmp_path)["observation"]) == [URGENT_EVENTS_SLICE]
     assert not (tmp_path / ".observation").exists()
     (line,) = _intake_lines(caplog)
-    assert "slices=1 " in line and "farewell_shed=1 " in line, line
+    assert "slices=1 " in line and "slices_shed=1 " in line, line
 
 
 def test_urgent_frames_add_no_key_to_the_intake_counters(tmp_path: Path) -> None:
@@ -519,7 +519,7 @@ def test_the_intake_line_of_an_ordinary_frame_carries_no_urgent_fields(
     with caplog.at_level(logging.INFO, logger="zakcode.server"):
         _client(tmp_path).post("/observe", json=_envelope(kind="heartbeat"))
     (line,) = _intake_lines(caplog)
-    assert "farewell_carried=False farewell_shed=0 reports_shed=0 bytes=" in line, line
+    assert "held=0 slices_shed=0 parts_shed=0 bytes=" in line, line
     assert line.endswith("changed_names=- dropped_names=-"), line
 
 

@@ -9,11 +9,11 @@ The behaviour worth pinning is where this route deliberately DIFFERS from its si
 one is the failure. A perception frame is continuous world state and is worthless once
 superseded, so here the newest frame WINS.
 
-With TWO scoped exceptions: ``changesPerception`` and a farewell's ``bodyReport`` are carried
-forward across a supersession instead of being overwritten, because each is an EVENT rather
-than a reading of current state, and an event dropped before the host reads it never happened
-as far as the host is concerned. Everything else stays latest-wins, and the tests below pin
-both halves — the exceptions and their scope.
+With one exception, which the PRODUCER makes: a part it names in ``keepUntilRead`` is held
+across a supersession in ``earlierUnread`` until the host reads it, because it is an EVENT
+rather than a reading of current state, and an event dropped before the host reads it never
+happened as far as the host is concerned. Everything unmarked stays latest-wins, whatever it
+is called, and the tests below pin both halves — the exception and its scope.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from zakcode.session.observation_inbox import (
     log_names,
     peek_observation,
     read_observation,
+    render_observation,
 )
 from zakcode.session.store import Session, SessionStore
 
@@ -105,122 +106,197 @@ def test_observe_latest_wins_and_reports_superseded(tmp_path: Path) -> None:
     assert _staged(tmp_path)["observation"] == {"aPerception": {"v": 2}}, "newest frame wins"
 
 
-def test_observe_merges_change_lists_when_superseding_unread_frame(tmp_path: Path) -> None:
-    """THE exception to latest-wins, and the reason it is an exception.
+def _marked(observation: dict[str, object], keep: list[str], **over: object) -> dict[str, object]:
+    return _envelope(observation=observation, keepUntilRead=keep, **over)
 
-    A state slice is a reading of the world, so the newest one is simply the truth. A CHANGE
-    is an event, and an event overwritten before the host reads it never happened as far as
-    the host is concerned — two envelopes inside one ReAct iteration would report only the
-    second file's change. The `aPerception` assertion is the positive control: it pins that
-    the exception is scoped to changes and did not turn every slice into an accumulator.
+
+def _held(name: str, value: object, at: str = "2026-09-06T21:00:00Z") -> dict[str, object]:
+    return {"slice": name, "observedAt": at, "value": value}
+
+
+def test_observe_holds_a_marked_part_when_superseding_an_unread_frame(tmp_path: Path) -> None:
+    """THE exception to latest-wins, made by the producer.
+
+    A state slice is a reading of the world, so the newest one is simply the truth. A part the
+    producer marked is an event, and an event overwritten before the host reads it never happened
+    as far as the host is concerned. The `aPerception` assertion is the positive control: it pins
+    that the exception is scoped to the mark and did not turn every slice into an accumulator.
     """
     client = _client(tmp_path)
     first = client.post(
         "/observe",
-        json=_envelope(
-            observation={
-                "changesPerception": ["brief.md changed, 812 -> 1,204 bytes"],
-                "aPerception": {"v": 1},
-            }
+        json=_marked(
+            {"cuePerception": ["the door opened"], "aPerception": {"v": 1}},
+            ["cuePerception"],
+            observedAt="2026-09-06T21:00:01Z",
         ),
     )
     assert first.status_code == 200
     second = client.post(
         "/observe",
-        json=_envelope(
-            observation={
-                "changesPerception": ["notes.md changed"],
-                "aPerception": {"v": 2},
-            }
+        json=_marked(
+            {"cuePerception": ["a bell rang"], "aPerception": {"v": 2}}, ["cuePerception"]
         ),
     )
     assert second.status_code == 200
     assert second.json()["superseded"] is True
-    staged = _staged(tmp_path)["observation"]
-    assert staged["changesPerception"] == [
-        "brief.md changed, 812 -> 1,204 bytes",
-        "notes.md changed",
-    ], "both change lists survive, oldest first"
-    assert staged["aPerception"] == {"v": 2}, "state slices stay latest-wins"
+    assert _staged(tmp_path)["observation"] == {
+        "cuePerception": ["a bell rang"],
+        "aPerception": {"v": 2},
+        "earlierUnread": [_held("cuePerception", ["the door opened"], "2026-09-06T21:00:01Z")],
+    }
 
 
-def test_observe_carries_changes_into_a_frame_that_has_none(tmp_path: Path) -> None:
-    """The asymmetric case: the vessel reported changes, then a quiet frame superseded it.
-
-    Dropping the list here would be the same loss by a different route, so the staged frame
-    gains a slice the incoming envelope never carried — and `slices` reports what was staged.
-    """
+def test_observe_holds_a_marked_part_behind_a_frame_that_lacks_it(tmp_path: Path) -> None:
+    """The asymmetric case: the vessel reported an event, then a quiet frame superseded it."""
     client = _client(tmp_path)
-    client.post("/observe", json=_envelope(observation={"changesPerception": ["a.md changed"]}))
+    client.post("/observe", json=_marked({"cuePerception": ["the door opened"]}, ["cuePerception"]))
     second = client.post("/observe", json=_envelope(observation={"aPerception": {"v": 9}}))
     assert second.status_code == 200
-    assert second.json()["slices"] == 2, "the carried slice counts toward what was staged"
-    staged = _staged(tmp_path)["observation"]
-    assert staged["changesPerception"] == ["a.md changed"]
-    assert staged["aPerception"] == {"v": 9}
+    assert second.json()["slices"] == 2, "what is held counts toward what was staged"
+    staged = _staged(tmp_path)
+    assert staged["observation"]["earlierUnread"] == [_held("cuePerception", ["the door opened"])]
+    assert staged["observation"]["aPerception"] == {"v": 9}
+    assert staged["changedSlices"] == ["earlierUnread"], "what is held is named as present"
 
 
-def test_observe_widens_byte_span_when_one_entity_changes_twice(tmp_path: Path) -> None:
-    """The mapping shape cannot hold two rows for one key, so the merge must DECIDE.
+def test_observe_stages_the_mark_only_for_slices_the_frame_carries(tmp_path: Path) -> None:
+    """The staged mark names what THIS frame can still hold, and nothing it does not carry.
 
-    Keeping only the newest row would reintroduce exactly the loss this change exists to
-    stop: 812 -> 1,204 then 1,204 -> 900 would be told to the host as 1,204 -> 900, which
-    asserts the file started where it never started. The surviving row spans both frames.
+    The next carry reads the mark off the unread frame. A name the frame never carried would sit
+    on disk describing no part, so the route keeps only the marked names the frame holds.
     """
     client = _client(tmp_path)
-    client.post(
-        "/observe",
-        json=_envelope(
-            observation={"changesPerception": {"brief.md": {"previousBytes": 812, "bytes": 1204}}}
-        ),
-    )
-    client.post(
-        "/observe",
-        json=_envelope(
-            observation={"changesPerception": {"brief.md": {"previousBytes": 1204, "bytes": 900}}}
-        ),
-    )
-    row = _staged(tmp_path)["observation"]["changesPerception"]["brief.md"]
-    assert row == {"previousBytes": 812, "bytes": 900}, "span covers both frames"
+    frame = _marked({"cuePerception": ["a bell"]}, ["absentPerception", "cuePerception"])
+    assert client.post("/observe", json=frame).status_code == 200
+    assert _staged(tmp_path)["keepUntilRead"] == ["cuePerception"]
 
 
-def test_observe_drops_the_carry_rather_than_exceed_the_size_floor(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name", ["changesPerception", "bodyReport"])
+def test_observe_knows_no_slice_name(tmp_path: Path, name: str) -> None:
+    """Unmarked, even a change list or a body's report is replaced by the newer frame."""
+    client = _client(tmp_path)
+    client.post("/observe", json=_envelope(observation={name: {"unitKey": "u-1"}}))
+    client.post("/observe", json=_envelope(observation={"aPerception": {"v": 2}}))
+    assert _staged(tmp_path)["observation"] == {"aPerception": {"v": 2}}
+
+
+def test_a_marked_part_reaches_the_host_once_however_many_frames_supersede_it(
+    tmp_path: Path,
+) -> None:
+    client = _client(tmp_path)
+    client.post("/observe", json=_marked({"cuePerception": "once"}, ["cuePerception"]))
+    for n in range(5):
+        client.post("/observe", json=_envelope(observation={"aPerception": {"v": n}}))
+    taken = read_observation(tmp_path / ".observation")
+    assert taken is not None
+    assert [part["value"] for part in taken["observation"]["earlierUnread"]] == ["once"]
+    client.post("/observe", json=_envelope(observation={"aPerception": {"v": 9}}))
+    assert "earlierUnread" not in _staged(tmp_path)["observation"], "read once, delivered once"
+
+
+def test_two_changes_of_one_entity_reach_the_mind_as_the_vessel_sent_them(
+    tmp_path: Path,
+) -> None:
+    """The route rewrites nothing: the older list is held as sent, beside the newer one.
+
+    Told only the newest row, a mind would believe the file started at 1,204 bytes.
+    """
+    client = _client(tmp_path)
+    first = {"brief.md": {"previousBytes": 812, "bytes": 1204}}
+    second = {"brief.md": {"previousBytes": 1204, "bytes": 900}}
+    client.post("/observe", json=_marked({"changesPerception": first}, ["changesPerception"]))
+    client.post("/observe", json=_marked({"changesPerception": second}, ["changesPerception"]))
+    staged = _staged(tmp_path)
+    assert staged["observation"]["changesPerception"] == second
+    assert staged["observation"]["earlierUnread"][0]["value"] == first
+    rendered = render_observation(staged)
+    assert rendered is not None
+    assert '"previousBytes": 812' in rendered and '"bytes": 900' in rendered, "both rows are read"
+
+
+def test_observe_sheds_a_held_part_rather_than_exceed_the_size_floor(tmp_path: Path) -> None:
     """The receiver's floor governs what it WRITES, not only what it accepts.
 
     The 413 above sizes the INCOMING payload, so without a second check a long supersession
     streak could grow the staged file past the cap behind its back. Two frames that each fit
-    can merge into one that does not; the newest then stands alone — lossy, which P4 already
-    obliges the host to tolerate, and far better than a staged frame nothing will read.
+    can hold more than the cap between them; the older part goes then, and is counted.
     """
     client = _client(tmp_path)
     half = OBSERVATION_MAX_CHARS // 2
-    first = client.post("/observe", json=_envelope(observation={"changesPerception": ["a" * half]}))
+    first = client.post(
+        "/observe", json=_marked({"cuePerception": ["a" * half]}, ["cuePerception"])
+    )
     assert first.status_code == 200, "each frame fits on its own"
     second = client.post(
-        "/observe", json=_envelope(observation={"changesPerception": ["b" * half]})
+        "/observe", json=_marked({"cuePerception": ["b" * half]}, ["cuePerception"])
     )
     assert second.status_code == 200, "and the second is still accepted, never refused"
-    staged = _staged(tmp_path)["observation"]
-    assert staged["changesPerception"] == ["b" * half], "newest alone when the merge cannot fit"
+    assert _staged(tmp_path)["observation"] == {
+        "cuePerception": ["b" * half],
+        "earlierUnreadShed": 1,
+    }
 
 
-def test_observe_merge_measures_the_floor_in_compact_units(tmp_path: Path) -> None:
-    """The merge floor is measured in the intake's units.
+def test_observe_names_the_slices_the_fit_shed_beside_the_vessels_own(
+    tmp_path: Path,
+) -> None:
+    """A slice the RECEIVER sheds must be named in the staged frame's ``droppedSlices``.
 
-    Measured with default separators, a merge inside the vessel's budget was dropped as too
-    large: these two change lists merge to a frame under the cap in compact encoding but over
-    it with ', ' and ': ', so both must survive.
+    The vessel names what IT could not fit; the fit below can shed more when held parts need
+    room, and a rendered frame names what is missing only through ``droppedSlices``. Without
+    this, a mind would read a partial world as a complete one — the staged frame would claim
+    silence about slices the receiver itself removed. The vessel's own names come first,
+    receiver-shed names follow, and a name the vessel already listed is not repeated.
     """
-    rows = [f"c{i:04d}" for i in range(2000)]
-    merged = {"changesPerception": rows}
-    compact = json.dumps(merged, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    spaced = json.dumps(merged, ensure_ascii=False, sort_keys=True)
+    client = _client(tmp_path)
+    half = OBSERVATION_MAX_CHARS // 2
+    first = client.post(
+        "/observe", json=_marked({"cuePerception": ["a" * half]}, ["cuePerception"])
+    )
+    assert first.status_code == 200
+    second = client.post(
+        "/observe",
+        json=_marked(
+            {
+                "cuePerception": ["b"],
+                "heavyPerception": {"blob": "x" * half},
+            },
+            ["cuePerception"],
+            droppedSlices=["inventoryPerception"],
+        ),
+    )
+    assert second.status_code == 200
+    staged = _staged(tmp_path)
+    assert "heavyPerception" not in staged["observation"], "the fit shed it to make room"
+    assert staged["observation"]["earlierUnread"] == [_held("cuePerception", ["a" * half])], (
+        "the held part survived; the shed made room for it"
+    )
+    assert staged["droppedSlices"] == ["inventoryPerception", "heavyPerception"]
+    rendered = render_observation(staged)
+    assert rendered is not None
+    assert 'droppedSlices: ["inventoryPerception", "heavyPerception"]' in rendered, (
+        "the mind is told what the receiver could not fit"
+    )
+
+
+def test_observe_measures_the_floor_in_compact_units(tmp_path: Path) -> None:
+    """The carry's floor is measured in the intake's units.
+
+    Measured with default separators, a carry inside the vessel's budget was dropped as too
+    large: these two frames hold a frame under the cap in compact encoding but over it with
+    ', ' and ': ', so both must survive.
+    """
+    rows = [f"c{i:04d}" for i in range(1950)]
+    held = {"cuePerception": rows[975:], "earlierUnread": [_held("cuePerception", rows[:975])]}
+    compact = json.dumps(held, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    spaced = json.dumps(held, ensure_ascii=False, sort_keys=True)
     assert len(compact) <= OBSERVATION_MAX_CHARS < len(spaced), "the case the units decide"
     client = _client(tmp_path)
-    client.post("/observe", json=_envelope(observation={"changesPerception": rows[:1000]}))
-    second = client.post("/observe", json=_envelope(observation={"changesPerception": rows[1000:]}))
+    client.post("/observe", json=_marked({"cuePerception": rows[:975]}, ["cuePerception"]))
+    second = client.post("/observe", json=_marked({"cuePerception": rows[975:]}, ["cuePerception"]))
     assert second.status_code == 200
-    assert _staged(tmp_path)["observation"]["changesPerception"] == rows, "both lists survive"
+    assert _staged(tmp_path)["observation"] == held, "both lists survive"
 
 
 def test_observe_rejects_unknown_envelope_version(tmp_path: Path) -> None:
@@ -308,7 +384,12 @@ def _farewell(unit: str = "unit-7") -> dict[str, object]:
         kind="farewell",
         observation={"bodyReport": _farewell_report(unit)},
         changedSlices=["bodyReport"],
+        keepUntilRead=["bodyReport"],
     )
+
+
+def _held_report(unit: str = "unit-7") -> dict[str, object]:
+    return _held("bodyReport", _farewell_report(unit))
 
 
 def test_observe_stages_a_farewell_with_its_kind_and_report(tmp_path: Path) -> None:
@@ -331,9 +412,9 @@ def test_a_later_heartbeat_cannot_supersede_an_unread_farewell(tmp_path: Path) -
     assert resp.json()["superseded"] is True
     staged = _staged(tmp_path)
     assert staged["kind"] == "farewell", "a heartbeat does not turn a farewell back into a picture"
-    assert staged["observation"]["bodyReport"] == _farewell_report()
+    assert staged["observation"]["earlierUnread"] == [_held_report()]
     assert staged["observation"]["nearbyPerception"] == {"units": ["c"]}, "state stays latest-wins"
-    assert staged["changedSlices"] == ["bodyReport"], "the carried report is named as present"
+    assert staged["changedSlices"] == ["earlierUnread"], "the held report is named as present"
 
 
 def test_a_farewell_over_an_unread_change_stays_a_farewell_and_keeps_the_changes(
@@ -343,12 +424,16 @@ def test_a_farewell_over_an_unread_change_stays_a_farewell_and_keeps_the_changes
     client = _client(tmp_path)
     client.post(
         "/observe",
-        json=_envelope(kind="change", observation={"changesPerception": ["brief.md changed"]}),
+        json=_marked(
+            {"changesPerception": ["brief.md changed"]}, ["changesPerception"], kind="change"
+        ),
     )
     client.post("/observe", json=_farewell())
     staged = _staged(tmp_path)
     assert staged["kind"] == "farewell"
-    assert staged["observation"]["changesPerception"] == ["brief.md changed"]
+    assert staged["observation"]["earlierUnread"] == [
+        _held("changesPerception", ["brief.md changed"])
+    ]
     assert staged["observation"]["bodyReport"] == _farewell_report()
 
 
@@ -361,8 +446,8 @@ def test_a_second_farewell_carries_the_first_as_an_earlier_report(tmp_path: Path
     staged = _staged(tmp_path)
     assert staged["kind"] == "farewell"
     assert staged["observation"]["bodyReport"] == _farewell_report("unit-2")
-    assert staged["observation"]["earlierBodyReports"] == [_farewell_report("unit-1")]
-    assert staged["changedSlices"] == ["bodyReport", "earlierBodyReports"]
+    assert staged["observation"]["earlierUnread"] == [_held_report("unit-1")]
+    assert staged["changedSlices"] == ["bodyReport", "earlierUnread"]
 
 
 def test_a_large_frame_cannot_push_an_unread_farewell_off_the_disk(tmp_path: Path) -> None:
@@ -379,7 +464,7 @@ def test_a_large_frame_cannot_push_an_unread_farewell_off_the_disk(tmp_path: Pat
         == 200
     )
     staged = _staged(tmp_path)
-    assert staged["observation"] == {"bodyReport": _farewell_report()}
+    assert staged["observation"] == {"earlierUnread": [_held_report()]}
     assert staged["kind"] == "farewell"
 
 
@@ -393,6 +478,7 @@ def test_a_frame_after_the_farewell_was_read_stages_as_an_ordinary_frame(tmp_pat
     staged = _staged(tmp_path)
     assert staged["kind"] == "heartbeat"
     assert "bodyReport" not in staged["observation"]
+    assert "earlierUnread" not in staged["observation"]
 
 
 def test_a_heartbeat_in_flight_cannot_overwrite_a_farewell_staged_beside_it(
@@ -440,7 +526,7 @@ def test_a_heartbeat_in_flight_cannot_overwrite_a_farewell_staged_beside_it(
     assert staged["observation"] == {"bodyReport": _farewell_report()}
 
 
-# ── what the floor costs a carried report, and what only the receiver may write ────────────
+# ── what the floor costs a held part, and what only the receiver may write ─────────────────
 
 
 def _padded_farewell(unit: str, pad: int) -> dict[str, object]:
@@ -452,31 +538,32 @@ def _padded_farewell(unit: str, pad: int) -> dict[str, object]:
         kind="farewell",
         observation={"bodyReport": report},
         changedSlices=["bodyReport"],
+        keepUntilRead=["bodyReport"],
     )
 
 
 def test_a_producer_cannot_supply_the_slices_only_the_receiver_may_write(tmp_path: Path) -> None:
-    """A roster of earlier bodies, or a count of dropped reports, on disk must be a carry's."""
+    """A held part, or a count of dropped ones, on disk must be a carry's."""
     forged = {
         "nearbyPerception": {"units": ["a"]},
-        "earlierBodyReports": [_farewell_report("ghost")],
-        "earlierBodyReportsShed": 9,
+        "earlierUnread": [_held_report("ghost")],
+        "earlierUnreadShed": 9,
     }
     resp = _client(tmp_path).post("/observe", json=_envelope(kind="heartbeat", observation=forged))
     assert resp.json()["slices"] == 1
     assert _staged(tmp_path)["observation"] == {"nearbyPerception": {"units": ["a"]}}
 
 
-def test_a_forged_roster_on_a_farewell_does_not_reach_the_mind(tmp_path: Path) -> None:
+def test_a_forged_held_list_on_a_farewell_does_not_reach_the_mind(tmp_path: Path) -> None:
     client = _client(tmp_path)
     client.post("/observe", json=_farewell("unit-1"))
     second = _farewell("unit-2")
-    second["observation"]["earlierBodyReports"] = [_farewell_report("ghost")]  # type: ignore[index]
-    second["observation"]["earlierBodyReportsShed"] = 9  # type: ignore[index]
+    second["observation"]["earlierUnread"] = [_held_report("ghost")]  # type: ignore[index]
+    second["observation"]["earlierUnreadShed"] = 9  # type: ignore[index]
     client.post("/observe", json=second)
     observation = _staged(tmp_path)["observation"]
-    assert observation["earlierBodyReports"] == [_farewell_report("unit-1")]
-    assert "earlierBodyReportsShed" not in observation
+    assert observation["earlierUnread"] == [_held_report("unit-1")]
+    assert "earlierUnreadShed" not in observation
 
 
 def test_the_changed_slices_do_not_name_a_slice_the_floor_shed(tmp_path: Path) -> None:
@@ -490,29 +577,29 @@ def test_the_changed_slices_do_not_name_a_slice_the_floor_shed(tmp_path: Path) -
     )
     staged = _staged(tmp_path)
     assert "bigPerception" not in staged["observation"]
-    assert staged["changedSlices"] == ["bodyReport"]
+    assert staged["changedSlices"] == ["earlierUnread"]
 
 
-def test_an_earlier_report_the_floor_drops_is_counted_in_the_frame_and_in_the_log(
+def test_a_held_part_the_floor_drops_is_counted_in_the_frame_and_in_the_log(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Dropping a report cannot be undone; telling the mind it is gone, and the operator, can."""
+    """Dropping a part cannot be undone; telling the mind it is gone, and the operator, can."""
     client = _client(tmp_path)
     with caplog.at_level(logging.INFO, logger="zakcode.server"):
         for unit in ("unit-1", "unit-2", "unit-3"):
             assert client.post("/observe", json=_padded_farewell(unit, 9000)).status_code == 200
     staged = _staged(tmp_path)
     assert staged["observation"]["bodyReport"]["unitKey"] == "unit-3"
-    assert "earlierBodyReports" not in staged["observation"]
-    assert staged["observation"]["earlierBodyReportsShed"] == 2
-    assert staged["changedSlices"] == ["bodyReport", "earlierBodyReportsShed"]
+    assert "earlierUnread" not in staged["observation"]
+    assert staged["observation"]["earlierUnreadShed"] == 2
+    assert staged["changedSlices"] == ["bodyReport", "earlierUnreadShed"]
     lines = [r.getMessage() for r in caplog.records if "perception-intake" in r.getMessage()]
     assert len(lines) == 3
     for line, shed in zip(lines, (0, 1, 2), strict=True):
-        assert f"reports_shed={shed}" in line, line
+        assert f" parts_shed={shed} " in line, line
 
 
-def test_the_log_line_counts_the_slices_the_floor_shed_beside_a_carried_report(
+def test_the_log_line_counts_what_is_held_and_what_the_floor_shed(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     big = {"bigPerception": {"text": "x" * (OBSERVATION_MAX_CHARS - 200)}}
@@ -521,7 +608,7 @@ def test_the_log_line_counts_the_slices_the_floor_shed_beside_a_carried_report(
     with caplog.at_level(logging.INFO, logger="zakcode.server"):
         client.post("/observe", json=_envelope(kind="heartbeat", observation=big))
     (line,) = [r.getMessage() for r in caplog.records if "perception-intake" in r.getMessage()]
-    assert "farewell_carried=True farewell_shed=1 reports_shed=0" in line, line
+    assert " held=1 slices_shed=1 parts_shed=0 " in line, line
 
 
 def _intake_fields(caplog: pytest.LogCaptureFixture) -> list[dict[str, str]]:
@@ -591,8 +678,8 @@ def test_a_frame_that_carries_a_report_logs_what_was_sent_under_the_staged_id(
         client.post("/observe", json=sent)
     (fields,) = _intake_fields(caplog)
     staged = read_observation(tmp_path / ".observation")
-    assert staged is not None and "bodyReport" in staged["changedSlices"]
-    assert fields["farewell_carried"] == "True"
+    assert staged is not None and "earlierUnread" in staged["changedSlices"]
+    assert fields["held"] == "1"
     assert fields["changed_names"] == "-"
     compact = json.dumps(
         sent["observation"], ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -633,8 +720,13 @@ def test_a_read_between_the_peek_and_the_write_cannot_deliver_a_carried_report_t
 
     left_on_disk = peek_observation(tmp_path / ".observation")
     delivered = [
-        envelope["observation"]["bodyReport"]["unitKey"]  # type: ignore[index]
+        report["unitKey"]
         for envelope in (*taken, left_on_disk)
-        if envelope and "bodyReport" in envelope["observation"]  # type: ignore[operator]
+        if envelope
+        for report in (
+            envelope["observation"].get("bodyReport"),  # type: ignore[union-attr]
+            *(part["value"] for part in envelope["observation"].get("earlierUnread", [])),  # type: ignore[union-attr]
+        )
+        if report
     ]
     assert delivered == ["unit-1"]
