@@ -8547,9 +8547,11 @@ class AgentLoop:
 
         One ``"review"`` event per judge call: which gate asked, whether it approved, where the
         verdict came from (``"model"``, or ``"error"`` for a call that failed open to approved),
-        and the length of the issues it named. The issues' text is not copied: a flag already
+        and the length of the issues it named. The issues' text is not copied. A plan-review flag
         seeds a plan step titled with it, and that step's later close (done: the gap was real;
-        cancelled: the reviewer was wrong) is the verdict's label.
+        cancelled: the reviewer was wrong) is the verdict's label. A completion-review flag seeds
+        no step: it goes back to the model as a nudge, so outside the session's messages it has no
+        label (ADR-0431, amended 2026-12-16).
         """
         self._note(
             "review",

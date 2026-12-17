@@ -145,6 +145,21 @@ async def test_vote_binary_is_an_error_only_when_every_judge_failed() -> None:
         _Provider([_v(True), "not json", "not json"]), criteria="c", artifact="a"
     )
     assert v.approved is True and v.source == "model"  # failed judges approve; one answered
+    # The first judge failing does not decide the vote's source: two later judges answered.
+    v, _ = await vote_binary(
+        _Provider(["not json", _v(True), _v(False, "no docs")]), criteria="c", artifact="a"
+    )
+    assert v.approved is True and v.source == "model"
+
+
+async def test_vote_binary_clamps_n_to_one_judge() -> None:
+    # n=0 is clamped to one judge, so its source is that judge's: an answer reads "model" and a
+    # failed call reads "error" (ADR-0431).
+    prov = _Provider(_v(True))
+    v, _ = await vote_binary(prov, criteria="c", artifact="a", n=0)
+    assert prov.calls == 1 and v.approved is True and v.source == "model"
+    v, _ = await vote_binary(_Provider("not json"), criteria="c", artifact="a", n=0)
+    assert v.approved is True and v.source == "error"
 
 
 # ── vote_pairwise (N-judge majority winner) ──────────────────────────────────
