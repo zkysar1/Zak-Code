@@ -113,6 +113,42 @@ REFRESHED = (
     "Another refresh sends nothing new. Apply that text{step} and go on with your work."
 )
 
+#: How many times a context window answers a plain ask for a rule the model already holds, pinned
+#: in the system prompt or in an earlier result, with the rule's text again before a pointer
+#: answers it (ADR-0450). Measured over 24 hours on eleven worker sessions on one local model, the
+#: same rule was asked again within three tool calls after 388 of 709 pointers, and after 27 of 437
+#: texts.
+_MAX_RESENDS = 2
+
+#: How a text sent again on a plain ask begins (ADR-0450). Numbered from 2, the first read being
+#: copy 1, so how many copies the window holds is read back from the conversation as the pointer's
+#: count is: a compaction or an elision that takes them away starts it over with nothing to reset.
+RESENT_HEAD = "[sent again; copy {n}] Rule {name!r}, the same text as your earlier copy:\n"
+
+
+def _resent_head(name: str, n: int) -> str:
+    """How copy ``n`` (2 or more) of rule ``name``'s text begins when a plain ask sends it again."""
+    return RESENT_HEAD.format(n=n, name=name)
+
+
+def _resends_held(ctx: ToolContext, name: str) -> int:
+    """How many copies of rule ``name`` that a plain ask sent again are still in the conversation
+    (ADR-0450), read back as the pointer's count is (ADR-0379)."""
+    in_context = getattr(ctx, "in_context", None)
+    n = 0
+    while n < _MAX_RESENDS and in_context is not None and in_context(_resent_head(name, n + 2)):
+        n += 1
+    return n
+
+
+def _held(ctx: ToolContext, text: str) -> bool:
+    """True when the conversation already holds this rule text in an earlier tool result (ADR-0372).
+
+    The text a compaction carried sits in a system message and does not count (ADR-0417)."""
+    held = getattr(ctx, "in_tool_results", None) or getattr(ctx, "in_context", None)
+    return held is not None and bool(held(text))
+
+
 #: How the text begins when the rule's file was edited after the session loaded it (ADR-0420).
 #: The prompt keeps the copy it was rendered with, so this line is what says which copy is current.
 EDITED_HEAD = (
@@ -258,18 +294,17 @@ def _pointer_template(
         if in_context is not None and in_context(_refreshed(name, text)):
             return REFRESHED
         return None
-    # A rule pinned whole in the system prompt is already there: say where, never send it again
-    # unless asked for on purpose (ADR-0387).
-    if _pinned_in_prompt(ctx, rule):
-        return PINNED
-    # A repeat while the text is in the conversation gets the numbered pointer (ADR-0379); one
-    # right after this rule's own pointer gets the firmer line that says where the text is, not
-    # the text again (ADR-0387). The body comes back only when asked for on purpose.
+    # A rule the model holds, pinned whole in the system prompt or in an earlier answer, gets its
+    # text again, marked, _MAX_RESENDS times a window, and only then a pointer (ADR-0450): the model
+    # asked past a pointer more than half the time and past the text one time in sixteen. Past the
+    # resends the pinned line says where the text is (ADR-0387), and a repeat of any other rule gets
+    # the numbered pointer (ADR-0379), the firmer one right after its own pointer (ADR-0387).
     # The text a compaction carried sits in a system message, not in a tool result, so the first
-    # ask after it gets the text and later ones the pointer (ADR-0417). A context without the
-    # narrower check keeps the ADR-0372 behaviour.
-    held = getattr(ctx, "in_tool_results", None) or in_context
-    if held is not None and held(text):
+    # ask after it gets the text and later ones the pointer (ADR-0417).
+    pinned = _pinned_in_prompt(ctx, rule)
+    if (pinned or _held(ctx, text)) and _resends_held(ctx, name) >= _MAX_RESENDS:
+        if pinned:
+            return PINNED
         return JUST_ASKED if _right_after_its_pointer(ctx, name) else ALREADY_READ
     return None
 
@@ -392,6 +427,10 @@ class ReadRuleTool(Tool):
             # A text the model holds, sent again on purpose: marked, so the next refresh can tell
             # this copy is still there (ADR-0413).
             text = _refreshed(name, text)
+        elif not refresh and edited is None and _held(ctx, text):
+            # A plain ask for a text the model holds, under the window's resends: sent again,
+            # numbered, so the next ask can count the copies this window holds (ADR-0450).
+            text = _resent_head(name, _resends_held(ctx, name) + 2) + text
         if getattr(rule, "edited", False):
             # Newer than the copy in the prompt: said so, every time this text goes out. The line
             # goes before a refresh's own line, so the next refresh still finds that copy.
