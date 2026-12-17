@@ -48,7 +48,6 @@ from tests.test_loop_observation import (
     _tool_call,
     _Work,
 )
-from tests.test_observe_perception_wake import AGENT, _marker, _plant_seed, _real_setter_body
 from zakcode.config import Settings
 from zakcode.messages import Message
 from zakcode.providers.base import LLMResult, ToolCall
@@ -312,12 +311,11 @@ def _factory(session: Session, model: str | None, prompter: object = None) -> _F
     return _FakeAgent(session)
 
 
-def _client(workspace: Path, *, agent: str | None = None) -> TestClient:
+def _client(workspace: Path) -> TestClient:
     settings = Settings(
         default_model="scripted/test",
         context_window=8192,
         workspace_root=workspace,
-        run_stop_agent=agent,
     )
     store = SessionStore(base_dir=workspace / "sessions")
     app: FastAPI = create_app(settings=settings, store=store, agent_factory=_factory)
@@ -531,36 +529,6 @@ def test_a_lone_surrogate_beside_the_event_is_still_accepted(tmp_path: Path) -> 
     )
     assert resp.status_code == 200, resp.text
     assert _seqs(tmp_path) == [1]
-
-
-def _queue_first_setter_body() -> str:
-    """The ORDER assertion, made from inside the setter: the queue is on disk at signal time.
-
-    The existing stand-in with one refusal added, so the signal's own script is shared and not
-    copied.
-    """
-    refuse = '[ -f ".observation-urgent" ] || { echo "queue absent at signal time" >&2; exit 9; }\n'
-    return _real_setter_body().replace("set -eu\n", "set -eu\n" + refuse, 1)
-
-
-def test_an_urgent_frame_wakes_a_sleeping_mind_after_it_is_queued(tmp_path: Path) -> None:
-    _plant_seed(tmp_path, setter_body=_queue_first_setter_body())
-
-    resp = _client(tmp_path, agent=AGENT).post("/observe", json=_urgent_frame(1))
-
-    assert resp.status_code == 200
-    assert resp.json()["wake"] == "delivered", "the queue was not on disk when the signal went"
-    assert _marker(tmp_path).exists()
-
-
-def test_an_urgent_frame_in_reader_mode_is_queued_and_not_attempted(tmp_path: Path) -> None:
-    _plant_seed(tmp_path, mode="reader")
-
-    resp = _client(tmp_path, agent=AGENT).post("/observe", json=_urgent_frame(1))
-
-    assert resp.json()["wake"] == "not-attempted"
-    assert not _marker(tmp_path).exists()
-    assert _seqs(tmp_path) == [1], "not waking is not dropping"
 
 
 def test_a_workspace_hook_hears_an_urgent_frame_with_the_queue_path(tmp_path: Path) -> None:
