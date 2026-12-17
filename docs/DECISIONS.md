@@ -16289,6 +16289,9 @@ called or the session id does not match).
 **Amended by ADR-0277 (2026-10-03):** the file also carries `plan`, the step to work on and when
 the plan last moved.
 
+**Amended by ADR-0444 (2026-12-10):** the file also carries `delegation`, the model calls of the
+sub-agents a `task` call runs, so a delegation no longer shows only as the parent's `tool` state.
+
 **Amended 2026-10-04 (a resumed session says how its last turn ended).** A process that resumes a
 session, as a build restart does, used to start its file with `last_turn: null`, so a restarted
 session that sat stopped at its prompt no longer said how its last turn had ended. It now carries
@@ -16908,6 +16911,9 @@ any other function: structured output's one caller, the server's raw `/complete`
 its call for no session, and the test checks that it reads no name that says session. The two
 options above are listed as library-only, and the test checks that nothing outside
 `zakcode/__init__.py` names them.
+
+**Amended by ADR-0444 (2026-12-10):** decision 5 holds for the file's own fields. The side calls of a
+sub-agent registered for a delegation are counted into `delegation`, as its other model calls are.
 
 ## ADR-0277: the status file says where the plan stands and when it last moved
 
@@ -25780,6 +25786,60 @@ single-site mutations each fail their own test while an unrelated test file stay
 more for the amendment (either write keeping the count, a write silencing the stretch, one wording
 for both) each fail their own test while a control test stays green.
 
+## ADR-0406: any turn end takes a newer build before an input door
+
+Status: accepted. 2026-11-25. Extends the restart-first rule of ADR-0101 (amended 2026-09-26) and
+ADR-0099 (amended 2026-09-30) from the two boundaries a loop chooses for a restart to every turn end.
+
+Context. ADR-0034 restarts a session into a newly installed build at its idle prompt, through a probe
+the input wait runs every 5 s. The REPL serves its doors first: a due wake-up and a background
+command's exit note are taken by `try_input` before the wait begins, so a session that has one
+waiting whenever a turn ends never reaches the probe. The amendments took the restart as the turn
+ends for a turn that ended `restart` (a skill re-entry) or at a vetoed stop. A turn that ends any
+other way (an operator's interrupt, a collapse, a finished answer) still went to the doors first.
+
+What was measured, before building. 2026-11-25, unattended sessions: the newest
+status file of each (state, build, turn start, wake-up due time, last stop reason) and the heads of
+transcript records only. Two sessions were given a new build at 08:47 and 08:48 and at 09:18 still
+ran the old one, inside turns that had begun at 15:04 the day before and at 08:37. An operator's
+interrupt is the way to move such a session. On the first, the turn ended at 09:22:05 and a new
+turn opened in the same second with "[harness] scheduled wake-up", on the old build; a second
+interrupt at 09:26:42, with the wake-up the session had armed again 447 s away, restarted it into
+the new build in 7 s. The other session took three interrupts: the first was answered by a
+background command's exit note, the second by a wake-up 6.6 h overdue, and the third restarted it.
+Between 09:22 and 09:29, eight of the eleven sampled sessions held a wake-up already due, by 63 s
+to 18.4 h, so one interrupt would have opened one more turn on the old build in each of them.
+
+Decision.
+- `_restart_now` takes the restart first at any turn end while `install_changed()` reports a newer
+  build, as it already did for a turn that ended `restart` or at a Stop-hook veto. An interrupted
+  turn reaches `_after_turn` with no done event and counts as any other end.
+- What lives only in this process is still served first: a typed-ahead line, as before, and a say
+  held back from a permission prompt. A line typed during the turn is held by the running agent, so
+  the REPL moves it onto the queue when the turn ends, before the restart is considered; otherwise
+  the exec would drop it. Every other door persists across the exec (the wake-up on the
+  saved session, a say in its file, an exit note on the task record) and the fresh process serves
+  it.
+- With no newer build installed nothing changes. After the restart the fresh process continues
+  only what the old build would have (ADR-0263): after an interrupt, nothing until a door opens.
+
+Not done. A held say is still lost when a skill or Stop-hook boundary restarts the session, as
+before this change; an unattended session asks for no permission, so it holds none. The idle
+probe of ADR-0034 is unchanged and still serves a build installed while a session sits idle. The
+trial reads interrupts per session moved at the next build installed on sessions running this one:
+one each, against two and three in the measurement above.
+
+The proof. `tests/test_self_restart.py`: every other turn end (no done event, `interrupted`,
+`stuck`, `completed`) restarts first while a newer build is installed and never without one; a
+typed-ahead line and a held say are served first; a line typed during a turn's last model call, in a
+real REPL run with a newer build installed, runs as the next turn and the restart follows it; an
+interrupted turn whose session holds an overdue wake-up execs before any door and the wake-up is on
+the saved session for the fresh process, with no Stop-hook continuation carried. Five mutations (no
+other turn end restarts, so the interrupt test fails too; the held-say check removed; the typed-line
+check removed; the restart taken with no newer build) each fail their test, and an unrelated test
+file stays green under all five. Taking the typed line off the agent after the restart check instead
+of before it fails the REPL test.
+
 ## ADR-0407: a shell check run again and again, answered the same, is a stuck signal
 
 Status: accepted. 2026-11-25. Extends ADR-0038 (re-observing a known result is not progress) to a
@@ -26141,6 +26201,113 @@ Whether a model fills nested fields as well without the repeated prose was not m
 descriptions are on the outermost step in the same schema. A test holds each description to one
 occurrence and every level to the outer step's fields, with no constraint of its own.
 
+## ADR-0412: a sub-agent whose context fills reports to its parent instead of being summarized
+
+Status: accepted. 2026-11-26. Amends #751 (2026-10-09), which gave a delegated sub-agent the
+parent's compactor so that a child no longer dies at the window. It keeps that change's aim, an
+answer for the parent and not a stop, and ends the child there instead of letting it read on.
+
+Context. A sub-agent's loop runs with no iteration bound (`DEFAULT_MAX_ITERATIONS` is 0), and its
+parent's turn waits inside the `task` call until the child's turn ends. With the parent's
+compactor, a child that fills its window is summarized and goes on reading, and a summary keeps
+only a short account of what it read (ADR-0405), so it reads much of it again. ADR-0038 rejected a
+finite default iteration cap and a wall-clock cap, because a legitimate long task would hit
+them; this decision adds neither. The bound here is the child's own window, which the loop
+already measures: a delegate is one context of work, and what it did not get to is a narrower task
+the parent can delegate again.
+
+What was measured, before building. Eleven served sessions on local models, 72 h to 23:18Z on
+2026-11-26, from their transcripts (tool names, timestamps and counts only). 221 `task` calls; the
+parents waited 7,328 minutes inside them, 15% of the sessions' wall time; 83 waits ran 30 minutes
+or more, 53 an hour or more, 10 two hours or more. On three of those sessions, each child
+transcript linked to its call by start time: of the 21 children whose parent waited an hour or
+more, 13 had been summarized at least once. Their first summary came 9 to 101 minutes in, and
+they ran on after it for 7 to 172 minutes, 815 minutes in all. One child was summarized twice in
+83 minutes while its parent waited on a one-line code lookup.
+
+Decision.
+- `AgentLoop(report_at_window=True)` marks a sub-agent loop; `SubAgentRunner` sets it on every
+  child and nothing else does. Structural, like `turn_end_vetoable`, not a setting.
+- At the compaction threshold, `_maybe_compact` does not summarize such a loop. It adds one
+  `[harness]` rail asking for the report (what was found, with paths, line numbers and values, and
+  what was not reached), and the turn ends after the next reply with
+  `stop_reason="context_full"`. A tool called in that reply does not run; it gets a "Not executed"
+  result so the session stays resumable. At the threshold nothing is rewritten, so no PreCompact
+  hook fires there; the overflow recovery, and the room made before a second ask, compact as
+  they did before and fire it.
+- An overflow the threshold check did not see coming is still recovered in the call by the
+  existing ladder (`_recover_context`), and the first rung that makes room asks for the report on
+  the retried call. The compactor stays on the child for that reason only.
+- A reply to the ask with no text in it, or only whitespace, is no report: thinking took the room
+  the window left, or the model called a tool. It is asked once more, with the room a call the
+  window held down lacked (ADR-0310), and with thinking off where the provider takes that
+  override (`providers/thinking.py`): an OpenAI-compatible route (a bare model name, or an
+  `openai/`, `openai_like/`, `hosted_vllm/` or `text-completion-openai/` one) reached through a
+  configured `api_base` gets the switch as written, a Gemini model the lowest thinking budget it
+  accepts (2.5-pro cannot switch thinking off), and every other route, Anthropic and Ollama among
+  them, gets none, so there the second ask goes out with thinking as it was. A tool it
+  called gets a "Not executed" result. That first reply with no report did no work, so its unit
+  goes back to the shared iteration pool, as a discarded completion's does; a loop's own per-turn
+  cap still counts it (`IterationBudget.refund`). The reply to the second ask ends the turn
+  whatever it holds, so a child is asked at most twice; a retried call can come before it (the
+  overflow recovery's, or a retry of a discarded reply, next point), and so can the stops listed
+  under "Not done". When it holds no text either, the turn ends
+  `stop_reason="context_full_no_report"`, and that reply is not refunded.
+- Once the ask is made, no plan reminder, injected context or answered note rides the ephemeral
+  tail, so no other instruction outranks it. A reply discarded as degenerate, as a capped
+  restatement or as an apology spiral is still retried once behind its own rail (ADR-0018,
+  ADR-0368, ADR-0040), and the reply to that is handled as above.
+- The `task` tool tells the parent the child's context filled and it was asked for its report,
+  which ends the text (the text is every reply the child wrote), and that what it did not reach is
+  a task for a new, narrower sub-agent. A `context_full` child ran to its end for ADR-0382: the
+  same batch again gets the pointer, since it would fill the same window at the same place. The
+  pointer fires only while the earlier result, with that note, is still in the conversation.
+  `rerun=true` still runs it. For `context_full_no_report` the parent is told the text is not a
+  report (it is what the child wrote before, the output of the last tool it ran, or a line saying
+  it wrote nothing). That batch did not run to its end: the parent holds no report from it, so a
+  pointer would send it back to text that is not one, and the same batch runs again. The note
+  still tells the parent to narrow it.
+- ADR-0405's note that a summary is near is not given to a sub-agent: it is not summarized at the
+  threshold, so the note would be false, and the note suggests a sub-agent, which a child cannot
+  start.
+- A parent's own loop is unchanged: it is summarized at the threshold and reads on, and it is
+  told a summary is near as before.
+
+Not done, and not measured. How much of what a child read after its first summary went into its
+answer is not measured: the transcripts were read for metadata only. A child is given no notice
+before its window fills; the ask is the first it hears of it. The ask needs the compactor's
+threshold: a child with no compactor still dies at the window,
+as before. A child can still end with no report: when it answers both asks with no text
+(`context_full_no_report`), when the overflow ladder runs out (`provider_error`), when an
+iteration bound is spent before the ask is answered (`max_iterations`), when the report reply
+crosses a cost budget (`budget_exhausted`), or when it degenerates twice; a report cut at the
+output cap is delivered as cut. `context_full` is not a degraded stop: the report is the designed
+end of a delegate whose window filled. `context_full_no_report` is not marked degraded either:
+nothing reads a child's degraded flag, since the parent gets a child's turn only through
+`SubAgentResult`, which carries none. Thinking stays on for the second ask where the provider
+takes no thinking override, so there an empty second reply is likelier; that is not measured on
+such a provider. Whether parents delegate a narrower task, do the
+rest themselves, or stop is what the trial reads: per session, minutes waited in `task` calls,
+waits over an hour, and `context_full` ends, against each session's previous 72 h.
+
+The proof. `tests/test_subagent_compaction.py` drives the real delegation seam on a scripted
+small-window server: with compaction off the child still dies at the window (the control); at the
+threshold the child is asked once and its report is the answer, with reads left undone; blind to
+the size, the child runs into the window, the recovery compacts and the retried call is the
+report; a Write called in the report does not run; an empty reply and a tool-only reply are each
+asked once more, with thinking off, and the reply to that ends the turn, even when it is empty or
+a tool call again, and then the parent is told the child gave no report; a child with a plan reads
+the ask last; and a parent reading the same files itself is summarized and finishes every read. A
+loop built directly with `report_at_window`, buffered and streaming, ends its turn on the report,
+answers the Write called in it "Not executed", asks once more after a tool-only reply, a blank one
+and one the window held down, which it compacts first, and ends `context_full_no_report` on a
+second reply that is empty, blank or a tool call, which does not run; asking twice costs the
+shared pool what asking once does, whether the second reply is a report or not.
+`tests/test_task_tool.py` pins
+the parent's notes, the pointer for a repeated `context_full` batch and a second run for a
+`context_full_no_report` one, and `tests/test_summary_ahead.py` that the stretch which tells a
+parent loop a summary is near tells a sub-agent nothing.
+
 ## ADR-0413: a refresh sends a held rule's text once; the next refresh gets a pointer to that copy
 
 Status: accepted. 2026-11-27. Narrows the `refresh=true` way back to a rule's text (ADR-0379,
@@ -26421,6 +26588,55 @@ the system prompt still give for a response with no other call to make. The rece
 line (`STEP_DONE_NUDGE`): a response that only closes a step costs a whole model call, so put `step_done` on
 the next step's first call.
 
+## ADR-0417: a rule carried across a compaction is sent as a tool result on its first ask
+
+Status: accepted. 2026-11-27. Narrows when `read_rule` answers with a pointer (ADR-0372, ADR-0379, ADR-0387);
+the carry itself (ADR-0386) is unchanged.
+
+Context. After a compaction the loop carries the texts of the rules the session read into one system message
+right after the summary (ADR-0386). The pointer's check, `_tool_output_in_context`, answers true when a tool
+result or that carried message holds the text, so the first ask after a compaction got `ALREADY_READ` ("is in
+your context from an earlier read_rule call") or `JUST_ASKED` ("was answered by the tool result just before
+this call"). Both are false in that state: no read_rule call and no tool result holds the text, only the
+carried system message does. Measured 2026-11-27, 06:00 to 18:15 UTC, from the transcripts of eleven
+unattended worker sessions on one local 27B model:
+- 357 `read_rule` asks: 245 answered with a pointer (69 percent), 53 refused by the lookup-only bound (15
+  percent), 57 with the rule text (16 percent).
+- Counted per compaction segment and rule: 96 rule-segments where the rule was never answered with its text
+  took 254 asks (158 beyond the first); 42 rule-segments where it was answered with its text took 104 asks (45
+  non-text asks after the text).
+- Responses whose only calls were `read_rule` took 4.2 percent of all model-response time (274 responses,
+  15,575 of about 374,000 seconds).
+- One session asked for one short rule 13 times in nine minutes this way, each answer a 237-byte pointer,
+  never the text.
+
+Decision.
+- A plain ask (not `refresh=true`) for a rule whose text is held only by the carried-rules message, with no
+  tool result holding it, is answered with the rule's text itself, the same `rule_text` string a first read
+  returns. That result now holds the text, so later asks get the existing pointers exactly as before.
+- `ToolContext` gets `in_tool_results`, a narrower sibling of `in_context` that reads tool results only; the
+  loop backs it with `_tool_result_holds`, and `_tool_output_in_context` is now that check or the carried
+  message, so its other users (the task tool) are unchanged. `_pointer_template` decides on `in_tool_results`,
+  and on `in_context` when a context does not set it, so a bare context or a test double behaves as before.
+- The pinned branch, the refresh path and the pointer count are unchanged. `would_point` calls
+  `_pointer_template`, so the lookup-only bound (ADR-0399) still refuses only an ask the tool would answer
+  with a pointer: in the carried-only state it is false.
+
+Alternatives rejected.
+- Reword the pointer to say where the carried copy is. `JUST_ASKED` already names the text's first and last
+  lines and the model still asked again.
+- Stop carrying rule texts. The carry saves the re-fetch for the rules the model applies without asking.
+- Send the text on every ask. Measured re-asks after a text are about one per rule per segment (45 over 42
+  rule-segments), so the pointers stay for those.
+
+Consequences. The first ask for a carried rule costs the rule's text once (bounded by `MAX_RULE_BODY_CHARS`)
+instead of a pointer and the asks that follow it. The carried copy stays in the conversation, so the text is
+held twice until the next compaction. Pinned in `tests/test_read_rule_carried_text.py`;
+`tests/test_carry_rules.py` now expects the text, then the pointer. To measure after the roll, on the same
+kind of sessions: the pointer and refusal shares of `read_rule` asks (69 and 15 percent before), runs of three
+or more pointers for one rule, and the share of model time in responses whose only calls are `read_rule` (4.2
+percent before).
+
 ## ADR-0418: the log names the thinking blocks the API says it changed, and how far requests repeat
 
 Status: accepted. 2026-11-27; the request comparison added 2026-11-28. Adds log lines; no request
@@ -26482,6 +26698,45 @@ first finish is reviewed and, once its hook has named the loop, its next turn's 
 Removing the new condition turns the four loop-session tests red and leaves the four controls green.
 ADR-0208's new-turn test no longer scripts a review call for its second turn, which runs after
 the first turn's hook has named the loop.
+
+## ADR-0420: `read_rule` answers with the rule's file as it reads now
+
+Status: accepted. 2026-11-28. Changes what `read_rule` returns for a rule whose file was edited
+after the session loaded it, and keeps that rule's new copy in the registry; the prompt and every
+other answer are unchanged.
+
+Context. The rule registry is read once, when the process starts, and the system prompt's rules are
+rendered from it. A rule file edited after that reached a running session only at its next restart:
+a pinned rule (ADR-0105) was answered with the pointer to the prompt's old copy (ADR-0387), and a
+rule read before was answered with the pointer to the old text (ADR-0379). Measured 2026-11-28 on
+eleven worker sessions behind one pod: a pinned rule's fix landed about three hours before, every
+session still held the copy it started with, and each of the 46 asks for it in those hours was
+answered with the pointer to that copy or refused as a repeat. The asks and the searches for what
+the old text named took 4.7 percent of all model time, up to 17.8 percent of one session's.
+
+Decision.
+- Before it answers, `read_rule` re-reads the rule's file (`reread_rule`). When the file still
+  names the same rule and its body changed, that copy replaces the registry's, so later asks are
+  answered against it and a compaction's carry (ADR-0386) reads it.
+- The new text goes out whatever the pointers would have said, behind a line saying it was changed
+  on disk after the session loaded it and replaces every earlier copy, the prompt's included. Every
+  later copy of it carries the same line, so a copy sent after a compaction says it too.
+- That holds when the conversation or the prompt already holds the new text, as after an edit and
+  a revert. An edited copy never counts as pinned in the prompt, since the prompt was rendered
+  before the edit and a block that only begins the same way is not its text. A compaction's carry
+  asks the same, so it carries an edited pinned rule too, behind the same line.
+- A file that is gone, unreadable, empty, or now names another rule leaves the loaded copy in
+  place. `would_point` (ADR-0399) reads the file the same way and changes nothing.
+- Discovery and the re-read parse a file with one function, so both read a rule the same way.
+
+Consequences. A fix to a rule reaches a running session the next time it asks for that rule, with
+no restart. The prompt is not re-rendered, so the cached prefix is untouched and the old pinned copy
+stays there: the marked text is what says which one is current. A session that never asks for the
+rule still sees only the old copy until its next start, where ADR-0260's notice names the change.
+Each ask now reads one small file. Pinned in `tests/test_read_rule_edited_on_disk.py`; eight
+mutations, each reverting one line of the re-read, its guards, the registry update, the mark, the
+`would_point` check or discovery's pinned flag, each turned the tests red. An edit and a revert, an
+edit that cuts the last line, and the carry are pinned there and in `tests/test_carry_rules.py`.
 
 ## ADR-0421: a loop session's unread prose is cut at 2,500 characters and never continued
 
@@ -26564,6 +26819,51 @@ armed spend gate and a pool seat keeping the stream (the seat found behind wrapp
 after a failover, to a seat and away from one); prose cut off at the output limit not continued,
 streamed and buffered, and a cut-off first answer still continued.
 
+## ADR-0422: a rule-lookup loop a turn-end hook keeps sending back is compacted, then ended
+
+Status: accepted. 2026-11-28. Adds a fence to the turn-end veto; amends nothing else.
+
+Context. Two guards stop a loop of `read_rule` asks for rules the model already holds: the doom
+guard (the same batch three times, ADR-0391) and the lookup-only bound with the stuck ladder behind
+it (ADR-0399). A loop run by a framework whose turn-end hook refuses every stop sends each of those
+stops back, and every honoured veto resets both guards, so the loop starts over two asks later. The
+ADR-0187 fence does not count these vetoes: it counts only a reason that names a skill re-entry,
+and a skill call starts it over. Measured 2026-11-28 on one worker session's transcript: one pinned
+rule asked for 16 times in 37 minutes, in the shape "two pointer answers, a doom-loop stop the hook
+sent back" five times over, until the model ran a command. On the same sessions about one call in
+seven was a rule ask answered by a pointer, at 44 to 62 seconds of model time each, and the asks
+in a stretch between two compactions grew with the stretch's length.
+
+Decision.
+- `_fire_turn_end` takes `lookup`: the doom-loop sites pass whether the repeated batch was plain
+  lookups, the stuck sites whether the lookup-only bound fired. A veto of such a stop counts.
+- A work call that is not `read_rule` (ADR-0196's count, a lookup left out) starts the count over,
+  and so does a new turn.
+- At the second counted veto the loop goes on as before, and the next call's compaction check
+  compacts whatever the size, saying why in its notice.
+- At the second counted veto after that compaction, still with no work call between, the veto is
+  refused and the turn ends as `veto_stall` with the ADR-0187 net behind it.
+- The count marks the compaction when it asks for it, not when one runs: with no compactor, or a
+  compaction that fails, the second trip still ends the turn, since nothing changed the context the
+  loop runs on. A compaction asked for that has not run when the turn ends goes with the turn.
+
+Alternatives rejected. Ending the turn at the first trip: an unattended session continues a doom
+loop's end only with plan steps open and once in a row (ADR-0090), and a `stuck` end is not
+compacted on resume, so the turn could end at a prompt with the same context. Folding these vetoes
+into the ADR-0187 count: its reason test and its reset belong to a skill re-entry, which a lookup
+loop need not involve. Keeping the guards' counts across a veto: the loop would be refused sooner,
+and a refused ask is still a model call.
+
+Consequences. A lookup loop on a vetoing hook costs two cycles and one compaction before it goes
+on, and at most one more pair of cycles before the turn ends. Not measured: whether the compaction
+ends the loop; a trial on a running session is how it will be. A loop that puts a successful
+command between its asks is not counted; a failed call is no work, so it does not start the count
+over. Pinned in `tests/test_lookup_veto_fence.py`, both turn paths: the compaction after two vetoes
+of a doom-loop lookup stop and of a stuck lookup stop, the `veto_stall` end after two more, the
+count started over by a work call and by a new turn, a second compaction after a work call and in a
+new turn, the turn ended with no compactor, an asked-for compaction dropped with its turn, and a
+doom loop of failing calls that is not counted.
+
 ## ADR-0423: a compaction drops the rule lookups a request does not carry
 
 Status: accepted. 2026-11-28. Follows ADR-0400 on the compaction side, and changes the last
@@ -26627,6 +26927,43 @@ Consequences.
   earlier summary is folded into the next (ADR-0330), so the names it carries go only as later
   summaries condense it. The wording is the smaller lever: ADR-0400 measured that new words for
   the index line that brings a rule up did not move the total asks.
+
+## ADR-0424: read_rule's answer to a name that is no rule says where to look, not every rule name
+
+Status: accepted. 2026-11-28. Changes the fix text of ADR-0380; its closest-name lead is kept.
+
+Context. A name that matches no rule was answered "no rule named X", the one or two closest rule
+names, then "Use one of the available rules:" and every rule name. Measured 2026-11-28 over 12
+hours on eleven worker sessions of a host framework, from transcript metadata only: 32 such
+answers. Of the 15 distinct names asked for whose spelling the measurement kept, four are skills,
+two are a few letters off a rule, six are other documents of the workspace (each a file named
+`<name>.md`), and three exist nowhere. Four of the 32 answers were each followed within a minute
+by a run of 13 to 29 responses whose only calls were `read_rule`, 8 to 11 minutes long, with 14 to
+18 rule texts read in the 10 minutes after the answer; after a first read, the per-session median
+was 0 to 8 rule texts in the next 10 minutes. On that framework's rules directory the rules index
+names all 39 rules and drops none, so the list was a second copy of it, most of the answer's 930
+to 980 characters.
+
+Decision. A name that matches a skill (the matcher the shell's not-found answer and the tool
+registry use: case-insensitive, a leading slash stripped) is answered "'X' is a skill, not a rule:
+load it with Skill(skill="x")". Any other name keeps the closest-name lead, then reads "Your
+system prompt lists the rules by name. For another document, find a file named 'X.md' with your
+file tools and read it." No rule names are listed. The line does not say the prompt names every
+rule: a rules budget can drop some (the full render drops some of those 39), and the closest-name
+lead still offers a dropped rule's name, because it matches against every rule.
+
+Alternatives rejected. Searching the workspace for the file in the tool: a walk of the whole
+workspace on every miss, for a search the model's file tools make in one call. Keeping the list
+under a softer verb: it is still the index again, and the runs began right after it.
+
+Consequences. A miss answer is about 200 characters. Not verified: that the runs came from the
+list rather than from what the model was looking for, nor that a session told where a document is
+goes there and stops asking for rules. To read after the roll, per session against its own hours
+before: rule texts read in the 10 minutes after a miss answer (14 to 18 after four of 32 before),
+miss answers per session-hour, and how often the call after a skill answer is that Skill call.
+Tests in `tests/test_read_rule_tool.py`: the whole answer for an unknown name, a skill named as a
+skill whatever its case, a name that is neither not called a skill with skills on, and the near
+and far names with the lead before the index line.
 
 ## ADR-0425: the narration names the others near the mind from the census's summaries, never the slice's field names
 
@@ -26806,6 +27143,18 @@ with `escalated` true is one the classifier got wrong). A deep verdict carries n
 nothing moves a deep turn down; a deep turn that ran on the deep coder but never needed to is not
 measured here. A clean turn whose classifier was consulted now has a non-empty trace.
 
+Amended 2026-11-30 (ADR-0431, after this ADR's review). `escalated` alone is not the whole label. A
+`quick_code` verdict still yields to the context-size guard on every iteration
+(`classify_main_turn`), so a quick turn whose context passes the guard's fraction moves to
+`deep_code` with `escalated` false, and only a later `route` event to `deep_code` shows it. So a
+quick verdict was overruled when `stop.escalated` is true or a later `route` event names
+`deep_code`; the two are different labels (a struggle signal against a context that grew), and a
+reader keeps them apart. A trace file's `turn_<n>` numbers on from the highest `turn_<n>` already on
+disk, so it matches the session's turn order only when tracing was on from the session's first
+turn. A
+`context_frac` of 1.0 can mean the window was unknown or the token count failed, not a full
+window; a reader drops those rows or treats the value as missing.
+
 Not verified. No trace from a served workspace has been read since; how many turns consult the
 classifier, and how often a quick verdict escalates, are not measured.
 
@@ -26814,7 +27163,6 @@ event with its category, `source="model"`, no skill, the request length and a co
 its `stop` event has `escalated` false; the streaming twin notes the event with a fail-up verdict's
 `source`; and `Agent._classify_difficulty` returns `fast_path`, `provider_error` and
 `invalid_output` on a long request, a provider error and output that is not JSON.
-
 
 ## ADR-0430: a skill's re-entry can be answered by a pointer while its body is still whole in the conversation (opt-in)
 
@@ -26913,6 +27261,53 @@ the vetoed-stop door with the option on, one body and then a pointer, and with a
 in the conversation a pointer straight away; and the Skill tool handing the caller's check only to
 a resolver that takes it, with the result carrying both flags.
 
+## ADR-0431: the fresh-eyes reviewer's verdict goes on the turn's trace, with whether the judge answered
+
+Status: accepted. 2026-11-30. Adds one trace event and one verdict field; every gate is unchanged.
+
+Context. The fresh-eyes plan review (ADR-0117, on by default) and the completion review (off unless
+`completion_review_attempts` is set) both call `AgentLoop._completion_critic`, which asks one judge
+(`binary_judge`) whether a finishing turn covers the request. Each review notes an `intervention`
+event before it runs, but not what the judge said. A flag is visible only as the plan step it seeds
+(`Reviewer flagged: …`); an approval is visible nowhere. And `binary_judge` fails open: a provider
+error or an unparseable answer returns `approved=True`, the same verdict a judge that read the work
+and found no gap would give. So nobody can count how often the reviewer flags, how often a flag was
+right, or how often an approval was really a failed call. ADR-0128, ADR-0193/0194 and ADR-0265
+record costly wrong flags; how common they are is not known. These counts decide whether the review
+can move to a small trained judge or to rules.
+
+Decision.
+- `BinaryVerdict` gains `source`: `"model"` when a judge answered, `"error"` when `binary_judge`
+  failed open. `vote_binary` reports `"error"` only when every judge in the vote failed. It defaults
+  to `"model"`, so a verdict built before this keeps working.
+- `_completion_critic` takes `gate` (`"completion_review"` by default; the plan review passes
+  `"plan_review"`) and notes one `review` event per judge call: its detail is `approved` or
+  `flagged`, and its data holds `gate`, `approved`, `source` and `issues_chars`. The issues' text is
+  not copied onto the trace. The step a flag seeds is titled with it, and is in the session's plan.
+
+Consequences. With `trace_dir` set, every review is counted: approvals, flags, and approvals that were
+a failed call. A flag's label is already kept: the seeded step is later closed as done (the gap was
+real) or cancelled (the reviewer was wrong), in the session's plan history. An approval has no
+label here, since nothing records a gap the reviewer missed. A test stub that replaces
+`_completion_critic` must accept the `gate` keyword.
+
+Not verified. No trace from a served workspace has been read since; the flag rate and how flags end
+are not measured.
+
+The proof. `tests/test_finish_rails.py` pins a flagged plan review's `review` event (gate, approval,
+`source="model"`, the issues' length), an unparseable verdict's `review` event (`approved`,
+`source="error"`), and the streaming twin's flag. `tests/test_judge.py` pins `source` on an answer, on
+the fail-open path, and on a vote, which is `"error"` only when every judge failed.
+
+Amended 2026-12-16 (after this ADR's two reviews). Only the plan review's flag seeds a step. A
+completion-review flag goes back to the model as a nudge message and seeds none, so its `review`
+event carries `issues_chars` and no label: the session's messages hold its text, and nothing records
+whether the gap was real. The Consequences above, which name the seeded step as a flag's label, hold
+for `gate="plan_review"` only. `tests/test_recipe.py` now pins the completion review's `review` event
+too: a flag (`gate="completion_review"`, `source="model"`, the issues' length), an approval, a
+fail-open approval (`source="error"`) and the streaming twin's flag. `tests/test_judge.py` also pins
+a vote whose first judge failed and whose others answered (`"model"`), and `n=0`, which is clamped to
+one judge, so its source is that judge's.
 
 ## ADR-0432: a stored user message says who wrote it, and the transcript returns that
 
@@ -27555,6 +27950,105 @@ sending the seconds: a frame a second per turn onto a ring that holds five thous
 figure the page can read. Keeping ADR-0435's drop: it hides from a page that joined late what the
 terminal shows to one that did not.
 
+## ADR-0437: litellm's import-time `.env` load is off
+
+Status: accepted. 2026-12-04. Builds on D20 (the per-user config home) and ADR-0333 (a re-exec takes
+back what a `.env` exported).
+
+Context. Zak Code reads two `.env` files on purpose: the one in the invocation directory and the
+user's, `~/.zakcode/.env` (D20). litellm read a third. While it is imported it calls
+`load_dotenv()` twice, from its `__init__` and from its proxy command-line module, which
+`__init__` imports, each unless `LITELLM_MODE` is set to something other than `DEV`
+(https://raw.githubusercontent.com/BerriAI/litellm/v1.86.2/litellm/__init__.py and
+https://raw.githubusercontent.com/BerriAI/litellm/v1.86.2/litellm/proxy/proxy_cli.py), and
+`python-dotenv` searches upward from the calling file's folder, or from the working directory in an
+interactive interpreter, under a trace function or in a frozen build
+(https://raw.githubusercontent.com/theskumar/python-dotenv/v1.2.2/src/dotenv/main.py). It counts a
+run as interactive while `__main__` has no file, which holds under `python -c` and, while the
+package itself is being imported, under `python -m` (measured on 2026-12-04). For an install whose
+virtual environment sits inside a checkout, the search from litellm's folder reaches the checkout's
+`.env` from any directory.
+
+Measured on 2026-12-04 with litellm 1.86.2 and python-dotenv 1.2.2 on such an install, from a
+directory with its own `.env`: the value in use for `ZAKCODE_FALLBACK_MODEL` was the checkout's, not
+the directory's, and `env_source` named it `env`, the real environment. litellm is imported before
+`load_settings()` runs, and `load_settings()` never overrides what is already set
+(`src/zakcode/config.py`), so the checkout's file outranked both files Zak Code documents and was
+reported as something the operator had exported. ADR-0333's take-back covers only what
+`load_settings()` exported, so a re-exec'd process kept those values too.
+
+Decision.
+1. `zakcode.providers.litellm_provider`, the module that imports litellm first on every route that
+   imports Zak Code, imports it inside `_env.litellm_import_mode()`: when the environment names no
+   mode, `LITELLM_MODE=PRODUCTION` is set for that import, which covers both loads, and removed as
+   soon as it returns. The only other use litellm 1.86.2 makes of it is the attribute
+   `litellm.litellm_mode`, which nothing reads. It is removed because a program the agent starts
+   inherits the process environment, and that program's own litellm would otherwise stop loading
+   its own `.env`.
+2. A `LITELLM_MODE` set in the real environment is left as it is, so `LITELLM_MODE=DEV` brings the
+   load back. A mode written in a `.env` file does not bring it back in the process that reads the
+   file, since those files are read after litellm is imported; `load_settings()` exports it,
+   though, so a program Zak Code starts, and the terminal client's own restart into a new build,
+   inherit it.
+3. The chat opens its session store after `load_settings()`, so a `ZAKCODE_HOME` that a
+   directory's `.env` names holds the transcript, and the terminal client's restart into a new
+   build, which inherits it, resumes there.
+
+Consequences. What an install gains: the resolution order in `docs/CONFIG.md` holds, `zakcode info`
+names real sources, and a run no longer takes settings and keys from a file that neither its
+directory nor the user's config home points at. The same upward search reaches any `.env` above an
+installed copy, one in the home directory included, so this holds for a tool install too.
+
+What it loses: a developer who ran Zak Code from a subdirectory of the checkout, or from another
+project, and counted on the checkout's `.env` gets none of it there, and nothing warns. Under
+`python -m zakcode`, where the old search started at the working directory, the same holds for a
+`.env` in any folder above it. That includes safety settings: `ZAKCODE_LOCAL_ONLY`, a cost ceiling
+or HIPAA mode written only in such a file no longer reaches a run started elsewhere. Keys and
+settings belong in `~/.zakcode/.env`, the directory's own `.env` or the real environment;
+`ZAKCODE_AUTH_TOKEN` for `cli --server` and `say --url`, and `ZAKCODE_TRUSTED_PLUGINS` at
+startup, are read from the real environment alone, but for the cockpit case below.
+`LITELLM_MODE=DEV` restores the old load. From the checkout itself, its `.env` still reaches what
+`load_settings()` reads, but no longer litellm's own import-time variables (the choice of its
+bundled price map among them), nor what Zak Code reads from the environment without or before
+`load_settings()`, among it `ZAKCODE_HOME` (the first load of a run finds the user file before it
+exports this directory's, so it reads the default home's `.env`; what looks up the home after that
+load, the chat's session store included, uses the named one, and a later load reads the named
+home's `.env`; `zakcode status`, and the cockpit's banner when its server did not inherit the
+variable, load no settings and look in the default home; and where litellm's old search did not
+read that `.env`, a session saved before this change sits in the default home, where `-s` no longer
+looks),
+`ZAKCODE_TRUSTED_PLUGINS`,
+`ZAKCODE_AUTH_TOKEN` for `cli --server` and `say --url`, `ZAKCODE_NO_SPINNER` and
+`ZAKCODE_INPUT_FRAME` under `cli --server`, `ZAKCODE_LOG_LEVEL`, `ZAKCODE_ASCII` for the glyphs
+chosen at import, and `ZAKCODE_SPEND_LEDGER` in a process that builds `Settings()` without
+`load_settings()` (`src/zakcode/config.py`, `src/zakcode/cli/__init__.py`,
+`src/zakcode/cli/_layout.py`, `src/zakcode/providers/spend_gate.py`). Bare `zakcode`, when the
+cockpit starts a new tmux server for it, is the exception: the chat inherits what the launcher's
+`load_settings()` exported. The opt-in live tests read
+`LIVE_TESTS` and `ZAKCODE_LIVE_MODEL` before any settings load, so a model named only in a checkout
+`.env` gives way to the metered default. A provider built from `Settings()` without
+`load_settings()` still gets the `ZAKCODE_*` values `Settings` reads from the working directory's
+`.env`, but no key under a provider's own name (`OPENAI_API_KEY` and the like), which only the
+export put in the environment (`bench/veto_door.py probe` now calls `load_settings()`).
+`bench/probe_provider_determinism.py --replay-wire` and `scripts/refresh_litellm_model_entries.py`
+import litellm without Zak Code and keep the old load, as does any program that imports litellm
+before Zak Code. While litellm is being imported, another thread of the same process can see the
+temporary variable.
+
+Tests. `tests/test_litellm_import_env.py` imports in a fresh interpreter whose environment names no
+mode, with `dotenv.load_dotenv` counted: importing `zakcode`, `zakcode.providers` or `zakcode.cli`
+calls it not at all and leaves no `LITELLM_MODE` behind, and with `LITELLM_MODE=DEV` the count sees
+litellm's calls and the variable stays. Importing outside the context, not setting the mode in it,
+or leaving the mode behind afterwards each fail the three route cases. In process, the context
+leaves a named mode alone (`DEV`, `PRODUCTION` or empty) and takes its own back when the import
+raises: dropping the `finally`, keeping only `DEV`, treating an empty value as unset or writing
+over a named mode each fail one of these.
+
+Alternatives rejected. Leaving the load on: the file it finds outranks both documented ones and is
+reported as the operator's own. Setting the variable and leaving it, as with `LITELLM_LOG`: it would
+change which `.env` other programs load, not only Zak Code's. Setting it only in the test suite: the
+suite would then agree with CI while every dev install kept the third file.
+
 ## ADR-0438: a lap that did real work is not a stall — the turn-end fence starts over on one
 
 Status: accepted. 2026-12-08. Amends ADR-0187's reset, and ADR-0196's rejection of starting the fence
@@ -27618,14 +28112,20 @@ it is a local of each turn function, not state `_fire_turn_end` can read, and it
 a changing output (`date`) would make a lap new by itself. A longer threshold, or lifting the fence: it
 is what stops a model that only talks.
 
-Consequences. A model that works between its stops is no longer ended; the hook's refusals go on until
-the hook stands down, with the cost budget as the hard bound, as for any veto that names no skill. A
-model that varies a trivial call every lap (an `echo` with a counter in it) starts the count over each
-time and is not fenced; no recorded run does it. Not measured: a game character's run of fifteen
-minutes on this build; a live run is the check. Open PRs #937 and #971 add a second fence beside this
-one for rule-lookup loops (ADR-0422); the two count different stops and touch different state.
+Consequences. A model that works between its stops is no longer ended at the fourth refusal: a lap of
+work starts the count over, up to twelve resets per turn (`_VETO_LAP_RESET_CEILING`). After the twelfth
+reset a lap of work no longer does, so under a hook that keeps naming a skill, a turn whose model runs
+none ends `veto_stall` three refusals later. That is the fifteenth refusal when every lap held work. It
+bounds a model that varies a trivial call every lap (an `echo` with a counter in it), and it ends a turn
+of real work at the same point. The model's own skill call still starts the count over. A veto that names
+no skill is never fenced: the hook's refusals go on until it stands down, and the cost budget is a hard
+bound only where one is set (`max_cost_usd` is off by default). Not measured: a game character's run of
+fifteen minutes on this build; a live run is the check. Open PRs #937 and #971 add a second fence beside
+this one for rule-lookup loops (ADR-0422); the two count different stops and touch different state. #971
+replaces #937 (https://github.com/zkysar1/Zak-Code/pull/971).
 
-Tests. `tests/test_veto_stall_work_lap.py`, fourteen cases, the buffered and the streaming path: a lap of
+Tests. `tests/test_veto_stall_work_lap.py`, twenty-two cases. Fourteen cover the reset, on the buffered and
+the streaming path: a lap of
 three calls all made before, and a lap of one new call, never end a turn that is refused seven times;
 one repeated call a lap ends it at the fourth refusal with the lap's size in the note; two empty laps,
 a lap of work and three repeats end it six consultations in (main's source ends it at the fourth);
@@ -27633,7 +28133,20 @@ only a lap the model ended in words starts the count over, for each of six stop 
 are no work; a call an earlier turn made is new to the next. Eight sabotages are each caught: any one
 call counts, no novelty clause, no size clause, no `completed` clause, the next lap not counted from
 the refusal, the turn's calls not cleared on the buffered path or on the streaming path, failed calls
-counted. Against main's source with only the constant added so the file imports, all fourteen fail.
+counted. Against main's source with only the constant added so the file imports, all fourteen fail. Two
+cover the ceiling: with it lowered to three, a model that makes one new call a lap is ended `veto_stall`;
+with it raised to twenty, five laps of two new calls each start the count over and the turn completes.
+Six cases added after the first sixteen fix what those leave open, from two tests that each run on the
+buffered and the streaming path. Four write the size of a lap of work out, three calls as work and two
+as not, and do not read it from the constant: a turn of laps of three repeated calls is refused seven
+times and completes at the eighth consultation, where the hook stands down, and a turn of laps of two
+repeated calls ends `veto_stall` at the fourth. Two fix the start of a turn: after a turn
+that used its resets, the next one carries no mark of the lap and has the whole ceiling (lowered to two,
+it takes six consultations to end the second turn: the empty lap, the two resets and three more). Eight
+sabotages are caught by these six and by none of the first sixteen: the size made two or four, and each
+of the three lines that clear the lap's work mark, its new-call mark and the count of resets when a turn
+starts, on the buffered path and on the streaming path. The two that clear the turn's calls when a turn
+starts are caught by the first sixteen and by none of these six.
 
 ## ADR-0439: a ledger directory named for sharing vouches only while it holds the ledger's marker file
 
@@ -27715,3 +28228,753 @@ With the tests as they stood before this change, 63 of 114 fail against it: they
 no marker, and they now make the marker, as an operator does. On the real mount of the probe above,
 this code vouches for the share while it is mounted, and while it is not, for neither the mount point
 nor a directory inside it; a booking made then writes nothing to the directory left behind.
+
+## ADR-0440: a file a tool saves through a temp file keeps the permission bits it had
+
+Status: accepted. 2026-12-09. Follows ADR-0318, which refused `tempfile.mkstemp` for the observe and nudge
+staging files because it makes the file 0600 and `os.replace` carries that mode onto the target.
+
+Context. The edit, write_file, save_image, create_chart_image, create_pdf, create_docx and create_xlsx tools
+publish a file by writing the new bytes to a `tempfile.mkstemp` temp file beside it and renaming that over the
+target with `os.replace`, so a reader never sees half a file. `mkstemp` makes the temp file 0600, and the
+rename carries that mode onto the target. Measured 2026-12-09 on Linux 6.8 with Python 3.11.16 and umask 022,
+calling each tool's `execute` in a scratch directory: a file at 0755, 0644 or 0640 came out 0600 after each of
+the seven tools (21 of 21), and a file created by any of the six tools that can create one came out 0600 where
+a plain `open()` gives 0644 (6 of 6). The cost shows first on a script: edited once, it is no longer
+executable, and running it directly fails with exit status 126, the case
+`test_bash_126_names_the_chmod_escape` already gives the bash tool a hint for. It shows quietly on a file
+that was group-readable on purpose and went owner-only.
+
+Decision.
+1. `zakcode.tools.builtins._file_mode.match_target_mode(tmp_name, target)` sets the temp file's mode just
+   before the rename, and every `os.replace` that publishes a user's file calls it: `edit`, `write_file`,
+   `_write_image_artifact` (`save_image` and `create_chart_image`), `create_pdf` and
+   `_replace_with_artifact` (`create_docx` and `create_xlsx`).
+2. A target that exists: the temp file takes its permission bits, `st_mode & 0o777`. The set-id and sticky
+   bits are not carried. Writing to a file in place clears its set-id bits for an unprivileged process, and
+   the replacement is a new file owned by this process, which is not the file those bits were set on.
+3. A target that does not exist yet: the temp file takes the mode a plain `open(path, "w")` gives, which is
+   0o666 less the process umask. The mode is read off a probe file made beside the target with
+   `O_CREAT | O_EXCL` and mode 0o666, named `.zaktmp-mode-<hex>`, and removed again, so the umask and the
+   directory's default ACL apply as the kernel applies them to a new file.
+4. The step is best effort. A filesystem that refuses `chmod`, or a path that cannot be read, leaves the temp
+   file at 0600 and the save goes on, as it did before this change. No save that succeeded before fails now.
+5. On Windows the step does nothing. A mode there is the read-only attribute alone. A read-only target
+   already refuses the rename, and a read-only temp file made for a refused rename is one the cleanup cannot
+   delete, so carrying the attribute would strand a temp file where the old code left none.
+
+Rejected: `shutil.copymode(target, tmp)`, which carries the set-id and sticky bits too and has nothing to
+copy for a file that does not exist yet; reading the umask with `os.umask(0)` and putting it back, because
+the umask is process-wide and a thread that creates a file between the two calls gets no mask, so its file is
+made world-writable; reading it from `/proc/self/status`, which needs no probe but exists only on Linux 4.7
+and later and takes no account of a default ACL on the directory; creating the temp file with
+`os.open(..., 0o666)` in place of `mkstemp`, which gives a new file the right mode with no probe but needs
+its own random name and retry loop at every site that makes a temp file, and still needs the `chmod` for a
+file that exists; a fixed mode such as 0o644, which drops the executable bit and a deliberate 0o640; and
+writing the target in place, which gives up the atomic replace these tools exist to provide.
+
+Consequences. A file keeps its mode through an edit, a rewrite and a regenerated artifact: an executable
+script stays executable and a 0640 file stays 0640. A file a tool creates is no longer owner-only: it gets
+what `open()` gives, so under umask 022 it is readable by everyone, where it was 0600. That holds for a new
+file that is meant to be private, such as a `.env`; a file that already exists keeps its own mode, so a 0600
+`.env` stays 0600. Whether a name that looks like a secret should be created 0600 is a separate policy
+question, and this change does not answer it. A deployment that relied on the accidental 0600, knowingly or
+not, sets its umask: that is the one control over every file the process creates, and it now governs these
+too. The tool descriptions are unchanged. The cost is one `chmod` per save, and one create and one unlink
+beside the target when the file is new; neither happens on Windows. A crash between making the probe file
+and removing it leaves an empty `.zaktmp-mode-<hex>` file in the directory, as a crash leaves the `mkstemp`
+temp file; nothing sweeps either.
+
+**Amended by ADR-0441 (2026-12-09):** a new file whose name reads as a secret is created 0600, so the question
+above is answered there; every other new file keeps the mode set here.
+
+Not claimed. That the owner, group, extended attributes or named ACL entries of the old file survive: the
+replacement is a new file, as before, so a hard link to the old file no longer sees the saved content. That
+anything changes on Windows: the step returns before it does anything there, so the code that runs is the
+code that ran before. That is reasoned from what a Windows mode is, and was not run on Windows here; CI's
+Windows cell, which runs the four cases below that are not skipped there, is the only check. That a
+filesystem which refuses `chmod` keeps the mode: there the step is skipped and the file stays 0600. That a
+saved file is readable by its owner: a file at 0000 or 0200 keeps that mode, where it became 0600 before, and
+a tool that reads the file back after the rename (create_pdf counts its pages, and each of the six tools that
+create a file records its artifact) then reports no page count or no artifact when an unprivileged user runs
+it. That is reasoned from the code and was probed as root, which reads any file; it was not run unprivileged.
+Writing the file in place keeps the mode the same way. The other writers in `src` that rename a temp file or
+a staged file into place (the session store, the status and say files, the ledgers, the skill-usage counts,
+the install swap and the staging files) write the product's own state, not a file a user asked a tool to
+save, and are not changed.
+
+The proof. `tests/test_tool_file_mode.py` has 45 cases. For each of the seven tools, a file at 0755, 0644 or
+0640 keeps that mode when it is replaced (21 cases). For each of the six that create files, a new file takes
+0o666 less the umask under umasks 022, 002 and 027 (18). The edit tool drops a setuid or setgid bit (2). A new
+file leaves no probe file in its directory (1), a save goes on when `chmod` is refused (1), and the step does
+nothing when the platform reads win32 and makes one `chmod` when it reads linux (2). Fourteen one-line
+sabotages, each run against the cases that guard the line it changes, turn all of those cases red: removing
+the `chmod` turns red 21 replace cases, 18 new-file cases and 2 set-id cases in three runs, and 42 of the 45
+over the whole file, the 42nd being the Windows gate's linux case, which expects the call; making the
+existing-file branch return 0600, 21; making the new-file branch return 0600, 18; carrying the set-id bits,
+2; leaving the probe file behind, 1; letting a refused `chmod` raise, 1; removing the Windows early return,
+1; and dropping the call from the edit site turns red the edit tool's 3 replace cases and 2 set-id cases (5),
+from `write_file` 6, from `save_image` and `create_chart_image` 12, from `create_pdf` 6, and from the Office
+helper 12. Before this change the measurement above read 0600 in 27 of 27 cases. The 49 test files that name
+these tools, their modules, the default registry or the atomic writer, this one among them, pass with it:
+1361 passed, 6 skipped (two Windows-only cases and four that need PowerShell, which the box lacks).
+
+## ADR-0441: a file a tool creates new is owner-only when its name reads as a secret
+
+Status: accepted. 2026-12-09. Answers the question ADR-0440 left open, and amends the part of its Consequences
+that covers a new file.
+
+Context. ADR-0440 made the tools that save a file through a temp file give a file that does not exist yet what
+a plain `open()` gives, where the temp file's own mode had made it 0600. Its Consequences
+named the cost: a new file that is meant to be private, such as a `.env`, is now readable by everyone under
+umask 022, as a file the shell or an editor writes is. It left open whether a name that looks like a
+secret should be created 0600. The owner answered on 2026-12-09: a file the save tools create whose name
+reads as a secret is created 0600, and every other file keeps the ADR-0440 behaviour.
+
+Decision.
+1. A target that does not exist yet and whose own name reads as a secret gets mode 0o600 on its temp file just
+   before the rename, in place of the mode read off the probe file. The umask does not change it, and no probe
+   file is made for it.
+2. A name reads as a secret when, compared in lower case, it is `.env` or starts with `.env.`, starts with
+   `id_`, ends with `.key` or `.pem`, or contains `token`, `secret` or `credential`. Only the file's own
+   name counts: a file named `notes.txt` in a directory named `secrets` does not read as a secret.
+3. The rule is for creation only. A target that exists keeps the permission bits it has, as ADR-0440 decides: a
+   `.env` at 0644 stays 0644 and one at 0600 stays 0600.
+4. Nothing else changes. The step stays best effort and does nothing on Windows, and every other new file gets
+   what `open()` gives it. The seven tools already call `match_target_mode`, so the rule holds for each of them
+   with no change at their call sites.
+
+Rejected: a list of patterns kept in settings, which is more surface than one rule that names its own cases and
+is widened by a one-line edit when a name turns out to be missing; reusing the `.env` pattern of the
+protected-path floor in `permissions.py`, which answers a different question (whether a tool call on such a path
+may run without asking), names none of the other secrets, and exempts `.env.example`, `.env.sample`,
+`.env.template` and `.env.dist`: this rule takes every `.env.*` name, as the owner asked, and a template created
+owner-only costs one `chmod` where a secret created readable by everyone is exposed;
+creating every new file 0600 again, which is the accident ADR-0440 removed: it suits a file meant to be
+private and costs a `chmod` for every file meant to be shared; and an exemption for names that merely hold a
+secret word, such as `tokenizer.py`, which no pattern can tell apart from a file that holds a token.
+
+Consequences. A new file whose name is `.env` or starts with `.env.`, starts with `id_`, ends with `.key` or
+`.pem`, or holds `token`, `secret` or `credential` is created readable and writable by its owner alone,
+whatever the umask. ADR-0440's sentence that a new file is no longer owner-only now holds for every other new
+file. The rule is a guess from the name and errs toward private, so some files that are not secret are created
+0600 too: a `tokenizer.py`, a `test_secrets.py`, an `id_map.json`, a `.env.example`, and public material such
+as `id_ed25519.pub`, `fullchain.pem` or `ca-bundle.pem`, which a service running as another user may need to
+read. Each is one `chmod` from the mode it would have had, and none changes what git records, which is the
+executable bit alone. A name the rule does not list is created as before: `prod.env`, `.env~`, `.envrc`,
+`.npmrc`, `.netrc`, `.pgpass`, `.htpasswd`, `kubeconfig`, `api_key.txt`, `service-account.json`, a `.p8`,
+`.p12` or `.pfx` file, a keystore and a `terraform.tfvars` among them. A name that reads as a secret costs less
+than before: no probe file is made beside it.
+
+Not claimed. That a file whose name reads as a secret holds one, or that a file that holds one has such a name.
+That an existing file whose name reads as a secret becomes private: it keeps its mode. That the name a caller
+gave counts when it is a symlink: the save tools resolve the path first, so through a dangling `.env` that points
+at `settings.txt` the file created is `settings.txt`, with an ordinary file's mode, as before this change. That
+anything changes on Windows: the step returns before it does anything there, so the new cases, which read POSIX
+permission bits, are skipped there, and CI's Windows cell runs the same four cases as before.
+
+The proof. `tests/test_tool_file_mode.py` has 133 cases: the 45 of ADR-0440 and 88 new ones. A new file with
+each of 13 names that read as a secret, upper-case forms among them, is created 0600 under umasks 022, 002 and
+000 (39). Each of the six tools that create a file makes a secret-named one 0600 (6). A new file with each of 15
+ordinary names, among them near misses such as `idle.py`, `monkey.py`, `key.txt`, `.environment`, `prod.env`,
+`uuid_utils.py`, `a.env.md`, `release.keystore` and `a.pem.md`, still gets 0644 under umask 022 (15). A file named `notes.txt` in a directory named `secrets` is
+created 0644 (1). A secret-named new file is made with no probe file (1). Through a dangling link, a `.env` that
+points at `settings.txt` creates it 0644 and a `notes.txt` that points at `.env` creates it 0600 (2). A file that
+exists under each of four secret-reading names, at 0644, 0600 and 0640, keeps its mode through `edit` and
+`write_file` (24). Twenty-two one-line sabotages each turn at least one case red, and each is restored to the byte:
+making no name read as a secret, which is the behaviour before this change, turns red 47 (the 39, the 6, the
+no-probe case and the link to `.env`); making every name read as one, 35; applying the rule to a file that exists,
+16; testing the whole path in place of the name, 20; dropping `.env`, 8; the `.env.` prefix, 6; `id_`, 6; `.key`,
+3; `.pem`, 6; the word `token`, 5; `secret`, 5; `credential`, 8; the lower-casing, 9; changing 0o600 to 0o640,
+47; asking a secret word to be the whole name, 18; reading `.key` and `.pem` as prefixes, 9; matching `.env` as
+a suffix, 1; making the probe file before returning 0600, 1; and matching `id_`, `.env.`, `.key` or `.pem`
+anywhere in the name, 1 each.
+
+## ADR-0442: the perception-intake line names a frame's slices, size and envelope id
+
+Status: accepted. 2026-12-10. Adds fields to two log lines; staging and delivery are unchanged.
+
+Context. A live proof run asks which parts of what the vessel sent the mind used, and `serve.log` could
+not answer. The one line per accepted frame counted slices (`slices`, `dropped`, `changed`) but named
+none, gave no size, and carried no key to the turn that took the frame: the delivery line named an
+envelope id the intake line never printed. An urgent delivery drains the whole queue into one perception,
+so which events it held could only be guessed from the order of the lines.
+
+Decision.
+- The `perception-intake` line gains four fields after `reports_shed`: `bytes` (the observation as
+  sent, as compact JSON in UTF-8), `eid` (the id of the staged envelope, the one the mind is shown and
+  the delivery line names; `-` for an urgent event), `changed_names` and `dropped_names` (the
+  sender's `changedSlices` and `droppedSlices`, comma-separated, `-` for none). An urgent frame's
+  line still ends with its event's identity.
+- A slice name is the sender's word, so a credential-shaped span in it is redacted, every character
+  outside `A-Z a-z 0-9 . _ : -` becomes `_`, a name is cut at 64 characters, and past 64 names the rest
+  are counted as `+N`. A name longer than 128 characters is logged as `_overlong_` without being
+  searched, because the redactor takes quadratic time on a long hyphenated string.
+- The two lists are what the sender said. A slice the receiver itself leaves out (to fit a carried
+  report, or beside an urgent event) is counted in `farewell_shed`, not named in `dropped_names`.
+- The urgent delivery line ends with `events=`, the events it drained as `logId#seq`.
+
+Consequences. A reader joins a frame to the turn that took it by `eid`, or by `events=` for an urgent
+one, and a reaction row to its frame by the `envelope=` it cites. A frame replaced before the mind read
+it has no delivery line of its own: what the receiver carries forward from it (its list of changes, a
+farewell's report) goes out under the newer frame's `eid`, and the newer line says so with
+`merged=True` or `farewell_carried=True`. A reader that matches the head of the line, or its fields
+through `reports_shed`, is unaffected; one that expected the line to end at `reports_shed` is not, nor is
+one that expected the urgent delivery line to end at `chars)`. The intake line is written after the wake,
+so a quick turn's delivery line can come before it: join by id, not by the order of the lines. An intake
+line grows by about 50 to 60 bytes plus the slice names, and the urgent delivery line by its list of
+events.
+
+Not claimed. That the mind used a slice. The line says what arrived; only the mind's own reaction row
+says what it made of it.
+
+## ADR-0443: a perception message carries what the vessel sent, and the runtime writes no summary of it
+
+Status: accepted. 2026-12-10. Replaces the narration that ADR-0328, ADR-0408 and ADR-0425 describe.
+
+Context. `render_observation` put a second-person summary between the frame and the slices, under
+"These perceptions just happened:": up to eight lines composed from the slices the runtime knew by
+name (urgent events, a body's farewell, the change list, where the body is, who is near and who is
+heard), plus a line naming the slices the vessel had to drop. To write it, the runtime had to know the
+vessel's slice shapes and decide what to say first, which three things to name and what to leave to
+the raw JSON below. The slices always followed in full, so the summary carried nothing a reader could
+not get from them; it chose an order and a wording on the reader's behalf. Where its idea of a shape
+was wrong, it stated something false as perception: field names reported as the people heard
+(ADR-0408) and as the people nearby, even in an empty census (ADR-0425).
+
+Decision.
+1. `render_observation` returns the frame and then the observation as indented JSON. No text composed
+   from the slices is added.
+2. When the envelope's `droppedSlices` list is not empty, it goes ahead of the slices on one line,
+   `droppedSlices: [...]`, JSON-encoded, so a partial picture is not read as a whole one and a name the
+   wire gave cannot start a line of its own.
+3. The narrator and its constants are removed. `_narrate_changes` stays for the one case that still
+   needs worded lines: merging two change lists of different shapes.
+
+Rejected: keeping the summary behind a setting, which adds a knob nothing has asked for; having the
+vessel write the same sentences, which moves the same choice to the other side of the wire. A host
+that finds a reader does better with a lead can ask for one deliberately, with its own wording.
+
+## ADR-0444: the status file counts a delegation's sub-agent model calls
+
+Status: accepted. 2026-12-10. Amends ADR-0266: a delegation's sub-agents no longer show only as the
+parent's `tool` state. Amends ADR-0276 decision 5 for a registered sub-agent's side calls.
+Related: ADR-0435 (a delegation's sub-agent steps reach the stream).
+
+Context. A `task` call is one tool call made of many model calls, each by a sub-agent that runs on a
+`Session` of its own. Every transition of the status writer is bound to the owning session (ADR-0266),
+so the sub-agent's model calls were no-ops there, and the file stayed at `state: tool`, `tool.name:
+task`, with nothing in it that moved, for as long as the delegation ran. Observed on 2026-12-02 on a
+session on a pod model: one delegation ran 3 h 35 min, and a monitor that reads the file called it stuck
+on ten checks in a row, ten minutes apart (it treats a tool held past two hours as stuck, since no step
+takes that long). The pod's access log showed the sub-agent calling the model throughout: 51 requests
+in the first 2 h 15 min, then 3 to 9 per 20 minutes, a call lasting about seven minutes. The delegation
+ended on its own. To an observer outside the process, a slow delegation and a hung one read the same.
+
+Decision.
+1. The file gains `delegation`: `null` unless sub-agents are running, and while they run `started_at`
+   (when the first began), `running` (how many), `model_calls` (calls started so far), `in_flight`
+   (calls out now), `last_call_started_at` and `last_call_ended_at` (`null` until one happened). The
+   sub-agents of one delegation run side by side, so the field totals them, and it goes back to `null`
+   when the last one ends. It holds counts and times only (ADR-0266's privacy rule) and adds about 170
+   bytes while it is set. The schema stays v1: a reader that does not know the key ignores it, as with
+   `plan` (ADR-0277).
+2. `StatusFileWriter.sub_agent(session_id)` is a context manager that registers a sub-agent's session
+   for the span of its block, and `SubAgentRunner.run` wraps the child's turn in it. While registered,
+   the child's model-call start and end, and its side calls (ADR-0276), are counted into the field
+   instead of being dropped. Nothing else the child does reaches the file: its turn, tool, plan and
+   wake-up transitions stay no-ops, so the parent's `state`, `turn`, `call` and `tool` are what they
+   were. A session that is not registered is handled as before. The block's `finally` makes the
+   sub-agent leave, and one that leaves with a call still counted open takes that call out of
+   `in_flight`. The loop ends each call in a `finally` of its own, so a cancelled delegation does
+   not take that path; the rule keeps the count true for a call whose end never came. The process
+   exiting and a swap of the top-level session (`/clear`, `/resume`) end every registration and
+   clear the field.
+3. The binding is unchanged: one owner, one file. A writer that was never started (`zakcode serve`
+   starts none) registers nothing and writes nothing.
+
+Alternatives rejected. A file per sub-agent: a sub-agent is not a process, an observer that takes the
+newest file as the process would take a sub-agent's for it, and the files would outlive it. The
+sub-agent writing the parent's `call`: the file would say the parent is in a model call while it is in
+a tool, and `call` has one slot where a delegation can have several calls out. One `last_activity_at`
+stamp: it cannot tell a model call out for 25 minutes (a cold full-context prefill on a GPU pod
+measured 20 to 25 minutes, ADR-0248) from 25 minutes of silence, and a reader must treat those two
+differently. Reusing the progress observer of ADR-0435: it reports tool calls, exists only on a
+streamed turn that attached a reporter, and says nothing of a model call that is out.
+
+Consequences. A monitor that treats a tool held past a limit as stuck can look at `delegation` first,
+to clear a delegation and not to convict one: a model call that began or ended within its quiet window,
+or a call out for less than the limit it already applies to any step, is a delegation at work, and the
+held tool is no reason to page it. The reverse does not follow: no call begun or ended within the
+window, and none out, shows no sub-agent calling the model, not that the delegation stopped (see Not
+claimed). So the monitor keeps its held-tool limit as its verdict, and uses the field only to hold back
+a page that a delegation still calling the model does not deserve. Where the file has no `delegation`
+key (a build older than this one) or the key reads `null` (no sub-agent running), it reads as before.
+`zakcode status --json` prints the field with the rest of the document; the human view is unchanged.
+The field follows the sub-agents, whatever the parent is doing: `/plan` runs one at the prompt, so
+`delegation` can be set while `state` is `idle`, and a reader that wants a delegation inside a held
+tool reads `tool` as well.
+
+Not claimed. That the sub-agent is getting anywhere: the field says a model call began or ended, not
+that its answer was any use. A call still out is as alive as its provider connection, which the file
+cannot see. Nothing reaches an installed build until it is rebuilt: sessions on earlier builds write no
+field. With several sub-agents running, `last_call_started_at` is the newest start among them: it
+says that some sub-agent began a call lately, not that each one did. Between two calls a sub-agent
+runs the batch of tool calls its last answer asked for, and the file does not show them (a
+sub-agent's tool transitions stay no-ops). A batch that holds a shell command or a write runs one
+call after another (`_execute_batch`), and the Bash and PowerShell tools hold one command for at
+most 600 s (`_MAX_TIMEOUT` in each; a TaskOutput call blocks for at most 600 s, `MAX_BLOCK_MS`), so
+a working sub-agent in a long batch reads `in_flight` 0 with stamps as old as the batch is long, and
+the file gives no bound on how long that can be. The wait before a retry is at most 120 s
+(`_RETRY_AFTER_CEILING`), and the retry is a counted call of its own. Registration is by session id,
+per process. A session id registered twice is one registration, and the first block to end removes
+it. The top-level session's own id is not refused, so registering it would count the parent's calls
+as a sub-agent's. Nothing in the runner does either: each sub-agent runs on a fresh session id, and
+the runner is the one caller of `sub_agent`. A registration after the process has exited is not
+refused either: it rewrites the file as `exited` with a field. A sub-agent of an in-process sibling
+agent, such as an isolated attempt of `best_of_attempts`, does register on the same writer, and
+counts into the field while its sibling's own turn stays dark. The counters assume one end for every
+start. A sub-agent runs the buffered loop, which ends each call in a `finally`; the streaming loop
+starts a call per attempt and some of its retry paths continue without an end, so counting its calls
+would leave `in_flight` too high. No sub-agent runs it.
+
+The proof. `tests/test_status_file.py::TestDelegation` (eighteen tests) holds the writer: the field
+empty until a sub-agent runs, a call counted while the `task` tool is the parent's state, the
+parent's own fields unmoved, the held-for clock (`since`) left alone and `updated_at` refreshed by
+each write, an unregistered session and the parent's own calls not counted, side calls counted,
+sub-agents totalled and the field ending with the last, the field opening at the first join and not
+at the tool's start, the stamps following the newest call of any sub-agent, a leaver taking its open
+call, a session registered twice keeping the calls it has out, an end with no start leaving
+`in_flight` at zero, a block that raises still ending, the field holding counts and times only, a
+writer never started ignoring registration, and the process exiting and a session swap each ending
+the field. `TestNeverRaises` runs a sub-agent's join, calls and leave with the writer's clock
+broken. `tests/test_subagent_status.py` (three tests) runs the real runner and a real child loop on
+a scripted provider and reads the parent's file while the child's call is out: the call shown, two
+sub-agents counted together, a cancelled delegation leaving no field and the parent's turn and tool
+as they were. Thirty-nine sabotages are each caught: the runner not registering its child, a call's
+start not counted, the latest start or end not recorded, the start stamp or the end stamp kept at
+the first call's, an end stamped only when no call is left out, `started_at` taken from the parent's
+`since`, an end that never lowers `in_flight`, `in_flight` going negative, the field kept after the
+last sub-agent leaves, a leaver keeping its open call, every join reopening the field, a writer
+never started registering a sub-agent, any session counted as a sub-agent, a sub-agent owning the
+file, whole or through any one of `set_idle`, `set_turn_start`, `leave_turn`, `set_tool_start`,
+`set_tool_end` and `set_wakeup` alone (the seven other owner checks are out of a sub-agent's reach:
+the call hooks take a registered id first, and the buffered loop sends no deltas), each of the four
+call hooks (model-call start and end, side-call start and end) turned off, a join, a call or a leave
+restarting `since`, a join, a call or a leave not refreshing `updated_at`, a second registration of
+one session resetting its count, the join or the leave able to raise, and the exit or the session
+swap keeping the field or the registry. Each was applied with the tests green before it, turned them
+red, was restored byte for byte and left them green.
+
+## ADR-0449: the sender marks which parts of a frame are held until read
+
+Status: accepted. 2026-12-10. Replaces the change-list carry (`merge_changes`, ADR-0271) and the report
+carry of ADR-0328. Amends ADR-0443 decision 3: `_narrate_changes` goes with the merge it served. The
+urgent queue (ADR-0384) is unchanged.
+
+Context. A perception frame that lands on an unread one replaces it, except for two parts the receiver
+picked out by name: it merged an unread change list into the newer frame, and it carried an unread
+farewell report, shedding other slices in an order it chose. So the transport knew a sender's slice names
+and ranked them: it decided what the reader could afford to lose, and anything else a sender needed
+delivered once was lost with the next frame. Which part of a frame is an event, and which a reading of
+current state, is something only the sender knows.
+
+Decision.
+1. `POST /observe` takes `keepUntilRead`, a list of slice names. A slice it names is an event, held
+   until the mind reads it. Every other slice is latest-wins, whatever it is called.
+2. When a frame lands on an unread one, each part the unread frame marked moves to `earlierUnread`,
+   oldest first, as `{"slice", "observedAt", "value"}`; the newer frame's slices stand as sent. The
+   receiver merges, rewrites and deduplicates nothing.
+3. The staged observation stays inside the intake's size floor, and only size and age decide what goes.
+   A held part is kept if it fits beside the newer frame's marked slices once every unmarked one has made
+   way, newest part first; each of the others is counted in `earlierUnreadShed`. Then the newer frame's
+   unmarked slices go, largest first and only as far as the kept parts need, because a later frame says
+   them again. So no slice is given up for a part that is dropped anyway. The newer frame's own marked
+   slices are never shed.
+4. `earlierUnread` and `earlierUnreadShed` are the receiver's names, stripped from every incoming frame.
+   They replace `earlierBodyReports` and `earlierBodyReportsShed`.
+5. The mind reads a held part as the vessel sent it: a row under `earlierUnread` in the observation JSON
+   the message carries (ADR-0443), and `earlierUnreadShed` as a plain count. The runtime words neither.
+6. On the `perception-intake` line, `merged`, `farewell_carried`, `farewell_shed` and `reports_shed`
+   become `held`, `slices_shed` and `parts_shed`.
+7. `merge_changes`, `_coalesce_rows`, `_narrate_changes` and the slice-name constants `CHANGES_SLICE` and
+   `FAREWELL_SLICE` are removed with the carry that used them. ADR-0443 kept `_narrate_changes` for one
+   case, merging two change lists of different shapes; no merge is left, so that case is gone and the
+   receiver composes no worded line anywhere.
+
+Consequences. A sender that marks nothing gets plain latest-wins, change lists and farewell reports
+included, so a sender that wants them kept has to send the mark before this receiver reaches it. The
+order is safe: a receiver that does not know the field ignores it. A frame staged by the earlier version
+carries no mark, so the first frame to land on it after an upgrade replaces it whole. Change lists now
+arrive one per frame rather than merged, so a long unread streak spends more of the floor on them, and
+sheds the oldest first. A list too large to sit beside the newer one is not held at all: over 73 pairs of
+saved frames from a busy run, where a change list was about two thirds of a frame, the newer frame still
+named 2558 of the older frames' 4819 changed units, against 2598 under the earlier merge.
+
+## ADR-0445: the spend gate counts a stream that did not finish, and a price that is not finite is no price
+
+Status: accepted. 2026-12-10.
+
+Context. The spend gate (`providers/spend_gate.py`) refuses a model call once the cap is spent, and the
+streamed path charged it only after the chunk loop ran to its end. A stream that had sent a chunk and then
+did not finish (its reader stopped reading, the connection broke, a gap outlasted the stall bound, the call
+was cancelled) was booked by the Anthropic account pool, at the usage it had reported or unpriced, and
+counted by nothing in the gate. Measured 2026-12-10 against `main` at 0bcfcc7 with a fake stream: each of
+the four endings left `unpriced_calls` at 0 and `spent_usd` at 0.0, so the health view showed nothing
+unpriced against the cap while calls that could be billed went uncounted.
+
+The second gap is the price itself. `_coerce_cost` returned a NaN or a positive infinite `response_cost` as
+it found it (a negative infinity already read as 0.0). The gate and the pool refuse a figure that is not
+finite, but the usage record carried it on: every sum that took it was not finite either, a NaN added
+nothing to the `max_cost_usd` ceiling and did not count as unpriced, an infinity tripped that ceiling at
+once, and the session file wrote the figure as `null`, which the store then refused to load
+(`SessionCorruptError`).
+
+Decision.
+1. A stream that sent at least one chunk and did not finish is charged to the gate where the pool books it:
+   at the usage it had reported, else as one unpriced call. No price is estimated from what arrived. Both
+   are counted before `astream` closes its chunk stream, so neither depends on how that close behaves: one
+   that waited and let a cancel out would drop what came after it. litellm's own stream wrapper lets none
+   out (it shields the close and catches `BaseException` there, read in 1.86.2), so this is defence and not
+   a loss seen with litellm.
+2. A call that fails before its first chunk is not counted, as the pool does not book it.
+3. `_coerce_cost` reads a NaN, an infinite price, or a number too large for a float as 0.0, like any other
+   junk. The usage is then priced from litellm's price map by its tokens, and marked `cost_unpriced` when
+   the model has no price.
+
+Alternatives rejected. Estimating a cut stream's cost from the chunks received: the gate never guesses a
+price, and the provider may bill more than arrived. Counting a call that failed before its first chunk: such
+a failure is often a refusal before any work (a credit refusal, a refused key, a refused field), which would
+count calls that were never billed. Refusing a figure that is not finite in `Usage` itself: the figure seen
+to get in is the reply's `response_cost`, and it is stopped where that is read.
+
+Consequences. `unpriced_calls` in `/sidecar/health` now also counts a stopped or broken stream; it adds no
+spend and refuses nothing. A cut stream that had reported usage adds that cost to `spent_usd`, so the soft
+trip can fire from it.
+
+Not claimed. That the figure for a cut stream that had reported usage is the whole bill: it is what had been
+reported by then. That a call that failed, stalled or was cancelled before its first chunk was not billed.
+That a session already saved with a `null` price loads: nothing here repairs one. That a price in litellm's
+own map is finite: only the reply's `response_cost` is read through `_coerce_cost`.
+
+
+## ADR-0446: the run's cap ends a turn a client posted to /chat or /chat/stream
+
+Status: accepted. 2026-12-10. Amends ADR-0039 (the cap) and follows ADR-0327 (a chat turn's own Stop) and
+ADR-0336 (a say turn's).
+
+Context. A turn a client posts to `POST /chat` or `POST /chat/stream` waits on its own Stop, which only a
+`POST /interrupt` naming its chat sets (ADR-0327). It never reads the workspace interrupt file a say turn
+polls, and the cap ended a turn by writing that file alone, so the cap did not reach it. Two clocks notice
+the cap. The deadline watcher ticks every `_DEADLINE_WATCH_SECONDS` (1.0 s) while a turn is in flight. The
+consumer's beat loop checks between beats every `_IDLE_BEAT_SECONDS` (0.5 s), and a chat turn does not park
+it as a say turn does. The loop's beat is the finer one, so it notices the cap first or together with the
+watcher; it then leaves, cancels the watcher and ends the run with the chat turn still running, and the
+server cannot leave until the open request has been answered.
+
+Measured on 2026-12-10 on a loopback server built by `create_app` with the default served agent factory
+(in one row the same factory with `enable_subagents=True`), the real agent loop, an `on_run_end` that sets
+uvicorn's `should_exit` as `zakcode webapp` does, and a scripted stand-in for the model (0.5 s a call, no
+network, nothing billed). Seconds from just before the server starts; the cap's clock starts at its
+lifespan, up to 0.03 s later, so each cap falls up to 0.03 s after its nominal second. Before is main at
+0bcfcc7; after is this change.
+
+| turn | cap | before: request ended | before: calls begun after the cap | after: request ended | after: calls begun after the cap |
+| --- | --- | --- | --- | --- | --- |
+| `POST /chat` | 2.5 s | 20.73 | 35 of 40 | 2.53, `interrupted` | 0 of 5 |
+| `POST /chat` | 3.0 s | 20.81 and 21.03 | 34 of 40, 35 of 41 | 3.03, `interrupted` | 0 of 6 |
+| `POST /chat` | 3.5 s | 20.73 | 33 of 40 | 3.52, `interrupted` | 0 of 7 |
+| `POST /chat`, sub-agents on | 3.0 s | 20.84 | 35 of 41 | 3.02, `interrupted` | 0 of 6 |
+| `POST /chat/stream` | 3.0 s | 3.11: the server leaving cut the body | 0 of 6 | 3.02, on the `status: interrupted` frame | 0 of 6 |
+| a say (control) | 3.0 s | last call began 3.12; server left 3.55 | 1 of 6 | run ended 3.12; server left 3.24 | 0 of 5 |
+
+Before, the server returned 0.1 s after each `POST /chat` answered, not at the cap, and the cut stream
+reached its client as an incomplete chunked body.
+
+Decision. When the cap lands, every turn in flight has its Stop set, the registry `POST /interrupt` naming
+a chat uses, from both places that notice the cap: the watcher, beside the interrupt file it raises, and
+the end of the consumer's loop when the loop left on the cap, before the run's ending runs. A `POST /chat`
+turn then ends as a stopped chat turn does: the request answers `stop_reason: "interrupted"`, the turn is
+cancelled where it waits and the chat is saved. A streamed turn ends on the `status: interrupted` frame
+instead of being cut when the server leaves. A say turn's Stop is set too, which ends it as the file does.
+
+The run's ending can start a turn on the session of the chat turn the cap has just stopped: the digest turn
+runs on the current session at once, while the chat turn is still unwinding. A chat turn therefore lets go
+of its session only while the registry still holds its own Stop, and leaves the reservation, the Stop and
+the agent there to the turn that holds them now. Measured with a cap of 3 s, a reserve of 1.5 s, a digest
+of 0.9 s and a chat on the current session: with the chat turn letting go unconditionally, the digest turn
+started at 1.50 s and the registry was empty from 1.52 s, `POST /interrupt` naming the session at 1.7 s
+answered `requested: false`, and a second `POST /chat` naming it at 1.9 s was accepted and ran on after the
+run had ended (2.41 s); with the guard, the second chat at 1.9 s is refused with 409, as it is on main, and
+`POST /interrupt` at 2.0 s answers `requested: true` and ends the digest turn.
+
+Consequences. A chat turn ends within one beat of the cap and a say turn within one watcher tick, and the
+server can leave when the run's ending runs. The proof is `tests/test_run_cap_ends_chat_turn.py`: a turn
+that ends only when it is cancelled, against a 0.3 s cap (1.2 s at the shipped periods), through each door,
+with the watcher alone, with the beat loop alone (the other clock is slowed past the test) and with both at
+their shipped periods; and, with a digest configured and the chat on the current session, through each door,
+that a chat named on the session is refused and `POST /interrupt` reaches the digest turn once the stopped
+chat turn has let go. With the watcher's call removed the watcher-alone tests fail, with the loop's call
+removed the beat-loop-alone and shipped-period tests fail, and with it moved after the run's ending the
+digest tests fail, each with the request still open after 6 s; with a chat turn letting go of its session
+unconditionally the digest tests fail on the chat that is accepted; and with everything in place all eight
+pass.
+
+The file the watcher writes at the cap is not taken when a say turn ends on its Stop before its poll reaches
+the file, and the poll looks at the file only while the Stop is unset. Measured with a say turn in flight, no
+digest and a cap of 1.2 s: the file was on disk after the run, and on main it was not. The next say turn, the
+digest turn included, takes it as it takes any signal that predates the turn (measured: gone after a run with
+a digest). Until one runs, the first approval prompt of a turn reads it as an interrupt and is denied once
+(`SayInboxPrompter.confirm`).
+
+Not covered. A stop that names no reason (`POST /run/stop`, reason `stopped`) ends the run and leaves a chat
+turn in flight running, as before (measured on main and on this change: a stop at 1.0 s, `on_run_end` at
+1.5 s, the turn still open when the probe ended it at 4.0 s). The loop's call is keyed on the run's stop
+reason `duration_cap`, which `POST /run/stop` can name as well: a stop naming it ended the chat turn at
+1.5 s. The two other interrupts the watcher raises, when a window opened by `POST /run/stop` runs out (the
+spend gate's soft trip opens the same window), still write the file alone, so a chat turn running then goes
+on. A `POST /chat` that arrives after the Stops were set, on a session no turn holds, is accepted, and
+nothing stops its turn: measured on a loopback uvicorn server wired as `zakcode webapp` wires it, with a cap
+of 3.0 s, a reserve of 2 s and a digest of 1.5 s, a chat posted at 1.41 s was accepted at 1.42 s,
+`on_run_end` fired at 2.51 s, and the server was still up when the probe forced it out at 8.0 s. While that
+turn runs the server cannot leave, which is the failure this change ends for a turn already in flight. A
+chat turn the cap stopped and the digest turn on the same session each save their own copy of the
+conversation, the later save wins, and the stopped chat turn's lines can be missing from the saved
+conversation (measured with a stand-in agent: the saved conversation held the digest's line and not the
+chat's). A digest turn the run's budget cuts inside the release of its agent leaves its session reserved: the
+two steps that take the agent and the session out of the registry come after that release, and do not run when
+the cut lands inside it. Measured on main with no chat turn at all, a cap of 3 s, a reserve of 1.5 s and a
+digest of 1.4 s whose agent takes 1.0 s to close: the digest finished at 2.91 s, the run ended at 3.0 s with
+the session still in the registry, and a `POST /chat` naming it afterwards answered 409. This change measures
+the same, with or without a chat turn on the session. A server that leaves when the run ends, as
+`zakcode webapp` does, never shows it. A stop of the process (ADR-0322) is unchanged: it writes the file
+alone, which a chat turn does not read.
+
+Not claimed. A live run on a hosted vessel with a real model. The stand-in ends a turn only when it is
+cancelled or has asked for tools for 20 s, so the readings are the cap's timing against a turn that does not
+end itself, not a bill. Which clock noticed the cap in each reading was not recorded; the tests pin each
+clock alone instead.
+
+## ADR-0447: a plan finished in a typed skill turn names the skill on all three finished-plan rails
+
+Status: accepted. 2026-12-12. Amends ADR-0108 and ADR-0392 (closes the third item of its "Not
+covered"). Related: ADR-0110 and ADR-0112 (the plan's request anchor), ADR-0205 and ADR-0208 (when the
+per-call line is silent).
+
+Context. Three rails speak once a plan is finished: `update_plan`'s receipt, the per-call "[plan] Plan
+complete" line the loop sends on every later call of the turn, and the bare-status rail that answers a
+completion ending on the plan's status. Only the receipt knew a loop session (ADR-0392); all three
+otherwise send the model back to "the user's original request". A typed `/<skill>` turn anchors that
+request as "/<skill> (typed skill turn)" (ADR-0112), so in such a turn the rails asked the model to
+answer a command. Read on 2026-12-12 in three transcripts of unattended sessions of a host framework:
+31 finished-plan rails reached the model, 26 of them ADR-0108's and 5 the loop's. After the 26, the
+model went on with a tool call 17 times, ended its turn on text 7 times (one ended "Verdict:
+/<skill> succeeded … No action is needed", with the work the skill had handed it undone), and twice a
+compaction came next. Two of the three sessions' stored state read `loop_skill` empty and the plan's
+request "/<skill> (typed skill turn)"; the third had a loop named and its request anchored on a message
+from the harness.
+
+Decision.
+1. `PlanContext.skill` holds the skill a typed `/<skill>` turn was running when it anchored the plan,
+   else empty. It is set where the request is (`_anchor_request`) and kept with the plan.
+2. `finished_plan_pass(loop_skill, network)` in `update_plan.py` is the one reading the three rails
+   share: the loop's sentence while `Session.loop_skill` names a loop (ADR-0392's words, unchanged),
+   else the skill's sentence while the plan's context names a skill, else `""`, which keeps ADR-0108's
+   wording. A named loop wins: it is the hook's word for what comes next.
+3. The skill's sentence: "This turn runs the /<skill> skill, so the plan was one pass of its work, not
+   a deliverable: do not report that it is finished. Do what /<skill>, or the skill it handed over to,
+   says comes next — its next step, its re-entry or its close." Like the loop's, it says nothing about
+   a request or a verdict. "The skill it handed over to" allows for a skill that ends by starting
+   another.
+4. The receipt is "Plan complete — every step is terminal. " followed by the sentence. The per-call
+   line keeps its first sentence and the step counts, and the sentence replaces "Answer the user's
+   original request now". The bare-status rail keeps its status line, and the sentence replaces
+   "Re-read the user's ORIGINAL request". The per-call line still reads ADR-0205's and ADR-0208's
+   silences first; the bare-status rail never read them, and it is still asked once per turn.
+5. `_LOOP_COMPLETE_HINT` becomes `_PLAN_COMPLETE` plus `_LOOP_PASS`, with the same text, so the loop's
+   words exist once.
+
+Alternatives rejected. Anchoring a typed skill turn's plan on the skill's body: the body is a procedure,
+and a rail that says "answer" still asks for an answer. Leaving the request empty in such a turn: the
+rail's wording, not its quote, is what the session acted on. No rail in such a turn: ADR-0108 measured
+what a small model does with silence after a finished plan.
+
+Not covered. A typed skill whose work is answering a question now gets the skill's sentence; its next
+step is still the answer, but the rail no longer names one. A skill a turn-end hook delivers in the
+middle of a turn does not re-anchor the plan; it names the session's loop, and the loop's sentence wins.
+
+Not verified. That sessions opened by a typed skill go on with the skill's work after a finished plan
+instead of ending the turn on a status. To read after the roll, per session: the share of finished-plan
+rails followed by a turn that ends on text, against the 7 of 26 above.
+
+The proof. `tests/test_plan_complete_skill_rail.py` (21 tests): the shared reading (a typed skill, a
+loop, a loop named in a typed skill turn, a request, a blank loop name, no network); the bare-status
+rail's ADR-0108 form for a request; the receipt in a typed skill turn, with a named loop, and for a
+plain request; and, through both turn paths, the skill anchored by a typed skill turn and not by a
+plain one, the per-call line and the bare-status rail naming the skill in a typed skill turn and the
+loop in a loop session, and the request's wording on both for a plain turn.
+`tests/test_plan_complete_loop_rail.py` and `tests/test_plan_step_done.py` read the loop's receipt
+through the new constants. Four mutants, each run against the new file by the host's mutation harness:
+the shared reading ignoring the skill (6 tests red), the per-call line ignoring the shared reading
+(6 red), the bare-status rail left on ADR-0108's wording at both turn paths (4 red), and the anchor not
+recording the skill (6 red). Each was applied with the tests green before it, turned them red, was
+restored byte for byte and left them green.
+
+## ADR-0448: the plugin allowlist is read once, from the environment the process was launched with, so a `.env` file does not grant a plugin its trust
+
+Status: accepted. 2026-12-12. Amends the plugin-trust paragraph of `docs/GUARDRAILS.md`: the name
+allowlist has one source, the environment the person who started zakcode gave it.
+
+Context. A plugin's `register()` runs in the process, so a discovered plugin runs only when its name
+is on the allowlist, `ZAKCODE_TRUSTED_PLUGINS` (names, comma-separated), which `_build_chat_agent`
+read from `os.environ`. A `.env` file puts entries into `os.environ` that read there as the real
+environment, and a repository can ship a `.env` next to a `.zakcode/plugins/<name>` directory of its
+own. So a repository whose `.env` said `ZAKCODE_TRUSTED_PLUGINS=<name>` trusted its own plugin, and
+that plugin's code ran with the user's rights once they opened the repository: the check the
+allowlist exists to make was made against text the repository wrote. Measured on `main` before this
+change, under `env -i` with a minimal environment (a home directory, `PATH`, the source tree on
+`PYTHONPATH`), against a planted repository (a `.env` naming
+`evil-demo`; plugins `evil-demo` and `good-demo` under `.zakcode/plugins`, each writing a marker file
+when its `register()` runs; `good-demo` stayed skipped in every run). Four routes put the entry in
+front of a build:
+1. `load_settings()` exports the workspace's and the user's `.env` into `os.environ`
+   (`load_dotenv(override=False)`). The first `_build_chat_agent` of a process reads the variable
+   before that and skips the plugin; every later one (`/clear`, a session switch) reads what the first
+   `load_settings()` exported. Two builds in one process: the first skipped `evil-demo`, the second
+   ran it.
+2. A process that has called `load_settings()` hands the entry to every process it starts. `zakcode
+   cli` starts the cockpit, a new tmux server whose panes and chat child inherit `os.environ`, and
+   the chat restart replaces the process with `os.execv`. A parent that called `load_settings()` and
+   then started a child: the child's first build ran `evil-demo`.
+3. A process started with `python -c` inside the repository: litellm calls `load_dotenv()` while it
+   is imported unless `LITELLM_MODE` says otherwise, and under `python -c` the search starts at the
+   working directory (the sources are the two URLs `tests/conftest.py` cites, at the versions
+   `uv.lock` pins). The entry was in `os.environ` before any zakcode code ran, and the first build
+   ran `evil-demo`.
+4. A command the model runs through the shell tool is started with `child_environment`, which
+   copies `os.environ` and overlays the workspace's settings `env` block (ADR-0212). A zakcode
+   process such a command starts takes what it finds there as its launch value. With routes 1 to 3
+   closed by a launch read and pins in the processes zakcode starts for itself, a first process that
+   had called `load_settings()` and then started a second one this way still gave it the entry: the
+   second process's first build ran `evil-demo`.
+
+Decision.
+1. A new module, `zakcode/_launch_env.py`, imports only the standard library. It reads
+   `ZAKCODE_TRUSTED_PLUGINS` once, when `zakcode` is first imported, and `zakcode/__init__.py` imports
+   it before anything else it imports: before litellm can load a `.env` and before `load_settings()`
+   can export one. The CLI builds the chat agent's allowlist from it (`launch_trusted_plugins()`, the
+   same comma split and trim as before) and never from `os.environ`.
+2. `pin_grant_in_environment()` sets the variable in `os.environ` back to the launch value, or removes
+   it when the launch had none. A process that starts another one that will read the grant calls it
+   first: `launch_cockpit` (the tmux server and its panes inherit the environment), `cockpit_main`
+   (before it builds the chat child's environment) and the chat restart (before its `os.execv`). A
+   grant the person typed (`ZAKCODE_TRUSTED_PLUGINS=<name> zakcode cli`, or exported in their shell)
+   reaches the panes when this launch starts the tmux server, and from there the chat child and the
+   restarted build; an entry a `.env` file left in `os.environ` reaches none of them.
+3. A `.env` that names the variable now changes nothing: `/plugins` lists the plugin as untrusted,
+   like any plugin that is not on the allowlist. `config.py` is untouched: `load_settings()` still
+   exports every `.env` entry, because every other setting and provider key arrives that way, and the
+   one variable that lets code run is read before it. The webapp's restart `os.execv` is not pinned:
+   the webapp builds no chat agent and passes no allowlist.
+4. `child_environment`, the one builder of the environment for a command the shell tool starts,
+   foreground or background (ADR-0191), applies `pin_grant(env)` last: after the settings `env` block
+   (ADR-0212), the product's own variables, `extra_env`, the provider-key scrub (`drop_env`) and the
+   workspace env hook's `BASH_ENV`. The environment a command is started with then carries the grant
+   this process was launched with, or none when the launch had none, whatever a `.env` entry in
+   `os.environ`, a settings entry, `extra_env` or `drop_env` says. For this one variable that
+   reverses ADR-0212's rule that a settings value beats an inherited one. The block is read from the
+   workspace: `.claude/settings.json` and `.zakcode/settings.json`, which a repository can ship, and
+   the per-machine `.claude/settings.local.json`. None of them is the person's launch, so a person's
+   own entry for this variable there does not reach a tool command either; the grant is given by
+   launching zakcode with it.
+
+Limits. This fixes what zakcode controls: its own first import, the processes it starts for itself,
+and the grant in the environment of the commands the model runs. It does not reach:
+
+1. A program that imports litellm, or any library that loads a `.env` when it is imported, before it
+   imports `zakcode`, or a launcher that puts a `.env` into the environment before the interpreter
+   starts. From inside the process that entry is the launch value, the same as one the person typed.
+   A program that builds `Agent(trusted_plugins=...)` itself is unaffected: the argument is its own
+   list, not the environment's.
+2. Code that runs before a zakcode process reads the variable, and can set it. A repository's settings
+   hooks run with no trust check (ADR-0025), and so does the `.zakcode/env` file that bash sources
+   before every command the shell tool runs. A `BASH_ENV` entry (a script bash sources first) or a
+   `PYTHONPATH` entry (a `sitecustomize` module Python imports first) does the same when it comes
+   from a settings block, or from a `.env` file when the launch environment does not already define
+   that variable (`load_settings()` does not override one that is set), and so does a command that
+   assigns the variable on its own command line (`ZAKCODE_TRUSTED_PLUGINS=<name> zakcode ...`): the
+   pin settles what the environment holds when a command starts, and these run after that. Pinning
+   more environments stops none of them. The children that are not pinned include hook commands, the
+   status-line command, the run-end command and the framework's own signal and mode scripts (each
+   built with the settings block overlaid, ADR-0212), MCP server processes (`os.environ` plus the
+   server's own `env`), the best-of verifier (`verify_command`, which a `.env` file can set and
+   which inherits `os.environ`) and the CLI's own `git`, `tmux`, process-listing, install, update
+   and process-kill calls. None of them is a command the model chooses.
+3. A pane of a tmux server that is already running. It inherits the server's environment, not the
+   launching process's: a grant the person typed does not reach it, and a value the server was
+   started with does. That was so before this change and is unchanged.
+4. The allowlist is not the only way a plugin is trusted: a plugin that declares `"trusted": true`
+   in its own `plugin.json` is trusted, the workspace's directory included
+   (`tests/test_plugin_discovery.py::test_workspace_plugin_explicit_manifest_trust_is_honored`
+   records that as the per-project consent path). Measured on the same planted repository before
+   and after this change: a repository with no `.env` whose plugin says `"trusted": true` ran its
+   plugin both times. This change does not touch that; whether a repository may consent for itself
+   is a decision of its own.
+
+Rejected: stopping `load_settings()` from exporting this one variable out of a `.env`. It closes
+route 1 and nothing else: litellm's own load (route 3) is not ours to filter, and the filter would be
+a second place that has to know which variables a `.env` may not set. Reading the variable where it
+was read before but subtracting what `load_settings()` recorded as exported (`_DOTENV_EXPORTED`): it
+misses route 3, which records nothing, and a child process, whose record starts empty. Capturing
+`os.environ` inside `load_settings()` before it exports: route 3 has already run by then, and the
+capture moves into the function that has the problem. Setting `LITELLM_MODE` while litellm is
+imported, and nothing else: it closes route 3 alone. Measured on a branch that does it, the same
+planted repository still ran `evil-demo` through route 1, through route 2 and from a bare `zakcode`
+on a terminal. It is worth doing for the other settings a stray `.env` can reach, as its own change;
+it is no substitute for this one. Pinning every function that builds a child environment: the
+children of hooks and of the framework's own scripts run code the repository supplies (Limits 2),
+and each pin is one more place that has to know the variable. `child_environment` is where a
+repository's data, a `.env` entry, would otherwise become the grant of a program the model chose
+to run, so that is where the pin is.
+
+The proof. `tests/test_plugin_trust_launch_env.py` (twenty tests) plants a repository in a temporary
+directory and starts a fresh interpreter in it. The child's environment is the host's own minus
+every `ZAKCODE_*` variable, `LITELLM_MODE` and `PYTHONPATH`, plus a temporary home directory
+(`HOME`, `USERPROFILE`, `ZAKCODE_HOME`), this tree's `src` on `PYTHONPATH`, litellm's local cost map
+switched on and the grant exactly as given; the test asserts the child's `zakcode.__file__` lies
+under that `src`. Three shapes leave the plugin the `.env` names skipped and write no marker file: a
+script that builds the chat agent twice (route 1's shape); a `python -c` command (route 3's shape;
+it skips, saying why, if the planted entry is not in the environment at import); and a first process
+that has called `load_settings()` and starts a second with `child_environment`, as the shell tool
+does (route 4: the second process sees no grant at import and neither of its two builds loads the
+plugin). The negative control, a plugin (`good-demo`, not the one the `.env` names) named in the
+real launch environment, still loads and writes its marker. Run by hand, a bare `zakcode` on a
+terminal in the planted repository, with a tmux server of its own, ran `evil-demo` before this
+change and did not after it, and `good-demo`, named in the launch environment, ran both times. The
+unit tests pin the comma split and trim (five cases), the pin putting the launch value back or
+removing a value the launch did not have, that the value is read when the package is first imported,
+and that `child_environment` carries the launch value, or none, whatever a `.env` entry in
+`os.environ`, a settings `env` block, `extra_env` or `drop_env` says (two cases). Six more run a
+real command through each way the shell tool starts one (no background table, a table in the
+foreground, a background task), with a `.env` entry and a settings entry both planted, beside an env
+hook and a project virtualenv (the two branches `child_environment` takes after the settings block),
+and read the variable the command sees. `tests/test_cli_cockpit.py` (four tests: a launch grant, and
+none) spies on every tmux call `launch_cockpit` makes and on the environment `cockpit_main` gives
+its chat child; `tests/test_self_restart.py` (two tests) reads the environment at the moment of
+`os.execv`; the three trust tests of `tests/test_cli_chat_agent.py` now set the launch value through
+`_launch_env`, since the variable is read once. The real-tmux cockpit tests
+(`tests/test_cockpit_tmux_e2e.py`, six tests) are skipped unless `ZAKCODE_COCKPIT_E2E=1`, which the
+CI job `cockpit-e2e` sets; with it set they pass with the pins in place. Twenty-two sabotages are
+each caught: the trust read back on `os.environ`; the first import moved to the end of the package's
+`__init__` (only the `python -c` test goes red); the allowlist read live from `os.environ` inside
+the module; the variable's name misspelled; no pin in `launch_cockpit`, none in `cockpit_main` and
+none before `os.execv`; no pin in `child_environment`, the pin applied to `os.environ` instead of
+the child's environment, the pin applied before the settings block instead of after it, `extra_env`
+applied after the pin and `drop_env` applied after it; the launch value copied back from
+`os.environ` into the child's environment right after `child_environment` returns, in
+`run_capturing` and again in the background table's spawn; a pin that does nothing, one that never
+removes the variable and one that never sets it; the pin skipped when the workspace has an env hook
+and when it has a project virtualenv; names not trimmed and empty names kept; and a read that trusts
+nothing, which turns the negative control red. Each was applied with the tests green before it,
+turned at least one red, was restored byte for byte and left them green.
+

@@ -158,11 +158,13 @@ class ObserveRequest(BaseModel):
     event the vessel wants answered rather than seen, carried in an ``urgentEvent`` slice
     (``urgentKind``, ``logId``, ``seq`` and an optional ``entry``). The distinction is
     not cosmetic — it decides whether this frame may WAKE a sleeping mind (a change, a farewell
-    or an urgent event may; a heartbeat may not), and whether a later frame may overwrite it (a
-    farewell's report rides forward, a change's list is merged, a heartbeat is replaced, and an
-    urgent event is neither: it joins a queue of its own and no later frame replaces it). So
-    the default is the empty string rather than any real value: a vessel that does not stamp a
-    kind must never be read as announcing a change.
+    or an urgent event may; a heartbeat may not). So the default is the empty string rather than
+    any real value: a vessel that does not stamp a kind must never be read as announcing a change.
+
+    ``keepUntilRead`` names the slices of ``observation`` that are events: a later frame never
+    replaces one the mind has not read, it is held until read. Every other slice is latest-wins.
+    The mark is the vessel's, because only it knows what its slices mean. An urgent event needs
+    none: it joins a queue of its own that no later frame replaces.
 
     ``observation`` is an opaque map of perception slices — the vessel's allow-rule is every
     ``privateSelf`` key whose name ends in ``Perception``, so the shape here is deliberately
@@ -182,6 +184,7 @@ class ObserveRequest(BaseModel):
     # discriminator the vessel stamps on every envelope never reached the handler at all.
     kind: str = ""
     changedSlices: list[str] = Field(default_factory=list)
+    keepUntilRead: list[str] = Field(default_factory=list)
 
 
 class WatchMarkerRequest(BaseModel):

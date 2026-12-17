@@ -36,6 +36,7 @@ from rich.table import Table
 from rich.text import Text
 
 from zakcode import __version__
+from zakcode._launch_env import launch_trusted_plugins, pin_grant_in_environment
 from zakcode.background import prepare_restart
 from zakcode.build_info import (
     build_dir,
@@ -1674,26 +1675,43 @@ def _restart_now(done: Any, mux: Any, agent: Any) -> bool:
     a new model call, and the build it had been told to leave kept running.
 
     A typed-ahead line is the one door still served first: it lives only in this process's
-    queue and would die with the exec. Every other door persists — the wake-up on the
+    queue and would die with the exec. A line typed during the turn is handed to the running
+    agent, and the REPL moves it onto that queue when the turn ends, before this is asked.
+    Every other door persists — the wake-up on the
     session, a say in its file, an exit note on the task record — and reaches the fresh
     process through its own doors.
+
+    Any other turn end restarts first too while a newer build is installed (ADR-0406): an
+    operator's interrupt, a collapse, a finished answer. Its idle wait served the same doors
+    ahead of the same 5 s probe, so a session that never sat idle with nothing waiting never
+    took the build. Measured 2026-11-25 on unattended sessions mid-way through one long task
+    with a build installed under them: an operator's interrupt meant to move each onto it
+    opened a new turn on the old build at once whenever a wake-up had come due or a
+    background command had exited during the task (8 of 11 sampled sessions held an overdue
+    wake-up), and one session took three interrupts to move. A say held back from a
+    permission prompt lives only in this process too, so it is served first like a typed
+    line.
     """
-    boundary = getattr(getattr(agent, "loop", None), "restart_boundary", None)
-    if getattr(done, "stop_reason", None) != "restart" and boundary != "stop-hook":
+    if not mux.queue.empty():
         return False
-    return bool(mux.queue.empty())
+    boundary = getattr(getattr(agent, "loop", None), "restart_boundary", None)
+    if getattr(done, "stop_reason", None) == "restart" or boundary == "stop-hook":
+        return True
+    return not getattr(mux, "_held_says", None) and install_changed() is not None
 
 
 def _after_turn(console: Console, agent: Any, mux: _InputMux, done: Any, kicks: int) -> int:
     """What the REPL does between a turn's end and its next input. Returns the updated count
     of continue-once kicks in a row (ADR-0090).
 
-    A restart the turn ended for comes FIRST (:func:`_restart_now`), before the kick is
-    queued and before any door is consulted: either would run one more turn on the build
-    being left behind. A successful exec never returns here. When the exec failed or nothing
-    had changed, the REPL goes on as it does after that stop reason with no restart pending:
-    the kick after a collapse, nothing after any other end; the idle probe tries the new
-    build again at the next idle prompt.
+    A restart comes FIRST (:func:`_restart_now`): one the turn ended for, or any turn end while
+    a newer build is installed (ADR-0406). It is taken before the kick is queued and before
+    any door is consulted: either would run one more turn on the build being left behind. A
+    successful exec never returns here. When the exec failed or nothing had changed, the REPL
+    goes on as it does after that stop reason with no restart pending: the kick after a
+    collapse, nothing after any other end; the idle probe tries the new build again at the next
+    idle prompt. The caller has ended the mux's turn first, so a line typed during the turn is
+    on the queue and holds the restart back.
     """
     if _restart_now(done, mux, agent):
         _restart_into_new_build(console, agent)
@@ -1847,6 +1865,7 @@ def _restart_into_new_build(console: Console, agent: Any) -> None:
     get_writer().set_restarting()  # the fresh process's first write replaces this (ADR-0266)
     sys.stdout.flush()
     sys.stderr.flush()
+    pin_grant_in_environment()  # the new build gets the plugin-trust grant this one launched with
     try:
         os.execv(sys.executable, _exec_argv([sys.executable, "-m", "zakcode", *args]))
     except OSError as exc:
@@ -3434,22 +3453,23 @@ def _build_chat_agent(
 
     One builder for both the initial session and ``/clear`` so they never drift.
     ``enable_rules`` mirrors the ``--no-rules`` chat flag (on by default). Trusted plugins
-    come from ``ZAKCODE_TRUSTED_PLUGINS`` (comma-separated names); a discovered plugin runs
-    only if it is named there (else it is listed by ``/plugins`` as skipped/untrusted).
+    come from ``ZAKCODE_TRUSTED_PLUGINS`` (comma-separated names) as the process was launched
+    with it, never from a ``.env`` file (ADR-0448); a discovered plugin runs only if it is
+    named there (else it is listed by ``/plugins`` as skipped/untrusted).
     """
     from zakcode import Agent
     from zakcode.session.store import SessionStore
 
-    trusted = [
-        n.strip() for n in os.environ.get("ZAKCODE_TRUSTED_PLUGINS", "").split(",") if n.strip()
-    ]
-    # The transcript store (~/.zakcode/sessions): persists every turn so -s can resume it later.
-    store = SessionStore()
-    session = store.load(session_id) if session_id else None
+    trusted = launch_trusted_plugins()
     settings = load_settings(**overrides)
     # The transcript handler is installed before any settings load, so it learns this session's
     # labels here, before the Agent logs its startup model while it is built (ADR-0314).
     set_provider_labels(settings.provider_labels)
+    # The transcript store (~/.zakcode/sessions): persists every turn so -s can resume it later.
+    # Opened after the load, so a ZAKCODE_HOME that a .env names holds the transcript, and a
+    # restart into a new build, which inherits it, finds the session there (ADR-0437).
+    store = SessionStore()
+    session = store.load(session_id) if session_id else None
     return Agent(
         settings=settings,
         prompter=prompter,
@@ -4268,8 +4288,13 @@ def chat(
             # Cosmetic Claude Code statusLine (opt-in; no-op unless configured). After the
             # turn, in-process only — it never gated or slowed the turn that just ran.
             _maybe_render_status_line(console, agent)
-            # A restart this turn ended for (ADR-0099, ADR-0101) is taken here, before any
-            # door is consulted or any continue-once kick is queued; see _after_turn.
+            # A line typed during the turn is still in the agent: move it onto the queue first,
+            # so the restart below sees it and serves it before the exec that would drop it.
+            # The `finally` runs end_turn again, which finds nothing left to take.
+            mux.end_turn()
+            # A restart this turn ended for (ADR-0099, ADR-0101), or any turn end while a newer
+            # build is installed (ADR-0406), is taken here, before any door is consulted or any
+            # continue-once kick is queued; see _after_turn.
             kicks = _after_turn(console, agent, mux, renderer.last_done, kicks)
         except ProviderError as exc:
             notice_error(console, "provider error", str(exc))
