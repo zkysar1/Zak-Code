@@ -55,7 +55,9 @@ class _FakeAgent:
         self.session = session
         self._gate = gate
 
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    async def astream_turn(
+        self, user_text: str, *, written_by: str = "said"
+    ) -> AsyncIterator[AgentEvent]:
         self.session.add_message(Message.user(user_text))
         if self._gate is not None:
             await self._gate.wait()
@@ -633,7 +635,9 @@ class _TimingAgent:
         self._seen = seen
         self._t0 = t0
 
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    async def astream_turn(
+        self, user_text: str, *, written_by: str = "said"
+    ) -> AsyncIterator[AgentEvent]:
         self._seen.append((user_text, time.monotonic() - self._t0))
         self.session.add_message(Message.user(user_text))
         self.session.add_message(Message.assistant_text("ok"))
@@ -649,6 +653,7 @@ def _build_bounded(
     message: str | None = None,
     run_end_command: str | None = None,
     idle_timeout: float | None = None,
+    stop_message: str | None = None,
 ) -> tuple[Any, list[tuple[str, float]], list[str], float]:
     """An app whose run is bounded; returns (app, turns_seen, endings, t0)."""
     t0 = time.monotonic()
@@ -663,6 +668,7 @@ def _build_bounded(
         run_consolidation_message=message,
         run_end_command=run_end_command,
         run_idle_timeout=idle_timeout,
+        run_stop_message=stop_message,
     )
 
     async def _on_run_end(reason: str) -> None:
@@ -748,6 +754,44 @@ def test_duration_cap_outranks_the_idle_window(tmp_path: Path) -> None:
     asyncio.run(app.state.consume_say_loop())
 
     assert endings == ["duration_cap"]
+
+
+def test_an_open_ending_window_logs_the_idle_ending_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The window the idle bound opens lasts many beats; the bound speaks once.
+
+    The ending line is queued, not said by anyone, so the liveness stamp does not move while the
+    window is open, and a check that ran again on every beat logged the same line each time.
+    """
+    # Short beats, so the window holds many of them even on a slow machine.
+    monkeypatch.setattr("zakcode.server.app._IDLE_BEAT_SECONDS", 0.05)
+    app, _seen, endings, _t0 = _build_bounded(
+        tmp_path, reserve=1.2, idle_timeout=0.2, stop_message="wrap up now"
+    )
+    caplog.set_level("INFO", logger="zakcode.server")
+
+    asyncio.run(app.state.consume_say_loop())
+
+    assert endings == ["idle"]
+    said = [r.getMessage() for r in caplog.records if r.getMessage().startswith("no say in ")]
+    assert len(said) == 1, said
+
+
+def test_the_caps_open_ending_keeps_its_name_when_the_idle_window_trips_too(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Both trip on the same beat and the cap opens a window: the run still ends as
+    `duration_cap`, and the idle bound neither renames it nor logs."""
+    app, _seen, endings, _t0 = _build_bounded(
+        tmp_path, max_duration=2.0, reserve=1.5, idle_timeout=0.5, stop_message="wrap up now"
+    )
+    caplog.set_level("INFO", logger="zakcode.server")
+
+    asyncio.run(app.state.consume_say_loop())
+
+    assert endings == ["duration_cap"]
+    assert not [r for r in caplog.records if r.getMessage().startswith("no say in ")]
 
 
 def test_duration_cap_ends_the_run_and_names_the_reason(tmp_path: Path) -> None:
@@ -883,7 +927,9 @@ class _SlowAgent:
         self._seen = seen
         self._delay = delay
 
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    async def astream_turn(
+        self, user_text: str, *, written_by: str = "said"
+    ) -> AsyncIterator[AgentEvent]:
         self._seen.append(user_text)
         await asyncio.sleep(self._delay)
         self.session.add_message(Message.assistant_text("ok"))
@@ -1044,7 +1090,9 @@ class _InterruptibleAgent:
         self._delay = delay
         self._digest = digest_message
 
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+    async def astream_turn(
+        self, user_text: str, *, written_by: str = "said"
+    ) -> AsyncIterator[AgentEvent]:
         self._seen.append(user_text)
         if user_text != self._digest:
             await asyncio.sleep(self._delay)
@@ -1143,7 +1191,9 @@ def test_the_deadline_watcher_cannot_interrupt_the_digest_turn(tmp_path: Path) -
     class _WatcherObservingAgent(_InterruptibleAgent):
         """Records the deadline watcher's state from INSIDE the digest turn."""
 
-        async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+        async def astream_turn(
+            self, user_text: str, *, written_by: str = "said"
+        ) -> AsyncIterator[AgentEvent]:
             if user_text == "wrap up":
                 app_obj = holder["app"]
                 task = app_obj.state.deadline_watcher  # type: ignore[union-attr]
@@ -1152,7 +1202,7 @@ def test_the_deadline_watcher_cannot_interrupt_the_digest_turn(tmp_path: Path) -
                 # means the watcher can no longer reach its fire branch.
                 alive = task.cancelling() == 0 and not task.done()
                 watcher_state.append("alive" if alive else "cancelled")
-            async for event in super().astream_turn(user_text):
+            async for event in super().astream_turn(user_text, written_by=written_by):
                 yield event
 
     settings = Settings(

@@ -33,7 +33,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +44,14 @@ from zakcode.config import Settings
 from zakcode.events import AgentDone, AgentEvent, AgentTextDelta
 from zakcode.messages import Message
 from zakcode.server.app import create_app
-from zakcode.session.say_inbox import read_say, say_path, say_pending, write_say
+from zakcode.session.say_inbox import (
+    interrupt_path,
+    read_say,
+    request_interrupt,
+    say_path,
+    say_pending,
+    write_say,
+)
 from zakcode.session.store import Session, SessionStore
 from zakcode.usage import Usage
 
@@ -361,6 +368,170 @@ def test_a_line_nothing_took_is_retracted_when_the_window_closes_with_no_turn_ru
 
     asyncio.run(scenario())
     assert not say_pending(say_path(tmp_path)), "the line nothing took was left on disk"
+    assert endings == ["stopped"]
+
+
+# ── what the ending's log lines say ────────────────────────────────────────────
+
+
+def _lines(caplog: pytest.LogCaptureFixture, head: str) -> list[str]:
+    """The captured log messages that open with ``head``."""
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith(head)]
+
+
+def test_a_line_the_agent_read_mid_turn_reads_taken_at_the_overrun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The agent reads the slot at its own boundary INSIDE a turn that never ends.
+
+    A long-running agent loop's whole run can be one turn and it takes the line mid-turn
+    (ADR-0051), so a check made only when a turn ends never saw the slot empty, and the overrun
+    line called a line the agent had read and was acting on "never taken" (a served run whose line
+    was delivered mid-turn 53 s after it was queued read "never taken" at the overrun). The mutant:
+    no check on the watcher's tick. The overrun then reads "never taken", the "taken" line is never
+    written, and the ending cannot be told from one nobody read.
+    """
+    monkeypatch.setattr("zakcode.server.app._DEADLINE_WATCH_SECONDS", 0.1)
+    seen: list[str] = []
+    got: list[str] = []
+    gate = asyncio.Event()
+    app, endings = _build(
+        tmp_path,
+        reserve=1.0,
+        agent_for=lambda session: _InboxReadingAgent(
+            session, tmp_path, gate=gate, seen=seen, got=got
+        ),
+    )
+    assert write_say(say_path(tmp_path), "hello")
+
+    async def scenario() -> None:
+        loop_task = asyncio.create_task(app.state.consume_say_loop())
+        await _until(lambda: seen == ["hello"])  # the long turn is in flight, at its gate
+        await _post_stop(app)  # the line is queued; the turn has not read the slot yet
+        gate.set()  # the turn's first boundary: it takes the line and works on, never ending
+        await asyncio.wait_for(loop_task, timeout=10)
+
+    with caplog.at_level("INFO", logger="zakcode.server"):
+        asyncio.run(scenario())
+    assert got == [STOP_LINE], f"the turn did not read the line mid-turn: {got}"
+    overruns = _lines(caplog, "run ending ran past its")
+    assert len(overruns) == 1 and "(taken)" in overruns[0], overruns
+    assert len(_lines(caplog, "run ending: taken after")) == 1
+    assert not _lines(caplog, "run ending: retracted"), "the slot was empty: nothing to retract"
+    assert not _lines(caplog, "run ending: completed"), "a run cut at the window did not complete"
+    assert endings == ["stopped"]
+
+
+def test_a_line_nobody_read_still_reads_never_taken_and_is_retracted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The paired negative of the test above: a turn that never reaches a boundary leaves the line
+    in the slot, and the overrun says so. The mutant: a watcher that reports "taken" without
+    reading the slot, which would make every overrun look like an agent that read its stop. It also
+    pins that our own retraction is never read back as the agent taking the line."""
+    monkeypatch.setattr("zakcode.server.app._DEADLINE_WATCH_SECONDS", 0.1)
+    seen: list[str] = []
+    got: list[str] = []
+    gate = asyncio.Event()  # never opened: the turn does not read the slot while it runs
+    app, endings = _build(
+        tmp_path,
+        reserve=0.8,
+        agent_for=lambda session: _InboxReadingAgent(
+            session, tmp_path, gate=gate, seen=seen, got=got
+        ),
+    )
+    assert write_say(say_path(tmp_path), "hello")
+
+    async def scenario() -> None:
+        loop_task = asyncio.create_task(app.state.consume_say_loop())
+        await _until(lambda: seen == ["hello"])
+        await _post_stop(app)
+        await asyncio.wait_for(loop_task, timeout=10)
+
+    with caplog.at_level("INFO", logger="zakcode.server"):
+        asyncio.run(scenario())
+    assert got == [], f"the turn must not have read the slot: {got}"
+    overruns = _lines(caplog, "run ending ran past its")
+    assert len(overruns) == 1 and "(never taken)" in overruns[0], overruns
+    assert len(_lines(caplog, "run ending: retracted")) == 1
+    assert not _lines(caplog, "run ending: taken after")
+    assert not say_pending(say_path(tmp_path))
+    assert endings == ["stopped"]
+
+
+def test_a_line_the_agent_read_mid_turn_reads_taken_when_the_cap_lands_mid_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The same defect by the other way into the ending: the duration cap lands while a turn runs.
+
+    The watcher that raised the ending goes on watching, in a second wait that only bounds it, and
+    the agent reads the line inside the turn after that. The mutant: no check in that second wait.
+    The line the agent read then reads "never taken" at the window's close, and the ``taken`` line
+    waits for a turn end that the interrupt never lets the turn reach.
+    """
+    monkeypatch.setattr("zakcode.server.app._DEADLINE_WATCH_SECONDS", 0.1)
+    reserve = 1.0
+    seen: list[str] = []
+    got: list[str] = []
+    gate = asyncio.Event()
+    app, endings = _build(
+        tmp_path,
+        reserve=reserve,
+        max_duration=reserve + 0.5,  # the cap lands 0.5 s into the run, inside the long turn
+        agent_for=lambda session: _InboxReadingAgent(
+            session, tmp_path, gate=gate, seen=seen, got=got
+        ),
+    )
+    inbox = say_path(tmp_path)
+    assert write_say(inbox, "hello")
+
+    async def scenario() -> None:
+        loop_task = asyncio.create_task(app.state.consume_say_loop())
+        await _until(lambda: seen == ["hello"])  # the long turn is in flight, at its gate
+        await _until(lambda: say_pending(inbox))  # the cap landed and queued its line
+        gate.set()  # the turn's first boundary: it takes the line and works on, never ending
+        await asyncio.wait_for(loop_task, timeout=10)
+
+    with caplog.at_level("INFO", logger="zakcode.server"):
+        asyncio.run(scenario())
+    assert got == [STOP_LINE], f"the turn did not read the line mid-turn: {got}"
+    overruns = _lines(caplog, "run cap: run ending ran past its window")
+    assert len(overruns) == 1 and "(taken)" in overruns[0], overruns
+    assert len(_lines(caplog, "run ending: taken after")) == 1
+    assert not _lines(caplog, "run ending: retracted"), "the slot was empty: nothing to retract"
+    assert endings == ["duration_cap"]
+
+
+def test_a_completed_ending_leaves_exactly_one_completion_line(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A completed ending was countable only by subtracting the overruns from the endings that
+    began. It now writes ``run ending: completed after <s>``, once, after the ``taken`` line.
+    The mutants: no line (a count falls back to subtraction), or one per beat."""
+    seen: list[str] = []
+    app, endings = _build(
+        tmp_path, reserve=10.0, agent_for=lambda session: _TimedAgent(session, seen, [], [0.0, 0.0])
+    )
+    assert write_say(say_path(tmp_path), "hello")
+
+    async def scenario() -> None:
+        loop_task = asyncio.create_task(app.state.consume_say_loop())
+        await _until(lambda: len(seen) >= 1)
+        await _post_stop(app)
+        await asyncio.wait_for(loop_task, timeout=10)
+
+    with caplog.at_level("INFO", logger="zakcode.server"):
+        asyncio.run(scenario())
+    assert STOP_LINE in seen, f"the line was never delivered: {seen}"
+    done = _lines(caplog, "run ending: completed after")
+    assert len(done) == 1, done
+    assert len(_lines(caplog, "run ending: taken after")) == 1
+    order = [r.getMessage() for r in caplog.records if r.getMessage().startswith("run ending: ")]
+    assert [m.split(" after ")[0] for m in order if " after " in m] == [
+        "run ending: taken",
+        "run ending: completed",
+    ], order
+    assert not _lines(caplog, "run ending ran past its")
     assert endings == ["stopped"]
 
 
@@ -725,6 +896,138 @@ def test_startup_keeps_a_different_say(tmp_path: Path) -> None:
     assert "operator typed this" in seen, (
         f"the non-matching say was dropped by startup instead of being delivered: {seen}"
     )
+
+
+# ── a cancelled say consumer ends ─────────────────────────────────────────────
+
+
+class _SlowToEndAgent:
+    """A turn that runs until it is cancelled, and then ends only when cancelled again.
+
+    ``error``, if given, is what the turn raises as it ends.
+    """
+
+    def __init__(
+        self,
+        session: Session,
+        running: asyncio.Event,
+        ending: asyncio.Event,
+        error: Exception | None = None,
+    ) -> None:
+        self.session = session
+        self._running = running
+        self._ending = ending
+        self._error = error
+
+    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+        self._running.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            self._ending.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if self._error is not None:
+                    raise self._error from None
+                raise
+        yield AgentDone(stop_reason="completed", iterations=1, usage=Usage())
+
+
+async def _cancel_the_consumer(ending: asyncio.Event) -> bool:
+    """Cancel the say consumer while it waits for a task it cancelled; True if it ends."""
+    await asyncio.wait_for(ending.wait(), timeout=5)
+    consumer = next(
+        task
+        for task in asyncio.all_tasks()
+        if getattr(task.get_coro(), "__qualname__", "").endswith("_serve_say_inbox")
+    )
+    consumer.cancel()
+    done, _ = await asyncio.wait({consumer}, timeout=3)
+    return consumer in done
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("boom")], ids=["cancelled", "failed"])
+def test_a_cancel_while_the_consumer_waits_for_a_stopped_turn_ends_it(
+    tmp_path: Path, error: Exception | None
+) -> None:
+    """Stop cancels the turn and the consumer waits for it to end. A cancel of the consumer
+    that lands in that wait ends the consumer, whether the turn then ends cancelled or with
+    an error."""
+    assert write_say(say_path(tmp_path), "operator typed this")
+    running, ending = asyncio.Event(), asyncio.Event()
+    app, _ = _build(
+        tmp_path, agent_for=lambda session: _SlowToEndAgent(session, running, ending, error)
+    )
+
+    async def scenario() -> bool:
+        await app.state.start_consumer()
+        await asyncio.wait_for(running.wait(), timeout=5)
+        request_interrupt(interrupt_path(tmp_path))
+        return await _cancel_the_consumer(ending)
+
+    assert asyncio.run(scenario()), "the consumer swallowed its cancel and is still running"
+
+
+def test_a_cancel_while_the_consumer_waits_for_its_stop_watcher_ends_it(tmp_path: Path) -> None:
+    """When a turn ends, the consumer cancels the task that watches for Stop and waits for it.
+    A cancel of the consumer that lands in that wait ends the consumer."""
+    assert write_say(say_path(tmp_path), "operator typed this")
+    ending = asyncio.Event()
+    app, _ = _build(tmp_path, agent_for=lambda session: _TimedAgent(session, [], [], [0.05]))
+
+    async def slow_to_end(watch: Coroutine[Any, Any, None]) -> None:
+        try:
+            await watch
+        except asyncio.CancelledError:
+            ending.set()
+            await asyncio.Event().wait()  # ends only when cancelled again
+
+    def factory(loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        if getattr(coro, "__qualname__", "").endswith("_watch_interrupt"):
+            coro = slow_to_end(coro)
+        return asyncio.Task(coro, loop=loop, **kwargs)
+
+    async def scenario() -> bool:
+        asyncio.get_running_loop().set_task_factory(factory)
+        await app.state.start_consumer()
+        return await _cancel_the_consumer(ending)
+
+    assert asyncio.run(scenario()), "the consumer swallowed its cancel and is still running"
+
+
+class _FailsWhenStoppedAgent:
+    """A turn that raises an error when it is cancelled."""
+
+    def __init__(self, session: Session, running: asyncio.Event) -> None:
+        self.session = session
+        self._running = running
+
+    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
+        self._running.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            raise RuntimeError("the turn failed while stopping") from None
+        yield AgentDone(stop_reason="completed", iterations=1, usage=Usage())
+
+
+def test_a_stopped_turn_that_fails_while_ending_is_reported(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The consumer is not being cancelled, so the error reaches it and the turn is reported
+    as failed."""
+    assert write_say(say_path(tmp_path), "operator typed this")
+    running = asyncio.Event()
+    app, _ = _build(tmp_path, agent_for=lambda session: _FailsWhenStoppedAgent(session, running))
+
+    async def scenario() -> None:
+        await app.state.start_consumer()
+        await asyncio.wait_for(running.wait(), timeout=5)
+        request_interrupt(interrupt_path(tmp_path))
+        await _until(lambda: bool(_lines(caplog, "say consumer: turn failed")))
+
+    asyncio.run(scenario())
 
 
 # ── ported cases (shared window, zero reserve, duration_cap, ended restart) ───

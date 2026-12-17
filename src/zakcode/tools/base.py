@@ -24,6 +24,7 @@ Design rules (see ``docs/ARCHITECTURE.md`` / ``docs/GUARDRAILS.md``):
 
 from __future__ import annotations
 
+import copy
 import difflib
 import logging
 from abc import ABC, abstractmethod
@@ -143,7 +144,14 @@ class SubAgentSpawner(Protocol):
     structural ``isinstance``.
     """
 
-    async def spawn(self, *, type_name: str, prompt: str) -> SubAgentResult: ...
+    async def spawn(
+        self, *, type_name: str, prompt: str, progress: Callable[[Any], None] | None = None
+    ) -> SubAgentResult:
+        """Run one sub-agent to its end. ``progress``, when given, is called with each of
+        the sub-agent's own tool calls and results as they happen (ADR-0435). The ``task``
+        tool passes it only to a ``spawn`` that declares it, so a spawner written without
+        it is called as before."""
+        ...
 
     def available_types(self) -> list[str]:
         """Names of the sub-agent types this spawner can launch."""
@@ -216,7 +224,8 @@ class SkillLoad(BaseModel):
     path: str | None = None
     #: True when this load delivered a body the turn ALREADY held, because the model had
     #: acted on it since (ADR-0196): a loop's re-entry, not a redundant reload. The body is
-    #: handed over exactly as a first load is; the flag is for the trace.
+    #: handed over exactly as a first load is; the flag is for the trace. With ``pointer``
+    #: also set, the re-entry was answered by the pointer instead (ADR-0430, opt-in).
     reentry: bool = False
     #: True when ``body`` is NOT the skill's instructions but the answer to a redundant call:
     #: the ``[already loaded]`` pointer (ADR-0063), a paged skill's current section again
@@ -253,6 +262,12 @@ class SkillResolver(Protocol):
         (sub-agents) must pass a non-empty ``query`` (the loop stamps ``caller_query`` for this)."""
         ...
 
+    # Optional, like ``forget_loads`` below:
+    # ``load_with_context(name, *, query, args, in_context)``, :meth:`load` plus the CALLER's
+    # conversation check (``ToolContext.in_context``, ADR-0372). The tool calls it when the
+    # resolver has it and the context carries a check (ADR-0430): a sub-agent shares its
+    # parent's resolver, so only the caller can say what its own conversation holds.
+    #
     # Optional (not part of the structural check, so a minimal test double still satisfies
     # the protocol): ``forget_loads() -> None`` — forget which bodies are "already loaded"
     # this turn (ADR-0080). The loop looks it up with getattr right after a compaction: the
@@ -292,6 +307,12 @@ class ToolContext(BaseModel):
     #: path that opens with one before confining it. Empty for a workspace that declares none.
     virtual_roots: dict[str, Path] = Field(default_factory=dict)
     spawner: SubAgentSpawner | None = None
+    #: The task batches that ran to their end in this turn (ADR-0382), by a digest of what each
+    #: one runs: the time it returned, the head of its output and the output's length. The loop
+    #: builds one context per turn, so the record is the turn's and every turn starts empty. The
+    #: ``task`` tool answers an identical batch with a pointer while that head is still in the
+    #: conversation, instead of running it again.
+    task_runs: dict[str, tuple[str, str, int]] = Field(default_factory=dict)
     #: Extra environment for subprocess tools (bash/powershell) — e.g. ``HTTP(S)_PROXY`` pointing
     #: at the egress proxy when the network-egress sandbox is on. Empty for an ordinary turn.
     egress_env: dict[str, str] = Field(default_factory=dict)
@@ -329,6 +350,29 @@ class ToolContext(BaseModel):
     #: wires it when ``enable_rules``; ``None`` otherwise, so the tool returns a clean
     #: "rules not enabled" error rather than crashing.
     rule_registry: Any | None = None
+    #: True when a tool result still in the conversation contains this text, character for
+    #: character (ADR-0372). The ``read_rule`` tool answers a repeat with a pointer only then, so
+    #: nothing has to be reset when a compaction or an elision takes the body away. ``None`` (a
+    #: bare context) always delivers.
+    in_context: Callable[[str], bool] | None = None
+    #: True when a tool result in the conversation contains this text, the rules a compaction
+    #: carried not counted (ADR-0417). ``in_context`` also counts that carried system message; the
+    #: ``read_rule`` tool sends a rule's text on the first ask when only the carried message holds
+    #: it, and a pointer once a tool result does. ``None`` falls back to ``in_context``.
+    in_tool_results: Callable[[str], bool] | None = None
+    #: The output of the conversation's most recent tool result, or ``None`` (ADR-0381). The
+    #: ``read_rule`` tool answers a repeat that comes right after its own pointer with a firmer
+    #: line that says where the text is (ADR-0387). ``None`` (a bare context) never treats a
+    #: repeat as one.
+    last_tool_output: Callable[[], str | None] | None = None
+    #: True when the rules text in the system prompt holds this text, character for character
+    #: (ADR-0387). The ``read_rule`` tool answers a plain ask for a rule pinned there whole with
+    #: where it is instead of the text again. ``None`` (a bare context) always delivers.
+    in_prompt: Callable[[str], bool] | None = None
+    #: Counts one ``read_rule`` ask by the rule's own name (ADR-0386). The loop keeps how often the
+    #: session asked for each rule, and a compaction carries the most-asked texts across it.
+    #: ``None`` (a bare context) counts nothing.
+    note_rule_read: Callable[[str], None] | None = None
     #: The loop's :class:`ToolRegistry`, so the bash tool can recognise a registered tool
     #: written as a shell command (``ScheduleWakeup(prompt=…)``) and refuse it with the
     #: tool's real name and parameters instead of running it into a syntax error
@@ -339,6 +383,12 @@ class ToolContext(BaseModel):
     #: the parent's originating turn). Each loop stamps its own; empty for a loop that builds a
     #: bare context, in which case the resolver falls back to its session's recent user text.
     caller_query: str = ""
+    #: The session's loop skill, read when asked (``Session.loop_skill``, ADR-0187): the skill a
+    #: turn-end hook last named to re-enter the session's loop, as ``"<name> <args>"``, or ``""``
+    #: before any hook has named one. A callable, not a value, because the hook can name it in
+    #: the middle of a turn, after this context was built. ``update_plan`` reads it to word its
+    #: finished-plan rail for a loop (ADR-0392). ``None`` for a bare context: no loop.
+    loop_skill: Callable[[], str] | None = None
     #: The session's one scheduled wake-up (ADR-0094) — the seam the ``schedule_wakeup``
     #: tool arms and cancels through; the REPL's idle wait fires it. ``None`` for a bare
     #: loop that holds no session, so the tool returns a clean error rather than crashing.
@@ -347,6 +397,18 @@ class ToolContext(BaseModel):
     #: one here; ``TaskOutput`` / ``TaskStop`` read and kill them. ``None`` where no session
     #: holds a table (the tool then refuses, like a wake-up with no slot).
     background_tasks: BackgroundTasks | None = None
+    #: True while a message waits for this loop's next iteration boundary (ADR-0051): a line
+    #: typed at the session's own REPL, or one in the workspace say slot this loop consumes. A
+    #: tool that blocks for a long time asks it on every poll and returns early on True, so the
+    #: message reaches the model when it arrives, not when the wait ends (ADR-0433). ``None``
+    #: for a bare context: nothing is delivered there.
+    message_waiting: Callable[[], bool] | None = None
+    #: Where the ``task`` tool reports what its sub-agents do while they run (ADR-0435): called
+    #: with the sub-agent's label (``""`` when the call runs one, ``"task 2"`` in a batch) and
+    #: the sub-agent's own ``AgentToolCall`` or ``AgentToolResult``. A streaming turn sets it
+    #: for the delegation it is running and clears it after; ``None`` otherwise, and the
+    #: sub-agents then run unreported, as before.
+    progress: Callable[[str, Any], None] | None = None
 
     @property
     def all_workspace_roots(self) -> list[Path]:
@@ -366,6 +428,24 @@ class ToolContext(BaseModel):
 #: search of the text, for the reason ADR-0203 gives: whoever builds an answer says what
 #: it is. A file edit needs no flag: it opens a new repeated-outcome epoch (ADR-0038).
 RECEIPT_OF_CHANGE = "receipt_of_change"
+
+#: A key ``read_rule`` sets to ``True`` in :attr:`ToolResult.data` when its answer is a POINTER
+#: and sends no rule text (ADR-0399): the text is still in the conversation, or pinned whole in
+#: the system prompt, so the answer says where it is. The stuck ladder counts completions of
+#: plain ``read_rule`` lookups whose every result is such a pointer (``zakcode.agent.stuck``):
+#: a model that asks again and again for rules it holds, a different rule each time, is bounded
+#: as a plan-only run is (ADR-0364). A flag, not a search of the text, for ADR-0203's reason.
+RULE_POINTER = "rule_pointer"
+
+#: A key ``TaskOutput`` sets to ``True`` in :attr:`ToolResult.data` when the call WAITED its whole
+#: timeout, at least a minute, on a background task that is still running and younger than six
+#: hours (ADR-0410). Such an answer reads "status: running" in the same words each time, and it is
+#: not a re-measured result: time passed and nothing is known yet. Bash's own result tells a model
+#: to wait that way and to call again while the task runs (ADR-0236), so neither the exact-repeat
+#: guard nor the stuck ladder's repeated-outcome signal counts a flagged answer. A shorter wait,
+#: a ``block=false`` look, and any answer about a task that exited stay ordinary, counted results.
+#: A flag, not a search of the text, for ADR-0203's reason.
+WAITED_ON_RUNNING = "waited_on_running"
 
 #: A key a tool sets in :attr:`ToolResult.data` to the number of leading characters of its
 #: ``output`` that are the COMMAND'S OWN output, when it closes that output with words of its
@@ -618,7 +698,31 @@ class ToolRegistry:
                 for name, t in self._tools.items()
                 if name in wanted and self.exposure_allows(name)
             ]
-        return [t.spec.to_openai() for t in chosen]
+        definitions = [t.spec.to_openai() for t in chosen]
+        if any(t.spec.name == "update_plan" for t in chosen):
+            # ADR-0416: with the plan tool on offer, every other tool may carry ``step_done``,
+            # which closes the plan's current step inside the call. A backend builds its
+            # tool-call grammar from the schema, so the property must be declared or the model
+            # cannot emit it. Deep copies (a ToolSpec is never mutated) and the same output on
+            # every call (the definitions render first in the prompt, ADR-0268). Imported here:
+            # the plan tool imports this module.
+            from zakcode.tools.builtins.update_plan import (
+                PLAN_TOOL_NAMES,
+                STEP_DONE_ARG,
+                STEP_DONE_PROPERTY,
+            )
+
+            for definition in definitions:
+                function = definition["function"]
+                if function["name"] in PLAN_TOOL_NAMES:
+                    continue
+                parameters = copy.deepcopy(function.get("parameters") or {"type": "object"})
+                parameters.setdefault("type", "object")
+                properties = parameters.setdefault("properties", {})
+                if STEP_DONE_ARG not in properties:  # a tool's own argument of that name wins
+                    properties[STEP_DONE_ARG] = copy.deepcopy(STEP_DONE_PROPERTY)
+                function["parameters"] = parameters
+        return definitions
 
     async def execute(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         """Dispatch a tool call by name/alias.
@@ -699,6 +803,7 @@ __all__ = [
     "SkillResolver",
     "ToolResult",
     "RECEIPT_OF_CHANGE",
+    "RULE_POINTER",
     "STDOUT_CHARS",
     "Tool",
     "ToolRegistry",

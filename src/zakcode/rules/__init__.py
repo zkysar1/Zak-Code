@@ -23,6 +23,11 @@ precedence (later overrides earlier by rule name):
 * project (``<workspace>/.zakcode/rules`` then ``<workspace>/.claude/rules`` — the
   latter for Claude Code compatibility).
 
+One exception to "later overrides earlier": a user rule that carries ``alwaysApply: true``
+is never displaced by a project rule of the same name (ADR-0394). The project roots are the
+ones the model's own file tools write into, so text an operator pinned outside the workspace
+must not be replaceable from inside it.
+
 A rule file may carry an optional ``---`` frontmatter block (``name`` / ``description``
 are recognized; anything else is ignored); without one, the file *stem* is the rule
 name and the whole file is the body. Parsing is defensive — an unreadable file is
@@ -115,6 +120,25 @@ class Rule:
         self.path = path
         self.description = description
         self.always_apply = always_apply
+        #: True for a copy :func:`reread_rule` took after the file was edited (ADR-0420): the
+        #: system prompt and every earlier read hold an older text than this one.
+        self.edited = False
+
+    def summary(self) -> str:
+        """The rule's one-line summary: its frontmatter ``description``, else its first non-empty
+        body line without a leading Markdown heading marker, capped at
+        :data:`_INDEX_SUMMARY_CHARS`; ``""`` when the rule has neither.
+
+        The index lists a rule by it, and ``read_rule`` restates it when a rule is asked for again
+        while its text is still in the conversation (ADR-0379), so both say the same thing.
+        """
+        summary = (self.description or "").strip()
+        if not summary:
+            first = next((ln.strip() for ln in self.content.splitlines() if ln.strip()), "")
+            summary = first.lstrip("#").strip()  # drop a leading Markdown heading marker
+        if len(summary) > _INDEX_SUMMARY_CHARS:
+            summary = summary[: _INDEX_SUMMARY_CHARS - 3].rstrip() + "..."
+        return summary
 
 
 class RuleRegistry:
@@ -160,6 +184,17 @@ class RuleRegistry:
             content = content[:MAX_RULE_FILE_CHARS]
         return f"## {rule.name}\n{content}"
 
+    @staticmethod
+    def _shown_path(path: Path, relative_to: Path | None) -> str:
+        """The path an index line prints for a rule: ``path`` relative to ``relative_to`` when it
+        lies inside it, else ``path`` as discovered (absolute for a user or bundled rule)."""
+        if relative_to is not None:
+            try:
+                return str(path.relative_to(relative_to))
+            except ValueError:
+                pass
+        return str(path)
+
     def render(self) -> str:
         """Render all rules as one prompt block for the stable tier (``""`` if none).
 
@@ -195,7 +230,7 @@ class RuleRegistry:
             body += f"\n\n[{dropped} further rule(s) omitted: rules budget reached]"
         return f"{header}\n\n{body}"
 
-    def render_index(self) -> str:
+    def render_index(self, relative_to: Path | None = None) -> str:
         """Render a COMPACT one-line-per-rule INDEX for the stable tier (``""`` if none).
 
         The lean alternative to :meth:`render`. Where :meth:`render` folds every rule's
@@ -210,19 +245,31 @@ class RuleRegistry:
         non-empty body line (with any leading Markdown heading marker stripped), capped at
         :data:`_INDEX_SUMMARY_CHARS`. The on-disk ``path`` lets the model fetch the body
         with its file-read tool (directly usable for workspace-local rules such as
-        ``.claude/rules/*.md`` — the dominant case). Bounded overall by
+        ``.claude/rules/*.md`` — the dominant case). With ``relative_to`` (the workspace root)
+        a rule inside it prints its path relative to that root, which the file-read tool takes
+        (its ``path`` parameter in ``tools/builtins/read_file.py`` reads "absolute or relative to
+        the workspace root"), so the root's text is not repeated on every line; a rule outside
+        it (a bundled or user rule) keeps its absolute path, and without ``relative_to`` every
+        path is absolute. Bounded overall by
         :data:`MAX_RULES_TOTAL_CHARS` for parity with :meth:`render` (the index is far
         smaller, but the cap is enforced for safety); rules beyond the budget are dropped
         with a recorded note. Returns ``""`` when there are no rules.
         """
         if not self._rules:
             return ""
+        path_note = (
+            "path, relative to the workspace root when the rule lies inside it, is shown too, "
+            if relative_to is not None
+            else "path is shown too, "
+        )
         header = (
             "Project rules (operator-authored standing guidance). Each rule is listed by "
-            "name with a one-line summary; when a rule looks relevant to the current step, "
-            "call read_rule with its name to get the full text, then apply it. (The file "
-            "path is shown too, so your file-read tool also works if read_rule is "
-            "unavailable.):"
+            "name with a one-line summary; the first time a rule looks relevant, call "
+            "read_rule with its name to get the full text, then apply it. A rule's text "
+            "stays in your context and does not change: read each rule once, and when its "
+            "summary looks relevant again, at a new plan step too, apply the text you "
+            "already have. (The file "
+            f"{path_note}so your file-read tool also works if read_rule is unavailable.):"
         )
         lines: list[str] = []
         note_slack = 80
@@ -252,17 +299,9 @@ class RuleRegistry:
         for rule in self._ordered():
             if rule.always_apply:
                 continue
-            summary = (rule.description or "").strip()
-            if not summary:
-                first = next((ln.strip() for ln in rule.content.splitlines() if ln.strip()), "")
-                summary = first.lstrip("#").strip()  # drop a leading Markdown heading marker
-            if len(summary) > _INDEX_SUMMARY_CHARS:
-                summary = summary[: _INDEX_SUMMARY_CHARS - 3].rstrip() + "..."
-            line = (
-                f"- {rule.name}: {summary} [{rule.path}]"
-                if summary
-                else f"- {rule.name} [{rule.path}]"
-            )
+            summary = rule.summary()
+            shown = self._shown_path(rule.path, relative_to)
+            line = f"- {rule.name}: {summary} [{shown}]" if summary else f"- {rule.name} [{shown}]"
             sep = 1 if lines else 0  # the single "\n" join separator before this line
             if total + sep + len(line) > MAX_RULES_TOTAL_CHARS - note_slack:
                 dropped += 1
@@ -281,6 +320,40 @@ class RuleRegistry:
         return index
 
 
+def _load_rule_file(entry: Path) -> Rule:
+    """The rule one ``*.md`` file holds. Raises when the file cannot be read or its body is
+    empty; :func:`discover_rule_dir` records that and :func:`reread_rule` keeps its copy."""
+    meta, body = _split_frontmatter(entry.read_text(encoding="utf-8"))
+    content = body.strip()
+    if not content:
+        raise RuleError("empty rule body")
+    return Rule(
+        meta.get("name") or entry.stem,
+        content,
+        entry,
+        description=meta.get("description", ""),
+        always_apply=_truthy(meta.get("alwaysapply")),
+    )
+
+
+def reread_rule(rule: Rule) -> Rule | None:
+    """``rule`` as its file reads NOW, when the file was edited after the rule was loaded
+    (ADR-0420); else ``None``: unchanged, gone, unreadable, empty, or now naming another rule.
+
+    The registry is read once, when the session's process starts, and a long session can run
+    for hours past an edit to a rule's file. ``read_rule`` asks this before it answers, so the
+    text the model gets is the one on disk.
+    """
+    try:
+        fresh = _load_rule_file(Path(rule.path))
+    except Exception:  # noqa: BLE001 — a file that went away keeps the copy already loaded
+        return None
+    if fresh.name != rule.name or fresh.content == (rule.content or "").strip():
+        return None
+    fresh.edited = True
+    return fresh
+
+
 def discover_rule_dir(rules_dir: str | Path) -> tuple[list[Rule], dict[str, str]]:
     """Discover flat ``*.md`` rule files under ``rules_dir``.
 
@@ -297,25 +370,10 @@ def discover_rule_dir(rules_dir: str | Path) -> tuple[list[Rule], dict[str, str]
         if not entry.is_file() or entry.suffix.lower() != ".md":
             continue
         try:
-            text = entry.read_text(encoding="utf-8")
-            meta, body = _split_frontmatter(text)
-            content = body.strip()
-            if not content:
-                raise RuleError("empty rule body")
+            rules.append(_load_rule_file(entry))
         except Exception as exc:  # noqa: BLE001 — a bad rule is data, not a crash
             errors[entry.name] = f"{type(exc).__name__}: {exc}"
             logger.warning("skipping rule file %s: %s", entry, exc)
-            continue
-        name = meta.get("name") or entry.stem
-        rules.append(
-            Rule(
-                name,
-                content,
-                entry,
-                description=meta.get("description", ""),
-                always_apply=_truthy(meta.get("alwaysapply")),
-            )
-        )
     return rules, errors
 
 
@@ -339,14 +397,30 @@ def discover_rules(workspace_root: str | Path) -> tuple[RuleRegistry, dict[str, 
     """Discover all rules (bundled → user → project) into a :class:`RuleRegistry`.
 
     Later sources override earlier ones by name (so a project rule shadows a bundled
-    one of the same name). Returns ``(registry, errors)``.
+    one of the same name), except that a user rule pinned with ``alwaysApply: true`` is
+    kept against a project rule of the same name, whatever that file is called (the name
+    is the frontmatter ``name`` before it is the stem). The refused file stays on disk and
+    is recorded in the errors under its path-qualified key, e.g. ``.zakcode/rules/x.md``.
+    Returns ``(registry, errors)``.
     """
     registry = RuleRegistry()
     all_errors: dict[str, str] = {}
-    for d in default_rule_dirs(workspace_root):
+    dirs = default_rule_dirs(workspace_root)
+    user_dir, project_dirs = dirs[1], dirs[2:]
+    for d in dirs:
         rules, errors = discover_rule_dir(d)
         all_errors.update(errors)
         for rule in rules:
+            held = registry.get(rule.name)
+            if d in project_dirs and held and held.always_apply and held.path.parent == user_dir:
+                all_errors[f"{d.parent.name}/{d.name}/{rule.path.name}"] = (
+                    f"RuleShadowRefused: {rule.path} would replace the pinned rule {rule.name!r} "
+                    f"from {held.path}; the pinned rule is kept and this file is ignored"
+                )
+                logger.warning(
+                    "refusing workspace rule %s: it shadows pinned %s", rule.path, held.path
+                )
+                continue
             registry.add(rule, replace=True)
     return registry, all_errors
 
@@ -368,7 +442,9 @@ def project_rules_dir(workspace_root: str | Path) -> Path:
     matching ``<workspace>/.zakcode/skills``. Note :func:`default_rule_dirs` scans
     ``.claude/rules`` *after* this one, so a same-named rule in that compatibility dir
     still shadows a rule written here — deliberate (a checked-in project rule outranks a
-    runtime-authored one), but worth knowing when a saved rule seems not to take effect.
+    runtime-authored one), but worth knowing when a saved rule seems not to take effect. A
+    rule saved under the name of a user rule pinned with ``alwaysApply: true`` takes no effect
+    at all: :func:`discover_rules` keeps the pinned rule and records the refusal.
     """
     return Path(workspace_root) / ".zakcode" / "rules"
 
@@ -401,9 +477,11 @@ def save_rule(
       ``lines[0].strip() == "---"``, so anything above it — a blank line, a comment — makes
       the parser return *no metadata* and treat the whole file as the body. The rule would
       still load, silently, under its filename stem with its description lost.
-    * ``name`` and ``description`` must be single-line. The frontmatter parser is line-based,
-      so an embedded newline either invents a bogus key or (if the line is ``---``) closes
-      the block early.
+    * ``name`` and ``description`` must be single-line, and a line is what the reader splits
+      on: :func:`_split_frontmatter` uses ``str.splitlines()``, which breaks on more than LF
+      and CR (also U+000B, U+000C, U+001C to U+001E, U+0085, U+2028 and U+2029). The
+      frontmatter parser is line-based, so an embedded break either invents a bogus key
+      (``alwaysApply: true`` among them) or (if the line is ``---``) closes the block early.
     * ``body`` is capped at :data:`MAX_RULE_FILE_CHARS`, because that is the bound
       :meth:`RuleRegistry._body_block` truncates at when rendering. Refusing here is better
       than authoring a rule that is silently cut in half every turn it is read.
@@ -413,8 +491,9 @@ def save_rule(
     let a turn permanently spend the shared context budget. An author who genuinely wants
     that sets the frontmatter flag by hand, as a human review step.
 
-    Raises :class:`RuleError` on a bad name, a multi-line name/description, an out-of-tree
-    target, an empty or over-budget body, or an existing rule when ``overwrite`` is false.
+    Raises :class:`RuleError` on a bad name, a multi-line name/description, a description or body
+    that cannot be written as UTF-8, an out-of-tree target, an empty or over-budget body, or an
+    existing rule when ``overwrite`` is false.
     """
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", name):
         raise RuleError(
@@ -427,8 +506,20 @@ def save_rule(
             f"rule body is {len(body)} chars, over the {MAX_RULE_FILE_CHARS}-char per-rule "
             "budget; the render would truncate it silently. Split it or shorten it."
         )
-    if "\n" in description or "\r" in description:
+    # The reader splits with str.splitlines(), so refuse every break it honors, not only LF and
+    # CR (an empty description has no lines, hence the first operand).
+    if description and description.splitlines() != [description]:
         raise RuleError("rule description must be a single line (the frontmatter is line-based)")
+    # write_text opens, and so truncates, the file before it encodes, so text with no UTF-8 form
+    # (a lone surrogate) is refused here: written, it would leave a 0-byte rule behind.
+    for field, text in (("description", description), ("body", body)):
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise RuleError(
+                f"rule {field} holds a character that cannot be saved as UTF-8 "
+                "(a lone surrogate); remove it and save again"
+            ) from exc
     root = Path(rules_dir)
     path = root / f"{name}.md"
     if not _within(path, root):
@@ -464,5 +555,6 @@ __all__ = [
     "default_rule_dirs",
     "discover_rules",
     "project_rules_dir",
+    "reread_rule",
     "save_rule",
 ]

@@ -75,13 +75,13 @@ def mean(v):
 def main():
     env = cc._dotenv()
     base, key = env["ZAKCODE_API_BASE"], env["ZAKCODE_API_KEY"]
-    model = "zds-qwen3.6-35b"
+    model = "zds-qwen3.8-27b"
     try:
         cfg_model = json.loads(env["ZAKCODE_ZAKPICK_MODELS"])["deep_code"]["model"]
     except Exception:
         cfg_model = None
     if cfg_model and cfg_model != model:
-        raise SystemExit("MODEL MISMATCH: config says %r, prior runs used %r." % (cfg_model, model))
+        raise SystemExit("MODEL MISMATCH: config says %r, script pins %r." % (cfg_model, model))
 
     cat = cc.entries()
     desc = {n: d for n, d, _ in cat}

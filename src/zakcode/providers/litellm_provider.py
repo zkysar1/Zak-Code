@@ -18,18 +18,17 @@ import html
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import socket
 import time
 import urllib.request
 from collections import deque
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from typing import Any
 
 import httpx
-import litellm
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 from zakcode.config import Settings
 from zakcode.messages import (
@@ -39,6 +38,7 @@ from zakcode.messages import (
     ToolResultBlock,
     ToolUseBlock,
 )
+from zakcode.providers import _env
 from zakcode.providers.anthropic_pool import NO_MEMBER, AnthropicPoolRing, PoolEmpty, ring_for
 from zakcode.providers.base import (
     AuthError,
@@ -101,6 +101,10 @@ from zakcode.providers.thinking import (
 )
 from zakcode.secrets import redact_secrets
 from zakcode.usage import Usage
+
+with _env.litellm_import_mode():
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 
 # Drop kwargs unsupported by a given backend (e.g. temperature on some models)
 # rather than raising. Set once at import time. ``setattr`` avoids a spurious
@@ -345,10 +349,46 @@ def _names_google(failed: ImportError) -> bool:
     one it was raised over. A Vertex call without the stack raises ``No module named 'google'``,
     and litellm raises its own ``ImportError`` over it, "Google Cloud SDK not found", which names
     no module."""
-    for err in (failed, failed.__cause__, failed.__context__):
-        if isinstance(err, ImportError) and (err.name or "").split(".")[0] == "google":
-            return True
-    return False
+    return any(_is_google_import(err) for err in (failed, failed.__cause__, failed.__context__))
+
+
+#: Root modules of the Vertex stack the ``google`` extra brings: ``google`` (auth, the cloud SDK)
+#: and ``vertexai`` (the SDK litellm imports for Vertex's partner models: Claude, Mistral, Llama).
+_GOOGLE_ROOTS = frozenset({"google", "vertexai"})
+
+
+def _is_google_import(err: BaseException | None) -> bool:
+    """Whether ``err`` is an ImportError for a module rooted at ``google`` or ``vertexai``."""
+    return isinstance(err, ImportError) and (err.name or "").split(".")[0] in _GOOGLE_ROOTS
+
+
+#: How many links back from a provider error a failed Google import is looked for.
+_GOOGLE_CHAIN_LINKS = 4
+
+
+def _google_import_behind(exc: BaseException) -> ImportError | None:
+    """The failed Google import a few links behind ``exc``, else ``None``.
+
+    A Vertex partner model without the stack raises litellm's BadRequestError over its own
+    VertexAIError over ``No module named 'vertexai'``: two links back, which ``_failed_import``
+    does not read. Only an import rooted at ``google`` or ``vertexai`` is taken from that far, so
+    an unrelated import that failed further back in a real outage's chain still does not make the
+    outage a broken install (ADR-0338).
+    """
+    seen = {id(exc)}
+    frontier = [exc]
+    for _ in range(_GOOGLE_CHAIN_LINKS):
+        behind: list[BaseException] = []
+        for err in frontier:
+            for link in (err.__cause__, err.__context__):
+                if link is None or id(link) in seen:
+                    continue
+                seen.add(id(link))
+                behind.append(link)
+                if isinstance(link, ImportError) and _is_google_import(link):
+                    return link
+        frontier = behind
+    return None
 
 
 def _is_ollama_model(model: str) -> bool:
@@ -830,6 +870,93 @@ def _carries_cache_breakpoint(call_kwargs: dict[str, Any]) -> bool:
     return False
 
 
+#: The roles whose message can take the conversation's cache breakpoint (ADR-0385).
+_CONVERSATION_BREAKPOINT_ROLES = frozenset({"assistant", "tool"})
+
+
+def _conversation_breakpoint(wire_messages: list[dict[str, Any]]) -> int | None:
+    """Which message takes the conversation's cache breakpoint, or ``None`` (ADR-0385).
+
+    The last assistant or tool message that has text. Every user message after it stays outside
+    the cached prefix, because the loop's per-call tail (ADR-0193) is user messages appended
+    after the persisted history and gone from the next request: a breakpoint behind the tail
+    would write a prefix no later request can read. This layer cannot tell a tail from the
+    turn's own new user message, so that message waits one call too, and the next request,
+    whose breakpoint has moved past it, caches it. ``None`` on a conversation's first call and
+    on a side call, which send no assistant or tool message, so neither pays for a write that
+    nothing reads. A message with no text (an empty tool result, an assistant message that only
+    calls tools) is passed over: the marker needs a block to sit on.
+    """
+    for index in range(len(wire_messages) - 1, 0, -1):
+        message = wire_messages[index]
+        if message.get("role") not in _CONVERSATION_BREAKPOINT_ROLES:
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and content.strip():
+            return index
+    return None
+
+
+#: What a request answers a tool call with when the history holds no result for it.
+_NO_RESULT_RECORDED = (
+    "No result was recorded for this tool call, so whether it ran is unknown. "
+    "Check its effects before repeating it."
+)
+
+
+def _pair_tool_calls(messages: list[Message]) -> list[Message]:
+    """``messages`` as a request carries them: each assistant message's tool calls are followed
+    right away by one result each, and no result stands without its call.
+
+    A strict API refuses a history that breaks this pairing, and refuses it again on every later
+    request. A turn that is cancelled, a stream that is closed or a process that is killed while a
+    batch runs can leave calls with no result, and a session saved before the 2026-11-26 amendment
+    to ADR-0187 can hold the results after a user message, where compaction can part them from
+    their call. For a request only: the results of a batch are taken from wherever they sit before
+    the model's next response and put in the order of the calls (the first of two results for one
+    call is kept), a call with none gets a result saying so, and a result that answers no call of
+    the assistant message before it is left out. The stored history is not changed.
+    """
+    paired: list[Message] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        index += 1
+        if message.role == "tool":
+            continue  # every result a call is waiting for is taken below
+        paired.append(message)
+        calls = message.tool_uses if message.role == "assistant" else []
+        if not calls:
+            continue
+        # A list per id, taken in order: a stream that sends no id leaves it empty, so two calls
+        # of one batch can share it.
+        results: dict[str, list[ToolResultBlock]] = {}
+        between: list[Message] = []
+        while index < len(messages) and messages[index].role != "assistant":
+            later = messages[index]
+            index += 1
+            if later.role != "tool":
+                between.append(later)
+                continue
+            for block in later.blocks:
+                if isinstance(block, ToolResultBlock):
+                    results.setdefault(block.tool_use_id, []).append(block)
+        paired.append(
+            Message.tool_results(
+                [
+                    results[call.id].pop(0)
+                    if results.get(call.id)
+                    else ToolResultBlock(
+                        tool_use_id=call.id, output=_NO_RESULT_RECORDED, is_error=True
+                    )
+                    for call in calls
+                ]
+            )
+        )
+        paired.extend(between)
+    return paired
+
+
 def _max_stop_sequences(model: str) -> int | None:
     """The backend's max number of ``stop`` sequences, when known.
 
@@ -1063,6 +1190,10 @@ class LiteLLMProvider(Provider):
         #: settings behaves exactly as before. A routed model's own settings copy carries
         #: its own value (Agent._build_provider), so it describes this route and no other.
         self.prompt_caching: bool = bool(getattr(settings, "prompt_caching", False))
+        #: Settings.cache_conversation (ADR-0385): whether the conversation takes a cache
+        #: breakpoint of its own on a route that is Anthropic by name. Read from settings only,
+        #: and on when there are none, like send_prompt_cache_key.
+        self.cache_conversation: bool = bool(getattr(settings, "cache_conversation", True))
         #: Extra JSON merged into every request body (see _build_kwargs). Copied so a
         #: later mutation of the Settings dict cannot retroactively change live requests.
         self.extra_body: dict[str, Any] = dict(resolved_extra_body or {})
@@ -1288,17 +1419,19 @@ class LiteLLMProvider(Provider):
 
     @staticmethod
     def _coerce_cost(value: Any) -> float:
-        """Coerce a cost to a non-negative float; junk -> 0.0, never raises."""
+        """Coerce a cost to a finite, non-negative float; junk -> 0.0, never raises.
+
+        NaN and infinity are junk (ADR-0445). Kept, they turn every sum they join non-finite, and a
+        saved session writes them as ``null``, which it cannot load again. A 0.0 here sends the
+        call to the price-map fallback, and to ``cost_unpriced`` when the model has no price.
+        """
         if isinstance(value, bool):
             return 0.0
-        if isinstance(value, int | float):
-            return max(float(value), 0.0)
-        if isinstance(value, str):
-            try:
-                return max(float(value), 0.0)
-            except (TypeError, ValueError):
-                return 0.0
-        return 0.0
+        cost = 0.0
+        if isinstance(value, int | float | str):
+            with contextlib.suppress(ValueError, OverflowError):
+                cost = float(value)
+        return max(cost, 0.0) if math.isfinite(cost) else 0.0
 
     @classmethod
     def _extract_usage(
@@ -1365,7 +1498,19 @@ class LiteLLMProvider(Provider):
         if isinstance(hidden, dict):
             cost = cls._coerce_cost(hidden.get("response_cost"))
         model = str(_get(response, "model") or "")
-        if (cost == 0.0 and (prompt or completion)) or unsplit:
+
+        # A cache write the backend bills and does not name (ADR-0343). On a write-billed tier the
+        # provider charges every prompt token that is not a cache read at the cache-WRITE rate, yet
+        # the usage carries no creation count, so litellm's own ``response_cost`` and the price-map
+        # fallback below both priced those tokens at the plain input rate and ``cost_usd`` ran about
+        # a tenth under the invoice. Count the unread prompt as written, for the declared models
+        # only, and only where the reply names no creation count of its own.
+        derived_write = 0
+        if not (cache_creation or unsplit) and cls._bills_uncached_as_write(model):
+            derived_write = max(0, prompt - cache_read)
+            cache_creation = derived_write
+
+        if (cost == 0.0 and (prompt or completion)) or unsplit or derived_write:
             # Streaming chunks carry NO response_cost: litellm nulls it on the chunk and computes
             # the cost later in an async callback the consumer never sees, so /cost and the
             # budget ceiling would under-report to $0 on the streaming path. Recompute from
@@ -1400,6 +1545,30 @@ class LiteLLMProvider(Provider):
             cache_unsplit_tokens=unsplit,
             reasoning_tokens=reasoning,
             cost_unpriced=unpriced,
+        )
+
+    #: Models whose provider bills every prompt token that is not a cache read as a cache write
+    #: while naming no creation count (ADR-0343). Measured per model from the provider's own
+    #: billing lines, never inferred from the price map: Anthropic names its creation counts and
+    #: bills the rest at the plain input rate, and a write rate in the map says nothing about
+    #: whether the provider bills the unread prompt as written. Widen only on a model's own
+    #: line-item read.
+    _UNCACHED_BILLED_AS_WRITE: frozenset[str] = frozenset({"gpt-6-luna"})
+
+    @classmethod
+    def _bills_uncached_as_write(cls, model: str) -> bool:
+        """True when ``model`` (any provider prefix, optional ``-YYYY-MM-DD`` snapshot) is declared.
+
+        A longer id that merely starts with a declared one is a different model and is not matched.
+        """
+        stem = model.rsplit("/", 1)[-1].lower()
+        return any(
+            stem == declared
+            or (
+                stem.startswith(declared + "-")
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", stem[len(declared) + 1 :]) is not None
+            )
+            for declared in cls._UNCACHED_BILLED_AS_WRITE
         )
 
     @classmethod
@@ -1802,6 +1971,8 @@ class LiteLLMProvider(Provider):
         message = redact_secrets(_page_text(redact_secrets(str(exc))[0]))[0]
 
         failed_import = _failed_import(exc)
+        if failed_import is None or not _names_google(failed_import):
+            failed_import = _google_import_behind(exc) or failed_import
         if failed_import is not None and _names_google(failed_import):
             # Vertex AI reached without the google auth/SDK stack installed. The dependency
             # is OPTIONAL by design (the `google` extra pulls ~30 google-cloud packages
@@ -1996,8 +2167,9 @@ class LiteLLMProvider(Provider):
                     f"for a home that handles no patient data."
                 )
         # Prompt caching (parity #2): stamp cache_control on the stable system prefix for
-        # caching-capable Anthropic models. Mutates wire_messages[0] in place; a no-op for
-        # every other backend and for a system prompt with no DYNAMIC_BOUNDARY.
+        # caching-capable Anthropic models, and on the conversation behind it (ADR-0385).
+        # Mutates wire_messages in place; a no-op for every other backend and for a system
+        # prompt with no DYNAMIC_BOUNDARY.
         self._apply_prompt_cache(wire_messages)
         call_kwargs: dict[str, Any] = {
             "model": self.model,
@@ -2371,7 +2543,7 @@ class LiteLLMProvider(Provider):
         return call_kwargs
 
     def _apply_prompt_cache(self, wire_messages: list[dict[str, Any]]) -> None:
-        """Rewrite the leading system message into cached + uncached content blocks.
+        """Stamp the request's cache breakpoints: the stable system block, then the conversation.
 
         When the model supports cache_control (Anthropic) or the route opted in (ADR-0298), and
         the system content is a plain string carrying :data:`_CACHE_BOUNDARY`, split it there:
@@ -2380,22 +2552,39 @@ class LiteLLMProvider(Provider):
         memory — changes per turn) a plain block, so the cache breakpoint is stable across
         turns. A no-op (leaves the plain string) for any other backend or a system prompt with
         no boundary. Mutates in place.
+
+        The conversation (ADR-0385). On a route that is Anthropic by name, a request whose
+        system block carries the breakpoint takes one more, on the message
+        :func:`_conversation_breakpoint` names: each call then reads the conversation the call
+        before it wrote, and writes only what was added since. It is stamped on every build of
+        the same messages and lands on the same message each time. The name is the whole rule:
+        a bare ``claude`` name behind an API base takes it where it already took the first, and
+        opting in changes nothing on a by-name route. A route that carries its marker ONLY
+        because it opted in (ADR-0298) is left as it was: no gateway was measured with a second
+        marker, and one that refused it by name would be served the plain request, losing the
+        first.
         """
         if not _supports_cache_control(self.model, opted_in=self.prompt_caching):
             return
         if not wire_messages or wire_messages[0].get("role") != "system":
             return
         content = wire_messages[0].get("content")
-        if not isinstance(content, str) or _CACHE_BOUNDARY not in content:
+        if isinstance(content, str) and _CACHE_BOUNDARY in content:
+            cut = content.find(_CACHE_BOUNDARY) + len(_CACHE_BOUNDARY)
+            stable, dynamic = content[:cut], content[cut:]
+            blocks: list[dict[str, Any]] = [
+                {"type": "text", "text": stable, "cache_control": {"type": "ephemeral"}}
+            ]
+            if dynamic.strip():
+                blocks.append({"type": "text", "text": dynamic})
+            wire_messages[0] = {**wire_messages[0], "content": blocks}
+        if not (self.cache_conversation and _supports_cache_control(self.model)):
             return
-        cut = content.find(_CACHE_BOUNDARY) + len(_CACHE_BOUNDARY)
-        stable, dynamic = content[:cut], content[cut:]
-        blocks: list[dict[str, Any]] = [
-            {"type": "text", "text": stable, "cache_control": {"type": "ephemeral"}}
-        ]
-        if dynamic.strip():
-            blocks.append({"type": "text", "text": dynamic})
-        wire_messages[0] = {**wire_messages[0], "content": blocks}
+        if not _carries_cache_breakpoint({"messages": wire_messages[:1]}):
+            return
+        index = _conversation_breakpoint(wire_messages)
+        if index is not None:
+            wire_messages[index] = {**wire_messages[index], "cache_control": {"type": "ephemeral"}}
 
     async def _pace(self) -> None:
         """Sleep just enough to keep request STARTS >= ``_MIN_REQUEST_INTERVAL_S`` apart.
@@ -2465,7 +2654,7 @@ class LiteLLMProvider(Provider):
         prompt_cache_key: str | None = None,
         **kw: Any,
     ) -> LLMResult:
-        wire_messages = self._translate_messages(messages, system)
+        wire_messages = self._translate_messages(_pair_tool_calls(messages), system)
         call_kwargs = self._build_kwargs(
             wire_messages,
             tools,
@@ -2482,8 +2671,10 @@ class LiteLLMProvider(Provider):
         repairs = 0
         while True:
             # The spend gate: a Mind that has spent its cap sends nothing. Every dispatch asks,
-            # a re-issue included, and outside the try so the refusal is not re-mapped.
-            get_gate().admit()
+            # a re-issue included, and outside the try so the refusal is not re-mapped. A refusal
+            # against a cap only the ledger holds is held for the vessel's first push, and the
+            # wait yields to the loop.
+            await get_gate().admit_async()
             try:
                 response = await litellm.acompletion(**call_kwargs)
                 break
@@ -2773,7 +2964,7 @@ class LiteLLMProvider(Provider):
 
     async def _bounded_chunks(
         self, resp: Any, *, prompt_estimate: int, started: float
-    ) -> AsyncIterator[Any]:
+    ) -> AsyncGenerator[Any, None]:
         """Yield the stream's chunks, bounding the WAIT for each one (ADR-0120, #176).
 
         litellm's scalar ``timeout`` does not bound a streaming READ. Measured on a
@@ -2804,6 +2995,7 @@ class LiteLLMProvider(Provider):
         """
         iterator = resp.__aiter__()
         seen = 0
+        ended = False  # the stream ran to its end, so the response has nothing left to send
         first_wait: float | None = None  # request start → first chunk, once it arrives
         usage: Usage | None = None  # the final chunk's usage, for the cache-read share
         first_bound = self._first_chunk_bound(prompt_estimate)
@@ -2818,10 +3010,9 @@ class LiteLLMProvider(Provider):
                     async with asyncio.timeout(bound):
                         chunk = await iterator.__anext__()
                 except StopAsyncIteration:
+                    ended = True
                     return
                 except TimeoutError as exc:
-                    with contextlib.suppress(Exception):  # release the socket; never mask it
-                        await resp.aclose()
                     if seen == 0:
                         raise self._first_chunk_expiry(prompt_estimate, bound) from exc
                     raise TimedOut(
@@ -2837,6 +3028,13 @@ class LiteLLMProvider(Provider):
                 seen += 1
                 yield chunk
         finally:
+            # Left before its end (a stall above, an error, or a reader that stopped reading):
+            # close the response. Open, it goes on taking the server's output to its cap and
+            # holds the card, while the caller has already moved on. Release the socket; never
+            # mask what ended the stream.
+            if not ended:
+                with contextlib.suppress(Exception):
+                    await resp.aclose()
             # A first chunk that arrived is a measurement however the stream ended; the
             # cache share is known only if the usage chunk came, else the whole prompt is
             # charged, which can only make the backend look faster, never slower.
@@ -2864,7 +3062,7 @@ class LiteLLMProvider(Provider):
         whether raised by the setup call or during async iteration — is mapped
         through the error taxonomy; a raw vendor exception never escapes.
         """
-        wire_messages = self._translate_messages(messages, system)
+        wire_messages = self._translate_messages(_pair_tool_calls(messages), system)
         # The first chunk waits out the prefill, so its bound is sized to the prompt
         # (ADR-0248). The rough count is the same one the rate was learned against.
         prompt_estimate = max(self._rough_token_estimate(wire_messages), 1)
@@ -2894,12 +3092,14 @@ class LiteLLMProvider(Provider):
         chunks = 0
         delivered = False  # any text or tool-call fragment reached the caller
         streamed_usage: Usage | None = None  # summed as the loop sums it, for a filtered end
+        completed = False  # the chunk loop ran to its end, so the booking after it runs
         repairs = 0  # re-issues this call has spent, at most _MAX_REQUEST_REPAIRS (ADR-0303)
+        chunk_stream: AsyncGenerator[Any, None] | None = None  # the response being read
         await self._pace()
         try:
             while True:
                 # As in acomplete, every dispatch asks the spend gate first.
-                get_gate().admit()
+                await get_gate().admit_async()
                 try:
                     started = time.monotonic()  # the first-chunk wait counts from here
                     # Of the request about to be sent, so a repaired re-issue is read as sent.
@@ -2907,9 +3107,10 @@ class LiteLLMProvider(Provider):
                     resp = await litellm.acompletion(**call_kwargs)
                     # A gateway's fallback headers are on the stream before its first chunk.
                     self._warn_on_fallback(resp)
-                    async for chunk in self._bounded_chunks(
+                    chunk_stream = self._bounded_chunks(
                         resp, prompt_estimate=prompt_estimate, started=started
-                    ):
+                    )
+                    async for chunk in chunk_stream:
                         chunks += 1
                         # No served-model capture here, deliberately (ADR-0214). A chunk's
                         # ``model`` is NOT the server's: litellm's stream wrapper stamps every
@@ -2944,6 +3145,7 @@ class LiteLLMProvider(Provider):
                                     else streamed_usage + event.usage
                                 )
                             yield event
+                    completed = True
                     break
                 except ProviderError:
                     raise
@@ -2984,6 +3186,32 @@ class LiteLLMProvider(Provider):
                 "finish_reason": finish_reason,
                 "deltas": [_compact_delta(d) for d in (*head, *tail)],
             }
+            # A stream that has sent a first chunk is counted however it ended, whether its reader
+            # stopped early or the connection broke. Neither reaches the counting below, and the
+            # account may have been billed for it. The spend gate counts it at the usage it had
+            # reported, else as an unpriced call (ADR-0445). The pool books it the same way, at
+            # that usage or unpriced, which holds a card-billed account for the month. Both are
+            # counted before the close below, so neither depends on how that close behaves: one
+            # that waited and let a cancel out would drop whatever came after it.
+            try:
+                if not completed and chunks > 0:
+                    get_gate().charge(streamed_usage)
+                    if self._ring is not None and used is not None:
+                        self._ring.on_success(
+                            streamed_usage if streamed_usage is not None else Usage(),
+                            self.model,
+                            used=used,
+                        )
+            finally:
+                # A caller that stops reading early closes THIS generator, and an ``async for``
+                # does not close the generator it was suspended in, so the response would stay
+                # open: close that reader here, and it releases the response at once. Measured
+                # 2026-11-08 against a local server: without this, a reader that left after 50
+                # events, by aclose() or by dropping the stream, never closed the connection,
+                # and the server went on sending. A no-op for a stream that already ended.
+                if chunk_stream is not None:
+                    with contextlib.suppress(Exception):
+                        await chunk_stream.aclose()
 
         # The spend gate: the stream counts against this Mind's cap. A stream that reported no usage
         # is counted as unpriced, never guessed.

@@ -16,10 +16,14 @@ in a tmp workspace, no network.
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import pytest
 
 import zakcode.background as background_module
 from zakcode.background import (
@@ -252,6 +256,34 @@ async def test_task_output_unknown_id_is_an_error(tmp_path: Path) -> None:
     assert res.is_error and "not available" in res.output
 
 
+async def test_task_output_unknown_id_says_whose_ids_it_reads(tmp_path: Path) -> None:
+    """ADR-0428: the answer keeps its sentence and known list, says an id belongs to the session
+    that started it, and that this tool's ids are 9 hex characters; an id of another shape (one
+    another tool made, copied from a note) is named as not made here."""
+    _session, tasks = _tasks(tmp_path)
+    task = await tasks.start("echo here", cwd=str(tmp_path))
+    await _settle(tasks, task)
+    whose = (
+        "A task id belongs to the session that started it: a sub-agent and its parent do not "
+        "share a task table."
+    )
+    res = await TaskOutputTool().execute({"task_id": "0f1e2d3c4"}, _ctx(tmp_path, tasks))
+    assert res.is_error
+    assert res.output == (
+        f"no background task with id '0f1e2d3c4' (known: {task.id}). {whose} This tool's ids are "
+        "9 hex characters, so an id of another shape was not made here and cannot be read with "
+        "TaskOutput."
+    )
+    res = await TaskOutputTool().execute({"task_id": "bq7k2m9xz"}, _ctx(tmp_path, tasks))
+    assert res.is_error
+    assert res.output == (
+        f"no background task with id 'bq7k2m9xz' (known: {task.id}). {whose} This tool's ids are "
+        "9 hex characters, and 'bq7k2m9xz' is not one, so it was not made here and cannot be read "
+        "with TaskOutput."
+    )
+    assert res.data == {"task_id": "bq7k2m9xz"}
+
+
 async def test_task_stop_kills_the_whole_process_group(tmp_path: Path) -> None:
     _session, tasks = _tasks(tmp_path)
     # The command's own child (a grandchild of the wrapper) must die with it.
@@ -336,6 +368,98 @@ def test_a_task_gone_without_a_recorded_exit_is_lost_not_alive(tmp_path: Path) -
     assert task_status(record.model_copy(update={"stopped": True})) == ("killed", None)
 
 
+# ── a child an earlier build started (the restart keeps the process) ──────────────
+
+_POSIX_ONLY = pytest.mark.skipif(
+    sys.platform == "win32", reason="no zombies: an exited process's code reads through any handle"
+)
+
+
+def _earlier_builds_task(tmp_path: Path, child: subprocess.Popen[bytes]) -> BackgroundTask:
+    """A record for ``child`` as an earlier build left it after the restart: still this
+    process's child, absent from this build's handles, with the start token read at spawn."""
+    token = process_start_token(child.pid)
+    assert token is not None
+    return BackgroundTask(
+        id="t1",
+        command="ghost",
+        cwd=str(tmp_path),
+        output_file=str(tmp_path / "t1.out"),
+        exit_file=str(tmp_path / "t1.exit"),
+        pid=child.pid,
+        started_at="2026-09-18T00:00:00+00:00",
+        start_token=token,
+    )
+
+
+def _until_exited_unreaped(pid: int) -> None:
+    """Block until this process's child ``pid`` has exited, and leave it unreaped (a zombie)."""
+    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+
+
+@_POSIX_ONLY
+def test_a_child_an_earlier_build_started_is_reaped_once_it_exits(tmp_path: Path) -> None:
+    """No watcher in this build knows the child, so once it exits it is a zombie, which signal
+    0 still finds: it read ``running`` until the process exited. The status read reaps it and
+    records its code."""
+    child = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+    try:
+        record = _earlier_builds_task(tmp_path, child)
+        _until_exited_unreaped(child.pid)
+        assert pid_alive(child.pid)  # the zombie: why it read "running"
+        assert task_status(record) == ("completed", 3)
+        assert Path(record.exit_file).read_text(encoding="utf-8").strip() == "3"
+        assert not pid_alive(child.pid)  # reaped
+    finally:
+        child.wait()
+
+
+@_POSIX_ONLY
+async def test_a_task_stopped_after_a_restart_reads_killed_and_is_reported(
+    tmp_path: Path,
+) -> None:
+    """Measured on one worker session: a task stopped after a restart (its group killed, so its
+    wrapper wrote no exit file) read ``running`` four hours later, no notification came, and
+    every delegation that named it was refused. It reads killed, with its signal's code, and is
+    reported once."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    try:
+        session, tasks = _tasks(tmp_path)
+        record = _earlier_builds_task(tmp_path, child)
+        session.background_tasks = [record]
+        assert tasks.status(record) == ("running", None)  # alive: left alone
+        stopped, reason = await tasks.stop("t1")
+        assert stopped, reason
+        _until_exited_unreaped(child.pid)
+        assert tasks.status(record) == ("killed", -signal.SIGKILL)
+        note = tasks.take_notifications()
+        assert note is not None and "<status>killed</status>" in note
+        assert f"was stopped (exit code {-signal.SIGKILL})" in note
+        assert tasks.take_notifications() is None
+    finally:
+        child.kill()
+        child.wait()
+
+
+@_POSIX_ONLY
+def test_a_zombie_that_is_not_the_task_is_left_alone(tmp_path: Path) -> None:
+    """A pid the OS reused for another child of this process is not the task (its start token
+    differs): reaping it would take that child's exit from its own watcher."""
+    child = subprocess.Popen([sys.executable, "-c", "raise SystemExit(3)"])
+    try:
+        record = _earlier_builds_task(tmp_path, child).model_copy(
+            update={"start_token": "an-earlier-process"}
+        )
+        _until_exited_unreaped(child.pid)
+        assert task_status(record) == ("lost", None)
+        assert not Path(record.exit_file).exists()
+        assert child.wait(timeout=5) == 3  # its own watcher still reads its code
+    finally:
+        child.wait()
+
+
 def test_output_tail_is_bounded(tmp_path: Path) -> None:
     big = tmp_path / "big.out"
     big.write_text("x" * (MAX_OUTPUT_CHARS + 5_000) + "END", encoding="utf-8")
@@ -414,7 +538,9 @@ def test_the_served_consumer_beat_delivers_the_notification_verbatim(tmp_path: P
                 assistant_messages=[assistant], tool_results=[], iterations=1, usage=Usage()
             )
 
-        async def astream_turn(self, user_text: str):  # type: ignore[no-untyped-def]
+        async def astream_turn(  # type: ignore[no-untyped-def]
+            self, user_text: str, *, written_by: str = "said"
+        ):
             self.turns.append(user_text)
             self.session.add_message(Message.user(user_text))
             self.session.add_message(Message.assistant_text("ok"))

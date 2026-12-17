@@ -74,7 +74,7 @@ that fails, times out or prints nothing says nothing.
 | `PreCompact` | before the transcript is compacted (auto or `/compact`) | serialize learning state before context is dropped |
 | `SessionEnd` | on `Agent.aclose()` | "encode" — consolidate the just-finished session |
 | `OnSkillSelected` | when a skill is used (via `Agent.invoke_skill`); `data` = `{skill, query, source}` | learn **habitual skill preferences** — record `(query → skill)` to bias future selection (e.g. via a bandit + the `PreLLMCall` hook) |
-| `ObservationReceived` | Zak Code's own event: once per accepted `change` or `farewell` frame on the served run's `POST /observe`, after the frame is staged; `data` = `{kind, observation_path}`, and `kind` says which of the two it is. Declare it in `.zakcode/settings.json` | wake the framework's sleeping loop when its world changes or a body ends. Its exit code is read: 0 reports the wake `delivered`, anything else `dropped` (ADR-0270, ADR-0328) |
+| `ObservationReceived` | Zak Code's own event: once per accepted `change`, `farewell` or `urgent` frame on the served run's `POST /observe`, after the frame is staged; `data` = `{kind, observation_path}`, `kind` says which of the three it is, and for an `urgent` frame `observation_path` is the urgent queue's file (`.observation-urgent`), not the single-slot inbox's. Declare it in `.zakcode/settings.json` | wake the framework's sleeping loop when its world changes, a body ends or an urgent event arrives. Its exit code is read: 0 reports the wake `delivered`, anything else `dropped` (ADR-0270, ADR-0328, ADR-0384) |
 
 Register in-process:
 
@@ -103,7 +103,8 @@ down, and the cost budget is the hard bound. A `reason` that names a skill re-en
 (`Skill('orchestrate') with args='loop'`, `Skill(skill=…, args=…)`) is **delivered as
 that skill** (ADR-0187): the loop composes it — command frame with the reason folded in,
 page 1, plan steps — instead of relaying the instruction; after three such vetoes with no
-skill run between them the next ends the turn `veto_stall` and arms the autonomous-loop
+skill run and no lap of real work between them (ADR-0438: three successful calls, or one the
+turn had not made before) the next ends the turn `veto_stall` and arms the autonomous-loop
 sentinel wake-up when none is held. Any other reason is relayed as a `[harness] Hint:`
 line, unbounded.
 

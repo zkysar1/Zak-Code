@@ -465,6 +465,11 @@ class DifficultyVerdict(NamedTuple):
 
     category: Literal["quick_code", "deep_code"]
     skill: str | None = None
+    #: Where ``category`` came from (ADR-0429): ``"model"`` (the classify model answered),
+    #: ``"fast_path"`` (a long request or large context, decided deep with no call),
+    #: ``"provider_error"`` or ``"invalid_output"`` (the call failed and the verdict failed UP).
+    #: The loop records it on the turn's trace so a consult and its outcome can be paired later.
+    source: Literal["model", "fast_path", "provider_error", "invalid_output"] = "model"
 
 
 #: Bounds on the catalog shown to the classifier: enough for any real workspace, small

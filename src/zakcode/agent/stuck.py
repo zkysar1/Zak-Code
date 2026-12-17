@@ -39,13 +39,13 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from enum import Enum
 from hashlib import blake2b
 
 from zakcode.messages import ToolResultBlock
 from zakcode.providers.base import ToolCall
-from zakcode.tools.base import RECEIPT_OF_CHANGE
+from zakcode.tools.base import RECEIPT_OF_CHANGE, RULE_POINTER, WAITED_ON_RUNNING
 
 # ── canonical tool-call identity (shared with the loop's doom guard) ─────────────
 
@@ -67,6 +67,49 @@ def call_signature(call: ToolCall) -> tuple[str, str]:
 def batch_signature(calls: list[ToolCall]) -> tuple[tuple[str, str], ...]:
     """Signature for a whole batch of tool calls requested in one iteration."""
     return tuple(call_signature(c) for c in calls)
+
+
+def lookup_rules(
+    signature: Sequence[tuple[str, str]] | None, *, refresh: bool = False
+) -> frozenset[str] | None:
+    """The rules a batch asks ``read_rule`` for, when every call in it is a plain lookup (ADR-0391).
+
+    Read from a :func:`batch_signature`, so the doom guard needs no state beyond the signature it
+    already keeps. A plain lookup names a rule and does not set ``refresh``, which is an ask on
+    purpose. ``refresh=True`` reads such an ask as a lookup too, for the lookup-only bound, which
+    counts only asks answered by a pointer (ADR-0426). ``None`` for any other batch, an empty one,
+    or an argument that does not parse.
+    """
+    if not signature:
+        return None
+    names: set[str] = set()
+    for name, args in signature:
+        if name != "read_rule":
+            return None
+        try:
+            parsed = json.loads(args)
+        except ValueError:
+            return None
+        rule = parsed.get("name") if isinstance(parsed, dict) else None
+        if not isinstance(rule, str) or not rule.strip():
+            return None
+        if parsed.get("refresh") is True and not refresh:
+            return None
+        names.add(rule.strip())
+    return frozenset(names)
+
+
+def is_lookup_repeat(
+    signature: Sequence[tuple[str, str]] | None, previous: Sequence[tuple[str, str]] | None
+) -> bool:
+    """True when a batch of plain ``read_rule`` lookups asks only for rules the batch just before
+    it asked for, in any order, all of them or some (ADR-0391). The exact-repeat guard compares
+    whole batches byte for byte, so a pair sent back in the other order, or one rule of the pair
+    alone, read to it as a new batch and the loop went on past it.
+    """
+    now = lookup_rules(signature)
+    before = lookup_rules(previous)
+    return now is not None and before is not None and now <= before
 
 
 # ── signals + ladder ────────────────────────────────────────────────────────────
@@ -132,9 +175,9 @@ SIG_REPEATED_OUTCOME = "repeated-outcome"
 #: sends, an outcome it records, or the work done while it is current, and such a completion
 #: supplies none of them. The receipt rails could not see this run when each call CHANGED the
 #: plan: the unchanged rail answers only a resend, lever N needs evidence, and the doom guard
-#: needs a byte-identical batch. Measured on a served fleet (ten Bodies, one 35B-class local
+#: needs a byte-identical batch. Measured on a served fleet (ten agents, one 35B-class local
 #: model, 2026-11-05, 4 h, 2,175 calls): 12.8% of all calls sat in runs of three or more such
-#: completions, at least 14% of Body-time. The completion that would be the ``plan_only_at``-th
+#: completions, at least 14% of agent time. The completion that would be the ``plan_only_at``-th
 #: in a row is refused unexecuted and told the step to do; any other call ends the run, as does a
 #: plan call that moved the plan. A refused completion is no failure of the plan tool and no look
 #: at the world, so the error and outcome counts never see it (a ladder that called the refusals
@@ -145,6 +188,68 @@ SIG_REPEATED_OUTCOME = "repeated-outcome"
 PLAN_ONLY_AT = 3
 #: A completion the plan-only bound refused unexecuted (ADR-0364). STRONG, like a repeated outcome.
 SIG_PLAN_ONLY = "plan-only"
+
+#: The same bound on completions that only PRINT (ADR-0373). A shell call whose whole command is
+#: one ``echo`` of literal words reads nothing and changes nothing, and each string can differ,
+#: which the doom guard's byte-identical test cannot see and the outcome signal skips as too
+#: short. Measured on a served fleet (ten sessions, one 35B-class local model, 2026-11-07, 24 h,
+#: 7,723 completions): one session ran 149 such completions in a row, one every 3 s, until an
+#: operator interrupted it, and no other run passed 2. Runs that MIX a print with plan calls
+#: occur in ordinary work, so a run here is prints alone, counted apart: ADR-0364's count is
+#: untouched and a print ends a plan-only run as any other call does. The completion that would
+#: be the ``plan_only_at``-th in a row is refused unexecuted and climbs the ladder as a plan-only
+#: refusal does, on ``SIG_PRINT_ONLY``, so what the rails say is true of what was counted.
+SIG_PRINT_ONLY = "print-only"
+#: A whole shell command that only prints literal words: ``echo``, then words with no expansion,
+#: substitution, escape, glob, pipe, redirect, separator or comment in them. The words are
+#: joined by spaces and tabs only: a newline ends the ``echo``, and whatever follows it runs.
+_PRINT_ONLY_RE = re.compile(
+    r"""\s*echo(?:[ \t]+(?:"[^"`$\\]*"|'[^']*'|[^\s"'`$\\|;&<>()#*?\[\]~{}]+))+\s*"""
+)
+
+
+def is_print_only(calls: Sequence[ToolCall], shell_tools: Collection[str]) -> bool:
+    """Whether ``calls`` is non-empty and each is a shell call whose whole command is one ``echo``
+    of literal words (:data:`_PRINT_ONLY_RE`). Such a call reads nothing and changes nothing."""
+    return bool(calls) and all(
+        c.name in shell_tools
+        and isinstance(command := c.arguments.get("command"), str)
+        and _PRINT_ONLY_RE.fullmatch(command) is not None
+        for c in calls
+    )
+
+
+#: The same bound on completions that only ask ``read_rule`` for rules the model already holds
+#: (ADR-0399): plain lookups (:func:`lookup_rules`), every one answered by a pointer
+#: (``RULE_POINTER``), the text being in the conversation or pinned in the system prompt. Each
+#: can name another rule, which the doom guard's repeat test (ADR-0391) cannot see, and the
+#: outcome signal skips a harness delivery. What was measured is recorded in ADR-0399. A first
+#: read, or a ``refresh=true`` ask the text goes out for, is not counted and never refused; a
+#: refresh answered by a pointer, the copy an earlier one sent still held (ADR-0413), is counted as
+#: a plain lookup is (ADR-0426). The loop refuses only when every rule asked for would get a
+#: pointer. The completion that would be the ``plan_only_at``-th
+#: in a row is refused unexecuted and climbs the ladder as a plan-only refusal does, on
+#: ``SIG_LOOKUP_ONLY``.
+SIG_LOOKUP_ONLY = "lookup-only"
+
+#: A run of completions that put the same question to the shell and are told the same answer
+#: (ADR-0407). A model that waits for something by checking it runs one command again and again,
+#: and a number in it (a counter, a time, the name of the file its output goes to) makes every
+#: call a new string, so the doom guard's byte-identical test never sees the repeat. The answer
+#: is empty or short, which the outcome signal skips, or it carries a small number, which that
+#: signal does not mask, so the repeats never read as one result. Each call is a model call that
+#: learns nothing. A completion extends the run when every call in it is a shell call and its
+#: commands (:func:`poll_command`) and answers (:func:`poll_answer`) equal the last
+#: completion's; any other call, or a different command or answer, ends it. A command that
+#: printed nothing proves nothing about what it asked, so it must match but for where its output
+#: went: ``py step1.py`` then ``py step2.py`` are two jobs, ``q.sh > out1`` then ``q.sh > out2`` one
+#: check. A literal write (``echo '' > a``, then ``echo '' > b``) reads nothing, so it checks
+#: nothing: the file it writes is the work, and two files are two commands. A completion the
+#: NARROW step turned away is neither part of the run nor its end.
+#: ``POLL_AT`` in a row fire ``SIG_POLL``, STRONG like a repeated outcome: the run climbs the
+#: ladder by its length, the ``POLL_AT``-th completion landing on the nudge.
+POLL_AT = 6
+SIG_POLL = "poll"
 
 #: Outputs shorter than this (normalized) never count as a repeated outcome: ``ok`` / ``done``
 #: style acknowledgements repeat legitimately.
@@ -175,6 +280,46 @@ def outcome_signature(
         return None
     signature = f"{name}\x00{epoch}\x00{normalized[:_OUTCOME_HEAD_CHARS]}"
     return signature if work is None else f"{signature}\x00{work}"
+
+
+#: The word after an output redirect (`>`, `>>`, `2>`, the `>` of `&>`): where the output goes is
+#: not what was asked. `2>&1` names no file, so the `&` after the arrow is left alone. The digit of
+#: `2>` stays outside the match: a `\d*` in front of the arrow is not needed, and a search that
+#: retried it from every digit of a long run took quadratic time.
+_REDIRECT_TARGET_RE = re.compile(r"(>>?)\s*(?!&)\S+")
+#: What makes a command read or run something: a pipe, a separator (``;``, ``&`` or a line
+#: break), an input redirect, a parenthesis, an expansion, a glob.
+_READS_OR_RUNS = r"|;&<()`$*?\[\n"
+#: A whole command that writes literal words into a file (``echo '' > pkg/__init__.py``). It reads
+#: nothing, so it is no check and the file it writes is the work, not where an answer went. One
+#: character of ``_READS_OR_RUNS`` anywhere in it, quoted or not, keeps it out. The first arrow ends
+#: the words, so the pattern has one way to match and takes linear time. It is tried on the command
+#: as written, less the space and line breaks around it (a trailing line break is no second
+#: statement): with its line breaks turned into spaces, ``echo x >> log`` and the check on the next
+#: line would read as one write, and the output file of the check would be kept, not masked.
+_LITERAL_WRITE_RE = re.compile(rf"(?:echo|printf)\b[^{_READS_OR_RUNS}>]*>[^{_READS_OR_RUNS}]*")
+_NUMBER_RE = re.compile(r"\d+")
+
+
+def poll_command(command: str, *, numbers: bool = True) -> str:
+    """A shell command with the targets of its output redirects masked and, unless ``numbers``
+    is false, its numbers too (ADR-0407), so a check run again with a new counter, a new time or
+    a new output file reads as the one it is. Whitespace is collapsed; ``2>&1`` redirects to no
+    file and stays, and so does the target of a literal write (``_LITERAL_WRITE_RE``)."""
+    spaced = " ".join(command.split())
+    if _LITERAL_WRITE_RE.fullmatch(command.strip()) is None:
+        spaced = _REDIRECT_TARGET_RE.sub(r"\1 F", spaced)
+    return _NUMBER_RE.sub("#", spaced) if numbers else spaced
+
+
+def poll_answer(output: str) -> str:
+    """A shell result with its numbers masked and only its head kept (ADR-0407)."""
+    return _NUMBER_RE.sub("#", " ".join(output.split()))[:_OUTCOME_HEAD_CHARS]
+
+
+#: What a command that printed nothing answers, numbers masked: the shell tools end every result
+#: with their exit-code line, and a result with no text at all is the same silence.
+_SILENT_ANSWERS = frozenset({"", "[exit code: #]"})
 
 
 class StuckAction(Enum):
@@ -217,6 +362,8 @@ class StuckTracker:
         uncounted_outcome_tools: frozenset[str] = frozenset(),
         plan_tools: frozenset[str] = frozenset(),
         plan_only_at: int = PLAN_ONLY_AT,
+        shell_tools: frozenset[str] = frozenset(),
+        poll_at: int = POLL_AT,
     ) -> None:
         self.vote_threshold = vote_threshold
         self.nudge_at = nudge_at
@@ -229,7 +376,18 @@ class StuckTracker:
         #: The loop's plan tools (ADR-0364). Empty, the plan-only bound never counts anything.
         self.plan_tools = plan_tools
         self.plan_only_at = plan_only_at
+        #: The loop's shell tools (ADR-0373). Empty, the print-only bound never counts anything.
+        self.shell_tools = shell_tools
+        #: The completions in a row that put the same question to a shell tool and got the same
+        #: answer before ``SIG_POLL`` fires (ADR-0407). Without shell tools it counts nothing.
+        self.poll_at = poll_at
         self._plan_only_run = 0  # consecutive plan-only completions that did not move the plan
+        self._print_only_run = 0  # consecutive completions that only printed literal words
+        self._lookup_only_run = 0  # consecutive rule lookups answered by pointers alone
+        #: The last completion's shell commands and answers, masked, and how many completions in a
+        #: row have equalled them (ADR-0407).
+        self._poll_key: tuple[tuple[str, ...], tuple[tuple[bool, str], ...]] | None = None
+        self._poll_run = 0
         self._plan_finished: int | None = None  # the done count the last plan receipt reported
         self._streak = 0  # consecutive stuck (>= vote_threshold signals) iterations
         self._prev_sig: tuple[tuple[str, str], ...] | None = None
@@ -275,6 +433,50 @@ class StuckTracker:
         return SIG_PLAN_ONLY in self._last_signals
 
     @property
+    def last_was_print_only(self) -> bool:
+        """Whether the most recent :meth:`observe` was a completion the print-only bound refused
+        (ADR-0373). There is no result to interpret here either: the remedy is the work."""
+        return SIG_PRINT_ONLY in self._last_signals
+
+    @property
+    def last_was_lookup_only(self) -> bool:
+        """Whether the most recent :meth:`observe` was a completion the lookup-only bound refused
+        (ADR-0399). The rules asked for are already held: the remedy is the work."""
+        return SIG_LOOKUP_ONLY in self._last_signals
+
+    @property
+    def last_was_poll(self) -> bool:
+        """Whether the most recent :meth:`observe` was the ``poll_at``-th completion of a run
+        that put the same question to the shell and got the same answer, or a later one, a check
+        that failed each time included (ADR-0407). The remedy is to stop asking."""
+        return SIG_POLL in self._last_signals
+
+    @property
+    def poll_run(self) -> int:
+        """How many completions in a row, the last included, put the same question to the shell
+        and got the same answer (ADR-0407); 0 after any call that is not a shell call."""
+        return self._poll_run
+
+    @property
+    def last_had_failures(self) -> bool:
+        """Whether failing calls were part of what the most recent :meth:`observe` counted: a
+        batch that only failed, or a call that failed again (ADR-0404). The failure counts
+        span the turn, so they say why THIS rung was reached only when this is true."""
+        return SIG_ALL_ERRORS in self._last_signals or SIG_REPEATED_FAILURE in self._last_signals
+
+    @property
+    def lookup_only_run(self) -> int:
+        """How many completions in a row only asked ``read_rule`` for rules already held, each
+        answered by a pointer (ADR-0399); 0 after any other call or answer."""
+        return self._lookup_only_run
+
+    @property
+    def print_only_run(self) -> int:
+        """How many completions in a row only printed literal words (ADR-0373); 0 after any
+        other call."""
+        return self._print_only_run
+
+    @property
     def plan_only_run(self) -> int:
         """How many completions in a row called only the plan tools without moving the plan
         (ADR-0364); 0 after any other call."""
@@ -284,6 +486,21 @@ class StuckTracker:
         """Whether ``calls``, not yet executed, are the completion the plan-only bound refuses:
         plan tools only, after ``plan_only_at - 1`` such completions in a row (ADR-0364)."""
         return self._is_plan_only(calls) and self._plan_only_run >= self.plan_only_at - 1
+
+    def refuses_print_only(self, calls: Sequence[ToolCall]) -> bool:
+        """Whether ``calls``, not yet executed, are the completion the print-only bound refuses:
+        prints alone, after ``plan_only_at - 1`` such completions in a row (ADR-0373)."""
+        return self._is_print_only(calls) and self._print_only_run >= self.plan_only_at - 1
+
+    def lookup_only_due(self, calls: Sequence[ToolCall]) -> bool:
+        """Whether ``calls``, not yet executed, are ``read_rule`` lookups, ``refresh=true`` asks
+        among them (ADR-0426), after ``plan_only_at - 1`` completions in a row of lookups answered
+        by pointers alone (ADR-0399). The bound refuses them only when every rule they ask for would
+        get a pointer too, which the loop checks: the tracker does not hold the conversation."""
+        return (
+            lookup_rules(batch_signature(list(calls)), refresh=True) is not None
+            and self._lookup_only_run >= self.plan_only_at - 1
+        )
 
     @property
     def actions(self) -> list[str]:
@@ -309,6 +526,12 @@ class StuckTracker:
         data: dict[str, object] = {"signals": ",".join(self._last_signals)}
         if self.last_was_plan_only:
             data["plan_only"] = self._plan_only_run
+        if self.last_was_print_only:
+            data["print_only"] = self._print_only_run
+        if self.last_was_lookup_only:
+            data["lookup_only"] = self._lookup_only_run
+        if self.last_was_poll:
+            data["poll"] = self._poll_run
         if SIG_REPEATED_OUTCOME in self._last_signals:
             data["tool"] = self._last_outcome_tool
             data["repeats"] = self._last_outcome_repeats
@@ -377,11 +600,22 @@ class StuckTracker:
         ):
             # ADR-0364: the bound answered this completion unexecuted. Its own signal alone, one
             # rung per refusal after the first, and nothing else counted (see SIG_PLAN_ONLY).
-            self._plan_only_run += 1
-            refusals = self._plan_only_run - (self.plan_only_at - 1)
-            self._last_signals = [SIG_PLAN_ONLY]
+            # ADR-0373 refuses prints the same way, on their own count and signal, and ADR-0399
+            # rule lookups, refresh asks among them (ADR-0426).
+            if lookup_rules(sig, refresh=True) is not None:
+                self._lookup_only_run += 1
+                run, signal = self._lookup_only_run, SIG_LOOKUP_ONLY
+            elif self._is_print_only(calls):
+                self._print_only_run += 1
+                run, signal = self._print_only_run, SIG_PRINT_ONLY
+            else:
+                self._plan_only_run += 1
+                run, signal = self._plan_only_run, SIG_PLAN_ONLY
+            refusals = run - (self.plan_only_at - 1)
+            self._last_signals = [signal]
             self._streak = max(self._streak, self.nudge_at + refusals - 2)
             self._prev_sig = sig
+            self._poll_key, self._poll_run = None, 0
             return
 
         errored_now: list[tuple[str, str]] = []
@@ -428,6 +662,8 @@ class StuckTracker:
                 continue
             if call.name in self.uncounted_outcome_tools:
                 continue  # the harness's own delivery: identical by construction, no measurement
+            if not result.is_error and (result.data or {}).get(WAITED_ON_RUNNING):
+                continue  # a whole wait on a task still running: nothing known yet (ADR-0410)
             # The tool's own flag, never a search of the text (ADR-0203). An ERROR is never a
             # receipt of change, whatever its data says: nothing changed.
             receipt = not result.is_error and bool((result.data or {}).get(RECEIPT_OF_CHANGE))
@@ -452,6 +688,9 @@ class StuckTracker:
         self._last_outcome_receipt = worst_receipt
         if worst >= self.outcome_repeat_at:
             signals.append(SIG_REPEATED_OUTCOME)
+        polled = self._observe_poll(calls, by_id)
+        if polled >= self.poll_at:
+            signals.append(SIG_POLL)
 
         self._last_signals = signals
         if len(signals) >= self.vote_threshold:
@@ -464,11 +703,59 @@ class StuckTracker:
             # of what the interleaved iterations did — the field loop alternated probes, so a
             # consecutive streak never formed while the same result came back fifteen times.
             self._streak = max(self._streak, self.nudge_at + (worst - self.outcome_repeat_at))
+        if polled >= self.poll_at:
+            # A strong signal too (ADR-0407): the run is the evidence, whatever the vote says.
+            self._streak = max(self._streak, self.nudge_at + (polled - self.poll_at))
         self._prev_sig = sig
         self._observe_plan_only(calls, by_id)
+        self._print_only_run = self._print_only_run + 1 if self._is_print_only(calls) else 0
+        pointed = lookup_rules(sig, refresh=True) is not None and all(
+            (r := by_id.get(c.id)) is not None
+            and not r.is_error
+            and bool((r.data or {}).get(RULE_POINTER))
+            for c in calls
+        )
+        self._lookup_only_run = self._lookup_only_run + 1 if pointed else 0
 
     def _is_plan_only(self, calls: Sequence[ToolCall]) -> bool:
         return bool(calls and self.plan_tools) and all(c.name in self.plan_tools for c in calls)
+
+    def _is_print_only(self, calls: Sequence[ToolCall]) -> bool:
+        return is_print_only(calls, self.shell_tools)
+
+    def _observe_poll(self, calls: Sequence[ToolCall], by_id: dict[str, ToolResultBlock]) -> int:
+        """Extend or end the poll run (ADR-0407) and return its length, this completion included.
+
+        A completion can be part of a run only when every call in it is a shell call with a
+        command and a result. The run goes on while its masked commands and masked answers equal
+        the last completion's, and starts again at 1 on any other shell completion. Whether a
+        call failed is part of the answer: a check that began to fail has changed its answer.
+        A command that printed nothing is compared with its numbers kept, as it asked nothing a
+        second answer could confirm. A completion the NARROW step turned away did nothing: the
+        run stands as it was, and the call that follows it goes on from there."""
+        if calls and all(
+            (r := by_id.get(c.id)) is not None and (r.data or {}).get("step_restricted")
+            for c in calls
+        ):
+            return 0
+        commands: list[str] = []
+        answers: list[tuple[bool, str]] = []
+        for call in calls:
+            command = call.arguments.get("command")
+            result = by_id.get(call.id)
+            if call.name not in self.shell_tools or not isinstance(command, str) or result is None:
+                self._poll_key, self._poll_run = None, 0
+                return 0
+            answer = poll_answer(result.output or "")
+            commands.append(poll_command(command, numbers=answer not in _SILENT_ANSWERS))
+            answers.append((result.is_error, answer))
+        if not commands:
+            self._poll_key, self._poll_run = None, 0
+            return 0
+        key = (tuple(commands), tuple(answers))
+        self._poll_run = self._poll_run + 1 if key == self._poll_key else 1
+        self._poll_key = key
+        return self._poll_run
 
     def _observe_plan_only(
         self, calls: Sequence[ToolCall], by_id: dict[str, ToolResultBlock]
@@ -477,17 +764,25 @@ class StuckTracker:
         harness advanced it (lever N) or reports more steps done than the last receipt did: a
         model closing steps on work it already did, or walked by the advance, is not churning."""
         moved = False
+        offered = False
         for call in calls:
             result = by_id.get(call.id)
             if result is None or result.is_error or not isinstance(result.data, dict):
                 continue
             if result.data.get("autoadvanced"):
                 moved = True
+            if result.data.get("advance_offered"):
+                offered = True
             finished = result.data.get("finished")
             if isinstance(finished, int) and not isinstance(finished, bool):
                 if self._plan_finished is not None and finished > self._plan_finished:
                     moved = True
                 self._plan_finished = finished
+        # The one ask ahead of an advance (ADR-0168 amended) neither lengthens nor ends the run:
+        # counted, it would have the next resend refused and the advance never reached; ending
+        # it, an edit between each pair of resends would never reach the bound.
+        if offered and not moved and self._is_plan_only(calls):
+            return
         self._plan_only_run = (
             self._plan_only_run + 1 if self._is_plan_only(calls) and not moved else 0
         )
@@ -538,6 +833,9 @@ class StuckTracker:
         self._prev_sig = None
         self._error_counts.clear()
         self._plan_only_run = 0
+        self._print_only_run = 0
+        self._lookup_only_run = 0
+        self._poll_key, self._poll_run = None, 0
 
     # ── recovery messages ────────────────────────────────────────────────────
     def plan_only_message(self, step: str | None) -> str:
@@ -558,6 +856,40 @@ class StuckTracker:
             "run."
         )
 
+    def print_only_message(self, step: str | None) -> str:
+        """The result every call of a refused print-only completion gets (ADR-0373). ``step``
+        names the plan's current step, or is None when the plan has none to name."""
+        then = (
+            f"The plan's current step is {step}: do that step now with a tool call that does the "
+            "work, or answer in text if the work is done."
+            if step
+            else "Do the next piece of actual work with a tool call, or answer in text if the "
+            "work is done."
+        )
+        return (
+            f"Not executed: this is response {self._print_only_run + 1} in a row that only prints "
+            "a fixed string, with no other tool call between them. A print reads nothing and "
+            f"changes nothing. {then} A print runs again once another tool has run."
+        )
+
+    def lookup_only_message(self, step: str | None) -> str:
+        """The result every call of a refused lookup-only completion gets (ADR-0399). ``step``
+        names the plan's current step, or is None when the plan has none to name."""
+        then = (
+            f"The plan's current step is {step}: apply the rules you have to it and do it now "
+            "with a tool call that does the work, or answer in text if the work is done."
+            if step
+            else "Apply the rules you have and do the next piece of actual work with a tool call, "
+            "or answer in text if the work is done."
+        )
+        return (
+            f"Not executed: this is response {self._lookup_only_run + 1} in a row that only asks "
+            "read_rule for rules already in your context, with no other tool call between them. "
+            f"Asking again for a rule you hold returns nothing new. {then} read_rule answers again "
+            "once another tool has run; refresh=true sends a rule's text again once, and while "
+            "that copy is in your context another refresh sends nothing new."
+        )
+
     def nudge_message(self) -> str:
         """The diagnosis injected on a :attr:`StuckAction.NUDGE` — WHY the model is stuck.
 
@@ -571,6 +903,31 @@ class StuckTracker:
                 f"You have now sent {self._plan_only_run} responses in a row that call only the "
                 "plan tools, and the harness did not execute the last of them. Planning is not "
                 "progress on the task: do the current step with a tool call."
+            )
+        if self.last_was_print_only:
+            return (
+                f"You have now sent {self._print_only_run} responses in a row that only print a "
+                "fixed string, and the harness did not execute the last of them. Printing is not "
+                "progress on the task: do the current step with a tool call, or answer in text "
+                "if the work is done."
+            )
+        if self.last_was_lookup_only:
+            return (
+                f"You have now sent {self._lookup_only_run} responses in a row that only ask "
+                "read_rule for rules already in your context, and the harness did not execute the "
+                "last of them. Asking for a rule you hold is not progress on the task: apply the "
+                "rules you have and do the current step with a tool call."
+            )
+        if self.last_was_poll:
+            return (
+                f"You have now run the same check {self._poll_run} times in a row, and it "
+                "answered the same each time apart from its numbers. Each run is a model call "
+                "that learns nothing new. If you are waiting for a background task you "
+                "started, wait for it by calling TaskOutput with timeout=600000, not by checking: "
+                "it returns when the task exits or the timeout passes. If you are waiting "
+                "for something outside this session, do not wait by checking: arm a wake-up "
+                "for when it can change (ScheduleWakeup) and end your turn. Otherwise act on "
+                "what the check showed."
             )
         if SIG_REPEATED_OUTCOME in self._last_signals:
             if self.last_outcome_was_receipt:

@@ -2260,9 +2260,11 @@ def preflight(base: Path) -> int:
 
 
 async def _probe() -> dict[str, Any]:
+    from zakcode.config import load_settings
     from zakcode.messages import Message
     from zakcode.providers.litellm_provider import LiteLLMProvider
 
+    load_settings()  # exports a ``.env``'s keys, which the provider reads from the environment
     install_wire_hook()
     provider = LiteLLMProvider(model=f"openai/{LUNA}")
     tools = [

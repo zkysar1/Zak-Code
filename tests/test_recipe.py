@@ -712,6 +712,15 @@ def test_completion_review_critic_disapproval_sends_back_once(tmp_path: Path) ->
     transcript = "\n".join(m.text or "" for m in loop.session.messages)
     assert transcript.count(_REVIEW_PHRASE) == 1  # the critic sent it back exactly once (bounded)
     assert "--count flag was not added" in transcript  # carrying the critic's SPECIFIC issue
+    # ADR-0431: the flag is on the trace, labelled with the completion-review gate.
+    (review,) = result.trace.of_kind("review")
+    assert review.detail == "flagged"
+    assert review.data == {
+        "gate": "completion_review",
+        "approved": False,
+        "source": "model",
+        "issues_chars": len("the --count flag was not added"),
+    }
 
 
 def test_completion_review_critic_approval_finishes_immediately(tmp_path: Path) -> None:
@@ -730,6 +739,14 @@ def test_completion_review_critic_approval_finishes_immediately(tmp_path: Path) 
     assert result.stop_reason == "completed"
     transcript = "\n".join(m.text or "" for m in loop.session.messages)
     assert _REVIEW_PHRASE not in transcript  # approved → no send-back nudge
+    (review,) = result.trace.of_kind("review")  # ADR-0431: an approval is on the trace too
+    assert review.detail == "approved"
+    assert review.data == {
+        "gate": "completion_review",
+        "approved": True,
+        "source": "model",
+        "issues_chars": 0,
+    }
 
 
 def test_completion_review_critic_fails_open(tmp_path: Path) -> None:
@@ -748,6 +765,10 @@ def test_completion_review_critic_fails_open(tmp_path: Path) -> None:
     assert result.stop_reason == "completed"  # fail-open → finished, not trapped
     transcript = "\n".join(m.text or "" for m in loop.session.messages)
     assert _REVIEW_PHRASE not in transcript
+    # ADR-0431: the approval is the judge failing open, and the trace says so.
+    (review,) = result.trace.of_kind("review")
+    assert review.detail == "approved" and review.data["gate"] == "completion_review"
+    assert review.data["source"] == "error"
 
 
 def test_completion_review_off_by_default(tmp_path: Path) -> None:
@@ -1122,6 +1143,34 @@ def test_recipe_streaming_harness_run_emits_status(tmp_path: Path) -> None:
     harness_calls = [e for e in events if isinstance(e, AgentToolCall) and e.name == "Bash"]
     assert harness_calls and "p.py" in harness_calls[0].arguments["command"]
     assert any(isinstance(e, AgentToolResult) for e in events)
+
+
+def test_completion_review_streaming_notes_the_flag_on_the_trace(tmp_path: Path) -> None:
+    # ADR-0431, streaming twin of the completion review: the flag goes back as a nudge and is
+    # noted once on the turn's trace with the completion-review gate.
+    run_cmd = resolve_run_command("prog.py")
+    if run_cmd is None:
+        pytest.skip("no python interpreter available")
+    gap = "the --count flag was not added"
+    write = LLMResult(tool_calls=[_c("w1", "write_file", path="prog.py", content="print('hi')\n")])
+    run = LLMResult(tool_calls=[_c("r1", "bash", command=run_cmd)])
+    done = LLMResult(text="All done!")
+    verdict = LLMResult(text='{"approved": false, "issues": "' + gap + '"}')
+    provider = _ScriptedProvider([write, run, done, verdict, done])
+    loop = _loop(provider, tmp_path, completion_review_attempts=1)
+    events = _drain_stream(loop, "make prog.py with a --count flag")
+    done_ev = next(e for e in events if isinstance(e, AgentDone))
+    assert done_ev.stop_reason == "completed"
+    transcript = "\n".join(m.text or "" for m in loop.session.messages)
+    assert transcript.count(_REVIEW_PHRASE) == 1
+    (review,) = done_ev.trace.of_kind("review")
+    assert review.detail == "flagged"
+    assert review.data == {
+        "gate": "completion_review",
+        "approved": False,
+        "source": "model",
+        "issues_chars": len(gap),
+    }
 
 
 def test_recipe_nudge_over_empty_completion_refunds_budget(tmp_path: Path) -> None:

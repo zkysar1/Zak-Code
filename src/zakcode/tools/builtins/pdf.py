@@ -28,6 +28,7 @@ from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 from zakcode.artifacts import ArtifactError, artifact_from_path
 from zakcode.config import PermissionTier
 from zakcode.tools.base import ConcurrencyClass, Tool, ToolContext, ToolResult, ToolSpec
+from zakcode.tools.builtins._file_mode import match_target_mode
 from zakcode.tools.builtins._safety import PathEscapeError, resolve_path
 
 #: A PDF larger than this is refused (research papers are big, but this bounds memory/time).
@@ -259,6 +260,7 @@ class CreatePdfTool(Tool):
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name)
             return ToolResult.error(f"Failed to create PDF: {type(exc).__name__}: {exc}")
+        match_target_mode(tmp_name, resolved)
         os.replace(tmp_name, resolved)
 
         # Read back the page count — confirms the file is a valid PDF and reports real pagination.

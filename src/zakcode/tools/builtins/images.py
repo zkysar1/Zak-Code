@@ -16,6 +16,7 @@ from typing import Any
 from zakcode.artifacts import ArtifactError, artifact_from_path
 from zakcode.config import PermissionTier
 from zakcode.tools.base import ConcurrencyClass, Tool, ToolContext, ToolResult, ToolSpec
+from zakcode.tools.builtins._file_mode import match_target_mode
 from zakcode.tools.builtins._image_data import (
     ImageFormat,
     format_from_mime,
@@ -121,6 +122,7 @@ def _write_image_artifact(
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(image_bytes)
+        match_target_mode(tmp_name, resolved)
         os.replace(tmp_name, resolved)
     except Exception:
         with contextlib.suppress(OSError):

@@ -144,8 +144,7 @@ class ObserveRequest(BaseModel):
     (the environment server's ``PerceptionBridgeVerticle``), carrying world state the mind
     could not otherwise learn.
 
-    The vessel-to-mind direction of the border contract
-    (``world/conventions/character-seeding-and-discovery.md``). Distinct from BOTH sibling
+    The vessel-to-mind direction of the border contract. Distinct from BOTH sibling
     inputs: a ``/say`` IS the next turn's message and a ``/nudge`` decorates its preamble —
     both originate with a PERSON and are precious, hence their single-slot 429. An
     observation originates with the WORLD, is continuous, and is worthless once superseded,
@@ -155,12 +154,17 @@ class ObserveRequest(BaseModel):
     ``kind`` is the vessel's own discriminator: ``"heartbeat"`` for a periodic FULL picture,
     ``"change"`` for a frame narrowed to what actually moved (``changedSlices`` names those
     slices), ``"farewell"`` for a body's last word, sent ONCE as the body ends and carrying a
-    ``bodyReport`` slice (where it went, who it met, which cells it used). The distinction is
-    not cosmetic — it decides whether this frame may WAKE a sleeping mind (a change or a
-    farewell may; a heartbeat may not), and whether a later frame may overwrite it (a
-    farewell's report rides forward, a change's list is merged, a heartbeat is replaced). So
-    the default is the empty string rather than any real value: a vessel that does not stamp a
-    kind must never be read as announcing a change.
+    ``bodyReport`` slice (where it went, who it met, which cells it used), ``"urgent"`` for ONE
+    event the vessel wants answered rather than seen, carried in an ``urgentEvent`` slice
+    (``urgentKind``, ``logId``, ``seq`` and an optional ``entry``). The distinction is
+    not cosmetic — it decides whether this frame may WAKE a sleeping mind (a change, a farewell
+    or an urgent event may; a heartbeat may not). So the default is the empty string rather than
+    any real value: a vessel that does not stamp a kind must never be read as announcing a change.
+
+    ``keepUntilRead`` names the slices of ``observation`` that are events: a later frame never
+    replaces one the mind has not read, it is held until read. Every other slice is latest-wins.
+    The mark is the vessel's, because only it knows what its slices mean. An urgent event needs
+    none: it joins a queue of its own that no later frame replaces.
 
     ``observation`` is an opaque map of perception slices — the vessel's allow-rule is every
     ``privateSelf`` key whose name ends in ``Perception``, so the shape here is deliberately
@@ -180,6 +184,7 @@ class ObserveRequest(BaseModel):
     # discriminator the vessel stamps on every envelope never reached the handler at all.
     kind: str = ""
     changedSlices: list[str] = Field(default_factory=list)
+    keepUntilRead: list[str] = Field(default_factory=list)
 
 
 class WatchMarkerRequest(BaseModel):
@@ -410,6 +415,15 @@ class TranscriptMessage(BaseModel):
     #: words as a note from the workspace, not ``text`` as a line typed in the chat (ADR-0344).
     #: ``text`` stays the whole message, so a page that predates this field shows what it did.
     hook: str | None = None
+    #: Who wrote this message, when it is a user-role one the daemon stored with a mark: ``said``
+    #: (it arrived through a door; a person or a client of the daemon, which one is not known),
+    #: ``harness`` (the loop or the server wrote it), ``hook`` (a SessionStart hook's words) or
+    #: ``perception`` (the world reporting itself) (ADR-0432). ``None`` for an assistant message
+    #: and for a user message stored before the mark existed, whose writer is not known: a reader
+    #: that must tell the two apart falls back to the words. Written at the moment the message is
+    #: stored, so it holds even where the words alone cannot say, as in a skill turn the harness
+    #: delivered, which ``text`` shows as the command typed (ADR-0335).
+    written_by: str | None = None
 
 
 class TranscriptTurnEnd(BaseModel):

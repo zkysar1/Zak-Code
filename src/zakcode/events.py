@@ -79,6 +79,26 @@ class AgentToolResult(BaseModel):
     name: str = ""
 
 
+class AgentToolProgress(BaseModel):
+    """A step of the work a running tool delegated, relayed while that tool runs (ADR-0435).
+
+    The task tool hands its work to sub-agents, and their own tool calls never reached the
+    stream: a client saw the delegation's call, then nothing until the summary came back,
+    often minutes later, while the only lines on the terminal were the sub-agents' model
+    calls. ``tool_use_id`` names the running call the step belongs under; ``agent`` names
+    the sub-agent when that call runs several (``task 2``), and is empty when it runs one;
+    ``step`` is the sub-agent's own tool call or tool result.
+
+    Advisory, like :class:`AgentStatus`: a client may render it or ignore it, and the turn's
+    own result for ``tool_use_id`` still follows as an :class:`AgentToolResult`.
+    """
+
+    event: Literal["tool_progress"] = "tool_progress"
+    tool_use_id: str
+    agent: str = ""
+    step: Annotated[AgentToolCall | AgentToolResult, Field(discriminator="event")]
+
+
 class AgentStatus(BaseModel):
     """A human-facing progress note (e.g. an iteration boundary or a notice).
 
@@ -152,6 +172,7 @@ AgentEvent = Annotated[
     | AgentThinkingDelta
     | AgentToolCall
     | AgentToolResult
+    | AgentToolProgress
     | AgentStatus
     | AgentTaskUpdate
     | AgentUsage
@@ -165,6 +186,7 @@ __all__ = [
     "AgentThinkingDelta",
     "AgentToolCall",
     "AgentToolResult",
+    "AgentToolProgress",
     "AgentStatus",
     "AgentTaskUpdate",
     "AgentUsage",
