@@ -28978,3 +28978,86 @@ and when it has a project virtualenv; names not trimmed and empty names kept; an
 nothing, which turns the negative control red. Each was applied with the tests green before it,
 turned at least one red, was restored byte for byte and left them green.
 
+## ADR-0427: a doom-loop stop of a refresh loop counts toward the lookup-loop fence
+
+Status: accepted. 2026-11-28. Amends ADR-0422's lookup flag, on ADR-0426's reading of a refresh.
+
+Context. ADR-0422's fence counts the stops of a rule-lookup loop that a turn-end hook sends back,
+compacting at the second and ending the turn at the next trip. Its doom-loop stop said whether the
+loop was one of lookups with `lookup_rules(signature)`, which reads a `refresh=true` ask as no
+lookup. ADR-0426 counts a refresh answered by a pointer toward the lookup-only bound, and its record
+left one case open: an exact repeat of one refresh meets the doom guard first. That stop told the
+fence the loop was not one of lookups, so a model repeating one refresh, every answer after the
+first the pointer to the copy it sent (ADR-0413), was stopped every third ask and sent back by the
+hook every time, with nothing counting the trips.
+
+What was measured. One worker session, 2026-11-28, from transcript metadata only: 38 `refresh=true`
+asks for one rule in 37 minutes, every answer after the first the pointer, every third ask refused
+as an exact repeat, and the hook sending each stop back.
+
+Decision. Both doom-loop stops, the buffered turn's and the streaming turn's, pass
+`lookup_rules(signature, refresh=True)`, so a refresh loop's stop counts toward the fence as a plain
+lookup loop's does. The fence's reset is unchanged: a `read_rule` call keeps the count, and any
+other call that runs starts it over.
+
+Not done and not measured. Whether the compaction ends such a loop in the field: after it, the next
+refresh sends the text again. A doom loop of anything but rule lookups is still not counted.
+
+The proof. `tests/test_lookup_veto_fence.py`, on both turn paths: the same refresh ask repeated is
+compacted after its second stop sent back, and its turn ends `veto_stall` after the fourth. Reverting
+either site's flag turns that turn path's two cases red.
+
+## ADR-0450: a held rule asked for again gets its text twice more before any pointer
+
+Status: accepted. 2026-12-17. Amends ADR-0372, ADR-0379 and ADR-0387 for plain asks; ADR-0399's bound
+and ADR-0413's refresh are unchanged.
+
+Context. From ADR-0372 on, a plain `read_rule` ask for a rule whose text the conversation already
+held was answered by a pointer that said where the text was, and from ADR-0387 a pinned rule was
+answered by the pinned line on every plain ask, its first in a window too. Each later decision
+reworded the pointer, numbered it, made it firmer right after its own answer, or bounded runs of
+asks it answered. The runs went on.
+
+What was measured. Eleven worker sessions on one local model, from their transcripts only (tool
+names, times, rule names, the `refresh` flag, which fixed template opened each answer, result
+sizes), over the 24 hours to 2026-11-29T07:40Z. Each `read_rule` ask was classed by its answer, then
+counted when the same rule was asked again within the next three tool calls with no compaction
+between. After the rule's text: 27 of 437. After a copy a refresh sent: 4 of 26. After a pointer:
+388 of 709 (the pinned line 168 of 266, the plain pointer 147 of 330, the just-asked line 35 of 54,
+the refreshed line 38 of 59). After an error answer, mostly the doom guard's and the bound's
+refusals: 97 of 200. Runs of three or more asks in a row held 935 of the 9,227 tool calls, and 27 of
+the 163 compactions came straight after such a run; on one session 11 of its 28. In one run a
+session asked one pinned rule 14 times in nine minutes beside a second rule it held, through two
+doom-guard refusals, until a compaction ended it.
+
+Decision.
+- A plain ask for a rule the model holds, pinned whole in the system prompt or with its text in an
+  earlier answer, gets the text again, opened by `[sent again; copy N] Rule '<name>', the same text
+  as your earlier copy:`, `_MAX_RESENDS` (2) times a window. Copy 1 is the first read, so the copies
+  sent again are 2 and 3.
+- A pinned rule's first plain ask in a window gets its text, as a first read does.
+- Past the copies the pointers answer as before: the pinned line for a pinned rule, the firmer line
+  right after the rule's own pointer, the numbered pointer otherwise.
+- The copies are counted from the conversation, as the pointers are (ADR-0379), so a compaction or
+  an elision that takes them away starts the count over with nothing to reset.
+- `would_point` reads the same decision, so the lookup-only bound never refuses an ask that a copy
+  answers, and a copy ends the bound's run as a first read does.
+- A `refresh=true` ask is answered as ADR-0413 decided.
+- Only a text held in an earlier tool result counts as held, as ADR-0417 decided: the copy a compaction
+  carried sits in a system message, so the first ask after a compaction gets the text, marked as a
+  first read. An edited rule sends its new text with its ADR-0420 line, then the resends are counted
+  from there.
+
+Not done, and not measured. How often a copy sent again is asked past is not known yet; the trial
+reads it per session beside the share above, the runs of three or more asks, and the compactions
+straight after one. The doom guard still declines a third identical batch in a row, so in a run of
+identical asks copy 3 goes out after its recovery answer. A window can now hold a rule's text three
+times; the largest pinned rule on the measured sessions is about 8,000 characters.
+
+The proof. `tests/test_read_rule_resend.py` pins copy 2, then copy 3, then the pointer; the firmer
+line right after its own pointer past the copies; a context that lost the copies sending copy 2
+again; another rule's copies not counted; a pinned rule's text on its first ask in a window, then two
+copies, then the pinned line; a refresh answered as before; `would_point` false for each copy and
+true past them; and, through both turn paths, five reads in a row answered by the text, copies 2 and
+3, and the pointer. The five files that pin the pointer answers run with `_MAX_RESENDS` at 0, so the
+pointer path stays covered as it was written.
