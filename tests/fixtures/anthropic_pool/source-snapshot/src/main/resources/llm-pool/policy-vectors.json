@@ -1,0 +1,1341 @@
+[
+  {
+    "name": "fresh_assign_lowest_rank",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "missing_key_skips_to_next",
+    "rule": [1],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","03","04","05","06","07","08"],
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "acct-03", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "rank_order_skips_to_acct08",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "members": {
+        "acct-02": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-03": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-04": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-05": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-06": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-07": {"exhausted_until": "2026-11-01T00:00:00Z"}
+      }
+    },
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "acct-08", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "card_key_in_slots_00_and_01_gives_dev_none_and_prod_acct00",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01"],
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "NONE", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "assign", "session": "s2", "use": "prod",
+        "expect": {"member": "acct-00", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "empty_slots_never_chosen",
+    "rule": [1],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["09","10"],
+    "registry_overrides": {
+      "members": {"acct-09": {"status": "empty"}, "acct-10": {"status": "empty"}}
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "NONE", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "dev_takes_slot_09_before_10_and_11",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["09","10","11"],
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "acct-09", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "dev_takes_the_lower_rank_not_the_first_listed",
+    "rule": [1, 2, 4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["02","03","04"],
+    "registry_overrides": {
+      "members": {"acct-02": {"rank": 50}}
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "acct-03", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 402, "error_type": "billing_error",
+        "expect": {"member": "acct-04", "retry": true, "moved": true, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "prod_null_cap_gives_none",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","08"],
+    "registry_overrides": {
+      "members": {"acct-00": {"monthly_cap_usd": null}}
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "prod",
+        "expect": {"member": "NONE", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "prod_with_cap_gives_acct00",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","08"],
+    "registry_overrides": {
+      "members": {"acct-00": {"monthly_cap_usd": 50}}
+    },
+    "state": {
+      "members": {
+        "acct-00": {"spend_mtd": 10.0}
+      }
+    },
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "prod",
+        "expect": {"member": "acct-00", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "cap_reached_gives_none",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","08"],
+    "registry_overrides": {
+      "members": {"acct-00": {"monthly_cap_usd": 50}}
+    },
+    "state": {
+      "members": {
+        "acct-00": {"spend_mtd": 50.0}
+      }
+    },
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "prod",
+        "expect": {"member": "NONE", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "dev_gets_none_after_all_promo_exhausted_even_with_cap",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "registry_overrides": {
+      "members": {"acct-00": {"monthly_cap_usd": 100}}
+    },
+    "state": {
+      "members": {
+        "acct-02": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-03": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-04": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-05": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-06": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-07": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-08": {"exhausted_until": "2026-11-01T00:00:00Z"}
+      }
+    },
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "NONE", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "prod_gets_acct00_after_all_promo_exhausted_with_cap",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "registry_overrides": {
+      "members": {"acct-00": {"monthly_cap_usd": 100}}
+    },
+    "state": {
+      "members": {
+        "acct-02": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-03": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-04": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-05": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-06": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-07": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-08": {"exhausted_until": "2026-11-01T00:00:00Z"}
+      }
+    },
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "prod",
+        "expect": {"member": "acct-00", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "steer_off_new_session_while_live_stays",
+    "rule": [1, 2, 3],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "members": {
+        "acct-02": {"spend_mtd": 190.0}
+      },
+      "sessions": {
+        "existing": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "assign", "session": "new1", "use": "dev",
+        "expect": {"member": "acct-03", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "existing", "status": 200,
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "credit_402_exhausts_moves_retries",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 402, "error_type": "billing_error",
+        "expect": {
+          "member": "acct-03", "retry": true, "moved": true, "alert": false,
+          "state_after": {
+            "acct-02": {"exhausted_until": "2026-11-01T00:00:00Z"}
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "credit_400_low_balance_same_as_402",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 400,
+        "message": "Your credit balance is too low to access the Anthropic API.",
+        "expect": {
+          "member": "acct-03", "retry": true, "moved": true, "alert": false,
+          "state_after": {
+            "acct-02": {"exhausted_until": "2026-11-01T00:00:00Z"}
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "console_spend_limit_400_same_as_402",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 400,
+        "message": "You have reached your specified API usage limits. You will regain access on 2026-11-01 at 00:00 UTC.",
+        "expect": {
+          "member": "acct-03", "retry": true, "moved": true, "alert": false,
+          "state_after": {
+            "acct-02": {"exhausted_until": "2026-11-01T00:00:00Z"}
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "console_workspace_spend_limit_400_same_as_402",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 400,
+        "message": "You have reached your specified workspace API usage limits. You will regain access on 2026-11-01 at 00:00 UTC.",
+        "expect": {
+          "member": "acct-03", "retry": true, "moved": true, "alert": false,
+          "state_after": {
+            "acct-02": {"exhausted_until": "2026-11-01T00:00:00Z"}
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "usage_limit_wording_without_the_spend_limit_phrase_no_action",
+    "rule": [8],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 400,
+        "message": "Your request exceeds the API usage limits of this model.",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "credit_refusal_within_grace_sets_recheck",
+    "rule": [4],
+    "now": "2026-10-01T06:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 402, "error_type": "billing_error",
+        "expect": {
+          "member": "acct-03", "retry": true, "moved": true, "alert": false,
+          "state_after": {
+            "acct-02": {"exhausted_until": "2026-10-01T12:00:00Z"}
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "month_rollover_reenables_member",
+    "rule": [1, 4, 9],
+    "now": "2026-10-31T23:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "members": {
+        "acct-02": {"exhausted_until": "2026-11-01T00:00:00Z", "spend_mtd": 195.0}
+      }
+    },
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "now": "2026-10-31T23:00:00Z",
+        "expect": {"member": "acct-03", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "assign", "session": "s2", "use": "dev",
+        "now": "2026-11-01T00:01:00Z",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "429_retries_same_member_with_retry_after",
+    "rule": [5],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 429, "retry_after": 30,
+        "expect": {"member": "acct-02", "retry": true, "moved": false, "alert": false, "retry_after": 30}
+      }
+    ]
+  },
+  {
+    "name": "429_cooldown_new_session_elsewhere_live_stays",
+    "rule": [5],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 429, "retry_after": 5,
+        "now": "2026-10-15T12:00:00Z",
+        "expect": {"member": "acct-02", "retry": true, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 429, "retry_after": 5,
+        "now": "2026-10-15T12:00:10Z",
+        "expect": {"member": "acct-02", "retry": true, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 429, "retry_after": 5,
+        "now": "2026-10-15T12:00:20Z",
+        "expect": {
+          "member": "acct-02", "retry": true, "moved": false, "alert": false,
+          "state_after": {"acct-02": {"cool_until": "2026-10-15T12:01:20Z"}}
+        }
+      },
+      {
+        "op": "assign", "session": "s2", "use": "dev",
+        "now": "2026-10-15T12:00:25Z",
+        "expect": {"member": "acct-03", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 200,
+        "now": "2026-10-15T12:00:30Z",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "401_invalid_alert_move",
+    "rule": [6],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 401,
+        "expect": {
+          "member": "acct-03", "retry": true, "moved": true, "alert": true,
+          "state_after": {"acct-02": {"invalid": true}}
+        }
+      }
+    ]
+  },
+  {
+    "name": "403_invalid_alert_move",
+    "rule": [6],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 403,
+        "expect": {
+          "member": "acct-03", "retry": true, "moved": true, "alert": true,
+          "state_after": {"acct-02": {"invalid": true}}
+        }
+      }
+    ]
+  },
+  {
+    "name": "529_backoff_same_member_no_move",
+    "rule": [7],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 529,
+        "expect": {"member": "acct-02", "retry": true, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "200_refusal_no_action",
+    "rule": [8],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 200, "stop_reason": "refusal",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "other_400_no_action",
+    "rule": [8],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "state": {
+      "sessions": {
+        "s1": {"member": "acct-02", "use": "dev"}
+      }
+    },
+    "ops": [
+      {
+        "op": "response", "session": "s1", "status": 400,
+        "message": "max_tokens: 300001 is greater than the model's max output token limit: 128000",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "prod_takes_its_promo_members_before_the_card",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "registry_overrides": {
+      "members": {"acct-00": {"monthly_cap_usd": 100}}
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "prod",
+        "expect": {"member": "acct-06", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "prod_skips_an_exhausted_promo_member_to_the_next",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "registry_overrides": {
+      "members": {"acct-00": {"monthly_cap_usd": 100}}
+    },
+    "state": {
+      "members": {
+        "acct-06": {"exhausted_until": "2026-11-01T00:00:00Z"}
+      }
+    },
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "prod",
+        "expect": {"member": "acct-07", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "prod_steers_off_its_promo_members_to_the_card",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "registry_overrides": {
+      "members": {"acct-00": {"monthly_cap_usd": 100}}
+    },
+    "state": {
+      "members": {
+        "acct-06": {"spend_mtd": 195.0},
+        "acct-07": {"spend_mtd": 195.0}
+      }
+    },
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "prod",
+        "expect": {"member": "acct-00", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "dev_never_takes_a_member_reserved_for_prod",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "registry_overrides": {
+      "members": {"acct-00": {"monthly_cap_usd": 100}}
+    },
+    "state": {
+      "members": {
+        "acct-02": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-03": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-04": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-05": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-08": {"exhausted_until": "2026-11-01T00:00:00Z"}
+      }
+    },
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "NONE", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "prod_steers_one_reserved_member_off_to_the_other",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "registry_overrides": {
+      "members": {"acct-00": {"monthly_cap_usd": 100}}
+    },
+    "state": {
+      "members": {
+        "acct-06": {"spend_mtd": 195.0}
+      }
+    },
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "prod",
+        "expect": {"member": "acct-07", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "prod_holding_only_the_reserved_keys_both_exhausted_gives_none",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["06","07"],
+    "registry_overrides": {
+      "members": {"acct-00": {"monthly_cap_usd": 100}}
+    },
+    "state": {
+      "members": {
+        "acct-06": {"exhausted_until": "2026-11-01T00:00:00Z"},
+        "acct-07": {"exhausted_until": "2026-11-01T00:00:00Z"}
+      }
+    },
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "prod",
+        "expect": {"member": "NONE", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "unnamed_use_gets_none",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["00","01","02","03","04","05","06","07","08"],
+    "registry_overrides": {
+      "members": {"acct-00": {"monthly_cap_usd": 100}}
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "",
+        "expect": {"member": "NONE", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "assign", "session": "s2", "use": "dev",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "assign", "session": "s3", "use": "prod",
+        "expect": {"member": "acct-06", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "legacy_request_takes_an_anthropic_member_and_an_openai_chat_request_takes_the_openai_member",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["02", "oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "assign", "session": "s2", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "legacy_request_gets_none_when_only_members_of_another_style_are_healthy",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "NONE", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "assign", "session": "s2", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "a_request_takes_the_lower_rank_member_of_its_style",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]},
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "a_member_that_does_not_serve_the_model_is_passed_over",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat", "model": "fixture-small",
+        "expect": {"member": "loc-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "assign", "session": "s2", "use": "dev", "api_style": "openai-chat", "model": "fixture-large",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "assign", "session": "s3", "use": "dev", "api_style": "openai-chat", "model": "fixture-unknown",
+        "expect": {"member": "NONE", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "a_member_that_takes_no_key_is_eligible_with_no_key_in_the_environment",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": [],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "loc-0", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "an_unmetered_member_has_no_cap_and_no_steer_off",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": [],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {"members": {"loc-0": {"spend_mtd": 1000000}}},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "loc-0", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "the_openai_card_below_its_cap_is_selected",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {"members": {"oai-0": {"spend_mtd": 99.5}}},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "the_openai_card_at_its_cap_is_passed_over_for_the_local_member",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {"members": {"oai-0": {"spend_mtd": 100}}},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "loc-0", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "an_openai_quota_429_by_type_is_a_credit_refusal_and_the_session_moves_to_the_local_member",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat", "model": "fixture-shared",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 429, "error_type": "insufficient_quota",
+        "expect": {"member": "loc-0", "retry": true, "moved": true, "alert": false, "state_after": {"oai-0": {"exhausted_until": "2026-11-01T00:00:00Z"}}}
+      }
+    ]
+  },
+  {
+    "name": "an_openai_billing_429_by_code_is_a_credit_refusal",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 429, "error_code": "credit_balance_exhausted",
+        "expect": {"member": "loc-0", "retry": true, "moved": true, "alert": false, "state_after": {"oai-0": {"exhausted_until": "2026-11-01T00:00:00Z"}}}
+      }
+    ]
+  },
+  {
+    "name": "an_ordinary_429_from_the_openai_member_is_a_rate_limit",
+    "rule": [5],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 429, "retry_after": 2,
+        "expect": {"member": "oai-0", "retry": true, "moved": false, "alert": false, "retry_after": 2, "state_after": {"oai-0": {"exhausted_until": null}}}
+      }
+    ]
+  },
+  {
+    "name": "a_refusal_shape_that_is_not_the_members_own_is_not_a_credit_refusal",
+    "rule": [4, 5, 8],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["02", "oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "assign", "session": "s2", "use": "dev",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 402, "error_type": "billing_error",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false, "state_after": {"oai-0": {"exhausted_until": null}}}
+      },
+      {
+        "op": "response", "session": "s2", "status": 429, "error_type": "insufficient_quota", "retry_after": 1,
+        "expect": {"member": "acct-02", "retry": true, "moved": false, "alert": false, "retry_after": 1, "state_after": {"acct-02": {"exhausted_until": null}}}
+      },
+      {
+        "op": "response", "session": "s1", "status": 400, "message": "You have reached your specified API usage limits. You will regain access on 2026-11-01 at 00:00 UTC.",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false, "state_after": {"oai-0": {"exhausted_until": null}}}
+      }
+    ]
+  },
+  {
+    "name": "a_move_stays_in_the_sessions_style",
+    "rule": [3, 4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["02", "oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 402, "error_type": "billing_error",
+        "expect": {"member": "NONE", "retry": false, "moved": true, "alert": false, "state_after": {"acct-02": {"exhausted_until": "2026-11-01T00:00:00Z"}}}
+      }
+    ]
+  },
+  {
+    "name": "a_move_keeps_the_sessions_model",
+    "rule": [3, 4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat", "model": "fixture-large",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 429, "error_type": "insufficient_quota",
+        "expect": {"member": "NONE", "retry": false, "moved": true, "alert": false, "state_after": {"oai-0": {"exhausted_until": "2026-11-01T00:00:00Z"}}}
+      }
+    ]
+  },
+  {
+    "name": "an_openai_401_marks_it_invalid_and_the_session_moves_to_the_local_member",
+    "rule": [6],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY"}, "models": ["fixture-large", "fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}, {"status": 429, "error_code": "credit_balance_exhausted"}, {"status": 429, "error_code": "organization_spend_limit_exceeded"}, {"status": 429, "error_code": "project_spend_limit_exceeded"}, {"status": 429, "error_code": "organization_usage_limit_exceeded"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small", "fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 401,
+        "expect": {"member": "loc-0", "retry": true, "moved": true, "alert": true, "state_after": {"oai-0": {"invalid": true}}}
+      }
+    ]
+  },
+  {
+    "name": "a_billing_kind_the_policy_does_not_know_is_never_selected",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["02", "03"],
+    "registry_overrides": {
+      "members": {"acct-02": {"billing": "promoo"}}
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "acct-03", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "a_member_with_no_billing_kind_is_never_selected",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["02", "03"],
+    "registry_overrides": {
+      "members": {"acct-02": {"billing": null}}
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "acct-03", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "an_openai_quota_type_on_another_status_is_not_a_credit_refusal",
+    "rule": [4, 8],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY_{slot}"}, "models": ["fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 402, "error_type": "insufficient_quota",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "a_second_move_keeps_the_sessions_style_and_model",
+    "rule": [3, 4, 6],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0", "oai-1", "oai-2"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY_{slot}"}, "models": ["fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}]},
+        {"id": "oai-1", "slot": "oai-1", "rank": 25, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY_{slot}"}, "models": ["fixture-large"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-shared"]},
+        {"id": "oai-2", "slot": "oai-2", "rank": 40, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY_{slot}"}, "models": ["fixture-shared"], "credit_refusal": [{"status": 429, "error_type": "insufficient_quota"}]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat", "model": "fixture-shared",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 429, "error_type": "insufficient_quota",
+        "expect": {"member": "loc-0", "retry": true, "moved": true, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 401,
+        "expect": {"member": "oai-2", "retry": true, "moved": true, "alert": true, "state_after": {"loc-0": {"invalid": true}}}
+      }
+    ]
+  },
+  {
+    "name": "a_member_with_no_billing_key_is_never_selected",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-nb"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-nb", "slot": "oai-nb", "rank": 20, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY_{slot}"}, "models": ["fixture-shared"]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "loc-0", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "a_matcher_naming_message_contains_matches_the_message_case_insensitively",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY_{slot}"}, "models": ["fixture-shared"], "credit_refusal": [{"status": 400, "message_contains": "QUOTA"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 400, "message": "Your quota is gone",
+        "expect": {"member": "loc-0", "retry": true, "moved": true, "alert": false, "state_after": {"oai-0": {"exhausted_until": "2026-11-01T00:00:00Z"}}}
+      }
+    ]
+  },
+  {
+    "name": "a_matcher_naming_message_contains_ignores_a_response_without_that_text",
+    "rule": [4, 8],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY_{slot}"}, "models": ["fixture-shared"], "credit_refusal": [{"status": 400, "message_contains": "QUOTA"}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 400, "message": "no such word",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 400,
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "a_matcher_naming_message_contains_null_ignores_the_message",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY_{slot}"}, "models": ["fixture-shared"], "credit_refusal": [{"status": 400, "message_contains": null}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 400, "message": "anything at all",
+        "expect": {"member": "loc-0", "retry": true, "moved": true, "alert": false, "state_after": {"oai-0": {"exhausted_until": "2026-11-01T00:00:00Z"}}}
+      }
+    ]
+  },
+  {
+    "name": "a_member_naming_null_models_serves_no_named_model",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["02", "03"],
+    "registry_overrides": {
+      "members": {"acct-02": {"models": null}}
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "model": "claude-sonnet-5-5",
+        "expect": {"member": "acct-03", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "assign", "session": "s2", "use": "dev",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "a_member_naming_null_api_style_speaks_no_style",
+    "rule": [1, 2],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["02"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "loc-ns", "slot": "loc-ns", "rank": 0, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": null, "base_url": "http://127.0.0.1:8081", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-small"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev",
+        "expect": {"member": "acct-02", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "assign", "session": "s2", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "NONE", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "a_member_naming_an_empty_credit_refusal_list_has_no_credit_refusal",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY_{slot}"}, "models": ["fixture-shared"], "credit_refusal": []},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 402, "error_type": "billing_error", "message": "credit balance is too low",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 400, "message": "Credit balance is too low",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "assign", "session": "s2", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      }
+    ]
+  },
+  {
+    "name": "a_matcher_naming_null_error_type_matches_only_a_response_with_no_error_type",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY_{slot}"}, "models": ["fixture-shared"], "credit_refusal": [{"status": 402, "error_type": null}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 402, "error_type": "billing_error", "message": "x",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 402, "message": "x",
+        "expect": {"member": "loc-0", "retry": true, "moved": true, "alert": false, "state_after": {"oai-0": {"exhausted_until": "2026-11-01T00:00:00Z"}}}
+      }
+    ]
+  },
+  {
+    "name": "a_matcher_naming_null_error_code_matches_only_a_response_with_no_error_code",
+    "rule": [4],
+    "now": "2026-10-15T12:00:00Z",
+    "env_present": ["oai-0"],
+    "registry_overrides": {
+      "add_members": [
+        {"id": "oai-0", "slot": "oai-0", "rank": 20, "billing": "card-refill", "monthly_cap_usd": 100, "use": ["dev", "test", "demo"], "status": "active", "provider": "openai", "api_style": "openai-chat", "base_url": "https://api.openai.com", "headers": {}, "auth_header": "authorization", "auth_scheme": "Bearer", "workspace_header": null, "secrets": {"api_key": "OPENAI_API_KEY_{slot}"}, "models": ["fixture-shared"], "credit_refusal": [{"status": 402, "error_code": null}]},
+        {"id": "loc-0", "slot": "loc-0", "rank": 30, "billing": "unmetered", "use": ["dev", "test", "demo"], "status": "active", "provider": "local", "api_style": "openai-chat", "base_url": "http://127.0.0.1:8080", "headers": {}, "auth_header": null, "auth_scheme": null, "workspace_header": null, "key_required": false, "secrets": null, "models": ["fixture-shared"]}
+      ]
+    },
+    "state": {},
+    "ops": [
+      {
+        "op": "assign", "session": "s1", "use": "dev", "api_style": "openai-chat",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 402, "error_code": "insufficient_quota", "message": "x",
+        "expect": {"member": "oai-0", "retry": false, "moved": false, "alert": false}
+      },
+      {
+        "op": "response", "session": "s1", "status": 402, "message": "x",
+        "expect": {"member": "loc-0", "retry": true, "moved": true, "alert": false, "state_after": {"oai-0": {"exhausted_until": "2026-11-01T00:00:00Z"}}}
+      }
+    ]
+  }
+]
