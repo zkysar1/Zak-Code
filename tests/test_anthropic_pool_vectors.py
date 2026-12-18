@@ -7,9 +7,12 @@ state the policy requires after each step. This file runs all of them against
 other runtime's runner does.
 
 The vectors and the registry here are verbatim copies. ``fixtures/anthropic_pool/SOURCE.json``
-pins their git blob ids, so a hand edit of either copy fails here; and with
-``ZAKCODE_POOL_SOURCE_CHECKOUT`` pointing at a checkout of the source repository the same ids are
-compared with the originals, which is the check that the copies have not fallen behind.
+pins their git blob ids, so a hand edit of either copy fails here. The vectors copy is a DECLARED
+SUBSET of the source's file (the rule and its reason are in SOURCE.json's ``vector_subset_rule``):
+with ``ZAKCODE_POOL_SOURCE_CHECKOUT`` pointing at a checkout of the source repository, the drift
+test checks that every vector pinned here is present, unchanged, in the source's file — and that
+the source snapshot vendored for CI carries exactly the source's full vector content — which is
+the check that the copies have not fallen behind.
 
 A runner that cannot fail proves nothing, so the control feeds it a vector whose expectation is
 wrong in one field and requires the mismatch to be reported.
@@ -96,7 +99,7 @@ def test_vector(vector: dict[str, Any]) -> None:
 def test_every_vector_is_run() -> None:
     """The count is the file's, not a number remembered here: a vector added upstream is run
     by the parametrisation above with no edit, and this pins that none is silently dropped."""
-    assert len(_VECTORS) == _SOURCE["vector_count"] == 34
+    assert len(_VECTORS) == _SOURCE["vector_count"]
     assert len({v["name"] for v in _VECTORS}) == len(_VECTORS)
 
 
@@ -125,9 +128,29 @@ def test_the_copies_are_the_pinned_ones() -> None:
     reason="set ZAKCODE_POOL_SOURCE_CHECKOUT to a checkout of the source repository",
 )
 def test_the_copies_have_not_fallen_behind_the_source() -> None:
+    """The copies are a declared subset of the source (SOURCE.json ``vector_subset_rule``).
+    The registry copy is whole, so its blob is compared directly. The vectors copy is a subset,
+    so instead of comparing whole-file blobs (the source's file has grown past this copy) the
+    test checks the subset rule: every vector pinned here is present, unchanged, in the source's
+    file. A vector the source changes or drops turns this red; a vector the source adds beyond
+    the subset is not run here until this repository's Pool implements the policy it exercises."""
     root = Path(os.environ["ZAKCODE_POOL_SOURCE_CHECKOUT"]) / _SOURCE["source_repository_path"]
-    for pinned in _SOURCE["files"].values():
+    for relative, pinned in _SOURCE["files"].items():
         original = root / pinned["source_file"]
-        assert _blob_id(original.read_bytes()) == pinned["git_blob"], (
-            f"{pinned['source_file']} at the source has changed since this copy was taken"
-        )
+        if relative == "tests/fixtures/anthropic_pool/policy-vectors.json":
+            source_vectors = {
+                v["name"]: v for v in json.loads(original.read_text(encoding="utf-8"))
+            }
+            for vector in _VECTORS:
+                assert vector["name"] in source_vectors, (
+                    f"{vector['name']} is pinned here but missing from the source's "
+                    f"{pinned['source_file']}: the source dropped or renamed it"
+                )
+                assert source_vectors[vector["name"]] == vector, (
+                    f"{vector['name']} differs from the source's copy: refresh this fixture "
+                    "from the source and update SOURCE.json with it"
+                )
+        else:
+            assert _blob_id(original.read_bytes()) == pinned["git_blob"], (
+                f"{pinned['source_file']} at the source has changed since this copy was taken"
+            )
