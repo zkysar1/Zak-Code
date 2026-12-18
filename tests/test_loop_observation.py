@@ -442,8 +442,9 @@ async def test_the_hold_rearms_for_every_command_turn(tmp_path: Path, streaming:
 
     assert provider.calls > calls_before, "control: the second command turn made no call"
     assert "a lantern" not in _all_text(provider.seen[calls_before]), "the hold did not re-arm"
-@pytest.mark.asyncio
 
+
+@pytest.mark.asyncio
 async def test_the_delivered_perception_carries_its_envelope_id(tmp_path: Path) -> None:
     """Line 2 of the delivered frame names the envelope, so the host framework can cite it in its
     reaction line. It is in the SESSION, not only in a log line, so the join survives the turn.
