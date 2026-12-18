@@ -1119,6 +1119,9 @@ class Agent:
                 # (and chain) the same skills, drawing from the shared per-turn skill budget.
                 skill_resolver=skill_resolver,
                 trace_session=self.session.id,  # children trace under this session's directory
+                # A child's usage records are copied into this session when it returns, so /cost
+                # and GET /sessions/{id} count delegation (ADR-0451).
+                parent_session=self.session,
                 # A child's transcript grows like the parent's and meets the same window, so a
                 # child compacts under the parent's compaction settings and summarizer. None
                 # when compaction is off, which leaves delegation as it was.
