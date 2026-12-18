@@ -82,6 +82,10 @@ class SubAgentResult(BaseModel):
     usage: Usage = Field(default_factory=Usage)
 
 
+#: The ``Usage.side_call`` prefix of a sub-agent's calls as copied into the parent's session
+#: (ADR-0451): ``sub_agent:<type>``, or ``sub_agent:<type>/<kind>`` for the child's own side calls.
+SUB_AGENT_SIDE_CALL = "sub_agent"
+
 #: Appended to EVERY sub-agent's prompt (R6): the child's final message is the ONLY thing
 #: passed back to the parent (:meth:`SubAgentRunner._summarize`), so a lossy or context-assuming
 #: summary is the documented multi-agent failure mode. Require a self-contained, structured
@@ -156,6 +160,7 @@ class SubAgentRunner:
         compactor: Compactor | None = None,
         summarizer_provider: Provider | None = None,
         summarizer_thinking: bool | None = None,
+        parent_session: Session | None = None,
     ) -> None:
         self.provider = provider
         self.registry = registry
@@ -165,6 +170,9 @@ class SubAgentRunner:
         # trace directory, beside the turns that spawned it (a child's own session is fresh
         # and would otherwise scatter one directory per delegation).
         self.trace_session = trace_session
+        # The parent's session, which a child's usage records are copied into when it returns
+        # (ADR-0451). ``None`` (a bare runner, most tests) leaves them on the child alone.
+        self.parent_session = parent_session
         self.permission_policy = permission_policy
         self.hook_manager = hook_manager
         # Resolves a sub-agent's optional ``model`` override to a provider (e.g. the parent
@@ -334,6 +342,10 @@ class SubAgentRunner:
             with _status_writer().sub_agent(session.id):
                 result = await loop.arun_turn(prompt)
         finally:
+            # Before the child is discarded, its calls go into the parent's session, so /cost,
+            # GET /sessions/{id} and the session tally count delegation (ADR-0451). In the
+            # finally, because a child that raised has still spent what it spent.
+            self._record_in_parent(session, definition.name)
             # The child loop is discarded here; release its egress-proxy listener (a no-op when
             # off) so a delegation tree doesn't leak one listener per child on a long-lived loop.
             await loop.aclose()
@@ -345,6 +357,26 @@ class SubAgentRunner:
             iterations=result.iterations,
             usage=result.usage,
         )
+
+    def _record_in_parent(self, child: Session, type_name: str) -> None:
+        """Copy each of the child's usage records into the parent's session (ADR-0451).
+
+        A copy keeps its ``model`` and is tagged ``side_call="sub_agent:<type>"``, or
+        ``"sub_agent:<type>/<kind>"`` for the child's own side calls (its summarizer, critic and
+        judges), so the per-model and per-call totals include the delegation while
+        ``zakcode throughput``, which pairs replies only with untagged records, leaves it out:
+        the child's replies never reach the parent's transcript. The budget is untouched; the
+        child already charged the shared one. The record is appended as a copy rather than
+        through ``add_usage``, which would stamp the parent's last perception envelope over the
+        one the child's call actually saw.
+        """
+        if self.parent_session is None:
+            return
+        for usage in child.usages:
+            tag = f"{SUB_AGENT_SIDE_CALL}:{type_name}"
+            if usage.side_call:
+                tag = f"{tag}/{usage.side_call}"
+            self.parent_session.usages.append(usage.model_copy(update={"side_call": tag}))
 
     @staticmethod
     def _summarize(result: TurnResult) -> str:
