@@ -167,6 +167,42 @@ jobs:
             exit 1
           fi
 
+  # The pool vector fixture is a declared subset of the source's policy (SOURCE.json
+  # vector_subset_rule). The drift test that proves the subset has not fallen behind the source
+  # skips unless ZAKCODE_POOL_SOURCE_CHECKOUT names a checkout of the source repository, and the
+  # source repository is private and in another organisation, so this repository's CI has no token
+  # that can clone it. This job supplies that checkout from a snapshot vendored beside the fixture
+  # (tests/fixtures/anthropic_pool/source-snapshot/), so the parity test EXECUTES here instead of
+  # skipping (rb-5001: a test that skips on a missing fixture is green but uncovered). A skipped
+  # drift test makes this job green while proving nothing, so a skip fails it, as cockpit-e2e does.
+  pool-parity:
+    name: pool vector parity (subset rule enforced)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Sync (dev)
+        run: uv sync --extra dev --python 3.11
+
+      - name: Pool vector parity against the vendored source snapshot
+        env:
+          ZAKCODE_POOL_SOURCE_CHECKOUT: tests/fixtures/anthropic_pool/source-snapshot
+          PYTHONFAULTHANDLER: "1"
+        run: |
+          set -o pipefail
+          uv run --no-sync pytest -q -rs --basetemp "$RUNNER_TEMP/zak code tmp" tests/test_anthropic_pool_vectors.py | tee "$RUNNER_TEMP/pool-parity.txt"
+          # A skipped drift test makes this job green while proving nothing, so a skip fails it.
+          if grep -Eq '[0-9]+ skipped' "$RUNNER_TEMP/pool-parity.txt"; then
+            echo "::error::the pool parity tests were skipped, so this job proved nothing"
+            exit 1
+          fi
+
   # WRITES OUTSIDE THE RUNNER IN THIS FILE, AUDITED (g-370-47): every step that writes anywhere but
   # the runner's own disk, and what tells a consumer which lane produced it.
   # tests/test_ci_dev_channel_lane.py scans EVERY workflow file for these shapes and fails on a

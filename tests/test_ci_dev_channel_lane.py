@@ -432,6 +432,7 @@ KNOWN_WRITERS = {
     ("ci.yml", "verify", "Upload coverage report"): ARTIFACT,
     ("ci.yml", "update-e2e", "Install uv"): CACHE,
     ("ci.yml", "cockpit-e2e", "Install uv"): CACHE,
+    ("ci.yml", "pool-parity", "Install uv"): CACHE,
     (
         "ci.yml",
         "publish-sidecar",

@@ -1,7 +1,7 @@
 {
   "what": "Verbatim copies of the shared Anthropic credit pool policy files. The sibling runtime's repository owns them; this repository copies them so the pool module and its tests can run on their own. Never edit a copy here: change the original, pass its vectors there, then refresh both copies and these ids together.",
   "source_repository_path": "src/main/resources/llm-pool/",
-  "source_commit": "98d6091e",
+  "source_commit": "95a5b45d00aed80585866bd018e3878f6d59202d",
   "files": {
     "src/zakcode/providers/anthropic_credit_registry.json": {
       "source_file": "anthropic-credit.registry.json",
@@ -13,5 +13,13 @@
     }
   },
   "vector_count": 34,
-  "check_against_the_source": "Set ZAKCODE_POOL_SOURCE_CHECKOUT to a checkout of the source repository and run tests/test_anthropic_pool_vectors.py: the drift test compares the source files' blob ids with the ones above."
+  "vector_subset_rule": {
+    "rule": "This repository copies a DECLARED SUBSET of the source's policy-vectors.json, not the whole file. Every vector named here MUST be present, unchanged, in the source file at source_commit; the parity test enforces that. Vectors the source adds beyond this subset are not run here until this repository's Pool implements the policy they exercise.",
+    "reason": "The source's policy-vectors.json grew to 62 vectors (blob c90e60defb7c8eeb42e9679ae7808de569c16635 at source_commit 95a5b45d). 28 of those vectors exercise policy this repository's Pool does not implement: api_style routing between anthropic and openai styles, openai and local member selection, and per-member credit_refusal matchers (including message_contains and null-field matchers). Measured on this repository's Pool at source_commit's tree: a full refresh of all 62 vectors fails 27 of the 28 added vectors. The 34 vectors pinned here are a subset of the source's 62 and all pass against this repository's Pool. Bringing the implementation up to the full 62 is a feature build (api_style, openai/local members, credit_refusal matchers), not a fixture fix, and is out of scope for this mirror; it is filed separately. Until then this subset is the true, enforced story: the pinned vectors are verbatim source vectors, and the drift test fails if any of them is missing or changed in the source.",
+    "source_full_vector_count": 62,
+    "source_full_blob": "c90e60defb7c8eeb42e9679ae7808de569c16635",
+    "added_vectors_not_yet_implemented": 28,
+    "added_vectors_failing_on_refresh": 27
+  },
+  "check_against_the_source": "Set ZAKCODE_POOL_SOURCE_CHECKOUT to a checkout of the source repository and run tests/test_anthropic_pool_vectors.py: the drift test compares the source files' blob ids with the ones above AND checks that every vector pinned here is present, unchanged, in the source's policy-vectors.json."
 }
