@@ -138,7 +138,9 @@ def test_the_copies_have_not_fallen_behind_the_source() -> None:
     for relative, pinned in _SOURCE["files"].items():
         original = root / pinned["source_file"]
         if relative == "tests/fixtures/anthropic_pool/policy-vectors.json":
-            source_vectors = {v["name"]: v for v in json.loads(original.read_text(encoding="utf-8"))}
+            source_vectors = {
+                v["name"]: v for v in json.loads(original.read_text(encoding="utf-8"))
+            }
             for vector in _VECTORS:
                 assert vector["name"] in source_vectors, (
                     f"{vector['name']} is pinned here but missing from the source's "
