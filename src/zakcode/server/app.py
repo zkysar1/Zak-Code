@@ -2286,7 +2286,7 @@ def create_app(
         computed here and never reconstructed later.
 
         TWO SHAPES REACH THIS, AND BOTH ARE REAL. This receiver's own tests and
-        ``discovery_ledger`` speak ISO-8601; the vessel's ``PerceptionBridgeVerticle``
+        the receiver's own tests speak ISO-8601; the vessel's ``PerceptionBridgeVerticle``
         puts ``System.currentTimeMillis()`` — a NUMBER — into the same field, which
         ``ObserveRequest`` declares ``str``. Parsing one shape and guessing at the other
         would make the age silently wrong for whichever side lost, so both are handled
@@ -2306,7 +2306,7 @@ def create_app(
                 return round(now - (int(raw) / 1000.0), 3)
             except (ValueError, OverflowError):
                 return None
-        try:  # ISO-8601 — this receiver's tests and the discovery ledger
+        try:  # ISO-8601 — this receiver's tests
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             return None

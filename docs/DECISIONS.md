@@ -6690,6 +6690,15 @@ merely-seen entities, returning the standing set instead of the event, ignoring 
 stamp, re-deriving `discovered` instead of trusting the vessel's flag, dropping the note cap, and
 removing the fail-open guard.
 
+**Superseded (2026-12-18).** The vessel now marks the discovery slice `keepUntilRead` while an
+entry's `newlyDiscovered` field is true (Environment-Server `PerceptionBridgeVerticle`), and the
+receiver holds marked parts until read (`observation_inbox.py`, PR #1003). The cue this ledger
+gave — announce an unlock once, do not re-state the standing set — is carried by the delivery
+path itself, so the runtime-side accumulation and its note were removed: `discovery_ledger.py`,
+its tests, the fold inside `_deliver_observation`, `_DISCOVERY_NOTE_MAX`, and the appended
+`(Newly discovered by exploring: ...)` note. `discoveryPerception` remains a projection the model
+reads directly from the envelope.
+
 ## ADR-0146: The bench validates the engine on models that never need it
 
 Across **20 real task-runs** on this box (`weak-pass-1`, `weak-pass-2` — 2 passes x 10 tasks on
