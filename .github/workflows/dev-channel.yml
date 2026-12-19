@@ -3,7 +3,7 @@ name: Dev channel
 # Publish a CANDIDATE build to the DEV artifact channel, zak-code-deployments/dev/ (g-370-47).
 # The only trigger is a dispatch:  gh workflow run dev-channel.yml --ref main -f lane=dev -f ref=<ref>
 #
-# WHY A DISPATCH ON MAIN. Since g-370-12415 this repository HAS a dev branch, and a push to it
+# WHY A DISPATCH ON MAIN. This repository has a dev branch, and a push to it
 # publishes the standing dev build (ci.yml, publish-dev-sidecar). This workflow stays for a
 # CANDIDATE: a branch, tag or sha that has not merged to dev is built into dev/ with no merge at
 # all, so a change that has to be tried on a vessel no longer has to ride the hotfix lane to main
@@ -16,7 +16,7 @@ name: Dev channel
 # ci.yml has no dispatch trigger.
 #
 # THE CONTROL IS THE PUBLISH ROLE'S TRUST POLICY, NOT THE CHECKS BELOW. The role trusts this
-# repository's main ref (and, since g-370-12415, its dev ref) and carries no condition on which
+# repository's main ref (and its dev ref) and carries no condition on which
 # workflow file runs, so any dispatch on main can assume it. A dispatch from a candidate branch
 # runs the candidate's own copy of this file, which could drop every check here; what stops it is
 # that its OIDC subject is neither main nor dev. The

@@ -6,7 +6,7 @@ that falls through to that name. These tests run the job's own steps, in order, 
 `aws`, and then break the guard three ways to show the refusals are what stop a write.
 
 The standing dev build is covered here too: `publish-dev-sidecar` in `ci.yml` publishes on a push
-to dev (g-370-12415), and only the run for dev's tip may move the dev channel object. Those tests
+to dev, and only the run for dev's tip may move the dev channel object. Those tests
 run its own steps against a stub `aws` and a repository that stands in for `origin`.
 
 The file also holds the audit of every workflow step that writes outside the runner. They are a
