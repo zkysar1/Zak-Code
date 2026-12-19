@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
     branches: [main]
 
@@ -215,9 +215,13 @@ jobs:
   #                                             the job runs on a push to main only
   #   publish-sidecar, latest/ pointer ........ the prod channel; push to main only, and main's tip;
   #                                             lane=prod and branch=main in the metadata
+  #   publish-dev-sidecar, dev/ object ........ the dev channel; push to dev only;
+  #                                             lane=dev and branch=dev in the metadata (g-370-12415)
   #   alert-on-failure, SES mail .............. not an artifact; a failed push to main only
-  # The dev channel (zak-code-deployments/dev/) is written by dev-channel.yml alone, on a dispatch;
-  # this file has no dispatch trigger and no step that can write that prefix.
+  # The dev channel (zak-code-deployments/dev/) has TWO writers since g-370-12415: the
+  # publish-dev-sidecar job below, on a push to dev, and dev-channel.yml, on a dispatch of an
+  # arbitrary candidate ref (ad-hoc trials of a branch or sha that has not merged to dev). This
+  # file has no dispatch trigger; the dispatch writer lives in dev-channel.yml alone.
   #
   # Publish the sidecar runtime artifact to S3. This is the env-server JAR
   # pattern (build-ayo-environment-server.yml) applied to zak-code: the sidecar
@@ -294,6 +298,63 @@ jobs:
           # The legacy mind-sidecar-deployments/artifacts/ bridge write was retired
           # here (g-357-10 item 2) once provision-env.sh was repointed to the
           # zak-code-deployments/latest/ pointer above; it had no remaining reader.
+
+  # The DEV half of the split (g-370-12415, shape A): a push to the dev branch publishes the
+  # dev-channel object, so a change merged to dev is staged by the next DEV-lane boot and by no
+  # PROD boot until it is promoted through the promotion ritual (a dev-to-main PR, whose merge
+  # runs publish-sidecar above). dev-channel.yml stays for ad-hoc trials of a branch or sha that
+  # has not merged to dev; this job is the standing dev plane. The dev prefix and nothing else is
+  # writable here: no latest/ write, no sha-keyed copy (a dev build is a candidate, not a rollback
+  # source). OIDC-keyless via the same shared role; its trust gained the dev ref in the same
+  # change (measured 2026-12-19, subs 5->6, pre-existing intact).
+  publish-dev-sidecar:
+    name: Publish dev sidecar artifact to S3
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    # A permissions block REPLACES the job default set — name contents (checkout +
+    # git archive) explicitly alongside the OIDC id-token.
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Configure AWS credentials (OIDC, keyless)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::891377285145:role/ayoai-zds-ci-alert-oidc
+          aws-region: us-east-2
+
+      - name: Build dev sidecar tarball (git archive — source runtime; the box builds the uv venv)
+        run: |
+          set -euo pipefail
+          # git archive HEAD reproduces exactly what provision-env.sh expects:
+          # tracked files at the tarball root, no .git/, no venv. checkout@v6 is
+          # shallow (depth 1) which is sufficient — archive only needs HEAD's tree.
+          git archive --format=tar.gz -o zak-code-main.tar.gz HEAD
+          echo "tarball size: $(du -h zak-code-main.tar.gz | cut -f1)"
+          # Positive control, as in publish-sidecar: list to a file first — piping
+          # `tar tzf` into `grep -q` trips SIGPIPE under `set -o pipefail` exactly
+          # when the file is present.
+          tar tzf zak-code-main.tar.gz > tarball-contents.txt
+          grep -q '^src/zakcode/server/app.py$' tarball-contents.txt \
+            || { echo "::error::src/zakcode/server/app.py absent from tarball — refusing to publish"; exit 1; }
+
+      - name: Publish to S3 (dev channel object)
+        env:
+          BUCKET: ayoai-jar-deployments
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          # branch= and lane= tell a consumer which lane produced the object it runs.
+          # This job runs on a push to dev only, so both are fixed here, like the prod
+          # job's, and not read from the event.
+          META="commit_sha=${SHA},repo=${REPO},build_number=${RUN},branch=dev,lane=dev"
+          aws s3 cp zak-code-main.tar.gz "s3://${BUCKET}/zak-code-deployments/dev/zak-code-main.tar.gz" --metadata "$META"
+          echo "✅ published dev-channel object sha=${SHA}"
 
   # Single alert job that runs ONCE after the whole matrix (needs: verify + cockpit-e2e +
   # publish-sidecar), not once per py-version cell. `failure()` here is true iff a job it

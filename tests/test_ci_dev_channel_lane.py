@@ -438,6 +438,11 @@ KNOWN_WRITERS = {
         "publish-sidecar",
         "Publish to S3 (immutable <sha> + latest pointer)",
     ): "the production channel and a sha-keyed copy; push to main only, lane=prod in the metadata",
+    (
+        "ci.yml",
+        "publish-dev-sidecar",
+        "Publish to S3 (dev channel object)",
+    ): "the dev channel object only; push to dev only, lane=dev and branch=dev in the metadata (g-370-12415)",
     ("ci.yml", "alert-on-failure", "Send SES alert"): MAIL_ON_PUSH,
     (
         "dev-channel.yml",
