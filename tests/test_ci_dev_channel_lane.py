@@ -5,6 +5,10 @@ dispatch. Production boots `zak-code-deployments/latest/`, so the one error that
 that falls through to that name. These tests run the job's own steps, in order, against a stub
 `aws`, and then break the guard three ways to show the refusals are what stop a write.
 
+The standing dev build is covered here too: `publish-dev-sidecar` in `ci.yml` publishes on a push
+to dev (g-370-12415), and only the run for dev's tip may move the dev channel object. Those tests
+run its own steps against a stub `aws` and a repository that stands in for `origin`.
+
 The file also holds the audit of every workflow step that writes outside the runner. They are a
 fixed set: a new one is listed here, with its reason, before it is added to a workflow.
 """
@@ -29,10 +33,17 @@ WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 CI = WORKFLOWS / "ci.yml"
 DEV = WORKFLOWS / "dev-channel.yml"
 JOB = "publish-dev-channel"
+CI_DEV_JOB = "publish-dev-sidecar"
 DEV_KEY = "zak-code-deployments/dev/zak-code-main.tar.gz"
 LATEST = "zak-code-deployments/latest"
 PROD_GATE = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+DEV_PUSH_GATE = "github.event_name == 'push' && github.ref == 'refs/heads/dev'"
 CANDIDATE = "feature/some-change"
+# What the dev publish step finds when it asks origin for the tip of dev.
+TIP_IS_THIS_RUN = "dev's tip is the commit this run built"
+TIP_IS_NEWER = "dev's tip is a newer commit than the one this run built"
+TIP_IS_UNREADABLE = "origin cannot be reached"
+TIP_IS_ABSENT = "origin has no dev branch"
 
 needs_bash = pytest.mark.skipif(
     sys.platform == "win32" or shutil.which("bash") is None,
@@ -58,12 +69,12 @@ def _label(step: dict[str, Any]) -> str:
     return str(step.get("name") or step["uses"])
 
 
-def _bucket() -> str:
+def _bucket(workflow: Path = DEV, job: str = JOB) -> str:
     """The bucket the job names, read from the workflow so this file never spells it."""
-    for step in _steps(DEV):
+    for step in _steps(workflow, job):
         if "BUCKET" in (step.get("env") or {}):
             return str(step["env"]["BUCKET"])
-    raise AssertionError("no step of the dev job names the bucket")
+    raise AssertionError(f"no step of {workflow.name} {job} names the bucket")
 
 
 # --- running the job ---------------------------------------------------------------------------
@@ -125,6 +136,22 @@ def _stub_aws(tmp_path: Path) -> tuple[Path, Path]:
     return stubs, tmp_path / "aws.log"
 
 
+def _with_origin(tmp_path: Path, repo: Path, dev_tip: str) -> None:
+    """Give the checkout an `origin`, as `actions/checkout` does, with dev where `dev_tip` says."""
+    origin = tmp_path / "origin.git"
+    if dev_tip != TIP_IS_UNREADABLE:
+        _git(tmp_path, "init", "-q", "--bare", str(origin))
+    _git(repo, "remote", "add", "origin", str(origin))
+    if dev_tip == TIP_IS_THIS_RUN:
+        _git(repo, "push", "-q", "origin", "HEAD:refs/heads/dev")
+    elif dev_tip == TIP_IS_NEWER:
+        (repo / "later.txt").write_text("later\n", encoding="utf-8")
+        for cmd in (["add", "-A"], ["commit", "-q", "-m", "later"]):
+            _git(repo, *cmd)
+        _git(repo, "push", "-q", "origin", "HEAD:refs/heads/dev")
+        _git(repo, "reset", "-q", "--hard", "HEAD~1")
+
+
 def _unchanged(script: str) -> str:
     return script
 
@@ -138,17 +165,25 @@ def _run_job(
     runtime_present: bool = True,
     mutate_guard: Callable[[str], str] = _unchanged,
     skip: tuple[int, ...] = (),
+    workflow: Path = DEV,
+    job: str = JOB,
+    mutate_at: int = 0,
+    dev_tip: str | None = None,
 ) -> JobRun:
     """Run the dev job's steps in order, as the runner does, until one fails.
 
     `actions/checkout` becomes "the working directory is now the candidate's repository" and the
     credentials action does nothing. Any other action is refused, so a step added to the job
     cannot go unmodelled. The first step runs in an empty workspace, which is how it runs with no
-    checkout before it. `mutate_guard` rewrites that step's script, and `skip` leaves steps out.
+    checkout before it. `mutate_guard` rewrites the script of step `mutate_at`, and `skip` leaves
+    steps out. `workflow` and `job` name another job to run: the dev publish of ci.yml, whose
+    checkout gets an `origin` with dev where `dev_tip` says.
     """
     work = tmp_path / "work"
     work.mkdir()
     repo, sha = _checked_out(tmp_path, runtime_present=runtime_present)
+    if dev_tip is not None:
+        _with_origin(tmp_path, repo, dev_tip)
     stubs, log = _stub_aws(tmp_path)
     github_env = tmp_path / "github-env"
     github_env.write_text("", encoding="utf-8")
@@ -158,6 +193,7 @@ def _run_job(
         "github.ref": workflow_ref,
         "github.repository": "owner/repo",
         "github.run_number": "7",
+        "github.sha": sha,
     }
     env = {
         **os.environ,
@@ -167,7 +203,7 @@ def _run_job(
     }
     cwd = work
     run = JobRun(sha=sha)
-    for index, step in enumerate(_steps(DEV)):
+    for index, step in enumerate(_steps(workflow, job)):
         if index in skip:
             continue
         run.reached.append(_label(step))
@@ -179,7 +215,7 @@ def _run_job(
         elif uses:
             raise AssertionError(f"the model cannot run {uses}: teach it before adding the step")
         else:
-            script = mutate_guard(step["run"]) if index == 0 else step["run"]
+            script = mutate_guard(step["run"]) if index == mutate_at else step["run"]
             script_file = tmp_path / f"step-{index}.sh"
             script_file.write_text(script, encoding="utf-8")
             step_env = {
@@ -393,6 +429,98 @@ def test_the_production_publish_is_gated_and_names_its_lane_in_the_metadata() ->
     assert "branch=main,lane=prod" in publish[0]["run"]
 
 
+def test_the_dev_publish_is_gated_and_names_its_lane_in_the_metadata() -> None:
+    job = _load(CI)["jobs"][CI_DEV_JOB]
+    assert job["if"] == DEV_PUSH_GATE
+    assert job["needs"] == "verify"
+    publish = [s for s in _steps(CI, CI_DEV_JOB) if s.get("name", "").startswith("Publish")]
+    assert len(publish) == 1
+    assert "branch=dev,lane=dev" in publish[0]["run"]
+    assert "lane=prod" not in publish[0]["run"]
+    assert _bucket(CI, CI_DEV_JOB) == _bucket()
+
+
+def test_ci_runs_for_pushes_to_main_and_dev_and_for_pull_requests_into_either() -> None:
+    triggers = _triggers(CI)
+    assert triggers["push"]["branches"] == ["main", "dev"]
+    assert triggers["pull_request"]["branches"] == ["main", "dev"]
+
+
+# --- the standing dev build: a push to dev, in ci.yml --------------------------------------------
+
+
+def _dev_publish_step() -> int:
+    steps = _steps(CI, CI_DEV_JOB)
+    return next(i for i, s in enumerate(steps) if s.get("name", "").startswith("Publish"))
+
+
+def _dev_publish_calls(run: JobRun) -> list[str]:
+    """The two `aws` calls a run for dev's tip makes: its sha-keyed copy, then the dev object."""
+    bucket = _bucket(CI, CI_DEV_JOB)
+    sha_copy = f"s3://{bucket}/zak-code-deployments/{run.sha}/zak-code-main.tar.gz"
+    meta = f"--metadata commit_sha={run.sha},repo=owner/repo,build_number=7,branch=dev,lane=dev"
+    return [
+        f"s3 cp zak-code-main.tar.gz {sha_copy} {meta}",
+        f"s3 cp zak-code-main.tar.gz s3://{bucket}/{DEV_KEY} {meta}",
+    ]
+
+
+def _run_dev_publish(tmp_path: Path, dev_tip: str, **kwargs: Any) -> JobRun:
+    return _run_job(tmp_path, workflow=CI, job=CI_DEV_JOB, dev_tip=dev_tip, **kwargs)
+
+
+@needs_bash
+def test_a_run_for_the_tip_of_dev_publishes_its_sha_copy_and_the_dev_object(
+    tmp_path: Path,
+) -> None:
+    run = _run_dev_publish(tmp_path, TIP_IS_THIS_RUN)
+    assert run.failed is None, run.output
+    assert run.reached == [_label(s) for s in _steps(CI, CI_DEV_JOB)]
+    assert run.calls == _dev_publish_calls(run)
+    assert not any(LATEST in call for call in run.calls)
+
+
+@needs_bash
+def test_a_run_older_than_the_tip_of_dev_leaves_the_dev_object_alone(tmp_path: Path) -> None:
+    run = _run_dev_publish(tmp_path, TIP_IS_NEWER)
+    assert run.failed is None, run.output
+    assert run.calls == _dev_publish_calls(run)[:1]
+    assert "dev is at" in run.output
+
+
+@needs_bash
+@pytest.mark.parametrize("dev_tip", [TIP_IS_UNREADABLE, TIP_IS_ABSENT])
+def test_a_tip_of_dev_that_cannot_be_read_refuses_before_any_write(
+    tmp_path: Path, dev_tip: str
+) -> None:
+    run = _run_dev_publish(tmp_path, dev_tip)
+    assert run.refused_without_a_write, run.output
+    assert run.failed == _label(_steps(CI, CI_DEV_JOB)[_dev_publish_step()])
+    assert "could not read the tip of dev" in run.output
+
+
+@needs_bash
+def test_dropping_the_tip_comparison_would_be_caught(tmp_path: Path) -> None:
+    def drop(script: str) -> str:
+        return _mutate(script, r'if \[ "\$TIP" = "\$SHA" \]; then', "if true; then")
+
+    run = _run_dev_publish(tmp_path, TIP_IS_NEWER, mutate_at=_dev_publish_step(), mutate_guard=drop)
+    assert run.failed is None, run.output
+    assert run.calls == _dev_publish_calls(run)
+
+
+@needs_bash
+def test_dropping_the_tip_read_check_would_be_caught(tmp_path: Path) -> None:
+    def drop(script: str) -> str:
+        return _mutate(script, r'\[ -n "\$TIP" \] \|\| \{[^\n]*\n', "")
+
+    run = _run_dev_publish(
+        tmp_path, TIP_IS_UNREADABLE, mutate_at=_dev_publish_step(), mutate_guard=drop
+    )
+    assert run.failed is None, run.output
+    assert len(run.calls) == 1
+
+
 # --- every step that writes outside the runner ---------------------------------------------------
 
 # What a step can do to the world beyond its own runner. A command is matched on its script with
@@ -441,8 +569,8 @@ KNOWN_WRITERS = {
     (
         "ci.yml",
         "publish-dev-sidecar",
-        "Publish to S3 (dev channel object)",
-    ): "the dev channel object only; push to dev only, lane=dev and branch=dev in the metadata (g-370-12415)",
+        "Publish to S3 (immutable <sha> + dev channel object)",
+    ): "a sha-keyed copy, and the dev channel object for dev's tip; push to dev only, lane=dev",
     ("ci.yml", "alert-on-failure", "Send SES alert"): MAIL_ON_PUSH,
     (
         "dev-channel.yml",
