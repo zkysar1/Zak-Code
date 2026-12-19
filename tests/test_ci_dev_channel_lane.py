@@ -309,7 +309,15 @@ def test_a_plain_ref_is_accepted(tmp_path: Path, ref: str) -> None:
 @needs_bash
 @pytest.mark.parametrize(
     "workflow_ref",
-    ["refs/heads/" + CANDIDATE, "refs/heads/dev", "refs/tags/v1", "refs/pull/1/merge", "main", ""],
+    [
+        "refs/heads/" + CANDIDATE,
+        "refs/heads/dev",
+        "refs/heads/backmerge/promote-1",
+        "refs/tags/v1",
+        "refs/pull/1/merge",
+        "main",
+        "",
+    ],
 )
 def test_a_dispatch_from_anywhere_but_main_is_refused_at_the_first_step(
     tmp_path: Path, workflow_ref: str
@@ -443,10 +451,22 @@ def test_the_dev_publish_is_gated_and_names_its_lane_in_the_metadata() -> None:
 
 
 def test_ci_runs_for_pushes_to_main_dev_and_backmerge_and_for_pull_requests_into_main_dev() -> None:
-    """A back-merge branch gets the checks and no writing job: each is gated to one exact ref."""
+    """A back-merge branch gets the checks; the channel and mail writers are gated to one ref."""
     triggers = _triggers(CI)
     assert triggers["push"]["branches"] == ["main", "dev", "backmerge/**"]
     assert triggers["pull_request"]["branches"] == ["main", "dev"]
+
+
+def test_the_push_trigger_has_no_filter_that_could_skip_a_push_to_dev() -> None:
+    """A `paths` or `tags` filter would let a merge skip the run that publishes the dev build."""
+    assert set(_triggers(CI)["push"]) == {"branches"}
+
+
+def test_a_push_run_has_a_concurrency_group_of_its_own() -> None:
+    """A newer push must not cancel an older run, or the older run's sha copy is never written."""
+    group = _load(CI)["concurrency"]["group"]
+    assert "github.event_name == 'push'" in group
+    assert "github.sha" in group
 
 
 def test_the_dev_push_job_builds_the_commit_the_push_names() -> None:
@@ -454,7 +474,7 @@ def test_the_dev_push_job_builds_the_commit_the_push_names() -> None:
         s for s in _steps(CI, CI_DEV_JOB) if s.get("uses", "").startswith("actions/checkout@")
     ]
     assert len(checkouts) == 1
-    assert "ref" not in (checkouts[0].get("with") or {})
+    assert not checkouts[0].get("with")
 
 
 def test_the_dev_push_job_asks_for_the_oidc_token_and_read_access_only() -> None:

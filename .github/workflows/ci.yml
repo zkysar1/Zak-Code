@@ -3,8 +3,9 @@ name: CI
 on:
   push:
     # backmerge/**: a promotion's back-merge commit is pushed to a side branch first, so the required
-    # checks have run on it before dev is moved to it. Every job below that writes outside the runner is
-    # gated to one exact ref, so none of them runs for that branch.
+    # checks have run on it before dev is moved to it. Every job below that writes to a channel or sends
+    # mail is gated to one exact ref, so none of them runs for that branch; the jobs that do run write
+    # only to GitHub's own cache and artifact stores.
     branches: [main, dev, "backmerge/**"]
   pull_request:
     branches: [main, dev]
