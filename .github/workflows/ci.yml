@@ -2,7 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    # backmerge/**: a promotion's back-merge commit is pushed to a side branch first, so the required
+    # checks have run on it before dev is moved to it. Every job below that writes outside the runner is
+    # gated to one exact ref, so none of them runs for that branch.
+    branches: [main, dev, "backmerge/**"]
   pull_request:
     branches: [main, dev]
 

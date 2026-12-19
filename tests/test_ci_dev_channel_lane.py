@@ -38,6 +38,7 @@ DEV_KEY = "zak-code-deployments/dev/zak-code-main.tar.gz"
 LATEST = "zak-code-deployments/latest"
 PROD_GATE = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 DEV_PUSH_GATE = "github.event_name == 'push' && github.ref == 'refs/heads/dev'"
+ALERT_GATE = "failure() && github.event_name == 'push' && github.ref == 'refs/heads/main'"
 CANDIDATE = "feature/some-change"
 # What the dev publish step finds when it asks origin for the tip of dev.
 TIP_IS_THIS_RUN = "dev's tip is the commit this run built"
@@ -307,7 +308,8 @@ def test_a_plain_ref_is_accepted(tmp_path: Path, ref: str) -> None:
 
 @needs_bash
 @pytest.mark.parametrize(
-    "workflow_ref", ["refs/heads/" + CANDIDATE, "refs/tags/v1", "refs/pull/1/merge", "main", ""]
+    "workflow_ref",
+    ["refs/heads/" + CANDIDATE, "refs/heads/dev", "refs/tags/v1", "refs/pull/1/merge", "main", ""],
 )
 def test_a_dispatch_from_anywhere_but_main_is_refused_at_the_first_step(
     tmp_path: Path, workflow_ref: str
@@ -440,10 +442,37 @@ def test_the_dev_publish_is_gated_and_names_its_lane_in_the_metadata() -> None:
     assert _bucket(CI, CI_DEV_JOB) == _bucket()
 
 
-def test_ci_runs_for_pushes_to_main_and_dev_and_for_pull_requests_into_either() -> None:
+def test_ci_runs_for_pushes_to_main_dev_and_backmerge_and_for_pull_requests_into_main_dev() -> None:
+    """A back-merge branch gets the checks and no writing job: each is gated to one exact ref."""
     triggers = _triggers(CI)
-    assert triggers["push"]["branches"] == ["main", "dev"]
+    assert triggers["push"]["branches"] == ["main", "dev", "backmerge/**"]
     assert triggers["pull_request"]["branches"] == ["main", "dev"]
+
+
+def test_the_dev_push_job_builds_the_commit_the_push_names() -> None:
+    checkouts = [
+        s for s in _steps(CI, CI_DEV_JOB) if s.get("uses", "").startswith("actions/checkout@")
+    ]
+    assert len(checkouts) == 1
+    assert "ref" not in (checkouts[0].get("with") or {})
+
+
+def test_the_dev_push_job_asks_for_the_oidc_token_and_read_access_only() -> None:
+    assert _load(CI)["jobs"][CI_DEV_JOB]["permissions"] == {"id-token": "write", "contents": "read"}
+
+
+def _credentials(job: str) -> dict[str, Any]:
+    steps = [
+        s
+        for s in _steps(CI, job)
+        if s.get("uses", "").startswith("aws-actions/configure-aws-credentials@")
+    ]
+    assert len(steps) == 1, job
+    return dict(steps[0]["with"])
+
+
+def test_the_dev_push_job_assumes_the_role_the_production_job_assumes() -> None:
+    assert _credentials(CI_DEV_JOB) == _credentials("publish-sidecar")
 
 
 # --- the standing dev build: a push to dev, in ci.yml --------------------------------------------
@@ -486,6 +515,13 @@ def test_a_run_older_than_the_tip_of_dev_leaves_the_dev_object_alone(tmp_path: P
     assert run.failed is None, run.output
     assert run.calls == _dev_publish_calls(run)[:1]
     assert "dev is at" in run.output
+
+
+@needs_bash
+def test_a_tarball_without_the_runtime_is_not_published_by_the_dev_push_job(tmp_path: Path) -> None:
+    run = _run_dev_publish(tmp_path, TIP_IS_THIS_RUN, runtime_present=False)
+    assert run.refused_without_a_write, run.output
+    assert "app.py absent" in run.output
 
 
 @needs_bash
@@ -611,9 +647,7 @@ def test_the_steps_that_write_outside_the_runner_are_a_fixed_set() -> None:
 
 
 def test_the_alert_job_runs_for_a_push_to_main_only() -> None:
-    gate = _load(CI)["jobs"]["alert-on-failure"]["if"]
-    assert "github.event_name == 'push'" in gate
-    assert "github.ref == 'refs/heads/main'" in gate
+    assert _load(CI)["jobs"]["alert-on-failure"]["if"] == ALERT_GATE
 
 
 @pytest.mark.parametrize(
