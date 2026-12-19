@@ -51,9 +51,10 @@ Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before making structural cha
 uv run poe check     # ruff check + ruff format --check + mypy + pytest
 ```
 
-`poe check` (`pyproject.toml` `[tool.poe.tasks]`) runs exactly what `.github/workflows/ci.yml`
-runs (`ruff check` :55, `ruff format --check` :58, `mypy` :61, `pytest` :78). Auto-fix
-formatting with `uv run ruff format .`.
+`poe check` (`pyproject.toml` `[tool.poe.tasks]`) runs `ruff check`, `ruff format --check`,
+`mypy` and `pytest`, the same four checks `.github/workflows/ci.yml` runs. CI's pytest adds a
+20-minute session watchdog and coverage and also runs on Windows, and other CI jobs run
+end-to-end and parity checks that `poe check` does not. Auto-fix formatting with `uv run ruff format .`.
 
 ## How the build is run
 
