@@ -50,4 +50,4 @@ New behavior ships with tests. Prefer small, reviewable changes with clear names
 
 ## Where things live
 
-See the table in [`CLAUDE.md`](CLAUDE.md#where-things-live).
+See the module map in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
