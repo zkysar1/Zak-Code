@@ -6834,6 +6834,29 @@ class AgentLoop:
             "or clear the whole plan with update_plan."
         )
 
+    def _batch_armed_wakeup(
+        self, calls: Sequence[ToolCall], blocks: Sequence[ToolResultBlock]
+    ) -> bool:
+        """Whether a batch left the session's wake-up armed (ADR-0452): a ``ScheduleWakeup``
+        call in it ran without an error and the slot holds a wake-up after it. A cancel
+        empties the slot and a refused call never ran, so neither counts."""
+        if self.wakeup_slot.pending() is None:
+            return False
+        ran = {block.tool_use_id for block in blocks if not block.is_error}
+        return any(self._is_wakeup_call(call) and call.id in ran for call in calls)
+
+    def _note_plan_gate_wait(self, ignore: Sequence[Task]) -> None:
+        """Say on the trace that the plan gate let a finish through because the batch before
+        it armed a wake-up (ADR-0452; a gate that decides says so, ADR-0204)."""
+        open_now = len(self._open_steps(ignore=ignore))
+        self._note(
+            "intervention",
+            f"the batch before this finish armed a wake-up, so the finish waits on it: no "
+            f"plan-gate nudge, and the {open_now} open step(s) stay in the plan",
+            kind="plan_gate_wait",
+            open_steps=open_now,
+        )
+
     @staticmethod
     def _retry_delay(exc: RateLimited, attempt: int) -> float:
         """Seconds to wait before retry ``attempt`` (1-based) of a rate-limited call.
@@ -9959,6 +9982,7 @@ class AgentLoop:
         # it. Set only by an advance that actually fired, which needs a worked-on step (ADR-0202).
         last_autoadvanced = False
         last_waited = False  # ADR-0410: the last batch was waits on running tasks
+        last_armed = False  # ADR-0452: the last batch left a wake-up armed
         doom_recoveries = 0  # confidently-wrong recovery attempts spent this turn
 
         ctx = ToolContext(
@@ -10713,6 +10737,12 @@ class AgentLoop:
                 # A harness request anchor that is the only open step closes here (ADR-0110).
                 self._close_request_anchor(result.text)
                 plan_nudge = self._plan_gate_nudge(ignore=investigation_steps)
+                if plan_nudge is not None and last_armed:
+                    # ADR-0452: the batch before this finish armed a wake-up, so the finish is a
+                    # wait on it, as a blocked step is: no nudge, the open steps stay in the plan.
+                    self._note_plan_gate_wait(investigation_steps)
+                    plan_nudge = None
+                last_armed = False  # once per arm: a later finish with no new arm is gated
                 if plan_nudge is not None:
                     # ADR-0115: the cap bounds CONSECUTIVE nudges that earned no progress. A
                     # model that closed a step since the last nudge is finishing, not stuck —
@@ -11440,6 +11470,9 @@ class AgentLoop:
             last_waited = bool(result_blocks) and all(
                 not b.is_error and (b.data or {}).get(WAITED_ON_RUNNING) for b in result_blocks
             )
+            # ADR-0452: remember a batch that left a wake-up armed, so the finish right after it
+            # reads as a wait on that wake-up at the plan gate.
+            last_armed = self._batch_armed_wakeup(result.tool_calls, result_blocks)
             self._harvest_skill_invocations(result.tool_calls, result_blocks, skills_invoked)
             # If the whole batch was denied/vetoed, no work happened — refund the unit.
             if self._batch_did_no_work(result_blocks):
@@ -11773,6 +11806,7 @@ class AgentLoop:
             repeat_count = 0
             last_autoadvanced = False  # ADR-0168 lever N: see the buffered path
             last_waited = False  # ADR-0410: see the buffered path
+            last_armed = False  # ADR-0452: see the buffered path
             doom_recoveries = 0  # confidently-wrong recovery attempts spent this turn
             # last plan emitted, so a task_update fires on change
             last_plan_render: str | None = None
@@ -12940,6 +12974,11 @@ class AgentLoop:
                     # (degraded) rather than deadlock. The request anchor closes here (ADR-0110).
                     self._close_request_anchor(assistant_text)
                     plan_nudge = self._plan_gate_nudge(ignore=investigation_steps)
+                    if plan_nudge is not None and last_armed:
+                        # ADR-0452: a finish right after an armed wake-up waits on it.
+                        self._note_plan_gate_wait(investigation_steps)
+                        plan_nudge = None
+                    last_armed = False  # once per arm, as the buffered path
                     if plan_nudge is not None:
                         # Progress-charged budget (ADR-0115) — see the buffered path.
                         open_now = len(self._open_steps(ignore=investigation_steps))
@@ -13723,6 +13762,8 @@ class AgentLoop:
                 last_waited = bool(result_blocks) and all(
                     not b.is_error and (b.data or {}).get(WAITED_ON_RUNNING) for b in result_blocks
                 )
+                # ADR-0452: a batch that left a wake-up armed, for the finish after it.
+                last_armed = self._batch_armed_wakeup(tool_calls, result_blocks)
 
                 self.session.add_message(Message.tool_results(result_blocks))
                 self._persist()
