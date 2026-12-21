@@ -29188,3 +29188,51 @@ copies, then the pinned line; a refresh answered as before; `would_point` false 
 true past them; and, through both turn paths, five reads in a row answered by the text, copies 2 and
 3, and the pointer. The five files that pin the pointer answers run with `_MAX_RESENDS` at 0, so the
 pointer path stays covered as it was written.
+
+## ADR-0452: a finish right after a batch that armed a wake-up is a wait, and the plan gate lets it through
+
+Status: accepted. 2026-12-21. Amends ADR-0017 and ADR-0115 for that one finish; a turn-end hook's
+judgment of the stop (ADR-0102, ADR-0187) is unchanged.
+
+Context. A worker session that parks because its coordinator is gone (ADR-0094) arms its re-poll
+wake-up and ends its turn, and the plan it was working through is still open when it does. The plan
+gate (ADR-0017) read that finish as one that left open steps behind: it nudged the model to work
+them, twice (ADR-0115), then let the turn end `degraded`. A nudge asks for the work the park is
+there to stop, and marking a step blocked was the only way to tell the gate a step waits.
+
+What was measured. Five worker sessions that parked while their coordinator was down, from their
+transcripts only (tool names, times, counts). Four of the five kept working through the park. One
+made 90 tool calls in a 33-minute park (22 plan updates, 6 re-arms of the wake-up, 39 shell calls,
+11 error results), with 93 text-only completions and 61 messages the harness injected. When the
+coordinator came back, two of the busy sessions acted on it 9.5 and 9 minutes later; the one that
+rested, 3 minutes later. A scripted run reproduces the gate's side at the deployed build and on
+main: a plan with two open steps, a batch that arms the wake-up, then a text finish, gets two
+plan-gate nudges and ends `degraded`. The scripted run is the evidence for the mechanism; the
+transcripts give the size of the cost.
+
+Decision.
+- A batch leaves a wake-up armed when a `ScheduleWakeup` call in it (or one of its aliases) ran
+  without an error and the session's wake-up slot holds a wake-up after the batch.
+- The one finish right after such a batch is a wait on that wake-up, as a blocked step is: the plan
+  gate sends no nudge, the turn does not end `degraded`, the open steps stay in the plan, and a
+  `plan_gate_wait` trace note says so, with the count of open steps (ADR-0204).
+- Once per arm: a later finish with no new arm in the batch before it meets the gate as before.
+- A cancel (the slot is empty after the batch), an arm that was refused or failed, and a batch of
+  other work after the arm each leave the gate as it was.
+- A turn-end hook still judges the stop. When it vetoes the waited finish, the next finish meets the
+  gate.
+- The buffered and the streaming turn paths read the same rule.
+
+Not done, and not measured. How parks go with this live is not measured yet: the next coordinator
+outage reads the parked sessions' tool calls and how soon each acts on the coordinator's return,
+beside the five above. An arm beside other calls in its batch still counts: the batch did its work
+and armed the wake-up, so the finish after it waits. Nothing here changes what the wake-up delivers
+or when (ADR-0094).
+
+The proof. `tests/test_wakeup_finish_waits.py`, through both turn paths: a plan with two open steps
+of the model's, a batch that arms the wake-up and a text finish end the turn with no nudge, not
+`degraded`, both steps open and one `plan_gate_wait` note; the same with steps the harness seeded;
+an arm beside other calls in its batch; and the controls, each gated as before: an arm then a
+cancel, an arm then a batch of work, and an arm refused for an empty prompt. A turn-end hook that
+vetoes the waited finish gets the gate on the next finish (two nudges, then unresolved). Ten
+single-point sabotages of the rule each fail at least one of these tests.
