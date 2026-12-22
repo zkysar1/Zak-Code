@@ -20,9 +20,9 @@ Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before making structural cha
 ## Non-negotiable rules
 
 1. **Clean-room.** Study architecture and *public* docs only. **Never copy leaked or
-   proprietary source code** (e.g. the reverse-engineered Claude Code material kept under
-   `C:\ZakNoCloud\_zakcode_research\` — that directory is read-only study material and must
-   **never** be committed or pasted into this repo). Re-express ideas in our own design.
+   proprietary source code** (e.g. reverse-engineered Claude Code material: any local copy
+   is read-only study material and must **never** be committed or pasted into this repo).
+   Re-express ideas in our own design.
 2. **Vendor-agnostic.** All model access goes through the provider layer
    (`zakcode/providers/`, built on litellm). Never hard-code an Anthropic/OpenAI-specific
    request shape in the agent loop. Switching providers must be a config change.
@@ -37,43 +37,24 @@ Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before making structural cha
 ## Conventions
 
 - **Python 3.11+**, `src/` layout, package name `zakcode`.
-- **Env / deps:** [`uv`](https://docs.astral.sh/uv/). `uv sync --extra dev` to set up
-  (uv fetches the right Python and installs everything). Run tools via `uv run …`.
-- **Lint/format:** `ruff` (`uv run ruff check . && uv run ruff format .`).
-- **Types:** `mypy` (`uv run mypy`). Prefer typed, `pydantic`-modeled boundaries.
-- **Tests:** `pytest` (`uv run pytest`). New behavior ships with tests. Prefer **deterministic,
-  offline** behavior tests (scripted providers + the `evals/` probe suite, no API) — see
-  [`docs/TESTING.md`](docs/TESTING.md) for the two-tier (fast control-flow vs real-model quality)
-  strategy.
+- **Env / deps:** [`uv`](https://docs.astral.sh/uv/). `uv sync --extra dev` to set up. Run
+  tools via `uv run …`.
+- **Tests:** New behavior ships with tests. Prefer **deterministic, offline** behavior tests
+  (scripted providers + the `evals/` probe suite, no API) — see
+  [`docs/TESTING.md`](docs/TESTING.md) for the two-tier (fast control-flow vs real-model
+  quality) strategy.
 - **Style:** match surrounding code; small reviewable changes; clear names over comments.
 
-## Quick verification (run before declaring work done)
+## Verification (run before declaring work done)
 
 ```bash
-uv run poe check     # lint + format-check + types + tests, in one command
+uv run poe check     # ruff check + ruff format --check + mypy + pytest
 ```
 
-Or the individual steps:
-
-```bash
-uv run ruff check .
-uv run mypy
-uv run pytest
-```
-
-## Where things live
-
-| Need to… | Look in |
-| --- | --- |
-| Change how the agent loops / calls the model | `src/zakcode/agent/` |
-| Add/change a small-model quality primitive (judge, best-of-N, score, gate) | `src/zakcode/quality/` |
-| Add or change a tool | `src/zakcode/tools/` (+ `tools/builtins/`) |
-| Add a model provider behavior | `src/zakcode/providers/` |
-| Change config / settings | `src/zakcode/config.py` |
-| Add a slash command | `src/zakcode/commands/` |
-| Add an extension surface (hook/plugin/skill) | `src/zakcode/{hooks,plugins,skills}/` |
-| Change the HTTP API | `src/zakcode/server/` |
-| Change the terminal UX | `src/zakcode/cli/` |
+`poe check` (`pyproject.toml` `[tool.poe.tasks]`) runs `ruff check`, `ruff format --check`,
+`mypy` and `pytest`, the same four checks `.github/workflows/ci.yml` runs. CI's pytest adds a
+20-minute session watchdog and coverage and also runs on Windows, and other CI jobs run
+end-to-end and parity checks that `poe check` does not. Auto-fix formatting with `uv run ruff format .`.
 
 ## How the build is run
 

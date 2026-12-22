@@ -2,9 +2,13 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # backmerge/**: a promotion's back-merge commit is pushed to a side branch first, so the required
+    # checks have run on it before dev is moved to it. Every job below that writes to a channel or sends
+    # mail is gated to one exact ref, so none of them runs for that branch; the jobs that do run write
+    # only to GitHub's own cache and artifact stores.
+    branches: [main, dev, "backmerge/**"]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
 
 # Cancel superseded runs on the same ref -- for pull requests. A push to main gets a group of
 # its own, keyed on the commit: with one shared group for main, RE-RUNNING an older run's failed
@@ -167,6 +171,42 @@ jobs:
             exit 1
           fi
 
+  # The pool vector fixture is a declared subset of the source's policy (SOURCE.json
+  # vector_subset_rule). The drift test that proves the subset has not fallen behind the source
+  # skips unless ZAKCODE_POOL_SOURCE_CHECKOUT names a checkout of the source repository, and the
+  # source repository is private and in another organisation, so this repository's CI has no token
+  # that can clone it. This job supplies that checkout from a snapshot vendored beside the fixture
+  # (tests/fixtures/anthropic_pool/source-snapshot/), so the parity test EXECUTES here instead of
+  # skipping (a test that skips on a missing fixture is green but uncovered). A skipped
+  # drift test makes this job green while proving nothing, so a skip fails it, as cockpit-e2e does.
+  pool-parity:
+    name: pool vector parity (subset rule enforced)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Sync (dev)
+        run: uv sync --extra dev --python 3.11
+
+      - name: Pool vector parity against the vendored source snapshot
+        env:
+          ZAKCODE_POOL_SOURCE_CHECKOUT: tests/fixtures/anthropic_pool/source-snapshot
+          PYTHONFAULTHANDLER: "1"
+        run: |
+          set -o pipefail
+          uv run --no-sync pytest -q -rs --basetemp "$RUNNER_TEMP/zak code tmp" tests/test_anthropic_pool_vectors.py | tee "$RUNNER_TEMP/pool-parity.txt"
+          # A skipped drift test makes this job green while proving nothing, so a skip fails it.
+          if grep -Eq '[0-9]+ skipped' "$RUNNER_TEMP/pool-parity.txt"; then
+            echo "::error::the pool parity tests were skipped, so this job proved nothing"
+            exit 1
+          fi
+
   # WRITES OUTSIDE THE RUNNER IN THIS FILE, AUDITED (g-370-47): every step that writes anywhere but
   # the runner's own disk, and what tells a consumer which lane produced it.
   # tests/test_ci_dev_channel_lane.py scans EVERY workflow file for these shapes and fails on a
@@ -179,9 +219,15 @@ jobs:
   #                                             the job runs on a push to main only
   #   publish-sidecar, latest/ pointer ........ the prod channel; push to main only, and main's tip;
   #                                             lane=prod and branch=main in the metadata
+  #   publish-dev-sidecar, sha-keyed copy ..... a sha is unique per commit, lane-safe by construction;
+  #                                             the job runs on a push to dev only, lane=dev in the metadata
+  #   publish-dev-sidecar, dev/ object ........ the dev channel; push to dev only, and dev's tip;
+  #                                             lane=dev and branch=dev in the metadata
   #   alert-on-failure, SES mail .............. not an artifact; a failed push to main only
-  # The dev channel (zak-code-deployments/dev/) is written by dev-channel.yml alone, on a dispatch;
-  # this file has no dispatch trigger and no step that can write that prefix.
+  # The dev channel (zak-code-deployments/dev/) has TWO writers: the
+  # publish-dev-sidecar job below, on a push to dev, and dev-channel.yml, on a dispatch of an
+  # arbitrary candidate ref (ad-hoc trials of a branch or sha that has not merged to dev). This
+  # file has no dispatch trigger; the dispatch writer lives in dev-channel.yml alone.
   #
   # Publish the sidecar runtime artifact to S3. This is the env-server JAR
   # pattern (build-ayo-environment-server.yml) applied to zak-code: the sidecar
@@ -258,6 +304,81 @@ jobs:
           # The legacy mind-sidecar-deployments/artifacts/ bridge write was retired
           # here (g-357-10 item 2) once provision-env.sh was repointed to the
           # zak-code-deployments/latest/ pointer above; it had no remaining reader.
+
+  # The DEV half of the split: a push to the dev branch publishes the
+  # dev-channel object, so a change merged to dev is staged by the next boot of a dev deployment and by no
+  # production deployment until it is promoted (a dev-to-main PR, whose merge
+  # runs publish-sidecar above). dev-channel.yml stays for ad-hoc trials of a branch or sha that
+  # has not merged to dev; this job is the standing dev plane. It writes the dev/ object and a
+  # sha-keyed copy, never latest/: a build pin (a consumer that deploys one named commit) is a read of
+  # zak-code-deployments/<sha>/, and a test run is armed on the dev build it tests, so a dev
+  # commit needs an immutable copy of its own. The dev/ object moves to dev's tip only (the tip read
+  # in the publish step), as latest/ moves to main's tip only. OIDC-keyless via the same shared role,
+  # whose trust policy must name the dev ref: a run that cannot assume the role fails at its
+  # credentials step and writes nothing.
+  publish-dev-sidecar:
+    name: Publish dev sidecar artifact to S3
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    # A permissions block REPLACES the job default set — name contents (checkout +
+    # git archive) explicitly alongside the OIDC id-token.
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Configure AWS credentials (OIDC, keyless)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::891377285145:role/ayoai-zds-ci-alert-oidc
+          aws-region: us-east-2
+
+      - name: Build dev sidecar tarball (git archive — source runtime; the box builds the uv venv)
+        run: |
+          set -euo pipefail
+          # git archive HEAD reproduces exactly what a consumer of this tarball expects:
+          # tracked files at the tarball root, no .git/, no venv. checkout@v6 is
+          # shallow (depth 1) which is sufficient — archive only needs HEAD's tree.
+          git archive --format=tar.gz -o zak-code-main.tar.gz HEAD
+          echo "tarball size: $(du -h zak-code-main.tar.gz | cut -f1)"
+          # Positive control, as in publish-sidecar: list to a file first — piping
+          # `tar tzf` into `grep -q` trips SIGPIPE under `set -o pipefail` exactly
+          # when the file is present.
+          tar tzf zak-code-main.tar.gz > tarball-contents.txt
+          grep -q '^src/zakcode/server/app.py$' tarball-contents.txt \
+            || { echo "::error::src/zakcode/server/app.py absent from tarball — refusing to publish"; exit 1; }
+
+      - name: Publish to S3 (immutable <sha> + dev channel object)
+        env:
+          BUCKET: ayoai-jar-deployments
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          # branch= and lane= tell a consumer which lane produced the object it runs.
+          # This job runs on a push to dev only, so both are fixed here, like the prod
+          # job's, and not read from the event.
+          META="commit_sha=${SHA},repo=${REPO},build_number=${RUN},branch=dev,lane=dev"
+          # The dev/ object only ever moves to dev's TIP, as latest/ only moves to main's. A re-run
+          # of an OLDER run is a push-to-dev run too, and so is an older run whose matrix finishes
+          # after a newer one's: either would publish its older build over the newer one (the
+          # hazard publish-sidecar measured on 2026-09-18). Read the tip BEFORE anything is
+          # written, and refuse to guess when it cannot be read.
+          TIP="$(git ls-remote origin refs/heads/dev | cut -f1)" || TIP=""
+          [ -n "$TIP" ] || { echo "::error::could not read the tip of dev -- refusing to decide which build the dev channel carries"; exit 1; }
+          # 1. Immutable, versioned copy: what a build pin reads, so a test
+          #    run can boot the dev build it was armed on.
+          aws s3 cp zak-code-main.tar.gz "s3://${BUCKET}/zak-code-deployments/${SHA}/zak-code-main.tar.gz" --metadata "$META"
+          # 2. The dev channel object, for dev's tip only.
+          if [ "$TIP" = "$SHA" ]; then
+            aws s3 cp zak-code-main.tar.gz "s3://${BUCKET}/zak-code-deployments/dev/zak-code-main.tar.gz" --metadata "$META"
+            echo "✅ published sha=${SHA} and the dev channel object"
+          else
+            echo "::warning::dev is at ${TIP} and this run built ${SHA}: published the immutable copy only. The dev channel object belongs to the run for dev's tip."
+          fi
 
   # Single alert job that runs ONCE after the whole matrix (needs: verify + cockpit-e2e +
   # publish-sidecar), not once per py-version cell. `failure()` here is true iff a job it
