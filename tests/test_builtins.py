@@ -1291,3 +1291,75 @@ def test_script_path_preflight_steps_over_leading_env_assignments(tmp_path) -> N
     # an assignment alone, or one followed by a non-script, is not an invocation
     assert _script_path_missing("FOO=tools/scripts/nope.sh; echo done", root, []) is None
     assert _script_path_missing("FOO=1 ls tools/scripts/nope.sh", root, []) is None
+
+
+def test_script_path_preflight_follows_the_cds_in_order(tmp_path) -> None:
+    """The last `cd` alone does not say where a script resolves: a command that went into a
+    subdirectory and came back was read outside the workspace, and a script that exists was
+    refused as missing. Following the `cd`s in order is a second reading that can only let a
+    command run."""
+    from zakcode.tools.builtins.bash import _script_path_missing
+
+    root = _script_workspace(tmp_path)
+    (root / "a" / "b").mkdir(parents=True)
+    (root / "a" / "b" / "run.sh").write_text("echo ran\n", encoding="utf-8")
+    ok = "bash tools/scripts/ok.sh"
+    # found only by following the cds in order
+    for cmd in (
+        f"cd a/b && ls; cd ../..; {ok}",
+        f"cd a/b\ncd ../..; {ok}",
+        f"(cd a && ls); {ok}",
+        f"echo $(cd a; pwd); {ok}",
+        f"echo 'x; cd a'; {ok}",
+        f"# later; cd a\n:; {ok}",
+        "cd a && cd b; bash ./run.sh",
+        "(cd a; cd b; bash ./run.sh)",
+        f"cd a/$MISSING && {ok}",
+        f"cd `pwd` && {ok}",
+    ):
+        assert _script_path_missing(cmd, root, []) is None, cmd
+    # found by the last cd alone where the order reading misreads the shell: these still run
+    for cmd in (
+        "cd a && true & cd tools && bash scripts/ok.sh",
+        'out="$(cd "tools" && bash scripts/ok.sh)"; echo "$out"',
+        f"if [ -d a ]; then\n  cd a\nfi; {ok}",
+    ):
+        assert _script_path_missing(cmd, root, []) is None, cmd
+    # missing under both readings: refused, naming where the cds lead
+    refusal = _script_path_missing(f"cd a && cd b; {ok}", root, [])
+    assert refusal is not None and "was not run" in refusal
+    assert "a/b" in refusal.replace("\\", "/")
+    for cmd in (f"cd a/b && cd ..; {ok}", f"(cd a && {ok})"):
+        assert _script_path_missing(cmd, root, []) is not None, cmd
+    # the refusal and its lead speak for where the cds lead
+    refusal = _script_path_missing("cd a && ls; cd ..; bash scripts/memo-read.sh", root, [])
+    assert refusal is not None and "use 'tools/scripts/memo-read.sh'" in refusal
+    # unless that is no directory: bash stayed put at a failed cd, as the last-cd reading does
+    refusal = _script_path_missing("cd tools; ls; cd tools; bash scripts/memo-reed.sh", root, [])
+    assert refusal is not None and "tools/tools" not in refusal.replace("\\", "/")
+    assert "memo-read.sh" in refusal
+    # a name the file system refuses is no directory, and raises nothing
+    long_cd = f"cd a && cd {'x' * 300}; bash tools/scripts/nope.sh"
+    assert _script_path_missing(long_cd, root, []) is not None
+
+
+def test_script_path_preflight_reads_shell_words_when_following_cds(tmp_path) -> None:
+    """What the order reading skips or cannot know, each on a command the last `cd` misses."""
+    from zakcode.tools.builtins.bash import _script_path_missing
+
+    root = _script_workspace(tmp_path)
+    (root / "a" / "b").mkdir(parents=True)
+    ok = "bash tools/scripts/ok.sh"
+    for cmd in (
+        f"cd a/b; true \\\ncd z; cd ../..; {ok}",  # a continued line starts no command
+        f"cd a; echo \\'; cd ..; echo \\'; {ok}",  # an escaped quote opens no string
+        f'echo "x; cd a"; {ok}',
+        f"cd ~ && cd a; {ok}",
+        f"cd - && cd a; {ok}",
+        f"mkdir -p d && cd d && cd .. && {ok}",  # `..` collapses as bash's logical cd does
+        "cd a\0 && cd b; bash tools/scripts/nope.sh",  # an unusable target is unknown
+    ):
+        assert _script_path_missing(cmd, root, []) is None, cmd
+    # an absolute target ends the unknown, so the refusal stands
+    cmd = f'cd "$X" && cd {(root / "a").as_posix()} && {ok}'
+    assert _script_path_missing(cmd, root, []) is not None

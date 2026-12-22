@@ -4536,6 +4536,24 @@ when a case a guard was built for still reaches the model, diff the guard's pred
 against the live command shapes (a 20-line regex census over the session documents)
 before concluding the model was unlucky.
 
+**Amendment (2026-12-22) — a script the last `cd` misses is looked for where the `cd`s lead
+in order.** The scan resolved a script against the last literal `cd` target alone, so
+`cd a/b && ls; cd ../..; bash scripts/x.sh`, which ends where it began, was read as outside
+the workspace and refused as missing. Following the `cd`s in order (`..` collapsed textually
+as bash's logical `cd` does, a subshell's `cd`s ending at its `)`, quoted text and comments
+skipped, a `cd` on its own line counted, a target with `$` or a backtick unknown) fixes that,
+but no scan of the command text follows the shell exactly: a backgrounded `&` list, quotes
+inside `"$( )"` or a `cd` in a branch that never runs each move it wrongly. So the order
+reading can turn a refusal into a run, never add one: a refusal needs the script to be missing under both
+readings, and an unknown order reading refuses nothing. The refusal's words speak for the
+order reading, unless its directory does not exist (a `cd` failed and the shell stayed put).
+A `cd` that fails, sits in a pipeline or in a branch never taken can still mislead it: a missing
+script then runs to bash's own error, or the words name the wrong directory.
+Replayed over 1,514 saved agent sessions (154,255 script invocations), the two readings
+disagreed on 53: 52 the last-`cd` reading refuses although bash can run them (26 of them were
+refused when they ran), and the other runs under both. By construction none becomes a new
+refusal. Pinned in `tests/test_builtins.py`.
+
 ## ADR-0107: A rate-limit horizon exhaustion still does not fail over — re-affirmed against a field incident
 
 **Context.** On 2026-09-01 a PROD framework-sidecar (owner-operated, paying customer) died at
