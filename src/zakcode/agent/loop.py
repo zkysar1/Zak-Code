@@ -223,7 +223,6 @@ from zakcode.providers.spend_gate import get_gate
 from zakcode.providers.text_tools import defang_untrusted, speaks_tool_protocol
 from zakcode.quality import binary_judge, score_plan, score_rubric, weak_dimensions
 from zakcode.secrets import redact_credential_tokens
-from zakcode.session.discovery_ledger import discovery_path, fold_observation
 from zakcode.session.observation_inbox import (
     envelope_id,
     observation_path,
@@ -2068,12 +2067,6 @@ def said_by_session_start(text: str) -> str | None:
     written = why in _SESSION_START_WHY.values() or re.fullmatch(r"source=\w+", why) is not None
     return said if tail and written else None
 
-
-#: How many newly-unlocked keys the discovery note names before it summarises the rest.
-#: A first perception in a dense room can unlock a whole bubble at once, and the note
-#: rides inside an envelope already capped at 16 KB by the vessel — an uncapped list is
-#: how a one-line addition starts evicting the perception it was annotating.
-_DISCOVERY_NOTE_MAX = 12
 
 #: Apology spiral (ADR-0040): a no-tool-call completion that is mostly apology and
 #: retraction. The sycophantic twin of the repetition loop — it does no work either, and it
@@ -9666,32 +9659,12 @@ class AgentLoop:
             and time.monotonic() - self._observation_delivered_at < _OBSERVATION_INTERVAL_S
         ):
             return False
-        # Two steps rather than take_observation(), which renders straight to prose: the
-        # discovery fold needs the STRUCTURED envelope, and it has to run between the read
-        # and the render so a newly-unlocked entity can be named in the same block the
-        # perception arrives in. Consumption stays exactly-once — read_observation() deletes.
+        # Consumption stays exactly-once — read_observation() deletes; the read and the
+        # render are two steps only because a render cannot tell a reader what it dropped.
         envelope = read_observation(observation_path(self.workspace_root))
         rendered = render_observation(envelope)
         if rendered is None:
             return False
-        # Accumulate the discovery slice and name what just unlocked, in the same block the
-        # perception arrives in. The vessel's discoveryPerception is a per-tick projection
-        # bounded at the character's bubble, so an object explored and then walked away from
-        # VANISHES from the next envelope — "what have I unlocked by exploring" is
-        # unanswerable from any one perception, and accumulating it is the mind's job
-        # (ADR-0145). Only the EVENT is announced: the standing set is already in the ledger,
-        # and re-stating it every round is noise from the second round on. Fail-open, like
-        # every step on this path — bookkeeping must never cost the perception it records.
-        try:
-            newly = fold_observation(discovery_path(self.workspace_root), envelope)
-        except Exception:  # noqa: BLE001 - a ledger fault must not swallow a perception
-            logger.warning("discovery ledger: fold failed; perception delivered", exc_info=True)
-            newly = []
-        if newly:
-            shown = newly[:_DISCOVERY_NOTE_MAX]
-            more = len(newly) - len(shown)
-            tail = f", and {more} more" if more else ""
-            rendered += f"\n\n(Newly discovered by exploring: {', '.join(shown)}{tail})"
         eid = envelope_id(envelope)
         self.session.last_envelope = eid or ""
         self.session.add_message(
