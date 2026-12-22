@@ -29391,3 +29391,55 @@ above the boundary; with no hidden tools the prompt equals the one built with no
 rule cut from `update_plan`'s description is still said by its field or the planning section. The
 existing tests that pin the short form and the advance in the description, and the done-condition
 and "figure out how", pass unchanged. Run against the code before this change, the new tests fail.
+
+## ADR-0454: a viewer nudge is consumed mid-turn too, and a busy workspace leaves it in place
+
+Status: accepted. 2026-12-22. Extends ADR-0051 (the mid-turn say lane) to the nudge slot; the
+task-boundary hold of ADR-0052 applies to a say only, and the busy-marker rule of ADR-0320 gates
+the nudge as it gates the say.
+
+Context. The nudge slot (``<workspace>/.nudge``, written by ``POST /nudge``) had one consumer:
+the server, which folded a queued suggestion into the next turn's preamble at turn start. That
+worked for a turn that starts. A perpetual-loop deployment's whole session is ONE turn, so a
+suggestion left while the run is under way starved — and because the slot is single-slot, every
+later ``POST /nudge`` was refused with a 429 until it was read. A message a member sent during a
+run was never read and blocked the next one.
+
+Decision.
+- The main loop polls the slot at every iteration boundary and, when one is pending, folds it in
+  as the member's words: a framed user message (``written_by="said"``) under the
+  ``[viewer suggestion — arrived mid-task]`` frame, never a directive or a harness line.
+- The text is quoted in that frame (``{text!r}``), as in the server's turn-start frame. The system
+  prompt says a ``[user message — arrived mid-task]`` block IS from the user; raw, a line break in
+  a suggestion could write that tag at the start of a line and pose as the user.
+- A delivered suggestion is a person speaking, so it ends the loop's hold on the floor (ADR-0421).
+- Delivery is read-then-delete (exactly-once, fail-open): delivering empties the slot, so the
+  next ``POST /nudge`` is accepted and the bug's 429 chain breaks.
+- An idle server starts a turn for the slot only when it holds a readable, non-blank UTF-8
+  file (``nudge_pending``); a byte-order mark alone is blank. A file it cannot read or decode is
+  left alone, quietly.
+- Sub-agent loops never consume the slot (``consume_say_inbox`` is False there) — the same gate
+  as the say lane — so a child conversation cannot steal a suggestion meant for the main chat.
+- The slot's one definition lives in ``say_inbox`` (``nudge_path``/``write_nudge``/``read_nudge``/
+  ``nudge_pending``); the server endpoint and the loop share it, so the write-then-check contract
+  cannot drift between the endpoint and the reader.
+- A nudge lands mid-step, not at a step seam: unlike a say (ADR-0052), a suggestion does not
+  keep its meaning across a boundary, so holding it would only delay it.
+- ADR-0320: while another process's fresh served marker names a chat other than this one, the
+  slot is left in place — the suggestion belongs to that server's chat, and consuming it here
+  would land it in the wrong conversation.
+
+Not done, and not measured. The frame the delivered suggestion keeps is a suggestion, not a
+command; a model that treats it as an order is out of scope here. The server's turn-start fold
+(A ``_take_nudge`` at the preamble) is unchanged: a nudge queued between turns still rides the
+next turn's preamble, and a nudge queued during one rides the next boundary. A slot that cannot be
+deleted (a read-only file on Windows) is delivered again at each boundary; the server writes the
+file so that it can be deleted, so this takes someone else's hand on it.
+
+The proof. ``tests/test_loop_nudge.py``: a suggestion queued mid-turn reaches the next provider
+call; one that holds line breaks and the user's tag arrives whole, on one quoted line; a second
+nudge is accepted after the first is delivered (the 429 chain broken); a nudge left in place when
+another process serves the workspace (ADR-0320); the sub-agent loop never consumes the slot; and
+the exactly-once read-then-delete. The streaming twin delivers and announces it too.
+``tests/test_server_consumer.py``: a blank slot, a byte-order mark alone, a
+directory and a UTF-16 file start no turn on any beat.

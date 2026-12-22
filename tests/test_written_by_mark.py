@@ -913,6 +913,7 @@ _AUTHOR_OF = {
     "_fire_turn_end": {"harness"},
     "_deliver_veto_skill": {"harness"},
     "_deliver_midturn_say": {"said"},
+    "_deliver_midturn_nudge": {"said"},
     "_deliver_midturn_skill": {"said"},
     "_deliver_observation": {"perception"},
     "_deliver_urgent": {"perception"},
