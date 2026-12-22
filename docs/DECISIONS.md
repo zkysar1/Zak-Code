@@ -29199,9 +29199,8 @@ and cost into its own result data, but the parent's `Session.usages` never held 
 parent's `/cost`, its per-model breakdown, and the `usage`, `usage_by_model`, `call_count` and
 `calls_by_model` that `GET /sessions/{id}` reports left out every call a delegation made, and any
 tally read from a saved session (for example, how much of a session's spend went to sub-agents)
-could not see delegation at all. The research repo's LLM-call inventory lists this as item 22: a
-session's record of its model calls should be whole before anyone decides which of them a cheaper
-or local model could take over.
+could not see delegation at all. A session's record of its model calls should be whole before anyone
+decides which of them a cheaper or local model could take over.
 
 Decision.
 - `SubAgentRunner` takes an optional `parent_session`. When it is set, the runner copies each of the
