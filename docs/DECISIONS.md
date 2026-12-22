@@ -4544,11 +4544,11 @@ as bash's logical `cd` does, a subshell's `cd`s ending at its `)`, quoted text a
 skipped, a `cd` on its own line counted, a target with `$` or a backtick unknown) fixes that,
 but no scan of the command text follows the shell exactly: a backgrounded `&` list, quotes
 inside `"$( )"` or a `cd` in a branch that never runs each move it wrongly. So the order
-reading only decides whether to run: a refusal needs the script to be missing under both
+reading can turn a refusal into a run, never add one: a refusal needs the script to be missing under both
 readings, and an unknown order reading refuses nothing. The refusal's words speak for the
 order reading, unless its directory does not exist (a `cd` failed and the shell stayed put).
-A `cd` that fails, sits in a pipeline or in a branch never taken can still move those words,
-never the decision.
+A `cd` that fails, sits in a pipeline or in a branch never taken can still mislead it: a missing
+script then runs to bash's own error, or the words name the wrong directory.
 Replayed over 1,514 saved agent sessions (154,255 script invocations), the two readings
 disagreed on 53: 52 the last-`cd` reading refuses although bash can run them (26 of them were
 refused when they ran), and the other runs under both. By construction none becomes a new
