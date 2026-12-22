@@ -1971,7 +1971,7 @@ _MIDTURN_SAY_FRAME = (
     "if the message says to.)"
 )
 
-#: Framing for a viewer nudge delivered mid-turn (g-374-17478). The nudge slot is
+#: Framing for a viewer nudge delivered mid-turn. The nudge slot is
 #: otherwise consumed only at turn start, so a suggestion left while a run is under way
 #: starved. This folds it in at an iteration boundary as the MEMBER's words — a suggestion
 #: to weigh, never an order from the platform — so it is never laundered into a directive.
@@ -9649,8 +9649,16 @@ class AgentLoop:
         never as a directive or a harness line. Only the main loop polls
         (``consume_say_inbox``); sub-agent loops never do (they would steal the slot into
         a child conversation), the same gate as the say lane.
+
+        Unlike a say (ADR-0052), which waits for the end of the plan step in progress, a
+        nudge lands mid-step: a suggestion is a suggestion, not a message that keeps its
+        meaning across a step boundary, so holding it would only delay it.
         """
         if not self._consume_say_inbox:
+            return None
+        # ADR-0320: while another process serves the workspace, a nudge in the slot was
+        # written for the chat that server has open, so a turn here leaves it there.
+        if busy_elsewhere(served_path(self.workspace_root)):
             return None
         text = read_nudge(nudge_path(self.workspace_root))
         if text is None:
@@ -10125,7 +10133,7 @@ class AgentLoop:
             # (consume_say_inbox=False) on sub-agents and bare loops.
             if await self._deliver_midturn_say() is not None:
                 answer_continued = False  # a person spoke: the next reply answers them (ADR-0421)
-            # Mid-turn nudge delivery (g-374-17478): a viewer suggestion queued while the
+            # Mid-turn nudge delivery: a viewer suggestion queued while the
             # run is under way is folded in at this boundary too, so it neither starves nor
             # blocks the next one. Inert (consume_say_inbox=False) on sub-agents and bare loops.
             if await self._deliver_midturn_nudge() is not None:
@@ -11963,19 +11971,23 @@ class AgentLoop:
                         delivered_say if len(delivered_say) <= 200 else delivered_say[:200] + "…"
                     )
                     yield AgentStatus(message=f"user message delivered mid-turn: {shown}")
-                # Mid-turn nudge delivery (g-374-17478, streaming twin): announced so a
-                # watching client shows the viewer their suggestion was taken into the turn.
-                delivered_nudge = await self._deliver_midturn_nudge()
-                if delivered_nudge is not None:
-                    answer_continued = False
-                    nudge_shown = (
-                        delivered_nudge if len(delivered_nudge) <= 200 else delivered_nudge[:200] + "…"
-                    )
-                    yield AgentStatus(message=f"viewer suggestion delivered mid-turn: {nudge_shown}")
                 elif self._say_waited == 1:
                     # The hold just began (the counter is 1 only on a hold's first boundary):
                     # say so where the operator is looking (ADR-0255).
                     yield AgentStatus(message=_SAY_HELD_STATUS)
+                # Mid-turn nudge delivery: announced so a watching client shows the viewer
+                # their suggestion was taken into the turn.
+                delivered_nudge = await self._deliver_midturn_nudge()
+                if delivered_nudge is not None:
+                    answer_continued = False
+                    shown_nudge = (
+                        delivered_nudge[:200] + "…"
+                        if len(delivered_nudge) > 200
+                        else delivered_nudge
+                    )
+                    yield AgentStatus(
+                        message=f"viewer suggestion delivered mid-turn: {shown_nudge}"
+                    )
                 # Perception delivery (Portability P4, streaming twin): announced so a
                 # watching client can see the world reaching the turn. Urgent events first.
                 if await self._deliver_urgent():

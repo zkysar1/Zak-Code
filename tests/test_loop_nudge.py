@@ -1,4 +1,4 @@
-"""Mid-turn nudge delivery (g-374-17478): the workspace nudge slot reaches a RUNNING turn.
+"""Mid-turn nudge delivery: the workspace nudge slot reaches a RUNNING turn.
 
 Every original consumer of the nudge contract sits BETWEEN turns (the server folds a queued
 nudge into the next turn's preamble at turn start) — but a perpetual-loop deployment's whole
@@ -12,6 +12,7 @@ Hermetic: scripted providers (no network), a tiny tool registry, tmp_path worksp
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,7 @@ import pytest
 from zakcode.agent.loop import AgentLoop
 from zakcode.config import load_settings
 from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
-from zakcode.session.say_inbox import nudge_path, nudge_pending, write_say
+from zakcode.session.say_inbox import nudge_path, nudge_pending, served_path, write_say
 from zakcode.session.store import Session
 from zakcode.tools.base import Tool, ToolContext, ToolRegistry, ToolResult, ToolSpec
 from zakcode.tools.builtins.update_plan import UpdatePlanTool
@@ -145,7 +146,9 @@ async def test_nudge_written_mid_turn_reaches_the_next_provider_call(tmp_path: P
     # Consumed exactly once: the slot is free again, so a second POST /nudge is accepted.
     assert not nudge_pending(slot)
     # The framed user message is IN the conversation (persisted, survives restarts)…
-    framed = [m for m in session.messages if m.role == "user" and "also look at the dashboard" in m.text]
+    framed = [
+        m for m in session.messages if m.role == "user" and "also look at the dashboard" in m.text
+    ]
     assert len(framed) == 1
     assert "arrived mid-task" in framed[0].text
     # …it stays the MEMBER's words, never a platform directive: written_by is "said".
@@ -191,6 +194,25 @@ async def test_sub_agent_loop_never_consumes_the_nudge_slot(tmp_path: Path) -> N
     assert await loop._deliver_midturn_nudge() is None
     assert nudge_pending(slot)  # still there, untouched
     assert not any("a suggestion for the main loop" in m.text for m in session.messages)
+
+
+@pytest.mark.asyncio
+async def test_nudge_held_when_another_process_serves_the_workspace(tmp_path: Path) -> None:
+    """ADR-0320: while a fresh served marker names a process other than this one, the slot
+    is not taken here — the suggestion belongs to the chat that server has open. Same gate
+    as the say lane."""
+    slot = nudge_path(tmp_path)
+    write_say(slot, "a suggestion for the other process")
+    # A fresh marker written by a pid that is not this one: busy_elsewhere() is True.
+    marker = served_path(tmp_path)
+    marker.write_text(
+        json.dumps({"pid": 999_999_999, "session": "other", "url": "http://x/"}),
+        encoding="utf-8",
+    )
+    loop, session = _loop(_Recording([_DONE]), tmp_path)
+    assert await loop._deliver_midturn_nudge() is None
+    assert nudge_pending(slot)  # still queued for the serving process
+    assert not any("a suggestion for the other process" in m.text for m in session.messages)
 
 
 @pytest.mark.asyncio
