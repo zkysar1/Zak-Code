@@ -385,19 +385,22 @@ class UpdatePlanTool(Tool):
 
     spec = ToolSpec(
         name="update_plan",
+        # ADR-0453: this text goes out on every model call, so it repeats a field or the system
+        # prompt only where an ADR put the repeat here on purpose. Cut from it: how to split a
+        # step that is not primitive ('subtasks'), when to use 'blocked_by', that a step keeps
+        # its note and outcome, that a done step records its 'outcome', and the skip rule, which
+        # is the first sentence's threshold turned round. Each is still said in full by a field's
+        # own description or the system prompt's planning section (tests/test_prompt.py pins
+        # where). Kept: the threshold (mirrored with the prompt, ADR-0053), the done-condition
+        # and 'figure out how' a model reads as it fills 'subtasks', and the advance and the
+        # short form, said here on purpose (ADR-0388 amendment, ADR-0416).
         description=(
             "Maintain a hierarchical plan for a multi-step task. Call it FIRST on any task beyond "
             "a single obvious action, or that asks for several separate things: decompose the "
-            "goal into ordered, primitive steps — each with a clear done-condition and no hidden "
-            "'figure out how' (a step whose approach you have not worked out is not primitive: "
-            "break it into 'subtasks' or make working out the how its own step, and use "
-            "'blocked_by' when a step depends on earlier ones). Then, as "
-            f"you go, mark a step done and the next one in_progress {PLAN_ADVANCE}. "
-            f"{PLAN_SHORT_FORM} Otherwise send the WHOLE plan each time: every step's title and "
-            "status. A step keeps the note "
-            "and outcome you already gave it, so send those only when they are new or changed. "
-            "When you mark a step done, record what it produced in its 'outcome'. Skip it only "
-            "for a request for one straightforward thing you can do in a single action."
+            "goal into ordered, primitive steps, each with a clear done-condition and no hidden "
+            "'figure out how'. Then, as you go, mark a step done and the next one in_progress "
+            f"{PLAN_ADVANCE}. {PLAN_SHORT_FORM} Otherwise send the WHOLE plan each time: every "
+            "step's title and status."
         ),
         parameters={
             "type": "object",
