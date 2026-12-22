@@ -41,6 +41,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from zakcode.session.atomic_write import write_text_atomic
+
 #: The inbox filename under the workspace root.
 SAY_FILENAME = ".say"
 
@@ -125,16 +127,16 @@ def read_nudge(path: Path) -> str | None:
 def write_nudge(path: Path, text: str) -> bool:
     """Queue ``text`` as the pending viewer nudge. Returns False (unwritten) while one is.
 
-    Atomic temp-write + replace; creates the parent directory if missing. Same shape as
-    :func:`write_say` — this is the writer side of ``POST /nudge``, so the slot's one
-    definition lives here and the endpoint does not re-spell it.
+    The writer side of ``POST /nudge``, so the slot's one definition lives here. The
+    publish goes through :func:`~zakcode.session.atomic_write.write_text_atomic`, whose
+    temp name is unique per call (ADR-0318): a pid-based temp is shared by every thread
+    of the server, and two overlapping writers would rename the same temp file, so the
+    second found nothing to rename. Creates the parent directory if missing.
     """
     if path.exists():
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    write_text_atomic(path, text + "\n")
     return True
 
 
