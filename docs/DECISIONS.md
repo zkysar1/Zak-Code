@@ -4545,11 +4545,13 @@ skipped, a `cd` on its own line counted, a target with `$` or a backtick unknown
 but no scan of the command text follows the shell exactly: a backgrounded `&` list, quotes
 inside `"$( )"` or a `cd` in a branch that never runs each move it wrongly. So the order
 reading is a second opinion that can only let a command run: a refusal needs the script to be
-missing under both readings, and an unknown order reading refuses nothing. Replayed over
-1,514 saved agent sessions (154,255 script invocations), the two readings disagreed on 53:
-52 were commands bash can run that the last-`cd` reading refuses (26 of them were refused
-when they ran), and by construction none becomes a new refusal. Pinned in
-`tests/test_builtins.py`.
+missing under both readings, and an unknown order reading refuses nothing. A refusal names
+every directory either reading reached (never one that is not a directory, where the shell
+stays put) and takes its lead from the last-`cd` reading when that one is a directory.
+Replayed over 1,514 saved agent sessions (154,255 script invocations), the two readings
+disagreed on 53: 52 the last-`cd` reading refuses although bash can run them (26 of them were
+refused when they ran), and the other runs under both. By construction none becomes a new
+refusal. Pinned in `tests/test_builtins.py`.
 
 ## ADR-0107: A rate-limit horizon exhaustion still does not fail over — re-affirmed against a field incident
 

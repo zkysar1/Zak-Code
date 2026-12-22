@@ -1331,3 +1331,31 @@ def test_script_path_preflight_follows_the_cds_in_order(tmp_path) -> None:
     assert "a/b" in refusal.replace("\\", "/")
     for cmd in (f"cd a/b && cd ..; {ok}", f"(cd a && {ok})"):
         assert _script_path_missing(cmd, root, []) is not None, cmd
+    # where the readings differ the refusal names both, and never a directory that is not one
+    refusal = _script_path_missing("cd a && ls; cd ..; bash tools/scripts/nope.sh", root, [])
+    assert refusal is not None and " or under " in refusal
+    refusal = _script_path_missing("cd tools; ls; cd tools; bash scripts/memo-reed.sh", root, [])
+    assert refusal is not None and "tools/tools" not in refusal.replace("\\", "/")
+    assert " or under " not in refusal and "memo-read.sh" in refusal
+
+
+def test_script_path_preflight_reads_shell_words_when_following_cds(tmp_path) -> None:
+    """What the order reading skips or cannot know, each on a command the last `cd` misses."""
+    from zakcode.tools.builtins.bash import _script_path_missing
+
+    root = _script_workspace(tmp_path)
+    (root / "a" / "b").mkdir(parents=True)
+    ok = "bash tools/scripts/ok.sh"
+    for cmd in (
+        f"cd a/b; true \\\ncd z; cd ../..; {ok}",  # a continued line starts no command
+        f"cd a; echo \\'; cd ..; echo \\'; {ok}",  # an escaped quote opens no string
+        f'echo "x; cd a"; {ok}',
+        f"cd ~ && cd a; {ok}",
+        f"cd - && cd a; {ok}",
+        f"mkdir -p d && cd d && cd .. && {ok}",  # `..` collapses as bash's logical cd does
+        "cd a\0 && cd b; bash tools/scripts/nope.sh",  # an unusable target is unknown
+    ):
+        assert _script_path_missing(cmd, root, []) is None, cmd
+    # an absolute target ends the unknown, so the refusal stands
+    cmd = f'cd "$X" && cd {(root / "a").as_posix()} && {ok}'
+    assert _script_path_missing(cmd, root, []) is not None

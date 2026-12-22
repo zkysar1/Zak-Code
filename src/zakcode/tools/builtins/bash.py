@@ -1081,7 +1081,7 @@ def _cwd_following_cds(prefix: str, root: Path) -> Path | None:
             cwd = outer.pop()
         elif raw:
             target = raw.strip("\"'")
-            if "$" in target or "`" in target or target.startswith(("~", "-")):
+            if "$" in target or "`" in target or "\0" in target or target.startswith(("~", "-")):
                 cwd = None
             elif Path(target).is_absolute():
                 cwd = Path(target)
@@ -1127,9 +1127,17 @@ def _script_path_missing(
         followed = _cwd_following_cds(before, root)
         if followed is None or _exists(followed / path):
             continue
-        where = f"'{path}' does not exist" + ("" if followed == root else f" under {followed}")
+        # Both readings miss it: name every directory either one reached. One that is not a
+        # directory is where the shell refused a `cd` and stayed put, so it is left out.
+        readings = dict.fromkeys((followed, Path(os.path.normpath(base))))
+        places = [p for p in readings if p.is_dir()]
+        where = f"'{path}' does not exist" + (
+            "" if places == [root] else " under " + " or under ".join(map(str, places or [base]))
+        )
         lead = _virtual_prefix_lead(path, virtual_roots or {}) or _enoent_fix(
-            f"bash: {path}: No such file or directory", followed, list(extra_roots)
+            f"bash: {path}: No such file or directory",
+            base if base.is_dir() else followed,
+            list(extra_roots),
         )
         return f"{where}, so `{interp} {path}` was not run — nothing in this command ran. " + (
             lead or "`ls` the directory before guessing another name."
