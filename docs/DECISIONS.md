@@ -29409,10 +29409,15 @@ Decision.
 - The main loop polls the slot at every iteration boundary and, when one is pending, folds it in
   as the member's words: a framed user message (``written_by="said"``) under the
   ``[viewer suggestion — arrived mid-task]`` frame, never a directive or a harness line.
+- The text is quoted in that frame (``{text!r}``), as in the server's turn-start frame. The system
+  prompt says a ``[user message — arrived mid-task]`` block IS from the user; raw, a line break in
+  a suggestion could write that tag at the start of a line and pose as the user.
+- A delivered suggestion is a person speaking, so it ends the loop's hold on the floor (ADR-0421).
 - Delivery is read-then-delete (exactly-once, fail-open): delivering empties the slot, so the
   next ``POST /nudge`` is accepted and the bug's 429 chain breaks.
 - An idle server starts a turn for the slot only when it holds a readable, non-blank UTF-8
-  file (``nudge_pending``). A file it cannot read or decode is left alone, quietly.
+  file (``nudge_pending``); a byte-order mark alone is blank. A file it cannot read or decode is
+  left alone, quietly.
 - Sub-agent loops never consume the slot (``consume_say_inbox`` is False there) — the same gate
   as the say lane — so a child conversation cannot steal a suggestion meant for the main chat.
 - The slot's one definition lives in ``say_inbox`` (``nudge_path``/``write_nudge``/``read_nudge``/
@@ -29427,11 +29432,14 @@ Decision.
 Not done, and not measured. The frame the delivered suggestion keeps is a suggestion, not a
 command; a model that treats it as an order is out of scope here. The server's turn-start fold
 (A ``_take_nudge`` at the preamble) is unchanged: a nudge queued between turns still rides the
-next turn's preamble, and a nudge queued during one rides the next boundary.
+next turn's preamble, and a nudge queued during one rides the next boundary. A slot that cannot be
+deleted (a read-only file on Windows) is delivered again at each boundary; the server writes the
+file so that it can be deleted, so this takes someone else's hand on it.
 
 The proof. ``tests/test_loop_nudge.py``: a suggestion queued mid-turn reaches the next provider
-call; a second nudge is accepted after the first is delivered (the 429 chain broken); a nudge
-left in place when another process serves the workspace (ADR-0320); the sub-agent loop never
-consumes the slot; and the exactly-once read-then-delete. The streaming twin delivers and
-announces it too. ``tests/test_server_consumer.py``: a blank slot, a directory and a UTF-16
-file start no turn on any beat.
+call; one that holds line breaks and the user's tag arrives whole, on one quoted line; a second
+nudge is accepted after the first is delivered (the 429 chain broken); a nudge left in place when
+another process serves the workspace (ADR-0320); the sub-agent loop never consumes the slot; and
+the exactly-once read-then-delete. The streaming twin delivers and announces it too.
+``tests/test_server_consumer.py``: a blank slot, a byte-order mark alone, a
+directory and a UTF-16 file start no turn on any beat.

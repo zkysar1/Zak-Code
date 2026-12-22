@@ -148,7 +148,7 @@ def test_a_nudge_starts_exactly_one_turn(tmp_path: Path) -> None:
     assert asyncio.run(app.state.consume_one_say()) is False  # slot empty, back to idle
 
 
-@pytest.mark.parametrize("slot_kind", ["blank", "directory", "utf-16"])
+@pytest.mark.parametrize("slot_kind", ["blank", "byte-order mark", "directory", "utf-16"])
 def test_a_slot_with_no_readable_nudge_starts_no_turn(tmp_path: Path, slot_kind: str) -> None:
     """A beat starts a paid turn, so a slot that would deliver nothing must not start one.
 
@@ -161,6 +161,8 @@ def test_a_slot_with_no_readable_nudge_starts_no_turn(tmp_path: Path, slot_kind:
         slot.mkdir()
     elif slot_kind == "blank":
         slot.write_text(" \n", encoding="utf-8")
+    elif slot_kind == "byte-order mark":
+        slot.write_text("\n", encoding="utf-8-sig")
     else:
         slot.write_text("look north\n", encoding="utf-16")
 

@@ -116,7 +116,7 @@ def read_nudge(path: Path) -> str | None:
     The same discipline as :func:`read_say`; a lost nudge must never block a turn.
     """
     try:
-        text = path.read_text(encoding="utf-8").strip()
+        text = path.read_text(encoding="utf-8-sig").strip()  # -sig: a byte-order mark is no text
     except (OSError, ValueError):  # no file, or not one we can read as UTF-8
         return None
     with contextlib.suppress(OSError):
@@ -148,7 +148,7 @@ def nudge_pending(path: Path) -> bool:
     never removed, which would start a turn on every beat.
     """
     try:
-        return bool(path.read_text(encoding="utf-8").strip())
+        return bool(path.read_text(encoding="utf-8-sig").strip())
     except (OSError, ValueError):
         return False
 
