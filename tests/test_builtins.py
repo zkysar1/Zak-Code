@@ -1331,12 +1331,16 @@ def test_script_path_preflight_follows_the_cds_in_order(tmp_path) -> None:
     assert "a/b" in refusal.replace("\\", "/")
     for cmd in (f"cd a/b && cd ..; {ok}", f"(cd a && {ok})"):
         assert _script_path_missing(cmd, root, []) is not None, cmd
-    # where the readings differ the refusal names both, and never a directory that is not one
-    refusal = _script_path_missing("cd a && ls; cd ..; bash tools/scripts/nope.sh", root, [])
-    assert refusal is not None and " or under " in refusal
+    # the refusal and its lead speak for where the cds lead
+    refusal = _script_path_missing("cd a && ls; cd ..; bash scripts/memo-read.sh", root, [])
+    assert refusal is not None and "use 'tools/scripts/memo-read.sh'" in refusal
+    # unless that is no directory: bash stayed put at a failed cd, as the last-cd reading does
     refusal = _script_path_missing("cd tools; ls; cd tools; bash scripts/memo-reed.sh", root, [])
     assert refusal is not None and "tools/tools" not in refusal.replace("\\", "/")
-    assert " or under " not in refusal and "memo-read.sh" in refusal
+    assert "memo-read.sh" in refusal
+    # a name the file system refuses is no directory, and raises nothing
+    long_cd = f"cd a && cd {'x' * 300}; bash tools/scripts/nope.sh"
+    assert _script_path_missing(long_cd, root, []) is not None
 
 
 def test_script_path_preflight_reads_shell_words_when_following_cds(tmp_path) -> None:
