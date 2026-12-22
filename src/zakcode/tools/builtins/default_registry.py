@@ -19,7 +19,7 @@ from zakcode.tools.builtins.list_dir import ListDirTool
 from zakcode.tools.builtins.office import CreateDocxTool, CreateXlsxTool, ReadDocxTool, ReadXlsxTool
 from zakcode.tools.builtins.pdf import CreatePdfTool, ReadPdfTool
 from zakcode.tools.builtins.plan_recall import PlanRecallTool
-from zakcode.tools.builtins.powershell import PowerShellTool
+from zakcode.tools.builtins.powershell import PowerShellTool, _find_powershell
 from zakcode.tools.builtins.read_file import ReadFileTool
 from zakcode.tools.builtins.schedule_wakeup import ScheduleWakeupTool
 from zakcode.tools.builtins.secret_names import SecretNamesTool
@@ -128,7 +128,8 @@ def hide_on_request_tools(registry: ToolRegistry, workspace_root: str | Path) ->
 
 
 def default_registry(settings: Settings | None = None) -> ToolRegistry:
-    """Build a :class:`ToolRegistry` populated with every built-in tool.
+    """Build a :class:`ToolRegistry` populated with every built-in tool (``powershell`` only where
+    a PowerShell executable is on PATH, ADR-0453).
 
     Each tool is registered under a small set of guessable aliases (POSIX muscle-memory like
     ``cat`` / ``ls`` / ``grep`` aliases) so a model that guesses a sibling name still resolves
@@ -177,7 +178,13 @@ def default_registry(settings: Settings | None = None) -> ToolRegistry:
     # back and kill it — Claude Code's names, since they ARE Claude Code's tools.
     registry.register(TaskOutputTool(), aliases=["task_output"])
     registry.register(TaskStopTool(), aliases=["task_stop"])
-    registry.register(PowerShellTool(), aliases=["pwsh"])
+    # ADR-0453: registered only where a PowerShell executable is on PATH. On a host with neither
+    # ``pwsh`` nor ``powershell`` every call could only return "not available, use Bash", yet its
+    # schema and prompt line went out on every model call (652 + 146 bytes, measured 2026-12-22)
+    # and offered a shell that cannot run. Not registering it, rather than hiding it, also keeps
+    # it off the on-request line and out of ``tool_search`` and the harness shell fallback.
+    if _find_powershell() is not None:
+        registry.register(PowerShellTool(), aliases=["pwsh"])
     web_allowlist = settings.web_allowed_domains if settings else None
     # One provider instance shared by every secrets-aware tool, so web_fetch's
     # substitution, web_search's query screen, and secret_names' listing can never

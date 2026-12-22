@@ -5096,10 +5096,11 @@ class AgentLoop:
         return True
 
     def _tool_specs(self) -> list[ToolSpec]:
-        # Only EXPOSED tools — active AND passing the operator's exposure filter (Step 4) — so
-        # the system-prompt tool summary matches the schemas sent via ``definitions()``:
-        # lazily-registered MCP tools stay out until surfaced (M5), and a filtered-out tool is
-        # never named. A stuck NARROW step does not change it (ADR-0268).
+        # Only EXPOSED tools — active AND passing the operator's exposure filter (Step 4) — the
+        # set whose schemas ``definitions()`` sends: lazily-registered MCP tools stay out until
+        # surfaced (M5), and a filtered-out tool is never named. The prompt no longer lists them
+        # (ADR-0453); with none, it drops the on-request line too. A stuck NARROW step does not
+        # change it (ADR-0268).
         specs: list[ToolSpec] = []
         for name in self.registry.exposed_names():
             tool = self.registry.get(name)

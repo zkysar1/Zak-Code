@@ -29305,3 +29305,89 @@ an arm beside other calls in its batch; and the controls, each gated as before: 
 cancel, an arm then a batch of work, and an arm refused for an empty prompt. A turn-end hook that
 vetoes the waited finish gets the gate on the next finish (two nudges, then unresolved). Ten
 single-point sabotages of the rule each fail at least one of these tests.
+
+## ADR-0453: the fixed prefix stops saying things twice: no `powershell` where it cannot run, no prompt line for an exposed tool, a shorter `update_plan` description
+
+Status: accepted. 2026-12-22. Amends ADR-0228's tool summary (only its on-request line stays),
+ADR-0235's point 2 (the description no longer repeats what the note and outcome fields say) and
+M10's PowerShell tool (registered only where it can run).
+
+Context. Every model call carries the exposed tools' schemas and the system prompt before the
+conversation starts. Measured on the default build (sub-agents on, no MCP, an empty workspace, no
+model called) with the owner's LLM-reduction study's `tools/llm_fixed_prefix.py` (in its research
+repo), which counts bytes of `json.dumps` of each tool definition and UTF-8 bytes of the prompt:
+21,042 bytes of schemas for 21 tools and an 11,501-byte system prompt, 32,543 in all, on a Linux
+host. Three parts of it said something the same call already said, or offered something that
+could not work:
+
+1. `powershell` was registered on every host. Where neither `pwsh` nor `powershell` is on PATH, its
+   only possible result is "PowerShell is not available on this host ... Use the 'Bash' tool
+   instead", yet its 652-byte schema and its 146-byte prompt line went out on every call, and it
+   was one more shell for a model to pick wrongly.
+2. The prompt's tool cheat-sheet printed one line per exposed tool, `name(required args): first
+   sentence of the description`, grouped by permission tier. The full schema of every one of those
+   tools goes out in the same request's tool definitions (the text protocol renders the same
+   descriptions into the prompt), and both twins send the full definitions on every call, a NARROW
+   step included (ADR-0268). For each of the 21 tools the line's text was a cut of its own
+   description and its arguments were the schema's `required` list: 2,252 bytes said twice. No
+   measurement ever showed the lines helping a model choose; ADR-0149 found no evidence for the
+   related claim that a small model chooses better from a shorter list.
+3. `update_plan`'s description (1,163 bytes, on every call) also restated rules that its own field
+   descriptions and the system prompt's planning section state in full: how to split a step that
+   is not primitive (`subtasks`), when to use `blocked_by`, that a step keeps its note and outcome
+   (ADR-0235), that a done step records its `outcome`, and the skip rule, which is its first
+   sentence's threshold turned round.
+
+Decision.
+- `default_registry` registers `PowerShellTool` (and its `pwsh` alias) only when
+  `_find_powershell()` finds an executable. Not registering it, rather than hiding it, also keeps it
+  off the on-request line, out of `tool_search`, and out of the harness shell fallback
+  (`_harness_shell_call`), which would otherwise pick a shell that cannot run when `Bash` would
+  prompt. Hosts with PowerShell, a standard Windows host among them, are unchanged.
+- The stable tier's tool section is now only the on-request line (ADR-0228), unchanged in wording:
+  the hidden tools `tool_search` can load, since their schemas are not sent. With no hidden tools,
+  or no tools at all, there is no tool section. `build(tools=...)` keeps its parameter, so callers
+  are unaffected; it now only decides whether the line may appear.
+- `update_plan`'s description keeps what it is meant to say itself: the threshold, mirrored with the
+  prompt (ADR-0053); the done-condition and "figure out how", which a model reads as it fills
+  `subtasks`; the advance and the short form, said there on purpose (ADR-0388 amendment, ADR-0416);
+  and that the whole plan is sent otherwise. The five rules above are cut from it; each is still said by
+  its field or the planning section. 1,163 bytes become 709.
+
+Measured on the same build, each change alone against the 32,543 bytes before:
+
+| Change | Schemas | Prompt | Total | Saved |
+|---|---|---|---|---|
+| none (before) | 21,042 | 11,501 | 32,543 | |
+| `powershell` not registered | 20,390 | 11,355 | 31,745 | 798 |
+| no prompt line for exposed tools | 21,042 | 9,249 | 30,291 | 2,252 |
+| shorter `update_plan` description | 20,585 | 11,501 | 32,086 | 457 |
+| all three | 19,933 | 9,249 | 29,182 | 3,361 (10.3%) |
+
+The three overlap by `powershell`'s 146-byte prompt line, which the second change drops too. On a
+host with PowerShell the saving is 2,709 bytes.
+
+What it changes for the model. It loses the permission-tier grouping of the exposed tools
+(read-only, writes, shell), which the permission gate enforces regardless and which was never
+measured as a cue. Nothing it can call changes, and no rule it was told is now unsaid: each cut
+sentence is still said by a schema field or the system prompt on the same call. A model on a host
+without PowerShell that names `powershell` from memory gets the registry's "unknown tool" error
+instead of the tool's own advice to use `Bash`.
+
+Not done, and not measured. No model was run: whether the shorter prefix moves tool choice or plan
+quality on a small model is not measured here, and the cost of the conversation, not this prefix,
+is what fills a small model's window on a long task (ADR-0149). PowerShell installed after the
+registry is built is not picked up until the next session. The Windows line of the environment
+section still names the `powershell` tool, which every Windows host has. An MCP server's tools, a
+configured box's skills, rules and identity text, all added on top of the default build, are not
+counted.
+
+The proof. `tests/test_powershell.py`: with an executable found, `powershell` and `pwsh` are
+registered and exposed; with none, neither is registered, `Bash` stays, and the agent's tool
+definitions, on-request names and stable prompt tier do not name it. `tests/test_builtins.py` pins
+the full registry as built where PowerShell runs. `tests/test_prompt.py`: an exposed tool's name and
+description do not appear in the prompt, no grouping header does, the on-request line does and sits
+above the boundary; with no hidden tools the prompt equals the one built with no tools; and each
+rule cut from `update_plan`'s description is still said by its field or the planning section. The
+existing tests that pin the short form and the advance in the description, and the done-condition
+and "figure out how", pass unchanged. Run against the code before this change, the new tests fail.

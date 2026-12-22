@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import shutil
 from pathlib import Path
@@ -253,7 +254,11 @@ async def test_write_path_escape_is_error(ctx: ToolContext) -> None:
     assert not (ctx.workspace_root.parent / "escape.txt").exists()
 
 
-def test_default_registry_has_all_tools_and_aliases() -> None:
+def test_default_registry_has_all_tools_and_aliases(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    # As built where PowerShell is on PATH; where it is not, ``powershell`` is left out
+    # (ADR-0453, tests/test_powershell.py).
+    factory = importlib.import_module("zakcode.tools.builtins.default_registry")
+    monkeypatch.setattr(factory, "_find_powershell", lambda: "/usr/bin/pwsh")
     reg = default_registry()
     assert set(reg.names()) == {
         "Read",

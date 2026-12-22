@@ -109,6 +109,27 @@ def test_planning_guidance_names_primitiveness_criteria(tmp_path: Path) -> None:
     assert "figure out how" in desc
 
 
+def test_rules_cut_from_the_plan_description_are_still_said(tmp_path: Path) -> None:
+    # ADR-0453: update_plan's description dropped the rules its own fields and the system
+    # prompt's planning section already state in full. Each must still be said somewhere the
+    # model reads on the same call; the description keeps what only it is meant to say.
+    spec = default_registry().get("update_plan").spec
+    desc = spec.description or ""
+    step = spec.parameters["properties"]["tasks"]["items"]["properties"]
+    prompt = SystemPromptBuilder().build(load_settings(workspace_root=tmp_path))
+
+    for cut in ("blocked_by", "A step keeps the note", "Skip it only", "'outcome'"):
+        assert cut not in desc
+    assert "blocked_by" in prompt and "earlier steps" in step["blocked_by"]["description"]
+    for field in ("note", "outcome"):  # a step keeps what it already says (ADR-0235)
+        assert "Kept once given" in step[field]["description"]
+    assert "set it when you mark the step done" in step["outcome"]["description"]
+    assert "primitive action" in step["subtasks"]["description"]
+    assert "single action whose approach is already obvious" in prompt  # the skip rule
+    assert "FIRST" in desc and "WHOLE plan" in desc
+    assert "tasks" in spec.parameters["properties"]
+
+
 def test_step_note_is_the_checkable_done_condition(tmp_path: Path) -> None:
     # verification-as-schema, the lean way: the EXISTING `note` field IS the per-step
     # done-condition (a new `done_when` field would just duplicate it). The planning guidance
@@ -121,7 +142,9 @@ def test_step_note_is_the_checkable_done_condition(tmp_path: Path) -> None:
     assert "done-condition" in params  # the note field schema frames itself as the done-condition
 
 
-def test_tool_specs_are_summarized(tmp_path: Path) -> None:
+def test_exposed_tools_are_not_repeated_in_the_prompt(tmp_path: Path) -> None:
+    # ADR-0453: an exposed tool's full schema goes out in the request's tool definitions, so the
+    # prompt no longer carries a line for it; only the hidden tools tool_search loads are named.
     settings = load_settings(workspace_root=tmp_path)
     tools = [
         ToolSpec(
@@ -145,30 +168,26 @@ def test_tool_specs_are_summarized(tmp_path: Path) -> None:
             concurrency=ConcurrencyClass.PATH_SCOPED,
         ),
     ]
-    prompt = SystemPromptBuilder().build(settings, tools=tools)
+    prompt = SystemPromptBuilder().build(settings, tools=tools, on_request=["create_docx"])
 
-    assert "Available tools" in prompt
-    # Required args render as a signature; only the first description line is kept.
-    assert "read_file(path): Read a file from the workspace." in prompt
-    assert "write_file(path, content): Create or overwrite a file." in prompt
-    assert "Second line ignored." not in prompt
-    # Grouped by what the tool does (permission tier), least-privileged first.
-    assert "Inspect (read-only)" in prompt
-    assert "Edit (writes to the workspace)" in prompt
-    assert prompt.index("read_file(path)") < prompt.index("write_file(path, content)")
+    assert "read_file" not in prompt and "write_file" not in prompt
+    assert "Read a file from the workspace." not in prompt
+    assert "Available tools" not in prompt and "Inspect (read-only)" not in prompt
+    line = next(x for x in prompt.splitlines() if x.startswith("Loaded on request"))
+    assert line.endswith(": create_docx")
+    # The line sits in the cacheable tier.
+    assert prompt.index(line) < prompt.index(DYNAMIC_BOUNDARY)
 
 
-def test_tool_without_required_args_renders_bare_name(tmp_path: Path) -> None:
+def test_no_hidden_tools_means_no_tool_section(tmp_path: Path) -> None:
     settings = load_settings(workspace_root=tmp_path)
-    tools = [ToolSpec(name="ping", description="Health check.")]  # no required params
-    prompt = SystemPromptBuilder().build(settings, tools=tools)
-    assert "- ping: Health check." in prompt  # no empty parentheses
-
-
-def test_no_tools_omits_tool_section(tmp_path: Path) -> None:
-    settings = load_settings(workspace_root=tmp_path)
-    prompt = SystemPromptBuilder().build(settings, tools=[])
-    assert "Available tools" not in prompt
+    tools = [ToolSpec(name="ping", description="Health check.")]
+    with_tools = SystemPromptBuilder().build(settings, tools=tools)
+    assert "Health check." not in with_tools and "Loaded on request" not in with_tools
+    # And with no tools at all, the on-request line is dropped too: nothing could load them.
+    no_tools = SystemPromptBuilder().build(settings, tools=[], on_request=["create_docx"])
+    assert "Loaded on request" not in no_tools
+    assert with_tools == SystemPromptBuilder().build(settings, tools=[])
 
 
 def test_extra_context_lands_in_dynamic_section(tmp_path: Path) -> None:

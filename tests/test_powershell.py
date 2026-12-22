@@ -7,8 +7,11 @@ missing-executable, and permission-blocklist tests run everywhere.
 
 from __future__ import annotations
 
+import importlib
+
 import pytest
 
+from zakcode.agent.prompt import DYNAMIC_BOUNDARY
 from zakcode.config import PermissionTier
 from zakcode.permissions import PermissionDecision, PermissionMode, PermissionPolicy
 from zakcode.tools.base import ConcurrencyClass, ToolContext, ToolSpec
@@ -44,12 +47,43 @@ def test_spec_is_danger_tier_and_never_parallel() -> None:
     assert "command" in spec.parameters["properties"]
 
 
-def test_registered_in_default_registry() -> None:
-    from zakcode.tools.builtins.default_registry import default_registry
-
-    reg = default_registry()
+def test_registered_in_default_registry_where_powershell_runs(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    factory = importlib.import_module("zakcode.tools.builtins.default_registry")
+    monkeypatch.setattr(factory, "_find_powershell", lambda: "/usr/bin/pwsh")
+    reg = factory.default_registry()
     assert reg.get("powershell") is not None
     assert reg.get("pwsh") is not None  # alias
+    assert "powershell" in reg.exposed_names()
+
+
+def test_not_offered_where_powershell_cannot_run(monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    # ADR-0453: with neither pwsh nor powershell on PATH, every call could only fail, so the tool
+    # is not registered: no schema, no prompt line, nothing on the on-request line, and nothing
+    # for tool_search or the harness shell fallback to pick.
+    from zakcode import Agent
+    from zakcode.config import Settings
+
+    factory = importlib.import_module("zakcode.tools.builtins.default_registry")
+    monkeypatch.setattr(factory, "_find_powershell", lambda: None)
+    reg = factory.default_registry()
+    assert reg.get("powershell") is None and reg.get("pwsh") is None
+    assert reg.get("Bash") is not None  # the shell that does run stays
+
+    agent = Agent(
+        settings=Settings(
+            default_model="scripted/test", context_window=8192, workspace_root=tmp_path
+        )
+    )
+    loop = agent.loop
+    names = [d["function"]["name"] for d in loop.registry.definitions()]
+    assert "powershell" not in names and "Bash" in names
+    assert "powershell" not in loop._on_request_names()
+    assert "powershell" not in loop._build_system().split(DYNAMIC_BOUNDARY)[0]
+    # Nor does the harness fall back to it when Bash would prompt (issue #33's path).
+    policy = PermissionPolicy(PermissionMode.ASK)
+    policy._session_allow.add("powershell")
+    loop.permission_policy = policy
+    assert loop._harness_shell_call('"py" "x.py"', "recipe_run_0") is None
 
 
 # ── arg validation (runs everywhere) ───────────────────────────────────────────────

@@ -36,6 +36,7 @@ class ScriptedProvider(Provider):
         self._script = list(script)
         self.calls = 0
         self.systems: list[str | None] = []
+        self.tools: list[list[dict[str, Any]] | None] = []
 
     async def acomplete(
         self,
@@ -46,6 +47,7 @@ class ScriptedProvider(Provider):
         **kw: Any,
     ) -> LLMResult:
         self.systems.append(system)
+        self.tools.append(tools)
         idx = min(self.calls, len(self._script) - 1)
         self.calls += 1
         return self._script[idx]
@@ -206,8 +208,10 @@ def test_system_prompt_is_built_each_iteration() -> None:
     asyncio.run(loop.arun_turn("hello"))
 
     assert provider.systems and provider.systems[0]
-    # the registered tool is surfaced in the system prompt
-    assert "echo" in provider.systems[0]
+    # the registered tool goes out in the call's tool definitions, and the system prompt does not
+    # repeat it (ADR-0453)
+    assert [d["function"]["name"] for d in provider.tools[0] or []] == ["echo"]
+    assert "Echo back the provided text" not in provider.systems[0]
 
 
 def test_run_turn_sync_wrapper() -> None:

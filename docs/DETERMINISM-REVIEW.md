@@ -110,7 +110,7 @@ A lever can improve one without the others. The ranking in §5 says which proper
 | Write grounding (read-back + `compile()`) | code, always on | `grounding.py` | — |
 | Read-before-edit | **prompt only** | `prompt.py:105`; `edit.py` edits a never-read file | m05 passes 3/3 on both models, so no measured failure (F3) |
 | Edit exact-match, write content firewall, path sandbox, permissions, dependency gate | code | `edit.py:157-162`, `_safety.py`, `permissions.py`, `deps_gate.py` | — |
-| Prompt tier order, tool cheat-sheet, environment section | code | `_build_stable`, `_summarize_tools`, `_environment_section` | ADR-0149, ADR-0053 |
+| Prompt tier order, on-request tool line, environment section | code | `_build_stable`, `_summarize_tools`, `_environment_section` | ADR-0149, ADR-0053, ADR-0453 |
 | Project context: guides, `CONTRIBUTING.md`, README | code | `discover_context` (`prompt.py`): `AGENT_GUIDE_FILENAMES`, `CONVENTION_FILENAMES`, `README_FILENAME`, caps 8,192 / 32,768 | ADR-0161 (gap), ADR-0162 (closed) |
 | Workspace file survey, test discovery, other convention files (`pyproject`, `Makefile`, `.editorconfig`) | **left to the model** | — | ADR-0161 dumps: both local models `list_dir` the root and still miss a listed file (F2) |
 | Prompt cache key | code, toggleable | `_prompt_cache_key`: per-session, per-workspace under `stable_prompt_identity` | ADR-0157 (4th addendum) |
