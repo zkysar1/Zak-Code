@@ -89,6 +89,44 @@ def say_pending(path: Path) -> bool:
     return path.exists()
 
 
+# ── the nudge slot: .nudge, the viewer-suggestion sibling of .say ────────────────────
+# Where a say is a MESSAGE ("here is your next input"), a nudge is a viewer SUGGESTION
+# ("explore this if it fits"). Same one-contract discipline and the same single-slot
+# queue: ``POST /nudge`` writes it, the server folds it into the next turn's preamble at
+# turn start, and — since g-374-17478 — the main loop's iteration boundary also consumes
+# it mid-turn, so a suggestion left while a run is under way no longer starves (and no
+# longer blocks the next one: consuming empties the slot, so a second POST /nudge is
+# accepted). The frame it is delivered under lives in the loop (member's words); this
+# module owns only the slot's read-then-delete contract.
+
+#: The nudge-slot filename under the workspace root.
+NUDGE_FILENAME = ".nudge"
+
+
+def nudge_path(workspace_root: str | os.PathLike[str]) -> Path:
+    """The nudge-slot file for a workspace."""
+    return Path(workspace_root) / NUDGE_FILENAME
+
+
+def read_nudge(path: Path) -> str | None:
+    """Consume a queued viewer nudge, if any: read then DELETE (exactly-once). Fail-open.
+
+    The same discipline as :func:`read_say`; a lost nudge must never block a turn.
+    """
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:  # includes FileNotFoundError — nothing pending
+        return None
+    with contextlib.suppress(OSError):
+        path.unlink()
+    return text or None
+
+
+def nudge_pending(path: Path) -> bool:
+    """True while a viewer nudge sits in the slot unconsumed (a peek, not a take)."""
+    return path.exists()
+
+
 # ── the interrupt file: .say's sibling control signal ──────────────────────────────
 # Where a say is a MESSAGE ("here is your next input"), an interrupt is a CONTROL
 # signal ("stop the turn you are running"). Same one-contract discipline: any surface
