@@ -90,9 +90,10 @@ class ChatRequest(BaseModel):
 
 
 class NudgeRequest(BaseModel):
-    """Body of ``POST /nudge`` — a viewer suggestion the driver folds into the next
-    turn's preamble (never a direct chat message). Sanitization + rate-limiting are
-    the caller's (gateway) responsibility; the server only length-caps and queues it."""
+    """Body of ``POST /nudge`` — a viewer suggestion the driver folds in (never a direct
+    chat message). The driver reads it at the next turn's preamble or, when a turn is
+    already running, at the next iteration boundary. Sanitization + rate-limiting are the
+    caller's (gateway) responsibility; the server only length-caps and queues it."""
 
     text: str
 

@@ -148,6 +148,27 @@ def test_a_nudge_starts_exactly_one_turn(tmp_path: Path) -> None:
     assert asyncio.run(app.state.consume_one_say()) is False  # slot empty, back to idle
 
 
+@pytest.mark.parametrize("slot_kind", ["blank", "directory", "utf-16"])
+def test_a_slot_with_no_readable_nudge_starts_no_turn(tmp_path: Path, slot_kind: str) -> None:
+    """A beat starts a paid turn, so a slot that would deliver nothing must not start one.
+
+    Nothing removes a directory or a file that is not UTF-8, so answering "pending" for
+    either would start a turn on every beat.
+    """
+    app, _ = _build(tmp_path)
+    slot = tmp_path / ".nudge"
+    if slot_kind == "directory":
+        slot.mkdir()
+    elif slot_kind == "blank":
+        slot.write_text(" \n", encoding="utf-8")
+    else:
+        slot.write_text("look north\n", encoding="utf-16")
+
+    for _beat in range(3):
+        assert asyncio.run(app.state.consume_one_say()) is False
+    assert not (tmp_path / ".current-session").exists()  # no turn, no session
+
+
 def test_a_say_still_wins_and_keeps_the_nudge_as_its_preamble(tmp_path: Path) -> None:
     """The pre-existing say path is unchanged: when BOTH are queued the say is the turn's
     message and the nudge is folded in front of it, exactly as before the fix."""
