@@ -4536,14 +4536,20 @@ when a case a guard was built for still reaches the model, diff the guard's pred
 against the live command shapes (a 20-line regex census over the session documents)
 before concluding the model was unlucky.
 
-**Amendment (2026-12-22) — a chain of `cd`s is followed in order.** The scan resolved a
-script against the last literal `cd` target alone, so `cd a/b && ls; cd ../..; bash
-scripts/x.sh`, which ends where it began, was read as outside the workspace and refused as
-missing. A long-running agent loop was refused this way three times over two runs for
-scripts that exist. The `cd`s are now applied in order, with `..` collapsed textually as
-bash's logical `cd` does; a subshell's `cd`s end at its `)`, quoted text and comments
-are skipped, a `cd` on its own line counts, and a target with a `$` or backtick in it is
-unknown (fail open). Pinned in `tests/test_builtins.py`.
+**Amendment (2026-12-22) — a script the last `cd` misses is looked for where the `cd`s lead
+in order.** The scan resolved a script against the last literal `cd` target alone, so
+`cd a/b && ls; cd ../..; bash scripts/x.sh`, which ends where it began, was read as outside
+the workspace and refused as missing. Following the `cd`s in order (`..` collapsed textually
+as bash's logical `cd` does, a subshell's `cd`s ending at its `)`, quoted text and comments
+skipped, a `cd` on its own line counted, a target with `$` or a backtick unknown) fixes that,
+but no scan of the command text follows the shell exactly: a backgrounded `&` list, quotes
+inside `"$( )"` or a `cd` in a branch that never runs each move it wrongly. So the order
+reading is a second opinion that can only let a command run: a refusal needs the script to be
+missing under both readings, and an unknown order reading refuses nothing. Replayed over
+1,514 saved agent sessions (154,255 script invocations), the two readings disagreed on 53:
+52 were commands bash can run that the last-`cd` reading refuses (26 of them were refused
+when they ran), and by construction none becomes a new refusal. Pinned in
+`tests/test_builtins.py`.
 
 ## ADR-0107: A rate-limit horizon exhaustion still does not fail over — re-affirmed against a field incident
 

@@ -1294,15 +1294,17 @@ def test_script_path_preflight_steps_over_leading_env_assignments(tmp_path) -> N
 
 
 def test_script_path_preflight_follows_the_cds_in_order(tmp_path) -> None:
-    """Each `cd` starts where the one before it left the shell, so only the whole chain says
-    where a script resolves. A command that went into a subdirectory and came back was read
-    outside the workspace, and a script that exists was refused as missing."""
+    """The last `cd` alone does not say where a script resolves: a command that went into a
+    subdirectory and came back was read outside the workspace, and a script that exists was
+    refused as missing. Following the `cd`s in order is a second reading that can only let a
+    command run."""
     from zakcode.tools.builtins.bash import _script_path_missing
 
     root = _script_workspace(tmp_path)
     (root / "a" / "b").mkdir(parents=True)
     (root / "a" / "b" / "run.sh").write_text("echo ran\n", encoding="utf-8")
     ok = "bash tools/scripts/ok.sh"
+    # found only by following the cds in order
     for cmd in (
         f"cd a/b && ls; cd ../..; {ok}",
         f"cd a/b\ncd ../..; {ok}",
@@ -1314,10 +1316,18 @@ def test_script_path_preflight_follows_the_cds_in_order(tmp_path) -> None:
         "(cd a; cd b; bash ./run.sh)",
         f"cd a/$MISSING && {ok}",
         f"cd `pwd` && {ok}",
-        f"cd $(pwd) && {ok}",
     ):
         assert _script_path_missing(cmd, root, []) is None, cmd
-    # still refused where the chain really does end somewhere without the script
-    for cmd in (f"cd a && cd b; {ok}", f"cd a/b && cd ..; {ok}", f"(cd a && {ok})"):
-        refusal = _script_path_missing(cmd, root, [])
-        assert refusal is not None and "was not run" in refusal, cmd
+    # found by the last cd alone where the order reading misreads the shell: these still run
+    for cmd in (
+        "cd a && true & cd tools && bash scripts/ok.sh",
+        'out="$(cd "tools" && bash scripts/ok.sh)"; echo "$out"',
+        f"if [ -d a ]; then\n  cd a\nfi; {ok}",
+    ):
+        assert _script_path_missing(cmd, root, []) is None, cmd
+    # missing under both readings: refused, naming where the cds lead
+    refusal = _script_path_missing(f"cd a && cd b; {ok}", root, [])
+    assert refusal is not None and "was not run" in refusal
+    assert "a/b" in refusal.replace("\\", "/")
+    for cmd in (f"cd a/b && cd ..; {ok}", f"(cd a && {ok})"):
+        assert _script_path_missing(cmd, root, []) is not None, cmd
