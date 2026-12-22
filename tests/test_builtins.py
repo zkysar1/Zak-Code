@@ -1291,3 +1291,33 @@ def test_script_path_preflight_steps_over_leading_env_assignments(tmp_path) -> N
     # an assignment alone, or one followed by a non-script, is not an invocation
     assert _script_path_missing("FOO=tools/scripts/nope.sh; echo done", root, []) is None
     assert _script_path_missing("FOO=1 ls tools/scripts/nope.sh", root, []) is None
+
+
+def test_script_path_preflight_follows_the_cds_in_order(tmp_path) -> None:
+    """Each `cd` starts where the one before it left the shell, so only the whole chain says
+    where a script resolves. A command that went into a subdirectory and came back was read
+    outside the workspace, and a script that exists was refused as missing."""
+    from zakcode.tools.builtins.bash import _script_path_missing
+
+    root = _script_workspace(tmp_path)
+    (root / "a" / "b").mkdir(parents=True)
+    (root / "a" / "b" / "run.sh").write_text("echo ran\n", encoding="utf-8")
+    ok = "bash tools/scripts/ok.sh"
+    for cmd in (
+        f"cd a/b && ls; cd ../..; {ok}",
+        f"cd a/b\ncd ../..; {ok}",
+        f"(cd a && ls); {ok}",
+        f"echo $(cd a; pwd); {ok}",
+        f"echo 'x; cd a'; {ok}",
+        f"# later; cd a\n:; {ok}",
+        "cd a && cd b; bash ./run.sh",
+        "(cd a; cd b; bash ./run.sh)",
+        f"cd a/$MISSING && {ok}",
+        f"cd `pwd` && {ok}",
+        f"cd $(pwd) && {ok}",
+    ):
+        assert _script_path_missing(cmd, root, []) is None, cmd
+    # still refused where the chain really does end somewhere without the script
+    for cmd in (f"cd a && cd b; {ok}", f"cd a/b && cd ..; {ok}", f"(cd a && {ok})"):
+        refusal = _script_path_missing(cmd, root, [])
+        assert refusal is not None and "was not run" in refusal, cmd

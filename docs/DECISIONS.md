@@ -4536,6 +4536,15 @@ when a case a guard was built for still reaches the model, diff the guard's pred
 against the live command shapes (a 20-line regex census over the session documents)
 before concluding the model was unlucky.
 
+**Amendment (2026-12-22) — a chain of `cd`s is followed in order.** The scan resolved a
+script against the last literal `cd` target alone, so `cd a/b && ls; cd ../..; bash
+scripts/x.sh`, which ends where it began, was read as outside the workspace and refused as
+missing. A long-running agent loop was refused this way three times over two runs for
+scripts that exist. The `cd`s are now applied in order, with `..` collapsed textually as
+bash's logical `cd` does; a subshell's `cd`s end at its `)`, quoted text and comments
+are skipped, a `cd` on its own line counts, and a target with a `$` or backtick in it is
+unknown (fail open). Pinned in `tests/test_builtins.py`.
+
 ## ADR-0107: A rate-limit horizon exhaustion still does not fail over — re-affirmed against a field incident
 
 **Context.** On 2026-09-01 a PROD framework-sidecar (owner-operated, paying customer) died at

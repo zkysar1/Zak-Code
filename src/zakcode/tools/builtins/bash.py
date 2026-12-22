@@ -315,7 +315,9 @@ def _command_roots(command: str, root: Path) -> list[tuple[Path, str]]:
     Relative roots resolve against the cwd the ``cd``s produce; an unexpandable one
     (``$VAR``, ``~``) is skipped rather than guessed.
     """
-    cwd = _cwd_before(command, root)
+    cds = list(_CD_RE.finditer(command))
+    # Read up to the last cd, so one made inside a subshell keeps its directory.
+    cwd = _cwd_before(command[: cds[-1].end()], root) if cds else root
     found: list[tuple[Path, str]] = []
 
     def add(raw: str, why: str) -> None:
@@ -335,7 +337,7 @@ def _command_roots(command: str, root: Path) -> list[tuple[Path, str]]:
     for m in _PYTHONPATH_RE.finditer(command):
         for entry in _split_path_list(m.group(1).strip("\"'")):
             add(entry, "the PYTHONPATH this command set")
-    if cwd is not None and _CD_RE.search(command):
+    if cwd is not None and cds:
         add(str(cwd), "the directory this command cd'd into — sys.path[0] for `python3 -c`")
     return found
 
@@ -1035,21 +1037,44 @@ _SCRIPT_INVOCATION_RE = re.compile(
     r"(?:^|[;&|(]\s*|\bthen\s+|\bdo\s+)\s*(?:\w+=[^\s;&|]*\s+)*(bash|sh|python3?|source|\.)\s+"
     r"((?:[\w.\-]+/)+[\w.\-]+\.(?:sh|bash|py))(?=\s|$|[;&|)])"
 )
-#: ``cd <target>`` — the only cwd change this preflight follows (an absolute or
-#: workspace-relative literal; a `$VAR`, `~` or `-` target means "cannot tell": fail open).
-_CD_RE = re.compile(r"(?:^|[;&|(]\s*)cd\s+([^\s;&|)]+)")
+#: A ``cd <target>`` at a command start: first, or after ``;`` ``&`` ``|`` ``(`` or a newline.
+_CD_AT_START = r"""(?:^|(?<=[;&|\n(]))[ \t]*cd[ \t]+((?:"[^"]*"|'[^']*'|[^\s;&|()'"])+)"""
+_CD_RE = re.compile(_CD_AT_START)
+#: The shell text that can move the cwd this preflight tracks, read left to right: an
+#: escaped character, a comment or a quoted string (skipped: what they hold is text), a
+#: subshell's parentheses (its ``cd``s end with it), or a ``cd``.
+_CWD_TOKEN_RE = re.compile(
+    r"""\\.|(?<![^\s;&|(])#[^\n]*|'[^']*'|"(?:\\.|[^"\\])*"|(\()|(\))|""" + _CD_AT_START
+)
 
 
 def _cwd_before(prefix: str, root: Path) -> Path | None:
-    """The directory a relative path resolves against after the ``cd``s in ``prefix``."""
-    cds = list(_CD_RE.finditer(prefix))
-    if not cds:
-        return root
-    target = cds[-1].group(1).strip("\"'")
-    if target.startswith(("$", "~", "-")):
-        return None
-    p = Path(target)
-    return p if p.is_absolute() else root / p
+    """The directory a relative path resolves against after the ``cd``s in ``prefix``.
+
+    Each ``cd`` starts from where the one before it left the shell, so they are applied in
+    order (``cd a/b && ls; cd ../..`` ends where it began), with ``..`` collapsed textually
+    as bash's default logical ``cd`` does. A subshell's ``cd``s end at its ``)``. A target
+    with a ``$`` or backtick in it, or starting ``~`` or ``-``, leaves the directory unknown until
+    an absolute one.
+    """
+    cwd: Path | None = root
+    outer: list[Path | None] = []
+    # A backslash-newline continues a line, so a `cd` right after it starts no command.
+    for m in _CWD_TOKEN_RE.finditer(prefix.replace("\\\n", " ")):
+        opened, closed, raw = m.groups()
+        if opened:
+            outer.append(cwd)
+        elif closed and outer:
+            cwd = outer.pop()
+        elif raw:
+            target = raw.strip("\"'")
+            if "$" in target or "`" in target or target.startswith(("~", "-")):
+                cwd = None
+            elif Path(target).is_absolute():
+                cwd = Path(target)
+            elif cwd is not None:
+                cwd = Path(os.path.normpath(cwd / target))
+    return cwd
 
 
 def _script_path_missing(
