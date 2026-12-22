@@ -29198,6 +29198,48 @@ true past them; and, through both turn paths, five reads in a row answered by th
 3, and the pointer. The five files that pin the pointer answers run with `_MAX_RESENDS` at 0, so the
 pointer path stays covered as it was written.
 
+## ADR-0451: a sub-agent's usage records go into its parent's session, tagged `side_call`
+
+Status: accepted. 2026-12-18. Extends ADR-0241 and ADR-0243's `side_call` tagging to delegation.
+
+Context. A sub-agent runs on its own `Session`, which the runner discards when the child returns.
+Its model calls charged the shared `IterationBudget`, and the `task` tool summed the child's tokens
+and cost into its own result data, but the parent's `Session.usages` never held them. So the
+parent's `/cost`, its per-model breakdown, and the `usage`, `usage_by_model`, `call_count` and
+`calls_by_model` that `GET /sessions/{id}` reports left out every call a delegation made, and any
+tally read from a saved session (for example, how much of a session's spend went to sub-agents)
+could not see delegation at all. A session's record of its model calls should be whole before anyone
+decides which of them a cheaper or local model could take over.
+
+Decision.
+- `SubAgentRunner` takes an optional `parent_session`. When it is set, the runner copies each of the
+  child's usage records into it as the child returns, in `run()`'s `finally`, so a child that raised
+  still has what it spent counted.
+- Each copy is tagged `side_call="sub_agent:<type>"`, where `<type>` is the sub-agent definition's
+  name. A record the child had already tagged (its summarizer, critic, judges) becomes
+  `sub_agent:<type>/<kind>`. The copy keeps the record's `model` and its perception `envelope`; it is
+  appended as a copy rather than through `Session.add_usage`, which would stamp the parent's last
+  envelope over the child's.
+- The budget is not charged again: the child already charged the shared one.
+- `Agent` passes its own session as the parent. A runner built without one (a test, an embedder)
+  copies nothing, as before.
+- `zakcode throughput` pairs replies only with untagged records (ADR-0243), so the copies, whose
+  replies never reach the parent's transcript, move no reply onto the wrong record.
+
+Not done. The per-call wire shape is unchanged, so a client that wants the delegation share reads it
+from the records' `side_call`; there is no separate sub-agent total on `SessionInfo`. A child's
+records stay on the child's session too, which is still discarded. The agent `zakcode serve` builds
+by default does not turn sub-agents on, so a served session holds no such records today; where one
+does, a client that meters `usage` counts them, and sees them only when the child has returned.
+
+The proof. `tests/test_subagent_usage.py` runs the real runner and child loop on a scripted provider:
+a child's call lands in the parent tagged `sub_agent:general-purpose` with its model, and
+`SessionInfo` counts it; a runner with no parent copies nothing; a child whose provider raises on its
+second call still has its first call counted; a child's own side call keeps its kind under the type
+and its envelope, and the child's records are unchanged; and, end to end, an `Agent` that delegates
+once leaves one tagged record beside its own two, a session total of both, and a throughput pairing
+of the parent's two calls only.
+
 ## ADR-0452: a finish right after a batch that armed a wake-up is a wait, and the plan gate lets it through
 
 Status: accepted. 2026-12-21. Amends ADR-0017 and ADR-0115 for that one finish; a turn-end hook's

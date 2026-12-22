@@ -65,7 +65,9 @@ class Usage(BaseModel):
     #: The side call this record came from, or empty for a call of the main conversation:
     #: ``"summarizer"`` (a compaction's calls, ADR-0241), ``"critic"``, ``"plan_critique"``,
     #: ``"quality_gate"``, ``"difficulty_classifier"``, ``"deep_think"``,
-    #: ``"context_classifier"`` and ``"context_judge"`` (ADR-0243). A side call has no reply of
+    #: ``"context_classifier"`` and ``"context_judge"`` (ADR-0243), and ``"sub_agent:<type>"``
+    #: (or ``"sub_agent:<type>/<kind>"``) for a delegated child's calls copied into its parent's
+    #: session (ADR-0451). A side call has no reply of
     #: its own, so the per-turn pairing of ``zakcode throughput`` (ADR-0104) leaves it out.
     #: Empty for older persisted records and for aggregate totals.
     side_call: str = ""
