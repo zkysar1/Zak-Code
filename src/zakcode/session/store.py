@@ -48,7 +48,7 @@ from pydantic import BaseModel, Field, ValidationError
 from zakcode.artifacts import ArtifactRef
 from zakcode.background import BackgroundTask
 from zakcode.config import zakcode_home
-from zakcode.messages import Message
+from zakcode.messages import Message, ToolResultBlock
 from zakcode.session.atomic_write import replace_retrying
 from zakcode.tasks import TaskNetwork
 from zakcode.usage import Usage
@@ -157,6 +157,20 @@ class TurnEnd(BaseModel):
     error: str = ""
     degraded: bool = False
     open_steps: int = 0
+
+
+class OpenBatch(BaseModel):
+    """What is known about a batch of tool calls whose results are not in the history yet.
+
+    A batch's results enter the history together, once every call has one. Until then they are
+    here, in the order of the calls, so a turn that is cut off mid-batch does not lose the ones it
+    had (ADR-0456).
+    """
+
+    results: list[ToolResultBlock] = Field(default_factory=list)
+    #: Whether the call after these reached its tool. Never saved: only the process that runs the
+    #: batch knows, so a batch read back from disk says that it may have.
+    running: bool = Field(default=True, exclude=True)
 
 
 class Session(BaseModel):
@@ -353,10 +367,19 @@ class Session(BaseModel):
     #: field, and a reopened page draws those turns without their end, as it did before (fails
     #: SAFE: only the rows are lost).
     turn_ends: list[TurnEnd] = Field(default_factory=list)
+    #: The tool calls of the last message, while the history holds no results for them (ADR-0456).
+    #: ``None`` when the last message made none. Schema v1 stays append-only: an OLDER build drops
+    #: the field, and a turn cut off mid-batch then reads as it did before (fails SAFE: every one
+    #: of its calls is "whether it ran is unknown").
+    open_batch: OpenBatch | None = None
 
     def add_message(self, msg: Message) -> None:
-        """Append ``msg`` to the conversation history."""
+        """Append ``msg`` to the conversation history.
+
+        A message with tool calls opens a batch, and whatever follows it closes that batch.
+        """
         self.messages.append(msg)
+        self.open_batch = OpenBatch(running=False) if msg.tool_uses else None
 
     def keep_turn_end(
         self, stop_reason: str, *, error: str = "", degraded: bool = False, open_steps: int = 0
