@@ -3729,13 +3729,14 @@ def create_app(
 
         DONE needs three conditions simultaneously:
         1. The line was TAKEN by some turn.
-        2. The last turn's ``stop_reason`` is ``completed``.
+        2. The model ended the last turn itself: its ``stop_reason`` is ``completed``, or
+           ``recipe_stalled``, where only the check of a script it wrote was not met (ADR-0455).
         3. Nothing is in flight.
         """
         nonlocal run_ending_done
         if run_ending_done or not run_ending_taken:
             return
-        if last_stop_reason != "completed":
+        if last_stop_reason not in ("completed", "recipe_stalled"):
             return
         if inflight:
             return

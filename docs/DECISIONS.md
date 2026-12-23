@@ -16225,6 +16225,8 @@ Both paths coexist in the same release. The legacy path is unchanged and works a
 **Amended by ADR-0347 (2026-11-01):** point 3's retry also runs on each watcher tick while a turn is
 in flight, and only inside the window; after the grace nothing retries.
 
+**Amended by ADR-0455 (2026-12-23):** in point 2, a turn that ended `recipe_stalled` counts as DONE too.
+
 **Amended by ADR-0374 (2026-11-07):** point 5 and the closing paragraph are done: `run_stop_agent` is removed and `run_stop_message` is the only ending. A stale `ZAKCODE_RUN_STOP_AGENT` is ignored, with a warning at start when no message is set.
 
 ## ADR-0265: no fresh-eyes review after an operator-only command arrives mid-turn
@@ -29443,3 +29445,45 @@ another process serves the workspace (ADR-0320); the sub-agent loop never consum
 the exactly-once read-then-delete. The streaming twin delivers and announces it too.
 ``tests/test_server_consumer.py``: a blank slot, a byte-order mark alone, a
 directory and a UTF-16 file start no turn on any beat.
+
+## ADR-0455: the harness never runs a script a second time, and a stalled script check does not hold a run open
+
+Status: accepted. 2026-12-23.
+
+Context. The finish gate (`RecipeCursor`) holds a turn until each script it wrote has run without
+an error, because a weak model writes a file, says it works and never runs it. When the model has
+not run it, the harness does. Two things went wrong in served runs.
+- A model wrote a one-time edit script with a here-document and ran it on the next line of the same
+  command. It worked. The gate split commands with `shlex`, to which a line end is a space, so it saw
+  no run, and the harness ran the script three more times. That script refused a second edit. One
+  that appends would have changed its file again.
+- The turn then ended `recipe_stalled`. The configured ending (ADR-0264) had been taken and
+  carried out, but it was DONE only on a turn that ended `completed`. No later turn was coming, so
+  the run stayed open until its window closed: about six minutes with nothing to do.
+
+Decision.
+- The last statement of a command is read by itself (`_statements`): the exit status is its own, so a
+  run there is proven. Statements end at a line end or a `;` that is shell syntax. Text in quotes, in
+  a comment or in a here-document's body is data. A run on an earlier line is not credited, because
+  a later command's success would hide its failure; nor is one put in the background with `&`. Inside
+  the statement, `&&`, `||` and `|` are read as the gate already read them.
+- The harness runs a script only if it has not run since it was last written, by the model or the
+  harness, whether or not it failed (`already_ran`). After that the remaining attempts are nudges. The
+  model knows whether a second run is safe and which arguments the script needs; the harness does not.
+- A run's ending is DONE when the turn that took it ended `completed` or `recipe_stalled`. In both, the
+  model ended the turn itself and the turn-end hook let it stand, so an ending that is not finished
+  is still held by that hook. `provider_error`, `veto_stall` and the rest keep the window open. The log
+  line is the same, `run ending: completed after <s>`.
+
+What it costs. A model that ran a script the wrong way (a package module by its path) used to get
+one correct run from the harness. It now gets the nudge, which names that command.
+
+Not done. A script run through another script (`tool.sh` that calls `tool.py`), behind `VAR=x` or
+`timeout 60`, or on a line inside a loop is still not seen as run. The harness may then run it, once
+instead of three times.
+
+The proof. `tests/test_recipe.py`: five command shapes that prove a run and five that do not; an
+append script the model ran leaves one line; an append script that fails is run once by the harness,
+on both loops; a script that needs arguments is verified by the model's own run.
+`tests/test_run_stop_message.py`: a taken line whose turn ends `recipe_stalled` ends the run at once,
+and `provider_error` and `veto_stall` still wait.

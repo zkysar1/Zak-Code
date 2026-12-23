@@ -231,6 +231,60 @@ def _segments(command: str) -> list[list[str]]:
     return segments
 
 
+#: A here-document's opening, ``<<EOF`` / ``<<-'EOF'``; ``<<<`` (a here-string) has no body.
+_HEREDOC_RE = re.compile(r"<<(-?)[ \t]*[\\'\"]?([A-Za-z_]\w*)['\"]?")
+
+
+def _statements(command: str) -> list[str]:
+    """The commands of a shell script: split at each line end and ``;`` that is shell syntax.
+
+    :func:`_segments` sees neither: a line end is plain whitespace to ``shlex``, and
+    ``touch a.py; python a.py`` keeps its ``;`` glued to ``a.py``. Text in quotes, in a comment
+    or in a here-document's body is data, so it never becomes a command here.
+    """
+    statements = [""]
+    bodies: list[tuple[str, str]] = []  # here-documents opened on this line: (dash, end word)
+    quote = ""
+    i = 0
+    while i < len(command):
+        char = command[i]
+        pair = command[i : i + 2]
+        if char == "\\" and quote != "'":
+            statements[-1] += " " if pair == "\\\n" else pair
+            i += 2
+            continue
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (not statements[-1] or statements[-1][-1].isspace()):
+            end = command.find("\n", i)
+            i = len(command) if end < 0 else end
+            continue
+        elif command.startswith("<<<", i):
+            statements[-1] += "<<<"
+            i += 3
+            continue
+        elif opening := _HEREDOC_RE.match(command, i):
+            bodies.append((opening[1], opening[2]))
+            statements[-1] += opening[0]
+            i = opening.end()
+            continue
+        elif char in ";\n":
+            statements.append("")
+            i += 1
+            while char == "\n" and bodies and i < len(command):
+                line, _, _ = command[i:].partition("\n")
+                i += len(line) + 1
+                dash, word = bodies[0]
+                if (line.lstrip("\t") if dash else line) == word:
+                    bodies.pop(0)
+            continue
+        statements[-1] += char
+        i += 1
+    return [s.strip() for s in statements if s.strip()]
+
+
 #: ``import a.b`` / ``from a.b import c`` inside a ``-c`` snippet: the dotted module names.
 _IMPORTED_MODULES = re.compile(r"\b(?:import|from)\s+([\w.]+)")
 
@@ -766,6 +820,7 @@ class RecipeCursor:
         self._abs_targets: list[str] = []  # their paths, in write order (for the harness run)
         self._released: list[str] = []  # paths a turn-end hook took over (ADR-0244)
         self._verified: set[str] = set()  # basenames that have been run successfully
+        self._ran: set[str] = set()  # basenames run since their last write, however it ended
         self.harness_runs = 0  # how many harness-issued verification runs were issued
         # A green run of a recognized test runner (pytest/unittest/jest/...) verifies the
         # written code THROUGH its tests — the modules are imported, never named as execution
@@ -810,7 +865,11 @@ class RecipeCursor:
             result = by_id.get(call.id)
             if result is None:
                 continue
+            command = call.arguments.get("command") if call.name in _RUN_TOOLS else None
+            statements = _statements(command) if isinstance(command, str) else []
             if result.is_error:
+                for statement in statements:
+                    self._ran |= _executed_targets(statement, self._targets)
                 # A failed run verifies nothing — EXCEPT a usage refusal: an
                 # args-required script run without arguments that prints its
                 # synopsis and exits nonzero has run and refused CORRECTLY.
@@ -836,6 +895,7 @@ class RecipeCursor:
                     self._targets.add(base)
                     self._abs_targets.append(path)
                     self._verified.discard(base)  # a fresh write must be re-verified
+                    self._ran.discard(base)
                     # ...and it invalidates a prior green test run: the new/edited code has
                     # not been exercised by the suite yet, so re-require verification.
                     self._suite_verified = False
@@ -866,6 +926,7 @@ class RecipeCursor:
                     self._targets.add(base)
                     self._abs_targets.append(written)
                     self._verified.discard(base)  # a fresh write must be re-verified
+                    self._ran.discard(base)
                     self._suite_verified = False  # ...and a prior green suite did not see it
                     self._suite_unscoped = False  # ADR-0141: scoped or not, it predates this
                 if not self.wrote_runnable:
@@ -874,7 +935,14 @@ class RecipeCursor:
                 # that merely names it). With an acceptance string, the run output must ALSO
                 # contain it (catches "exits 0 but prints the wrong thing"); without one,
                 # exit-0 suffices.
+                # The last statement is read by itself too: the exit status is its own, so a run
+                # on the last line of the command that wrote the file is proven (ADR-0455). Not
+                # one put in the background: the shell answers before that ends.
                 executed = _executed_targets(command, self._targets)
+                if statements and not statements[-1].endswith("&"):
+                    executed |= _executed_targets(statements[-1], self._targets)
+                for statement in statements:
+                    self._ran |= _executed_targets(statement, self._targets)
                 output_ok = self.acceptance is None or self.acceptance in (result.output or "")
                 if executed and output_ok:
                     self._verified |= executed
@@ -967,6 +1035,14 @@ class RecipeCursor:
             if os.path.basename(path) not in self._verified:
                 return path
         return None
+
+    def already_ran(self, path: str) -> bool:
+        """Whether ``path`` has run since it was last written, by whoever and however it ended.
+
+        ADR-0455: a script may change files each time it runs (a one-time edit, an append), so the
+        harness does not run one a second time. The model, which knows what it does, is asked.
+        """
+        return os.path.basename(path) in self._ran
 
     def consume_attempt(self) -> None:
         """Count one verification attempt (e.g. a harness-issued run) toward the cap."""

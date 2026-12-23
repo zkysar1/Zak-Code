@@ -1558,3 +1558,115 @@ def test_the_streaming_twin_continues_a_stalled_recipe_turn(tmp_path: Path) -> N
     assert "turn_end hook vetoed stop; continuing" in statuses
     assert not any("could not verify" in m for m in statuses)  # that line is for a real end
     assert _recipe_events(loop) == ["recipe_gate", "recipe_stood_down"]
+
+
+# ── a run the model already made is not repeated by the harness ───────────────
+
+
+def _observe(cursor: RecipeCursor, command: str, *, is_error: bool = False) -> None:
+    cursor.observe([_c("x", "bash", command=command)], [_r("x", is_error=is_error)])
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat > edit.py <<'PY'\nprint('hi')\nPY\npython3 edit.py",
+        # The body holds an odd quote and a redirect of its own: both are data, not shell.
+        "mkdir -p out\ncat > edit.py <<PY\n# don't > stop.txt\nPY\npython3 edit.py\n",
+        "cat > edit.py <<-'PY'\n\tprint('hi')\n\tPY\npython3 edit.py",
+        "touch edit.py; python3 edit.py",
+        "touch edit.py\n# don't skip this\npython3 \\\n  edit.py",
+    ],
+)
+def test_a_run_on_the_last_line_of_the_writing_command_verifies(command: str) -> None:
+    cursor = RecipeCursor(enabled=True)
+    _observe(cursor, command)
+    assert cursor.wrote_runnable is True
+    assert cursor.needs_verification() is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # The run is text inside the here-document, so nothing ran.
+        "cat > edit.py <<'PY'\nprint('hi')\nPY\ncat > notes.md <<'MD'\npython3 edit.py\nMD",
+        "touch edit.py\ncat > notes.md <<'MD'\npython3 edit.py",
+        "touch edit.py\necho 'first\npython3 edit.py'",
+        # The status is the last command's, so a failed run would look the same.
+        "touch edit.py\npython3 edit.py\necho done",
+        # Started in the background: the shell answers 0 before the script ends.
+        "touch edit.py\npython3 edit.py &",
+    ],
+)
+def test_a_command_that_does_not_prove_the_run_does_not_verify(command: str) -> None:
+    cursor = RecipeCursor(enabled=True)
+    _observe(cursor, command)
+    assert cursor.wrote_runnable is True
+    assert cursor.needs_verification() is True
+
+
+def test_a_script_that_ran_is_marked_until_it_is_written_again() -> None:
+    cursor = RecipeCursor(enabled=True)
+    _observe(cursor, "touch edit.py")
+    assert cursor.already_ran("edit.py") is False
+    _observe(cursor, "python3 edit.py\necho done")
+    assert cursor.already_ran("/w/edit.py") is True  # it ran; how it ended is not known
+    _observe(cursor, "sed -i s/a/b/ edit.py")
+    assert cursor.already_ran("edit.py") is False  # a new text has not run
+    _observe(cursor, "python3 edit.py", is_error=True)
+    assert cursor.already_ran("edit.py") is True
+
+
+_APPEND = "with open('log.txt', 'a') as f:\n    f.write('line\\n')\n"
+
+
+def _python_or_skip() -> str:
+    command = resolve_run_command("edit.py")
+    if command is None:
+        pytest.skip("no python interpreter available")
+    return command
+
+
+def test_a_one_time_edit_the_model_ran_is_not_run_again(tmp_path: Path) -> None:
+    run = _python_or_skip()
+    write_and_run = f"cat > edit.py <<'PY'\n{_APPEND}PY\n{run}"
+    script = [LLMResult(tool_calls=[_c("w1", "bash", command=write_and_run)]), LLMResult(text="ok")]
+    loop = _loop(_ScriptedProvider(script), tmp_path)
+    result = asyncio.run(loop.arun_turn("add one line to log.txt"))
+    assert result.stop_reason == "completed"
+    assert (tmp_path / "log.txt").read_text() == "line\n"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_the_harness_runs_an_unchanged_script_once(tmp_path: Path, streaming: bool) -> None:
+    _python_or_skip()
+    # It changes a file and then fails, so no run of it ever verifies.
+    write = _c("w1", "write_file", path="edit.py", content=_APPEND + "raise SystemExit(2)\n")
+    script = [LLMResult(tool_calls=[write]), LLMResult(text="done")]
+    loop = _loop(_ScriptedProvider(script), tmp_path)
+    if streaming:
+        events = _drain_stream(loop, "make edit.py")
+        reason = next(e for e in events if isinstance(e, AgentDone)).stop_reason
+    else:
+        reason = asyncio.run(loop.arun_turn("make edit.py")).stop_reason
+    assert reason == "recipe_stalled"
+    assert (tmp_path / "log.txt").read_text() == "line\n"
+    nudges = [m for m in loop.session.messages if "not run it successfully" in (m.text or "")]
+    assert len(nudges) == 2  # the rest of the attempts ask the model
+
+
+def test_the_model_can_verify_a_script_that_needs_arguments(tmp_path: Path) -> None:
+    run = _python_or_skip()
+    source = "import sys\nsys.exit(0 if sys.argv[1:] else 'a name is required')\n"
+    script = [
+        LLMResult(tool_calls=[_c("w1", "write_file", path="edit.py", content=source)]),
+        LLMResult(text="done"),  # the harness runs it without arguments: refused
+        LLMResult(text="done"),  # so the model is asked
+        LLMResult(tool_calls=[_c("r1", "bash", command=f"{run} name")]),
+        LLMResult(text="done"),
+    ]
+    loop = _loop(_ScriptedProvider(script), tmp_path)
+    result = asyncio.run(loop.arun_turn("make edit.py"))
+    assert result.stop_reason == "completed"
+    ran = [m for m in loop.session.messages if "[harness] I ran" in (m.text or "")]
+    assert len(ran) == 1
