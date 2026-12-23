@@ -29507,10 +29507,10 @@ Context. A served run ends by a line in the say inbox (ADR-0264), and the turn t
 stop: it saves what the run learned. The vessel does not know when that turn is done, so it goes on sending
 perceptions, and the loop folded each into the turn at its next boundary. That is new input, so the model
 answered it, and the run is over only when the turn that read the line ends. Measured on development homes over
-three days: 34 stops of homes with one Mind whose host had finished stopping; a perception came after that point
-in 21 of them, and in all 21 the model went on. Its session then lasted 39 s (median) after the finished stop,
-against 13 s without one; the longest was 497 s. Homes with a Mind per character: 70 stops, 5 of them with such
-a perception, all 5 went on.
+three days: 35 stops of homes with one Mind reached the last step of their save. 143 perceptions entered these
+turns before that step. After it one came in 19 of them, and in 18 the model went on with tools: 22 s (median)
+to the end, against 11 s without one, and at most 287 s against 17 s. Homes with a Mind per character: 69 such
+stops, 4 with a perception after the save, and all 4 went on.
 
 Decision.
 
