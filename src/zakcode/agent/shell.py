@@ -32,27 +32,29 @@ class Step(NamedTuple):
 
 
 #: What may stand in front of a command, runs it as it is and ends with its exit status, with those
-#: of its options whose value is the next word.
+#: of its options whose value is the next word. ``setsid`` does not always wait for it.
 _FRONTS: dict[str, frozenset[str]] = {
     ".": frozenset(),
     "command": frozenset(),
-    "env": frozenset({"-u", "-C"}),
-    "nice": frozenset({"-n"}),
+    "env": frozenset({"-u", "-C", "--unset", "--chdir"}),
+    "nice": frozenset({"-n", "--adjustment"}),
     "nohup": frozenset(),
     "source": frozenset(),
-    "stdbuf": frozenset({"-i", "-o", "-e"}),
-    "sudo": frozenset({"-u", "-g"}),
-    "time": frozenset({"-f", "-o"}),
-    "timeout": frozenset({"-k", "-s"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "sudo": frozenset({"-u", "-g", "--user", "--group"}),
+    "time": frozenset({"-f", "-o", "--format", "--output"}),
+    "timeout": frozenset({"-k", "-s", "--kill-after", "--signal"}),
     # Ways to run a tool that the project or a cache holds.
     "bundle exec": frozenset(),
-    "bunx": frozenset(),
-    "npm exec": frozenset(),
-    "npx": frozenset({"-p"}),
-    "pnpm dlx": frozenset(),
+    "bunx": frozenset({"-p", "--package"}),
+    "npm exec": frozenset({"-w", "--package", "--prefix", "--workspace"}),
+    "npx": frozenset({"-p", "-w", "--package", "--prefix", "--workspace"}),
+    "pnpm dlx": frozenset({"--package"}),
     "pnpm exec": frozenset(),
-    "uvx": frozenset({"-p", "--from", "--with"}),
+    "uvx": frozenset({"-p", "--from", "--python", "--with"}),
 }
+#: These only look a command up.
+_NO_FRONTS = frozenset({"command -v", "command -V"})
 #: ``X=1`` in front of a command, or PowerShell's ``$env:X="1"``.
 _ASSIGNMENT = re.compile(r"(?:\$env:)?\w+=.*", re.DOTALL)
 #: The words that open a compound command, each with the one that closes it.
@@ -76,6 +78,8 @@ _SUBSTITUTIONS = ("$(", "<(", ">(")
 
 _POWERSHELLS = frozenset({"powershell", "pwsh"})
 _SHELLS = _POWERSHELLS | {"bash", "dash", "ksh", "sh", "zsh"}
+#: PowerShell's options whose value is the next word. ``-ep`` and ``-Exec`` are one of them.
+_POWERSHELL_VALUES = re.compile(r"-(?:config|cus|e|if|inp|o|psc|set|w)\w*|-version")
 #: Behind these the shell runs nothing more.
 _EXITS = ("exec", "exit", "return")
 
@@ -195,10 +199,12 @@ def steps(command: str) -> list[Step]:
         found = _until(pending, None)
     except (IndexError, RecursionError):
         parts = [[_bare(word) for word in part.split()] for part in _OPERATOR.split(command)]
-        return [Step(words, False) for part in parts if (words := _behind_the_front(part))]
+        return [Step(words, False) for part in parts if (words := behind_the_front(part))]
     for i, step in enumerate(found):
-        if step.words[0] in _EXITS and not _fails(step):
-            return found[: i + 1] + _unproven(found[i + 1 :])  # `exit 0; pytest`
+        if step.words[0] in _EXITS and step.words != ["exec"] and not _fails(step):
+            if step.words[0] == "exec":
+                step = Step(behind_the_front(step.words[1:]) or step.words, step.proven)
+            return [*found[:i], step, *_unproven(found[i + 1 :])]  # `exit 0; pytest`
     return found
 
 
@@ -309,10 +315,12 @@ def _command(pending: _Pieces) -> list[Step]:
         _until(pending, ("operator", ")"))
         if pending and pending[0] == ("word", "{"):  # `f() { ...; }`
             return _unproven(_compound(pending))
-    words = _behind_the_front(words)
+    words = behind_the_front(words)
+    if words[1:] and _name(words[0]) in _POWERSHELLS:
+        return _run_by_powershell(words[1:])
     if words and _name(words[0]) in _SHELLS:
         for i, option in enumerate(words[:-1]):
-            if re.fullmatch(r"-\w*c|(?i:-command)", option):  # `bash -lc "a; b"`
+            if re.fullmatch(r"-\w*c", option):  # `bash -lc "a; b"`
                 return _run_by_a_shell(words[: i + 1], words[i + 1])
     found = [Step(words + inputs, True)] if words else []
     if script and _runs_what_it_reads(words):
@@ -322,9 +330,15 @@ def _command(pending: _Pieces) -> list[Step]:
 
 def _run_by_a_shell(words: list[str], line: str) -> list[Step]:
     """The commands of ``line``, which the shell ``words`` runs: ``bash -e`` as if by ``set -e``."""
-    if _name(words[0]) in _POWERSHELLS or not _stops(words):
-        return steps(line)
-    return steps("set -e\n" + line)[1:]
+    return steps("set -e\n" + line)[1:] if _stops(words) else steps(line)
+
+
+def _run_by_powershell(words: list[str]) -> list[Step]:
+    """All that follows the options is one line, with or without ``-Command`` or ``-File``."""
+    at = 0
+    while at < len(words) and words[at].startswith("-"):
+        at += 2 if _POWERSHELL_VALUES.fullmatch(words[at].lower()) else 1
+    return steps(" ".join(words[at:]))
 
 
 def _stops(words: list[str]) -> bool:
@@ -355,14 +369,14 @@ def _compound(pending: _Pieces) -> list[Step]:
     return found if opening == "{" else _unproven(found)
 
 
-def _behind_the_front(words: list[str]) -> list[str]:
+def behind_the_front(words: list[str]) -> list[str]:
     """The command that ``words`` run, without what stands in front of it."""
     while words:
         names = [_name(word) for word in words[:2]]
         front = " ".join(names) if " ".join(names) in _FRONTS else names[0]
         if _ASSIGNMENT.fullmatch(words[0]):
             words = words[1:]
-        elif front in _FRONTS and words[1:2] not in (["-v"], ["-V"]):  # `command -v` looks it up
+        elif front in _FRONTS and " ".join([front, *words[1:2]]) not in _NO_FRONTS:
             words = words[len(front.split()) :]
             while words and words[0].startswith("-"):
                 words = words[2 if words[0] in _FRONTS[front] else 1 :]
