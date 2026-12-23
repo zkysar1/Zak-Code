@@ -635,6 +635,10 @@ class SayInboxPrompter:
     ask-mode deployment degrades to exactly the old behavior, just ``timeout``
     later.
 
+    ``stop`` is the Stop of a turn that ends on the interrupt file. The turn's own watcher
+    looks for that file too, and whoever comes first takes it, so a prompt that finds it
+    sets the Stop: the file asks the turn to end, not only this one call (ADR-0462).
+
     ``waiting`` is told ``True`` as a prompt starts and ``False`` once it ends,
     however it ends: the server's chat list marks the chat meanwhile, so a page
     showing another chat can say that this one waits (ADR-0362).
@@ -646,6 +650,7 @@ class SayInboxPrompter:
         *,
         publish: Callable[[Any], Any] | None = None,
         waiting: Callable[[bool], None] | None = None,
+        stop: asyncio.Event | None = None,
         timeout: float = APPROVAL_TIMEOUT_SECONDS,
         poll: float = 0.3,
     ) -> None:
@@ -655,6 +660,7 @@ class SayInboxPrompter:
         self._interrupt = interrupt_path(workspace_root)
         self._publish = publish
         self._waiting = waiting
+        self._stop = stop
         self._timeout = timeout
         self._poll = poll
 
@@ -673,6 +679,9 @@ class SayInboxPrompter:
             deadline = loop.time() + self._timeout
             while loop.time() < deadline:
                 if take_interrupt(self._interrupt):
+                    if self._stop is not None:
+                        self._stop.set()
+                        await asyncio.sleep(self._poll)  # the turn is cancelled here
                     return PermissionOutcome.DENY_ONCE
                 text = read_say(self._inbox)
                 if text is not None:
@@ -1572,7 +1581,7 @@ def create_app(
             started_chats.add(session_id)
         await _release_agent(agent)
 
-    def _inbox_prompter(session_id: str) -> SayInboxPrompter:
+    def _inbox_prompter(session_id: str, stop: asyncio.Event | None = None) -> SayInboxPrompter:
         # Every server-run turn can have its escalations answered through the ONE
         # contract (the workspace say inbox) — previously these turns had no
         # prompter at all, so `ask` mode denied with nobody asked. The request is
@@ -1581,6 +1590,7 @@ def create_app(
             resolved_settings.workspace_root,
             publish=event_bus_registry.get_or_create(session_id).publish,
             waiting=lambda waiting: _approval_waits(session_id, waiting),
+            stop=stop,
         )
 
     @app.post("/chat")
@@ -3129,7 +3139,7 @@ def create_app(
         interrupt_fp = interrupt_path(resolved_settings.workspace_root)
         take_interrupt(interrupt_fp)  # a signal predating this turn has nothing to stop
         try:
-            agent = _turn_agent(session, None, _inbox_prompter(session.id))
+            agent = _turn_agent(session, None, _inbox_prompter(session.id, stop))
             turn_agents[session.id] = agent  # what a late page asks of the turn (ADR-0363)
             message: str
             if wakeup:
@@ -3628,6 +3638,14 @@ def create_app(
         """True while the ending has an open window."""
         return run_ending_until is not None
 
+    def _ending_window_closed() -> bool:
+        """True once the ending's time is up. A window of no length bounds nothing by itself."""
+        return (
+            run_ending_until is not None
+            and _ending_grace() > 0
+            and time.monotonic() >= run_ending_until
+        )
+
     def _begin_run_ending() -> None:
         """Queue the configured line through the say inbox and open the ending window.
 
@@ -3798,7 +3816,8 @@ def create_app(
 
         A chat turn waits on its own Stop in place of the `.interrupt` file, and only a
         `POST /interrupt` naming its chat sets it (ADR-0327), so a signal raised through the file
-        alone never reached it. The cap ends a turn through here as well (ADR-0446).
+        alone never reached it. The cap ends a turn through here as well (ADR-0446), and so does
+        an ending whose window has closed (ADR-0462).
         """
         for stop in list(turn_stops.values()):
             stop.set()
@@ -3844,11 +3863,9 @@ def create_app(
         vessel down with no run end ever reported. A ``/run/stop`` window on a capless
         run had no watcher at all.
 
-        That interrupt reaches a ``POST /chat`` or ``POST /chat/stream`` turn only where the
-        cap lands: the end of this function, and the end of the loop below. The two overrun
-        branches below write the file alone, which such a turn never reads, so one still
-        running when a ``/run/stop`` window closes (the spend gate's soft trip opens the same
-        window) is not interrupted by them.
+        A ``POST /chat`` or ``POST /chat/stream`` turn never reads the file, so each place that
+        writes it here sets the Stop of every turn in flight too, and so does the end of the loop
+        below, which can notice first (ADR-0446, ADR-0462).
 
         The window is SHARED, never restarted: a cap landing inside a ``/run/stop``
         window cannot buy the turn a second grace. A ZERO-length window bounds nothing
@@ -3872,11 +3889,7 @@ def create_app(
             if turn_deadline is not None and time.monotonic() >= turn_deadline:
                 break
             # The ending: check overrun.
-            if (
-                run_ending_until is not None
-                and _ending_grace() > 0
-                and time.monotonic() >= run_ending_until
-            ):
+            if _ending_window_closed():
                 taken = "taken" if run_ending_taken else "never taken"
                 logger.warning(
                     "run ending ran past its %.0fs window (%s) — interrupting the running turn",
@@ -3885,6 +3898,7 @@ def create_app(
                 )
                 _abandon_run_ending()
                 request_interrupt(interrupt_path(resolved_settings.workspace_root))
+                _set_every_turn_stop()
                 return
         if run_stop_reason is None:
             run_stop_reason = "duration_cap"
@@ -4020,11 +4034,16 @@ def create_app(
             # A human ending the run is a DIFFERENT story from the clock running out,
             # and the digest is written from this.
             run_stop_reason = "stopped"
-        if run_stop_reason == "duration_cap":
+        if run_stop_reason == "duration_cap" or _ending_window_closed():
             # A `POST /chat` turn does not park the beat loop as a say turn does, so the loop can
-            # notice the cap before the watcher's tick, leave, and cancel the watcher above with
-            # that turn still running. It is ended here (ADR-0446).
+            # notice the cap, or that the ending's window closed, before the watcher's tick, leave,
+            # and cancel the watcher above with that turn still running. It is ended here
+            # (ADR-0446, ADR-0462).
             _set_every_turn_stop()
+        # An interrupt still on disk has no turn left to stop: no say turn runs once the loop has
+        # left, and a chat turn never reads the file. The first permission prompt of the next run
+        # would take it as a "no" (ADR-0462).
+        take_interrupt(interrupt_path(resolved_settings.workspace_root))
         await _end_run()
 
     consumer_tasks: list[asyncio.Task[None]] = []
@@ -4215,12 +4234,19 @@ def create_app(
         return await _request_run_stop(reason)
 
     async def _request_run_stop(reason: str) -> dict[str, Any]:
-        """The ending ``POST /run/stop`` asks for, also started by the spend gate's soft trip."""
+        """The ending ``POST /run/stop`` asks for, also started by the spend gate's soft trip.
+
+        The first reason wins (ADR-0047), also when the first was the clock's. A stop that lands
+        while a run wraps up after its cap must not rename that ending: only a ``duration_cap``
+        is kept across a restart on the same boot (ADR-0256), so under another name the
+        restarted process would open the run again (ADR-0462).
+        """
         nonlocal run_stop_reason
         if run_ended.is_set():
             return {"stopping": False, "ended": True, "reason": run_stop_reason}
         if not run_stopping.is_set():
-            run_stop_reason = reason
+            if run_stop_reason is None:
+                run_stop_reason = reason
             # A human ending the run IS the host's stop. Begin it before the loop
             # winds down so the mind consolidates and hands off, rather than being
             # cancelled mid-thought; `_graceful_stop_budget` holds the door for it.
