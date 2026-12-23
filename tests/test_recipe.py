@@ -1803,6 +1803,8 @@ def test_the_shell_or_interpreter_saying_it_found_nothing_is_no_run(
         ("python3 edit.py", "/bin/sh: 1: nopy: not found"),
         ("cd sub && python3 edit.py", "edit.py: line 2: cd: nosuch: No such file or directory"),
         ("cd sub && python3 edit.py", "bash: line 1: cd: nosuch: No such file or directory"),
+        ("python3 edit.py", "/usr/bin/python3: No module named edit"),
+        ("python3 edit.py && cd build", _SH + "cd: build: No such file or directory"),
     ],
 )
 def test_a_failure_of_the_script_itself_is_a_run(command: str, output: str) -> None:
@@ -1810,6 +1812,77 @@ def test_a_failure_of_the_script_itself_is_a_run(command: str, output: str) -> N
     _observe(cursor, "touch edit.py")
     _observe(cursor, command, is_error=True, output=output)
     assert cursor.already_ran("edit.py") is True
+
+
+#: What a script that starts another program can print, word for word what the shell or the
+#: interpreter says of a script it could not start.
+_CHILD_LINES = [
+    "bash: line 1: python3: command not found",
+    "/usr/bin/python3: can't open file '/w/tools/edit.py': [Errno 2] No such file or directory",
+    "bash: line 1: cd: app: No such file or directory",
+]
+
+
+@pytest.mark.parametrize("output", _CHILD_LINES)
+@pytest.mark.parametrize("background", [False, True])
+def test_a_command_that_succeeded_did_run_its_script(output: str, background: bool) -> None:
+    command = "cd app && python3 edit.py"
+    if background:
+        cursor = _in_background(command, [("completed", 0, output)])
+    else:
+        cursor = RecipeCursor(enabled=True)
+        _observe(cursor, "touch edit.py")
+        _observe(cursor, command, output=output)
+    assert cursor.needs_verification() is False
+    assert cursor.already_ran("edit.py") is True
+
+
+@pytest.mark.parametrize("command", ["node edit.js | tail -3", "node edit.js || true"])
+def test_node_that_finds_no_entry_script_ran_nothing(command: str) -> None:
+    output = (
+        "Error: Cannot find module '/w/edit.js'\n  code: 'MODULE_NOT_FOUND',\n  requireStack: []"
+    )
+    cursor = RecipeCursor(enabled=True)
+    _observe(cursor, "touch edit.js")
+    _observe(cursor, command, output=output)
+    assert cursor.already_ran("edit.js") is False
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("path", "tail", "command"),
+    [
+        # The folder change stands behind the run.
+        ("edit.py", "", "python3 edit.py && cd build && ls || true"),
+        ("edit.py", "", "python3 edit.py && cd build && cat edit.py || true"),
+        # The script's own children complain in the shell's and the interpreter's words.
+        ("app/edit.py", "run(['bash', '-c', 'cd app'])", "cd app && python3 edit.py"),
+        ("edit.py", "run(['bash', '-c', 'PATH=/nonexistent python3 -V'])", "python3 edit.py"),
+        ("edit.py", "run([sys.executable, 'tools/edit.py'])", "python3 edit.py"),
+        ("edit.py", "run([sys.executable, '-m', 'edit'], cwd='/')", "python3 edit.py"),
+    ],
+)
+def test_a_script_that_ran_is_not_taken_for_one_that_never_started(
+    tmp_path: Path, path: str, tail: str, command: str, streaming: bool
+) -> None:
+    if shutil.which("python3") is None or os.name == "nt":
+        pytest.skip("needs python3 and a POSIX shell")
+    log = tmp_path / "log.txt"
+    source = "import sys\nfrom subprocess import run\n"
+    source += f"open({str(log)!r}, 'a').write('line\\n')\n{tail}\n"
+    script = [
+        LLMResult(tool_calls=[_c("w1", "write_file", path=path, content=source)]),
+        LLMResult(tool_calls=[_c("r1", "bash", command=command)]),
+        LLMResult(text="done"),
+    ]
+    loop = _loop(_ScriptedProvider(script), tmp_path)
+    if streaming:
+        events = _drain_stream(loop, "make it")
+        reason = next(e for e in events if isinstance(e, AgentDone)).stop_reason
+    else:
+        reason = asyncio.run(loop.arun_turn("make it")).stop_reason
+    assert reason == "completed"
+    assert log.read_text() == "line\n"
 
 
 def test_a_timed_out_run_is_a_run_and_a_refused_call_is_not() -> None:
@@ -1907,6 +1980,17 @@ def test_a_background_attempt_that_never_started_leaves_the_script_its_run() -> 
     cursor = _in_background("cd / && python3 edit.py", [("completed", 2, output)])
     assert cursor.needs_verification() is True
     assert cursor.unrun_target() == "edit.py"
+
+
+def test_a_background_attempt_that_never_started_does_not_hide_an_earlier_run() -> None:
+    output = "/usr/bin/bash: line 1: cd: nosuch: No such file or directory"
+    cursor = RecipeCursor(enabled=True, background_run=lambda _: ("completed", 1, output))
+    _observe(cursor, "touch edit.py")
+    _observe(cursor, "python3 edit.py", is_error=True, output="Traceback")
+    command = "cd nosuch && python3 edit.py"
+    _observe(cursor, command, background=True, task_id=_TASK, exit_code=None)
+    assert cursor.needs_verification() is True
+    assert cursor.unrun_target() is None
 
 
 def test_a_background_run_must_print_a_demanded_output() -> None:

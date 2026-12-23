@@ -320,28 +320,40 @@ _NO_SUCH_MODULE = re.compile(r"(?:specification for|No module named) '?([\w.]+)"
 _CD_AND = re.compile(r"(?:^|&&)\s*cd\s+(['\"]?)([^'\"&|;]+?)\1\s*&&")
 
 
-def _never_started(statements: list[str], base: str, output: str) -> bool:
+def _status_is_own(statements: list[str], base: str) -> bool:
+    """Whether a command that ended with exit code 0 can only have done so by running ``base``."""
+    last = statements[-1] if statements else ""
+    return bool(_executed_targets(last, {base})) and not {"|", "||", "&"} & set(_tokenize(last))
+
+
+def _never_started(statements: list[str], base: str, output: str, *, failed: bool) -> bool:
     """Whether the one run of ``base`` in a command did not start, by the command's own output.
 
     A mistyped path, folder or interpreter runs nothing, so the script's first run is still to
-    come (ADR-0455). Only the shell's or the interpreter's own words count. In doubt it ran: also
-    when the command tries it more than once, as in ``py a.py || python3 a.py``.
+    come (ADR-0455). Only the shell's or the interpreter's own words count, and a program the
+    script starts can use the same ones. So a command that ended with exit code 0 did run it, unless
+    that code can be another command's. In doubt it ran: also when the command tries it more than
+    once, as in ``py a.py || python3 a.py``.
     """
+    if not failed and _status_is_own(statements, base):
+        return False
     tries = [
-        (statement, seg[0].strip("'\""))
+        (statement, seg)
         for statement in statements
         for seg in _segments(statement)
         if _executed_targets(" ".join(seg), {base})
     ]
     if len(tries) != 1:
         return False
-    statement, head = tries[0]
+    statement, seg = tries[0]
+    head = seg[0].strip("'\"")
     if f"The term '{head}' is not recognized" in output:  # PowerShell
         return True
     named = re.compile(rf"(?:^|[\s'\"\\/]){re.escape(base)}(?:['\":\s]|$)")
     if "requireStack: []" in output:  # node, whose entry script is not there
         return any(named.search(m) for m in re.findall(r"Cannot find module (.*)", output))
-    folders = [m[1] for m in _CD_AND.findall(statement)]
+    # Only a folder change before the run can keep it from starting.
+    folders = [m[1] for m in _CD_AND.findall(statement[: statement.find(base)])]
     for line in _LAUNCHER_LINE.findall(output):
         no_head = re.match(rf"(?:line )?\d+: {re.escape(head)}: ", line)
         if (no_head or named.search(line)) and _NOT_THERE.search(line):
@@ -349,7 +361,7 @@ def _never_started(statements: list[str], base: str, output: str) -> bool:
         if any(f"cd: {folder}: " in line for folder in folders):
             return True
         module = _NO_SUCH_MODULE.search(line)
-        if module and module[1].rsplit(".", 1)[-1] + ".py" == base:
+        if "-m" in seg and module and module[1].rsplit(".", 1)[-1] + ".py" == base:
             return True
     return False
 
@@ -896,8 +908,9 @@ class RecipeCursor:
         self._ran: set[str] = set()  # basenames run since their last write, however it ended
         self._asked: set[str] = set()  # those of them the model has been asked about since
         #: Commands sent to the background, by task id: the command (None once a script was written
-        #: after it started, so it cannot speak for the suite) and the basenames its end can prove.
-        self._background: dict[str, tuple[str | None, set[str]]] = {}
+        #: after it started, so it cannot speak for the suite), the basenames its end can prove, and
+        #: those of them that no earlier command had run.
+        self._background: dict[str, tuple[str | None, set[str], set[str]]] = {}
         #: What those that still run hold up for now, read afresh each time the turn wants to end.
         self._alive: set[str] = set()
         self._suite_alive = False
@@ -1018,11 +1031,13 @@ class RecipeCursor:
                 executed: set[str] = set()
                 for part in _counted_parts(statements):
                     executed |= _executed_targets(part, self._targets)
+                ran_before = set(self._ran)
                 executed &= self._note_runs(statements, result)
                 data = result.data or {}
                 if data.get("background"):
                     # Answered before the command ended: judged when the turn wants to (ADR-0455).
-                    self._background[str(data.get("task_id"))] = (command, executed)
+                    first = executed - ran_before
+                    self._background[str(data.get("task_id"))] = (command, executed, first)
                     continue
                 self._credit(command, executed, result.output or "")
 
@@ -1039,7 +1054,11 @@ class RecipeCursor:
         for statement in statements:
             named |= _executed_targets(statement, self._targets)
         output = result.output or ""
-        ran = {base for base in named if not _never_started(statements, base, output)}
+        ran = {
+            base
+            for base in named
+            if not _never_started(statements, base, output, failed=result.is_error)
+        }
         self._ran |= ran
         self._asked -= ran
         return ran
@@ -1049,8 +1068,8 @@ class RecipeCursor:
         self._verified.discard(base)
         self._ran.discard(base)
         self._asked.discard(base)
-        for task_id, (_, executed) in self._background.items():
-            self._background[task_id] = (None, executed - {base})
+        for task_id, (_, executed, first) in self._background.items():
+            self._background[task_id] = (None, executed - {base}, first - {base})
 
     def _judge_background(self) -> None:
         """Ask how each command sent to the background stands, now that the turn wants to end.
@@ -1061,7 +1080,7 @@ class RecipeCursor:
         """
         self._alive = set()
         self._suite_alive = False
-        for task_id, (command, executed) in list(self._background.items()):
+        for task_id, (command, executed, first) in list(self._background.items()):
             seen = self._background_run(task_id) if self._background_run is not None else None
             status, code, output = seen or ("unknown", None, "")
             if status == "running":
@@ -1071,8 +1090,8 @@ class RecipeCursor:
                 continue
             del self._background[task_id]
             statements = _statements(command or "")
-            never = {b for b in executed if _never_started(statements, b, output)}
-            self._ran -= never
+            never = {b for b in executed if _never_started(statements, b, output, failed=code != 0)}
+            self._ran -= never & first
             if status != "completed" or code == 0:
                 self._credit(command, executed - never, output)
 

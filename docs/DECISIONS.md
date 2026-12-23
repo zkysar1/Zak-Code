@@ -29475,8 +29475,10 @@ Decision.
   again: a model that checked the result instead has nothing new to say to a second one.
 - An attempt that never started is not a run (`_never_started`): a call the tool refused, which has no
   exit code, or one where the shell or the interpreter itself says that it found no such script,
-  folder or command. The harness then still gives the script its run. A command that tries the script
-  more than once is taken to have run it.
+  folder or command. The harness then still gives the script its run. A script's own children print
+  the same words, so they are not believed when the command ended with exit code 0 and that code can
+  only be the run's own (`_status_is_own`), and a `cd` counts only when it stands before the run. A
+  command that tries the script more than once is taken to have run it.
 - A run in the background is no failure while it goes on: starting a server and leaving it running is
   ordinary work. For a command the shell tool runs in the background, or moves there at its timeout,
   the task table is asked when the turn wants to end (`_judge_background`). Still running: it holds
@@ -29497,7 +29499,10 @@ one in the shell tool's background counts if it fails only after the turn ended.
 
 Not done. A script run through another script (`tool.sh` that calls `tool.py`), behind `VAR=x` or
 `timeout 60`, on a line inside a loop, or in a here-document fed to a shell is still not seen as
-run. The harness may then run it, once instead of three times. An attempt stopped by `test -f x &&`
+run. The harness may then run it, once instead of three times. A script is also still run again when
+one of its children prints such a line about the same script or interpreter and the exit code does not
+settle it: the script failed, or the code is another command's (`| tail`, `|| true`, a later line).
+An attempt stopped by `test -f x &&`
 or by a missing PowerShell script leaves no such words and is taken for a run.
 
 The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last
