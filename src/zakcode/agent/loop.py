@@ -2970,6 +2970,19 @@ def _unexecuted_tool_results(tool_calls: list[ToolCall], reason: str, marker: st
     )
 
 
+#: What a call of a cut-off batch is answered with when it has no result (ADR-0456): it may have
+#: started, it only reads, or it never started.
+_CUT_OFF_RUNNING = (
+    "Interrupted: the turn was cut off before this call gave a result. It may have done all, some "
+    "or none of its work. Check its effects before repeating it."
+)
+_CUT_OFF_READ = (
+    "Interrupted: the turn was cut off before this call gave a result. It only reads, so it is "
+    "safe to run again."
+)
+_CUT_OFF_BEFORE = "Not executed: the turn was cut off before this call started."
+
+
 def _denial_remedy(tier: PermissionTier | None) -> str:
     """Name the concrete way to grant a denied tool, keyed by its required permission tier.
 
@@ -7760,6 +7773,8 @@ class AgentLoop:
                     )
 
         # 3. Execute (registry.execute wraps any failure into an error ToolResult).
+        if self.session.open_batch is not None:
+            self.session.open_batch.running = True  # cut off now, it may have run (ADR-0456)
         tool_res = await self.registry.execute(call.name, arguments, ctx)
         if (
             not tool_res.is_error
@@ -8203,6 +8218,7 @@ class AgentLoop:
                         data={"plan_first": True},
                     )
                 )
+            self._hold_result(blocks[-1])
         return Message.tool_results(blocks)
 
     def _turn_is_deep(self, user_text: str, hint: str | None) -> bool:
@@ -8285,7 +8301,7 @@ class AgentLoop:
         self._note("intervention", "request anchor closed at the conclusion", kind="plan")
         return True
 
-    def _is_read_only_safe(self, call: ToolCall) -> bool:
+    def _is_read_only_safe(self, call: ToolCall | ToolUseBlock) -> bool:
         """Whether ``call`` may join a concurrent batch.
 
         Requires BOTH a ``READ_ONLY_SAFE`` concurrency class AND a ``READ_ONLY``
@@ -8301,6 +8317,54 @@ class AgentLoop:
             and tool.spec.concurrency is ConcurrencyClass.READ_ONLY_SAFE
             and tool.spec.required_permission is PermissionTier.READ_ONLY
         )
+
+    def _hold_result(self, block: ToolResultBlock) -> None:
+        """Keep a finished call's result until its whole batch enters the history (ADR-0456).
+
+        The session is saved with it when this call or the next can change something, so whatever
+        kills the process, there is at most ONE call nobody can speak for: the first without a
+        result. A row of calls that only read is not worth a save each; reading again is harmless.
+        """
+        batch = self.session.open_batch
+        if batch is None:
+            return
+        batch.results.append(block)
+        batch.running = False
+        done = len(batch.results)
+        this_and_next = self.session.messages[-1].tool_uses[done - 1 : done + 1]
+        if len(this_and_next) == 2 and not all(map(self._is_read_only_safe, this_and_next)):
+            self._persist()
+
+    def _close_cut_off_batch(self) -> None:
+        """Answer the calls of a batch that a turn was cut off in, each with what is known about it
+        (ADR-0456).
+
+        Runs when a turn unwinds, and at the start of the next one for a process that was killed.
+        A call that finished keeps its result. Of the others only the first can have started: a
+        batch with a call that can change something runs in order on both paths, and
+        :meth:`_hold_result` saved what came before such a call.
+        """
+        batch = self.session.open_batch
+        self.session.open_batch = None
+        uses = self.session.messages[-1].tool_uses if self.session.messages else []
+        if batch is None or not uses:
+            return
+        blocks = batch.results[: len(uses)]
+        finished = len(blocks)
+        for index, use in enumerate(uses[finished:]):
+            if self._is_read_only_safe(use):
+                known = _CUT_OFF_READ
+            elif index == 0 and batch.running:
+                known = _CUT_OFF_RUNNING
+            else:
+                known = _CUT_OFF_BEFORE
+            blocks.append(
+                ToolResultBlock(
+                    tool_use_id=use.id, output=known, is_error=True, data={"interrupted": True}
+                )
+            )
+        self.session.add_message(Message.tool_results(blocks))
+        logger.info("turn cut off in a tool batch: finished=%d of=%d", finished, len(uses))
 
     async def _execute_batch(
         self, calls: list[ToolCall], ctx: ToolContext, *, restrict_to: set[str] | None = None
@@ -8325,6 +8389,7 @@ class AgentLoop:
             blocks = []
             for call in calls:
                 blocks.append(await self._execute_tool_call(call, ctx, restrict_to=restrict_to))
+                self._hold_result(blocks[-1])
         return blocks
 
     def _refuse_plan_only(
@@ -8490,19 +8555,20 @@ class AgentLoop:
         for c in tool_calls:
             if c is not call:
                 blocks.append(await self._execute_tool_call(c, ctx, restrict_to=restrict_to))
-                continue
-            blocks.append(
-                ToolResultBlock(
-                    tool_use_id=call.id,
-                    output=(
-                        "Not executed: a newer zakcode build is installed, so this session "
-                        "is restarting into it at this skill boundary; the restarted process "
-                        f"makes this {shown} call first (ADR-0101)."
-                    ),
-                    is_error=True,
-                    data={"restart": True},
+            else:
+                blocks.append(
+                    ToolResultBlock(
+                        tool_use_id=call.id,
+                        output=(
+                            "Not executed: a newer zakcode build is installed, so this session "
+                            "is restarting into it at this skill boundary; the restarted process "
+                            f"makes this {shown} call first (ADR-0101)."
+                        ),
+                        is_error=True,
+                        data={"restart": True},
+                    )
                 )
-            )
+            self._hold_result(blocks[-1])
         self.session.add_message(Message.tool_results(blocks))
         self.restart_continuation = (
             f"Call {shown} now. That call was not executed: a newer zakcode build was "
@@ -9031,18 +9097,10 @@ class AgentLoop:
             await lease.acquire()
         try:
             return await self._run_turn(user_text, written_by)
-        except asyncio.CancelledError as exc:
-            # Cancellation is a control signal, not a stop reason. The session has
-            # only ever been mutated + persisted at message boundaries (see
-            # _run_turn), so on-disk state is consistent here. Best-effort persist
-            # once more, swallowing a save error so the original CancelledError is
-            # what propagates, then re-raise.
-            self._status_leave_turn(exc)
-            with contextlib.suppress(Exception):
-                self._persist()
-            raise
         except BaseException as exc:
-            self._status_leave_turn(exc)  # an unwinding turn must not stay "working" (ADR-0266)
+            # Cancellation is a control signal, not a stop reason, and a crash is not one either:
+            # the session is left whole and saved, and the exception goes on.
+            self._unwind_turn(exc)
             raise
         finally:
             self._complete_transcript()  # the record holds the whole turn (ADR-0206)
@@ -9507,6 +9565,19 @@ class AgentLoop:
             return None
         return BusyLease(busy_path(self.workspace_root), self.session.id)
 
+    def _unwind_turn(self, exc: BaseException) -> None:
+        """Leave the session whole, and saved, when a turn unwinds by ``exc``. Never raises, so
+        ``exc`` is what the caller of the turn sees.
+
+        The calls of a batch the turn was cut off in are answered first (ADR-0456), so the turn's
+        end is kept after them and not between a call and its answer.
+        """
+        with contextlib.suppress(Exception):
+            self._close_cut_off_batch()
+        self._status_leave_turn(exc)
+        with contextlib.suppress(Exception):
+            self._persist()
+
     def _status_leave_turn(self, exc: BaseException) -> None:
         """Close the live status file's turn when the turn unwinds by ``exc`` (ADR-0266).
 
@@ -9520,8 +9591,8 @@ class AgentLoop:
         page reopened later draws it too (ADR-0361). Any other exception keeps none here: the say
         consumer that catches it publishes the turn's end itself, and keeps that one.
 
-        Called from the ``except`` clauses of :meth:`arun_turn` and :meth:`astream_turn`,
-        never from their ``finally``: there the only view of an in-flight exception is
+        Runs in the ``except`` clauses of :meth:`arun_turn` and :meth:`astream_turn`,
+        never in their ``finally``: there the only view of an in-flight exception is
         ``sys.exc_info()``, and that also reports an exception the CALLER is handling, so a
         turn run from inside an ``except`` block would read as an error when it ended well.
         """
@@ -9905,6 +9976,7 @@ class AgentLoop:
         # once the busy lease is held, so the streamed twin measures the same span and
         # neither includes lease wait.
         turn_started = time.monotonic()
+        self._close_cut_off_batch()  # a killed process left it open (ADR-0456)
         await self._fire_session_start_once()
         self._elide_ended_skill_bodies()  # before the compactor measures (ADR-0045)
         self._compact_due = None  # a lookup loop's compaction is for its own turn (ADR-0422)
@@ -11742,6 +11814,7 @@ class AgentLoop:
         try:
             # duration_s span — see _run_turn (buffered twin): started once the lease is held.
             turn_started = time.monotonic()
+            self._close_cut_off_batch()  # a killed process left it open (ADR-0456)
             await self._fire_session_start_once()
             self._elide_ended_skill_bodies()  # before the compactor measures (ADR-0045)
             self._compact_due = None  # ADR-0422 — see _run_turn (buffered twin)
@@ -13787,6 +13860,7 @@ class AgentLoop:
                     else:
                         block = await self._execute_tool_call(call, ctx, restrict_to=restrict_now)
                     result_blocks.append(block)
+                    self._hold_result(block)
                     yield AgentToolResult(
                         tool_use_id=block.tool_use_id,
                         output=block.output,
@@ -13955,18 +14029,11 @@ class AgentLoop:
                     yield AgentStatus(
                         message="note: summary near — asked to write down what was read"
                     )
-        except asyncio.CancelledError as exc:
-            # Cancellation is a control signal, not a stop reason. State has only
-            # been mutated + persisted at message boundaries, so it is consistent.
-            # Best-effort persist (swallow save errors) then re-raise so the
-            # CancelledError propagates rather than becoming a normal AgentDone.
-            self._status_leave_turn(exc)
-            with contextlib.suppress(Exception):
-                self._persist()
-            raise
         except BaseException as exc:
-            # Includes GeneratorExit: a consumer that closes the stream mid-turn.
-            self._status_leave_turn(exc)  # an unwinding turn must not stay "working" (ADR-0266)
+            # Cancellation is a control signal, not a stop reason: it is raised again, and never
+            # becomes a normal AgentDone. So is GeneratorExit, a consumer that closes the stream
+            # mid-turn, and so is a crash.
+            self._unwind_turn(exc)
             raise
         finally:
             self._reply_parts = None  # a Stop mid-reply saves none of it (ADR-0363)
