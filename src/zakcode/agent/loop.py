@@ -8000,6 +8000,14 @@ class AgentLoop:
                 return ToolCall(id=call_id, name=tool.spec.name, arguments=arguments)
         return None
 
+    def _background_run(self, task_id: str) -> tuple[str, int | None, str] | None:
+        """How a background command stands: status, exit code, output so far (ADR-0455)."""
+        task = self.background_tasks.get(task_id)
+        if task is None:
+            return None
+        status, code = self.background_tasks.status(task)
+        return status, code, self.background_tasks.output(task)
+
     async def _try_harness_verify(
         self, cursor: RecipeCursor, ctx: ToolContext
     ) -> tuple[ToolCall, ToolResultBlock] | None:
@@ -10106,6 +10114,7 @@ class AgentLoop:
             # ADR-0141 (amended): a run "scoped" to every test file the workspace holds ran
             # the whole suite. Read on demand, only when a scoped green run is recorded.
             test_file_census=lambda: workspace_test_files(self.workspace_root),
+            background_run=self._background_run,
         )
         # Project-verifier gate (R1): inert unless a verify command is configured; arms only when
         # this turn actually changes code, then requires the project's checks to pass before
@@ -11944,6 +11953,7 @@ class AgentLoop:
                 # ADR-0141 (amended): a run "scoped" to every test file the workspace holds ran
                 # the whole suite. Read on demand, only when a scoped green run is recorded.
                 test_file_census=lambda: workspace_test_files(self.workspace_root),
+                background_run=self._background_run,
             )
             # Project-verifier gate (R1): inert unless a verify command is configured; arms only
             # when this turn actually changes code, then requires the project's checks to pass

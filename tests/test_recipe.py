@@ -1599,9 +1599,6 @@ def test_a_run_on_the_last_line_of_the_writing_command_verifies(command: str) ->
         "touch edit.py\necho 'first\npython3 edit.py'",
         # The status is the last command's, so a failed run would look the same.
         "touch edit.py\npython3 edit.py\necho done",
-        # Started in the background: the shell answers 0 before the script ends.
-        "touch edit.py\npython3 edit.py &",
-        "touch edit.py\npython3 edit.py & echo started",
     ],
 )
 def test_a_command_that_does_not_prove_the_run_does_not_verify(command: str) -> None:
@@ -1613,7 +1610,7 @@ def test_a_command_that_does_not_prove_the_run_does_not_verify(command: str) -> 
 
 @pytest.mark.parametrize(
     "command",
-    ["python3 edit.py\necho done", "python3 edit.py &\necho started", "python3 edit.py &"],
+    ["python3 edit.py\necho done", "cd . &\npython3 edit.py\necho done"],
 )
 def test_a_run_on_the_first_line_is_held_to_the_same_rule(command: str) -> None:
     cursor = RecipeCursor(enabled=True)
@@ -1628,6 +1625,23 @@ def test_a_run_on_the_first_line_is_held_to_the_same_rule(command: str) -> None:
     ['& "C:\\py\\python.exe" "edit.py"', 'python3 edit.py "a & b"', "python3 edit.py 2>&1"],
 )
 def test_an_ampersand_that_starts_no_background_run_keeps_the_proof(command: str) -> None:
+    cursor = RecipeCursor(enabled=True)
+    _observe(cursor, "touch edit.py")
+    _observe(cursor, command)
+    assert cursor.needs_verification() is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 edit.py &",
+        "python3 edit.py > log.txt 2>&1 &\nsleep 1; cat log.txt",
+        "python3 edit.py > log.txt 2>&1 & echo started",
+        "cd .\npython3 edit.py > log.txt 2>&1 &",
+    ],
+)
+def test_a_run_the_shell_put_in_the_background_holds_no_turn(command: str) -> None:
+    # A server, say. Nothing here can tell whether it still runs, so it is no reason to ask.
     cursor = RecipeCursor(enabled=True)
     _observe(cursor, "touch edit.py")
     _observe(cursor, command)
@@ -1827,33 +1841,124 @@ def test_a_script_that_ran_is_asked_about_once_until_it_runs_again() -> None:
     assert "other.py" in cursor.nudge()
 
 
-@pytest.mark.parametrize("run", ["python3 edit.py", "uv run pytest"])
-@pytest.mark.parametrize(("code", "proven"), [(0, True), (2, False)])
-def test_a_background_run_proves_only_what_its_end_shows(run: str, code: int, proven: bool) -> None:
-    cursor = RecipeCursor(enabled=True)
-    _observe(cursor, "touch edit.py")
-    started = _r("x", output="moved to the background")
-    started.data = {"background": True, "task_id": "012345678"}
-    cursor.observe([_c("x", "bash", command=run)], [started])
-    assert cursor.needs_verification() is True
-    if run.startswith("python3"):
-        assert cursor.already_ran("edit.py") is True
-        assert 'TaskOutput(task_id="012345678"' in cursor.nudge()
-    waited = _r("t", is_error=code != 0, output="[task 012345678] status: completed")
-    waited.data = {"task_id": "012345678", "status": "completed", "exit_code": code}
-    cursor.observe([_c("t", "TaskOutput", task_id="012345678")], [waited])
-    assert cursor.needs_verification() is not proven
+_TASK = "012345678"
 
 
-def test_a_background_run_does_not_prove_a_script_written_after_it_started() -> None:
-    cursor = RecipeCursor(enabled=True)
+def _in_background(command: str, seen: list[Any], **kw: Any) -> RecipeCursor:
+    """A cursor whose turn wrote edit.py and sent ``command`` to the background. ``seen`` holds
+    what the task table says of it: (status, exit code, output), or None for a task it lacks."""
+    cursor = RecipeCursor(enabled=True, background_run=lambda task_id: seen[-1], **kw)
     _observe(cursor, "touch edit.py")
-    _observe(cursor, "python3 edit.py", background=True, task_id="012345678")
-    _observe(cursor, "sed -i s/a/b/ edit.py")
-    waited = _r("t")
-    waited.data = {"task_id": "012345678", "status": "completed", "exit_code": 0}
-    cursor.observe([_c("t", "TaskOutput", task_id="012345678")], [waited])
+    _observe(cursor, command, background=True, task_id=_TASK, exit_code=None)
+    return cursor
+
+
+@pytest.mark.parametrize("command", ["python3 edit.py", "uv run pytest"])
+@pytest.mark.parametrize(
+    ("seen", "holds"),
+    [
+        (("running", None, ""), False),
+        (("completed", 0, ""), False),
+        (("completed", 2, ""), True),
+        # Stopped by the model, or gone without a trace: neither says that the script failed.
+        (("killed", 143, ""), False),
+        (("killed", None, ""), False),
+        (("lost", None, ""), False),
+        (None, False),
+    ],
+)
+def test_a_background_run_is_judged_when_the_turn_wants_to_end(
+    command: str, seen: Any, holds: bool
+) -> None:
+    cursor = _in_background(command, [seen])
+    assert cursor.needs_verification() is holds
+    assert cursor.needs_verification() is holds  # asking twice changes nothing
+
+
+def test_a_run_that_was_alive_is_judged_again_once_it_ended() -> None:
+    seen: list[Any] = [("running", None, "")]
+    cursor = _in_background("python3 edit.py", seen)
+    assert cursor.needs_verification() is False
+    seen.append(("completed", 2, "Traceback"))
     assert cursor.needs_verification() is True
+    assert cursor.unrun_target() is None  # it ran: the harness does not run it again
+    assert "edit.py has run" in cursor.nudge()
+    assert cursor.can_nudge() is False
+
+
+def test_a_live_run_holds_no_other_script_back() -> None:
+    cursor = _in_background("python3 edit.py", [("running", None, "")])
+    _observe(cursor, "touch other.py")
+    assert cursor.needs_verification() is True
+    assert cursor.unrun_target() == "other.py"
+    assert "other.py" in cursor.nudge()
+
+
+def test_a_background_run_says_nothing_of_a_script_written_after_it_started() -> None:
+    for seen in (("running", None, ""), ("completed", 0, "")):
+        for command in ("python3 edit.py", "uv run pytest"):
+            cursor = _in_background(command, [seen])
+            _observe(cursor, "sed -i s/a/b/ edit.py")
+            assert cursor.needs_verification() is True
+
+
+def test_a_background_attempt_that_never_started_leaves_the_script_its_run() -> None:
+    output = "/usr/bin/python3: can't open file '//edit.py': [Errno 2] No such file or directory"
+    cursor = _in_background("cd / && python3 edit.py", [("completed", 2, output)])
+    assert cursor.needs_verification() is True
+    assert cursor.unrun_target() == "edit.py"
+
+
+def test_a_background_run_must_print_a_demanded_output() -> None:
+    seen: list[Any] = [("running", None, "starting")]
+    cursor = _in_background("python3 edit.py", seen, acceptance="ready")
+    assert cursor.needs_verification() is True
+    seen.append(("running", None, "starting\nready"))
+    assert cursor.needs_verification() is False
+
+
+_SERVER = "import time\nopen('up.txt', 'a').write('up\\n')\ntime.sleep(60)\n"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("source", "call", "reason"),
+    [
+        # A server left running, and one that was moved to the background at its timeout.
+        (_SERVER, {"run_in_background": True}, "completed"),
+        (_SERVER, {"timeout": 1}, "completed"),
+        ("open('up.txt', 'a').write('up\\n')\n", {"run_in_background": True}, "completed"),
+        (
+            "open('up.txt', 'a').write('up\\n')\nraise SystemExit(2)\n",
+            {"run_in_background": True},
+            "recipe_stalled",
+        ),
+    ],
+)
+def test_a_turn_with_a_background_run_ends_as_the_run_stands(
+    tmp_path: Path, source: str, call: dict[str, Any], reason: str, streaming: bool
+) -> None:
+    run = _python_or_skip()
+    wait = "until [ -s up.txt ]; do sleep 0.05; done; sleep 0.5"
+    script = [
+        LLMResult(tool_calls=[_c("w1", "write_file", path="edit.py", content=source)]),
+        LLMResult(tool_calls=[_c("r1", "bash", command=run, **call)]),
+        LLMResult(tool_calls=[_c("r2", "bash", command=wait)]),
+        LLMResult(text="done"),
+    ]
+    loop = _loop(_ScriptedProvider(script), tmp_path)
+    try:
+        if streaming:
+            events = _drain_stream(loop, "make edit.py")
+            ended = next(e for e in events if isinstance(e, AgentDone)).stop_reason
+        else:
+            ended = asyncio.run(loop.arun_turn("make edit.py")).stop_reason
+        assert ended == reason
+        assert (tmp_path / "up.txt").read_text() == "up\n"  # nobody ran it a second time
+        asked = [m for m in loop.session.messages if "edit.py has run" in (m.text or "")]
+        assert len(asked) == (0 if reason == "completed" else 1)
+    finally:
+        asyncio.run(loop.background_tasks.kill_all())
 
 
 def test_the_model_can_verify_a_script_that_needs_arguments(tmp_path: Path) -> None:

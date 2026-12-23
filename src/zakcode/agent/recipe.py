@@ -285,15 +285,24 @@ def _statements(command: str) -> list[str]:
     return [s.strip() for s in statements if s.strip()]
 
 
-def _answering_part(statements: list[str]) -> str:
-    """The part of a command whose exit status is the command's own: its last statement.
+def _counted_parts(statements: list[str]) -> list[str]:
+    """The parts of a successful command in which a run counts.
 
-    What a ``&`` puts in the background is left out: the shell answers before that ends.
+    That is the last statement, whose exit status is the command's own, and whatever a ``&`` puts
+    in the background: the shell cannot say how that ends, and a server left running is no
+    failure. A run before the last statement may have failed unseen (ADR-0455).
     """
-    tokens = _tokenize(statements[-1]) if statements else []
-    if "&" in tokens:
-        tokens = tokens[len(tokens) - tokens[::-1].index("&") :]
-    return " ".join(tokens)
+    parts: list[str] = []
+    rest: list[str] = []
+    for statement in statements:
+        rest = []
+        for token in _tokenize(statement):
+            if token == "&":
+                parts.append(" ".join(rest))
+                rest = []
+            else:
+                rest.append(token)
+    return [*parts, " ".join(rest)]
 
 
 #: A line in which a shell or an interpreter speaks for itself: ``/usr/bin/bash: line 1: ...``,
@@ -867,6 +876,7 @@ class RecipeCursor:
         attempt_cap: int = 3,
         acceptance: str | None = None,
         test_file_census: Callable[[], Collection[str] | None] | None = None,
+        background_run: Callable[[str], tuple[str, int | None, str] | None] | None = None,
     ) -> None:
         self.enabled = enabled
         self.attempt_cap = max(0, attempt_cap)
@@ -874,6 +884,9 @@ class RecipeCursor:
         #: ADR-0141 (amended 2026-09-26): the test files the workspace holds, read on demand —
         #: a run "scoped" to every one of them ran the whole suite. ``None`` = no census.
         self._test_file_census = test_file_census
+        #: How a background command stands, by task id: its status, exit code and output so far
+        #: (ADR-0455). ``None`` for a task it does not know.
+        self._background_run = background_run
         self.wrote_runnable = False  # a runnable script was created/edited this turn
         self.nudges = 0  # verification attempts spent (nudges + harness runs) toward the cap
         self._targets: set[str] = set()  # basenames of runnable scripts written this turn
@@ -885,6 +898,9 @@ class RecipeCursor:
         #: Commands sent to the background, by task id: the command (None once a script was written
         #: after it started, so it cannot speak for the suite) and the basenames its end can prove.
         self._background: dict[str, tuple[str | None, set[str]]] = {}
+        #: What those that still run hold up for now, read afresh each time the turn wants to end.
+        self._alive: set[str] = set()
+        self._suite_alive = False
         self.harness_runs = 0  # how many harness-issued verification runs were issued
         # A green run of a recognized test runner (pytest/unittest/jest/...) verifies the
         # written code THROUGH its tests — the modules are imported, never named as execution
@@ -904,10 +920,12 @@ class RecipeCursor:
         * EVERY runnable written this turn has been run successfully (per-target — so writing
           two files and running only one does not mark the whole turn verified; the gate keeps
           its 'run what you wrote' promise across multiple files).
+
+        A run that is still going in the background counts for as long as it does (ADR-0455).
         """
-        if self._suite_verified:
+        if self._suite_verified or self._suite_alive:
             return True
-        return bool(self._targets) and self._targets <= self._verified
+        return bool(self._targets) and self._targets <= self._verified | self._alive
 
     @property
     def written_paths(self) -> list[str]:
@@ -931,9 +949,6 @@ class RecipeCursor:
                 continue
             command = call.arguments.get("command") if call.name in _RUN_TOOLS else None
             statements = _statements(command) if isinstance(command, str) else []
-            if call.name == "TaskOutput":
-                self._observe_background_end(result)
-                continue
             if result.is_error:
                 self._note_runs(statements, result)
                 # A failed run verifies nothing — EXCEPT a usage refusal: an
@@ -999,12 +1014,14 @@ class RecipeCursor:
                 # that merely names it). With an acceptance string, the run output must ALSO
                 # contain it (catches "exits 0 but prints the wrong thing"); without one,
                 # exit-0 suffices.
-                # Only a run the exit status can speak for: see _answering_part (ADR-0455).
-                executed = _executed_targets(_answering_part(statements), self._targets)
+                # Only a run the exit status can speak for: see _counted_parts (ADR-0455).
+                executed: set[str] = set()
+                for part in _counted_parts(statements):
+                    executed |= _executed_targets(part, self._targets)
                 executed &= self._note_runs(statements, result)
                 data = result.data or {}
                 if data.get("background"):
-                    # Answered before the command ended: TaskOutput shows how it did (ADR-0455).
+                    # Answered before the command ended: judged when the turn wants to (ADR-0455).
                     self._background[str(data.get("task_id"))] = (command, executed)
                     continue
                 self._credit(command, executed, result.output or "")
@@ -1035,16 +1052,29 @@ class RecipeCursor:
         for task_id, (_, executed) in self._background.items():
             self._background[task_id] = (None, executed - {base})
 
-    def _observe_background_end(self, result: ToolResultBlock) -> None:
-        """Credit a background command once TaskOutput shows that it ended well."""
-        data = result.data or {}
-        task_id = str(data.get("task_id"))
-        if data.get("exit_code") is None or task_id not in self._background:
-            return
-        command, executed = self._background.pop(task_id)
-        self._asked -= executed
-        if data["exit_code"] == 0:
-            self._credit(command, executed, result.output or "")
+    def _judge_background(self) -> None:
+        """Ask how each command sent to the background stands, now that the turn wants to end.
+
+        One that still runs is no failure, a server say, so it holds nothing back while it runs.
+        One that ended by itself counts by its exit code, like any other. What cannot be told (the
+        model stopped it, or the task table does not know it) counts as it did before ADR-0455.
+        """
+        self._alive = set()
+        self._suite_alive = False
+        for task_id, (command, executed) in list(self._background.items()):
+            seen = self._background_run(task_id) if self._background_run is not None else None
+            status, code, output = seen or ("unknown", None, "")
+            if status == "running":
+                if self.acceptance is None or self.acceptance in output:
+                    self._alive |= executed
+                self._suite_alive |= self._suite_is_green(command, output)
+                continue
+            del self._background[task_id]
+            statements = _statements(command or "")
+            never = {b for b in executed if _never_started(statements, b, output)}
+            self._ran -= never
+            if status != "completed" or code == 0:
+                self._credit(command, executed - never, output)
 
     def _credit(self, command: str | None, executed: set[str], output: str) -> None:
         """Count a command that ended without an error: ``executed`` are the scripts it proves.
@@ -1065,15 +1095,18 @@ class RecipeCursor:
         # measured over six probe runs in which nearly every pytest invocation was piped).
         # Where the status is not the runner's, the verdict is read from the text instead,
         # and a text carrying no verdict credits nothing.
-        if (
+        if command is not None and self._suite_is_green(command, output):
+            self._suite_verified = True
+            if not _suite_run_is_scoped(command) or self._selection_is_the_suite(command):
+                self._suite_unscoped = True
+
+    def _suite_is_green(self, command: str | None, output: str) -> bool:
+        return (
             self.acceptance is None
             and command is not None
             and _runs_test_suite(command)
             and _suite_run_is_green(command, output)
-        ):
-            self._suite_verified = True
-            if not _suite_run_is_scoped(command) or self._selection_is_the_suite(command):
-                self._suite_unscoped = True
+        )
 
     def _selection_is_the_suite(self, command: str) -> bool:
         """Whether a run that narrowed itself to test FILES named every test file the workspace
@@ -1122,6 +1155,7 @@ class RecipeCursor:
         :attr:`verified` property. (``wrote_runnable`` implies ``_targets`` is non-empty, so
         this is the old ``not (_targets <= _verified)`` plus the green-suite short-circuit.)
         """
+        self._judge_background()
         return self.enabled and self.wrote_runnable and not self.verified
 
     def can_nudge(self) -> bool:
@@ -1145,14 +1179,15 @@ class RecipeCursor:
     def pending_target(self) -> str | None:
         """The most-recently-written runnable script still needing verification, else None."""
         for path in reversed(self._abs_targets):
-            if os.path.basename(path) not in self._verified:
+            if os.path.basename(path) not in self._verified | self._alive:
                 return path
         return None
 
     def unrun_target(self) -> str | None:
         """The newest written script that is neither verified nor run yet: the harness's to run."""
         for path in reversed(self._abs_targets):
-            if os.path.basename(path) not in self._verified and not self.already_ran(path):
+            base = os.path.basename(path)
+            if base not in self._verified | self._alive and not self.already_ran(path):
                 return path
         return None
 
@@ -1168,7 +1203,7 @@ class RecipeCursor:
         """The newest unverified script the model still has something to be told about."""
         for path in reversed(self._abs_targets):
             base = os.path.basename(path)
-            if base not in self._verified and base not in self._asked:
+            if base not in self._verified | self._alive | self._asked:
                 return path
         return None
 
@@ -1220,16 +1255,8 @@ class RecipeCursor:
         self.nudges += 1
         target = self._target_to_ask() or self.pending_target()
         base = os.path.basename(target or "")
-        running = [task_id for task_id, (_, ran) in self._background.items() if base in ran]
         if target is not None and self.already_ran(target):
             self._asked.add(base)
-        if running:
-            message = (
-                f"{base} was started in the background and nothing shows yet how it ended. Do not "
-                f'start it again: call TaskOutput(task_id="{running[-1]}", timeout=600000) to see '
-                "it end. If it is meant to keep running, check that it works and say so."
-            )
-        elif target is not None and self.already_ran(target):
             message = (
                 f"{base} has run, but nothing shows that it worked: it failed, "
                 "or the exit status was another command's. If it failed, fix the file. Then, and "
