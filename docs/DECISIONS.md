@@ -16227,6 +16227,9 @@ in flight, and only inside the window; after the grace nothing retries.
 
 **Amended by ADR-0374 (2026-11-07):** point 5 and the closing paragraph are done: `run_stop_agent` is removed and `run_stop_message` is the only ending. A stale `ZAKCODE_RUN_STOP_AGENT` is ignored, with a warning at start when no message is set.
 
+**Amended by ADR-0457 (2026-12-23):** point 2 is read off the turn that took the line, whichever door
+that turn came by. A line refused as a command ends the wait at once, and is not DONE.
+
 ## ADR-0265: no fresh-eyes review after an operator-only command arrives mid-turn
 
 Status: accepted. 2026-09-28.
@@ -29443,3 +29446,46 @@ another process serves the workspace (ADR-0320); the sub-agent loop never consum
 the exactly-once read-then-delete. The streaming twin delivers and announces it too.
 ``tests/test_server_consumer.py``: a blank slot, a byte-order mark alone, a
 directory and a UTF-16 file start no turn on any beat.
+
+## ADR-0457: a run's ending rests on the turn that took its line
+
+Status: accepted. 2026-12-23. ADR-0264's rule (its point 2) stands; the server now follows it.
+
+Context. A run that is asked to stop queues the configured line (`run_stop_message`) and waits for it
+inside a window. It is done when the turn that took the line ended `completed`. The server kept a
+turn's stop reason on two roads only: a say turn that sent its end, and one that was interrupted. On
+every other road an earlier turn's reason stayed, and the check read that one. Reproduced, after one
+ordinary turn that had completed:
+- the turn that took the line crashed, and the log said `run ending: completed`;
+- the line was refused as a command, so no turn ran at all, and the log said the same;
+- a `POST /chat` or `POST /chat/stream` turn read the line between two of its steps, then crashed or
+  was stopped, and the log said the same.
+
+In a run with no earlier turn the opposite happened: such a chat turn read the line, did the work and
+completed, nothing was recorded, and the run stayed open until its window closed.
+
+A permission prompt gave one more. It reads its answer from the same slot, holds what is no answer, and
+puts that back once it is over. The server took the empty slot for a line that had been read, so when
+the turn that had asked completed, the run ended with its line never given to any turn.
+
+Decision.
+- The server keeps how its newest turn ended, whichever door it came by, and forgets the one before as
+  a turn starts. A turn that ends without saying how leaves nothing, and nothing is not `completed`.
+- An empty slot is not read as TAKEN while a permission prompt waits, or while a line it held is on its
+  way back.
+- A configured line that is refused as a command ends the wait at once, with the warning
+  `run ending: the configured line was refused (<why>)` and no `completed`. No turn will ever act on
+  it, so there is nothing to wait for.
+- A turn that took the line and crashed is not DONE, as ADR-0264 says of `provider_error`.
+
+What it costs. A run whose ending crashed waits for the rest of its window, where it used to end at once
+under a false `completed`.
+
+Not done. A line that is refused inside a running turn (a skill no person may invoke, read between two
+steps) is told to whoever watches, and that turn's own end still decides. Nothing sends the line again
+after a crash.
+
+The proof. `tests/test_run_ending_own_turn.py`: a turn that crashed on the line; a chat turn, buffered
+and streamed, that did the work, crashed or was stopped; a refused line, the same line refused before
+the ending opened, and another line refused inside the window; and a line that a permission prompt
+held, which gets its own turn before the run ends.

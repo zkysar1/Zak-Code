@@ -945,6 +945,10 @@ def create_app(
     # honors the SAME per-session reservation (in addition to its per-connection guard),
     # so a WS turn cannot overlap another WS client's or a REST turn on one session.
     inflight: set[str] = set()
+    # How the newest turn here ended, whichever door it came by; None from its start until it says.
+    # One that ends without saying (a crash, a refused command, a client that went away) leaves
+    # None, never the reason of the turn before it. The run ending's DONE check reads it (ADR-0457).
+    last_turn_stop_reason: str | None = None
     # The Stop of each turn POST /chat and POST /chat/stream run, by session: POST /interrupt
     # naming the session sets it (ADR-0327). The say consumer's turns watch the workspace's
     # `.interrupt` file instead, as they always have.
@@ -1515,12 +1519,14 @@ def create_app(
     def _claim_session(session: Session) -> asyncio.Event:
         """Reserve a session for a turn, or 409 if one is already in flight. Hands back the
         turn's Stop, which ``POST /interrupt`` naming the session sets (ADR-0327)."""
+        nonlocal last_turn_stop_reason
         if session.id in inflight:
             raise HTTPException(
                 status_code=409,
                 detail=f"a turn is already running for session {session.id!r}",
             )
         inflight.add(session.id)
+        last_turn_stop_reason = None
         stop = turn_stops[session.id] = asyncio.Event()
         return stop
 
@@ -1585,6 +1591,7 @@ def create_app(
 
     @app.post("/chat")
     async def chat(request: ChatRequest) -> ChatResponse:
+        nonlocal last_turn_stop_reason
         from zakcode.events import (
             AgentDone,
             AgentStatus,
@@ -1657,6 +1664,7 @@ def create_app(
                     )
                 )
                 raise
+            last_turn_stop_reason = result.stop_reason
             # arun_turn and not astream_turn: only the buffered turn carries seam B (best-of-N).
             # So the turn reaches the bus once it is done, in the order a streamed turn's frames
             # would have: each reply's text, then its tool calls each with its result.
@@ -1715,7 +1723,7 @@ def create_app(
         turn_agents[session.id] = agent  # every event of its turn reaches the bus (ADR-0363)
 
         async def event_source() -> AsyncIterator[dict[str, str]]:
-            from zakcode.events import AgentStatus
+            from zakcode.events import AgentDone, AgentStatus
 
             turn: asyncio.Task[None] | None = None
             watcher: asyncio.Task[None] | None = None
@@ -1745,8 +1753,11 @@ def create_app(
                 stopped = object()
 
                 async def run() -> None:
+                    nonlocal last_turn_stop_reason
                     try:
                         async for event in agent.astream_turn(slash.turn_text or request.message):
+                            if isinstance(event, AgentDone):
+                                last_turn_stop_reason = event.stop_reason
                             # Tee into the watch bus (P0-3) BEFORE the turn-driver gets it.
                             # suppress: the read-only fan-out must NEVER break the turn stream.
                             # get_or_create returns an OPEN bus (a closed one is replaced), so
@@ -3070,11 +3081,6 @@ def create_app(
         """
         return nudge_pending(nudge_path(resolved_settings.workspace_root))
 
-    # The last AgentDone.stop_reason seen from any turn — used by the DONE check
-    # in the host-neutral ending path.  Declared here (before _run_turn_for_say)
-    # so mypy can resolve the nonlocal binding.
-    last_turn_stop_reason: str | None = None
-
     #: Whether this server restarts into a newer build installed under it (ADR-0333). Never on a
     #: run a host manages (any ending configured): its build and its clocks are the host's.
     follows_new_builds = on_new_build is not None and not (
@@ -3121,6 +3127,7 @@ def create_app(
                 WatchMarkerRequest(event="user_message", text=fired_line(text) if wakeup else text)
             )
         inflight.add(session.id)
+        last_turn_stop_reason = None
         # The turn's own Stop, which `POST /interrupt` naming this chat sets, as it sets a
         # `POST /chat` turn's (ADR-0336). The `.interrupt` file stays the workspace's unaddressed
         # signal, the one `zakcode interrupt` and a cockpit's Esc write.
@@ -3150,6 +3157,8 @@ def create_app(
                     for refused in refusal_events(slash):
                         with contextlib.suppress(Exception):
                             bus.publish(refused)
+                    if text.strip() == _own_line():
+                        _refuse_run_ending(slash.notice)
                     return
                 # A dispatched skill turn keeps its provenance frame at the very START of the
                 # message — that position IS the signal (see Agent.compose_skill_turn) — so a
@@ -3418,6 +3427,8 @@ def create_app(
     # Whether THIS process removed its own line from the slot at an overrun. An empty slot after
     # that is our doing, never evidence that the agent read the line.
     run_ending_retracted = False
+    # Whether the line was refused as a command, so no turn will ever act on it (ADR-0457).
+    run_ending_refused = False
     # When the ending opened (monotonic): what the ``taken`` and ``completed`` log lines count from.
     run_ending_opened_at: float | None = None
 
@@ -3704,10 +3715,11 @@ def create_app(
         consumed by a turn (between-turn poll or mid-turn delivery); either way, the inbox is
         now empty or holds someone else's text.  Only once the line was WRITTEN: before that,
         an empty slot or a different say is the operator's traffic, not evidence that our line
-        was read.
+        was read.  Nor is it while a permission prompt waits: the prompt reads its answer from
+        the same slot, holds what is no answer, and puts it back once it is over (ADR-0457).
         """
         nonlocal run_ending_taken
-        if run_ending_taken or run_ending_retracted:
+        if run_ending_taken or run_ending_retracted or approvals_waiting or _REQUEUE_TASKS:
             return
         if run_ending_until is None or not run_ending_written:
             return
@@ -3743,6 +3755,14 @@ def create_app(
         # The only trace a completed ending leaves. Without it a count of completed endings was
         # the endings that began minus the overruns, which a restart or a torn-down host corrupts.
         logger.info("run ending: completed after %.1fs", _run_ending_age())
+
+    def _refuse_run_ending(why: str) -> None:
+        """End the wait for an ending whose line was refused: there is nothing to wait for, and
+        nothing was completed. Outside an ending it is a person's line, and changes nothing."""
+        nonlocal run_ending_refused
+        if run_ending_until is not None:
+            run_ending_refused = True
+            logger.warning("run ending: the configured line was refused (%s)", why)
 
     def _retract_own_line() -> bool:
         """Delete the pending say only when it holds exactly our line; True when it did.
@@ -3782,15 +3802,15 @@ def create_app(
         """Whether the say consumer gets another beat.
 
         While the ending window is open we keep beating, bounded BOTH ways: the DONE check
-        (the line taken, its turn completed, nothing in flight) ends the wait early, and the
-        window ends it at all. A wedged mind can never hold a paid vessel open, which is why
-        the window is checked FIRST. With no window open the consumer beats until a stop is
-        requested.
+        (the line taken, its turn completed, nothing in flight) or a refused line ends the wait
+        early, and the window ends it at all. A wedged mind can never hold a paid vessel open,
+        which is why the window is checked FIRST. With no window open the consumer beats until a
+        stop is requested.
         """
         if run_ending_until is not None:
             if time.monotonic() >= run_ending_until:
                 return False
-            return not run_ending_done
+            return not (run_ending_done or run_ending_refused)
         return not run_stopping.is_set()
 
     def _set_every_turn_stop() -> None:
