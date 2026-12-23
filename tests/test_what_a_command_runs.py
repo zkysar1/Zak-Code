@@ -12,6 +12,7 @@ import itertools
 import os
 import random
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -315,7 +316,7 @@ def _counted(command: str) -> set[str]:
 )
 def test_a_script_counts_if_the_shell_ran_it(command: str, ran: str, tmp_path: Path) -> None:
     _workspace(tmp_path)
-    command = command.replace("{here}", str(tmp_path))
+    command = command.replace("{here}", shlex.quote(str(tmp_path)))
     path = f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"
     end = subprocess.run(
         ["bash", "-c", command],
