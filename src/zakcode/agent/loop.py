@@ -1565,6 +1565,8 @@ def _ends_on_plan_status(text: str) -> bool:
     return _PLAN_STATUS_RE.search(text.rstrip()[-400:]) is not None
 
 
+#: What the trace says when a finish is the end of an operator's stop (ADR-0464).
+_STOP_DONE_NOTE = "the operator's stop is done: no finish gate asked for more"
 #: Deferral rail (ADR-0117): the completion's conclusion leaves part of the request for LATER
 #: — "will enable further debugging in a future session", "remains unresolved", "still
 #: present, but now debuggable", "to be addressed in a follow-up". The field turn of
@@ -3476,6 +3478,8 @@ class AgentLoop:
         # An operator-only command reached this turn MID-TURN (ADR-0265): the turn now runs
         # the operator's control input, so no fresh-eyes review may reopen its finished plan.
         self._turn_operator_command = False
+        # Whether an operator's command stood this session's loop down THIS turn (ADR-0464).
+        self._turn_stood_down = False
         self._turn_plan_judged = False
         # The model response the last applied ``step_done`` came from (ADR-0416). Every call of a
         # response is written before any result comes back, so a response closes one step at
@@ -6866,6 +6870,33 @@ class AgentLoop:
         ran = {block.tool_use_id for block in blocks if not block.is_error}
         return any(self._is_wakeup_call(call) and call.id in ran for call in calls)
 
+    def _note_stood_down(
+        self, calls: Sequence[ToolCall], blocks: Sequence[ToolResultBlock]
+    ) -> None:
+        """Mark that an operator's command stood the session's loop down (ADR-0464).
+
+        ``ScheduleWakeup`` with ``stop: true`` cancels the wake-up that would bring the loop back,
+        and a host's stop command makes that call when its work is saved. Only in a turn an
+        operator-only command opened or entered, and only when the call ran without an error: a
+        host's own gate may refuse it while the loop still runs.
+        """
+        if not (
+            self._turn_operator_command
+            or (self._turn_skill or "").lower() in self._user_only_skills()
+        ):
+            return
+        ran = {block.tool_use_id for block in blocks if not block.is_error}
+        if any(
+            self._is_wakeup_call(call) and call.arguments.get("stop") is True and call.id in ran
+            for call in calls
+        ):
+            self._turn_stood_down = True
+
+    def _stop_is_done(self) -> bool:
+        """True when a finish in this turn is the end of an operator's stop (ADR-0464): the loop
+        was stood down in it and nothing armed a wake-up since."""
+        return self._turn_stood_down and self.wakeup_slot.pending() is None
+
     def _note_plan_gate_wait(self, ignore: Sequence[Task]) -> None:
         """Say on the trace that the plan gate let a finish through because the batch before
         it armed a wake-up (ADR-0452; a gate that decides says so, ADR-0204)."""
@@ -9697,6 +9728,7 @@ class AgentLoop:
         if text is None:
             return None
         self._loop_floor = False  # a person has spoken (ADR-0421)
+        self._turn_stood_down = False  # and is owed an answer (ADR-0464)
         if text.startswith("/") and self._compose_skill is not None:
             return await self._deliver_midturn_skill(text, source=source)
         self.session.add_message(
@@ -9738,6 +9770,7 @@ class AgentLoop:
         if text is None:
             return None
         self._loop_floor = False  # a person has spoken (ADR-0421)
+        self._turn_stood_down = False  # and is owed an answer (ADR-0464)
         self.session.add_message(
             Message.user(_MIDTURN_NUDGE_FRAME.format(text=text), written_by="said")
         )
@@ -10161,6 +10194,7 @@ class AgentLoop:
             user_text
         )  # a ceremony plan is not judged (ADR-0059)
         self._turn_operator_command = False  # ADR-0265: per turn
+        self._turn_stood_down = False  # ADR-0464: per turn
         self._loop_floor = False  # ADR-0421: per turn
         self._turn_plan_judged = False  # judged decomposition (ADR-0050): once per turn
         self._say_waited = 0  # task-boundary say hold (ADR-0052): per-turn
@@ -10731,6 +10765,29 @@ class AgentLoop:
                 # hook's refusal passes the floor on it, in _fire_turn_end (ADR-0421).
                 if continued_answer or len(result.text.strip()) > _LOOP_PROSE_CAP:
                     self._loop_floor = True
+                # The operator's stop is done (ADR-0464): no gate below sends this reply back to
+                # work. The TURN_END hook still decides whether the turn ends.
+                if self._stop_is_done():
+                    self._note("notice", _STOP_DONE_NOTE, kind="stop_done")
+                    if not result.text:
+                        self._refund_iteration()
+                    prompt = await self._fire_turn_end(
+                        "completed",
+                        iterations=iterations,
+                        veto_count=turn_end_vetoes,
+                        turn_assistant=turn_assistant,
+                        stuck_took_action=stuck.took_action,
+                        replied=bool(result.text.strip()),
+                    )
+                    if prompt is None:
+                        stop_reason = "completed"
+                        break
+                    turn_end_vetoes += 1
+                    self._persist()
+                    last_signature = None
+                    repeat_count = 0
+                    stuck.reset()
+                    continue
                 # Recipe gate: a create-and-run turn may not end until the written file
                 # has actually been run successfully. Nudge the model to verify; give up
                 # gracefully (recipe_stalled) once the attempt cap is hit.
@@ -11577,6 +11634,7 @@ class AgentLoop:
             # ADR-0452: remember a batch that left a wake-up armed, so the finish right after it
             # reads as a wait on that wake-up at the plan gate.
             last_armed = self._batch_armed_wakeup(result.tool_calls, result_blocks)
+            self._note_stood_down(result.tool_calls, result_blocks)
             self._harvest_skill_invocations(result.tool_calls, result_blocks, skills_invoked)
             # If the whole batch was denied/vetoed, no work happened — refund the unit.
             if self._batch_did_no_work(result_blocks):
@@ -11999,6 +12057,7 @@ class AgentLoop:
                 user_text
             )  # a ceremony plan is not judged (ADR-0059)
             self._turn_operator_command = False  # ADR-0265: per turn
+            self._turn_stood_down = False  # ADR-0464: per turn
             self._loop_floor = False  # ADR-0421: per turn
             self._turn_plan_judged = False  # judged decomposition (ADR-0050): once per turn
             self._say_waited = 0  # task-boundary say hold (ADR-0052): per-turn
@@ -12952,6 +13011,28 @@ class AgentLoop:
                     # A full answer passes the floor to the loop (ADR-0421): see the buffered twin.
                     if continued_answer or len(assistant_text.strip()) > _LOOP_PROSE_CAP:
                         self._loop_floor = True
+                    if self._stop_is_done():  # ADR-0464 — see the buffered twin
+                        self._note("notice", _STOP_DONE_NOTE, kind="stop_done")
+                        if not assistant_text:
+                            self._refund_iteration()
+                        prompt = await self._fire_turn_end(
+                            "completed",
+                            iterations=iterations,
+                            veto_count=turn_end_vetoes,
+                            turn_assistant=turn_assistant,
+                            stuck_took_action=stuck.took_action,
+                            replied=bool(assistant_text.strip()),
+                        )
+                        if prompt is None:
+                            stop_reason = "completed"
+                            break
+                        turn_end_vetoes += 1
+                        self._persist()
+                        last_signature = None
+                        repeat_count = 0
+                        stuck.reset()
+                        yield AgentStatus(message=self._veto_status())
+                        continue
                     if cursor.needs_verification():
                         if not cursor.can_nudge():
                             # ADR-0244 — see the buffered twin.
@@ -13883,6 +13964,7 @@ class AgentLoop:
                 )
                 # ADR-0452: a batch that left a wake-up armed, for the finish after it.
                 last_armed = self._batch_armed_wakeup(tool_calls, result_blocks)
+                self._note_stood_down(tool_calls, result_blocks)
 
                 self.session.add_message(Message.tool_results(result_blocks))
                 self._persist()
