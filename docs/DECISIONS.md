@@ -29524,9 +29524,14 @@ Decision.
 
 1. A prompt that finds the interrupt file sets the Stop of its say turn, and waits to be cancelled with it.
    The answers `y`, `a`, `n`, a timeout and a prompt outside a say turn are as before: they decide one call.
+   Amended 2026-12-23: a prompt of a `POST /chat` turn that finds the file sets the Stop of the say turn at
+   work too, which the file is for. A second request that comes while the first one still ends the say turn
+   goes with it: left on disk, it was the "no" of the next chat turn's first prompt, which nobody gave.
 2. An ending whose window closed sets the Stop of every turn in flight, from both places that can notice it,
    as the cap does since ADR-0446. A window of no length still bounds nothing: `/run/stop` with no ending
    configured, or with a zero reserve, lets the turn in flight finish.
+   Amended 2026-12-23: the Stops are set before the file is written. On a full disk the write fails, and
+   the turn went on past the window and past the cap.
 3. `POST /run/stop` and the spend gate's soft trip name an ending only when nothing has named it yet. The
    answer gives the reason that stands.
 4. When the consumer's loop has left, an interrupt file that is still on disk is removed. The turn it was for
@@ -29541,9 +29546,11 @@ Left open. The cap that lands between two beats of a window something else opene
 `duration_cap`, where the watcher leaves the first name. The run is over either way, and a run whose time is
 spent stays ended across a restart under that name. A stop of the process (ADR-0322) still does not set the
 Stop of a chat turn. Neither does the file reach a chat turn that waits on a permission: there it still
-decides that one call, as `POST /interrupt` with no chat named always has.
+decides that one call, as `POST /interrupt` with no chat named always has. When a run wraps up before its
+window closes, nothing bounds a chat turn that is still at work: the run ends without it.
 
 The proof. `tests/test_a_stop_ends_the_turn.py`: a stop at a prompt through each of its writers, with a stand-in
 for the loop that ends only when it is cancelled, and with the real one; a "no" that is only a no; the closed
-window through each door and with each clock alone; a stop without a window; no interrupt left behind; and the
-second stop after each kind of first one, up to the restart.
+window through each door and with each clock alone; a stop without a window; no interrupt left behind; the
+second stop after each kind of first one, up to the restart; a stop asked for twice; a chat's prompt that finds
+the file while a say turn works; and a disk that takes no file.

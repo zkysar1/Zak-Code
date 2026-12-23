@@ -189,6 +189,61 @@ async def test_an_ending_whose_window_closed_ends_a_turn_that_waits_on_a_permiss
     assert ends == ["stopped"]
 
 
+async def test_a_stop_asked_for_twice_is_no_answer_to_the_next_question(tmp_path: Path) -> None:
+    """The second request comes while the first one still ends the turn. A chat's prompt was to
+    take it as a "no" that nobody gave."""
+
+    class _IsAskedAgain(_Works):
+        async def _turn(self) -> None:
+            try:
+                await super()._turn()
+            finally:
+                request_interrupt(interrupt_path(tmp_path))
+
+    log: list[str] = []
+    turns = [_IsAskedAgain, _Works]
+    app, _ = _app(
+        tmp_path, lambda session, prompter: turns.pop(0)(session, prompter, log, asks=True)
+    )
+    assert write_say(say_path(tmp_path), "work")
+
+    async with _running(app) as (client, _run):
+        await _until(lambda: log == ["started"])
+        await client.post("/interrupt")
+        await _within_patience(_until(lambda: log == ["started", "cancelled"]), "the turn")
+        chat = asyncio.create_task(client.post("/chat", json={"message": "work"}))
+        await _until(lambda: len(log) == 3)
+        await asyncio.sleep(0.2)
+        assert log == ["started", "cancelled", "started"]
+        chat.cancel()
+
+
+async def test_an_interrupt_that_a_chats_prompt_takes_still_ends_the_say_turn(
+    tmp_path: Path,
+) -> None:
+    """The file is the workspace's, for the turn that a say started. A chat that waits on a
+    permission at the same time looks for it too."""
+    say: list[str] = []
+    chat: list[str] = []
+    turns = [(say, False), (chat, True)]
+
+    def agent_for(session: Session, prompter: Any) -> _Works:
+        log, asks = turns.pop(0)
+        return _Works(session, prompter, log, asks=asks)
+
+    app, _ = _app(tmp_path, agent_for)
+    assert write_say(say_path(tmp_path), "work")
+
+    async with _running(app) as (client, _run):
+        await _until(lambda: say == ["started"])
+        waits = asyncio.create_task(client.post("/chat", json={"message": "work"}))
+        await _until(lambda: chat == ["started"])
+        await client.post("/interrupt")
+        await _within_patience(_until(lambda: say == ["started", "cancelled"]), "the say turn")
+        assert chat == ["started", "deny_once"]  # there it decides the one call, as before
+        waits.cancel()
+
+
 class _Keeps(Tool):
     """Writes a line to a file."""
 
@@ -402,6 +457,34 @@ async def test_a_run_that_is_over_leaves_no_interrupt_behind(
     assert log == ["started", "cancelled"]
     assert written == [interrupt_path(tmp_path)]  # the watcher did write it
     assert not interrupt_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize("bound", ["cap", "window"])
+async def test_a_disk_that_takes_no_file_does_not_let_the_turn_go_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound: str
+) -> None:
+    monkeypatch.setattr("zakcode.server.app._DEADLINE_WATCH_SECONDS", 0.05)
+
+    def full(path: Path) -> None:
+        raise OSError(28, "No space left on device", str(path))
+
+    monkeypatch.setattr("zakcode.server.app.request_interrupt", full)
+    log: list[str] = []
+    app, ends = _app(
+        tmp_path,
+        lambda session, prompter: _Works(session, prompter, log, asks=False),
+        **({"run_max_duration": 0.6} if bound == "cap" else {"window": WINDOW}),
+    )
+    assert write_say(say_path(tmp_path), "work")
+
+    async with _running(app) as (client, run):
+        await _until(lambda: log == ["started"])
+        if bound == "window":
+            await client.post("/run/stop")
+        await _within_patience(asyncio.shield(run), "the run")
+
+    assert log == ["started", "cancelled"]
+    assert ends == ["duration_cap" if bound == "cap" else "stopped"]
 
 
 # ── a run that is told to end twice ────────────────────────────────────────────

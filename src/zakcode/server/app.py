@@ -635,10 +635,10 @@ class SayInboxPrompter:
     ask-mode deployment degrades to exactly the old behavior, just ``timeout``
     later.
 
-    ``stop`` is the Stop of a turn that ends on the interrupt file. The turn's own watcher
-    looks for that file too, and whoever comes first takes it, so a prompt that finds it
-    sets the Stop and waits to be cancelled with the turn: the file asks the turn to end,
-    not only this one call (ADR-0462).
+    ``interrupted`` is called when a prompt takes the interrupt file, which asks the say
+    turn to end, and not only this one call. That turn's own watcher looks for the file too,
+    and whoever comes first takes it, so ``interrupted`` ends the turn, and says whether the
+    prompt is part of it: then the prompt waits to be cancelled with it (ADR-0462).
 
     ``waiting`` is told ``True`` as a prompt starts and ``False`` once it ends,
     however it ends: the server's chat list marks the chat meanwhile, so a page
@@ -651,7 +651,7 @@ class SayInboxPrompter:
         *,
         publish: Callable[[Any], Any] | None = None,
         waiting: Callable[[bool], None] | None = None,
-        stop: asyncio.Event | None = None,
+        interrupted: Callable[[], bool] | None = None,
         timeout: float = APPROVAL_TIMEOUT_SECONDS,
         poll: float = 0.3,
     ) -> None:
@@ -661,7 +661,7 @@ class SayInboxPrompter:
         self._interrupt = interrupt_path(workspace_root)
         self._publish = publish
         self._waiting = waiting
-        self._stop = stop
+        self._interrupted = interrupted
         self._timeout = timeout
         self._poll = poll
 
@@ -680,8 +680,7 @@ class SayInboxPrompter:
             deadline = loop.time() + self._timeout
             while loop.time() < deadline:
                 if take_interrupt(self._interrupt):
-                    if self._stop is not None:
-                        self._stop.set()
+                    if self._interrupted is not None and self._interrupted():
                         await asyncio.sleep(deadline - loop.time())  # the turn is cancelled here
                     return PermissionOutcome.DENY_ONCE
                 text = read_say(self._inbox)
@@ -959,6 +958,8 @@ def create_app(
     # naming the session sets it (ADR-0327). The say consumer's turns watch the workspace's
     # `.interrupt` file instead, as they always have.
     turn_stops: dict[str, asyncio.Event] = {}
+    # The session whose turn the say consumer runs now, if it runs one.
+    say_turn: str | None = None
     # The agent each streamed turn runs on, by session: the say consumer's and POST /chat/stream's,
     # whose every event reaches the watch bus as it is made. The transcript asks it what the turn
     # holds in memory once the bus has dropped where the turn began (ADR-0363).
@@ -1582,7 +1583,13 @@ def create_app(
             started_chats.add(session_id)
         await _release_agent(agent)
 
-    def _inbox_prompter(session_id: str, stop: asyncio.Event | None = None) -> SayInboxPrompter:
+    def _stop_say_turn() -> str | None:
+        """Set the Stop of the turn that the say consumer runs, and return its session."""
+        if say_turn is not None:
+            turn_stops[say_turn].set()
+        return say_turn
+
+    def _inbox_prompter(session_id: str) -> SayInboxPrompter:
         # Every server-run turn can have its escalations answered through the ONE
         # contract (the workspace say inbox) — previously these turns had no
         # prompter at all, so `ask` mode denied with nobody asked. The request is
@@ -1591,7 +1598,7 @@ def create_app(
             resolved_settings.workspace_root,
             publish=event_bus_registry.get_or_create(session_id).publish,
             waiting=lambda waiting: _approval_waits(session_id, waiting),
-            stop=stop,
+            interrupted=lambda: _stop_say_turn() == session_id,
         )
 
     @app.post("/chat")
@@ -3108,7 +3115,7 @@ def create_app(
     async def _run_turn_for_say(
         text: str, *, wakeup: bool = False, verbatim: bool = False, harness_line: bool = False
     ) -> None:
-        nonlocal last_turn_stop_reason, restart_carry
+        nonlocal last_turn_stop_reason, restart_carry, say_turn
         sid = _current_session_id()
         session: Session | None = None
         if sid is not None:
@@ -3136,11 +3143,12 @@ def create_app(
         # `POST /chat` turn's (ADR-0336). The `.interrupt` file stays the workspace's unaddressed
         # signal, the one `zakcode interrupt` and a cockpit's Esc write.
         stop = turn_stops[session.id] = asyncio.Event()
+        say_turn = session.id
         agent: AgentLike | None = None
         interrupt_fp = interrupt_path(resolved_settings.workspace_root)
         take_interrupt(interrupt_fp)  # a signal predating this turn has nothing to stop
         try:
-            agent = _turn_agent(session, None, _inbox_prompter(session.id, stop))
+            agent = _turn_agent(session, None, _inbox_prompter(session.id))
             turn_agents[session.id] = agent  # what a late page asks of the turn (ADR-0363)
             message: str
             if wakeup:
@@ -3202,6 +3210,9 @@ def create_app(
                 )
                 if watcher in done and not turn.done():
                     await _cancel_and_wait(turn)
+                    # Asked for again while it ended: no turn of this kind is left to stop, and the
+                    # next prompt of a chat turn would take it as a "no" (ADR-0462).
+                    take_interrupt(interrupt_fp)
                     # A Stop that lands after the turn's done frame (as the turn saves) stops
                     # nothing: the done frame already ended it, and an "interrupted" after it was
                     # drawn on the page as a second end, a footer of nothing.
@@ -3237,6 +3248,7 @@ def create_app(
                 agent.session.keep_turn_end("provider_error", error=error, degraded=True)
         finally:
             # First, before anything awaited: the turn is over, and a Stop has nothing to reach.
+            say_turn = None
             if turn_stops.get(session.id) is stop:
                 del turn_stops[session.id]
             try:
@@ -3898,8 +3910,8 @@ def create_app(
                     taken,
                 )
                 _abandon_run_ending()
+                _set_every_turn_stop()  # first: writing the file may fail
                 request_interrupt(interrupt_path(resolved_settings.workspace_root))
-                _set_every_turn_stop()
                 return
         if run_stop_reason is None:
             run_stop_reason = "duration_cap"
@@ -3926,8 +3938,8 @@ def create_app(
             _abandon_run_ending()
         else:
             logger.info("run cap reached mid-turn: interrupting")
+        _set_every_turn_stop()  # first: writing the file may fail
         request_interrupt(interrupt_path(resolved_settings.workspace_root))
-        _set_every_turn_stop()
 
     async def _consume_say_loop() -> None:
         nonlocal run_stop_reason, last_say_at
