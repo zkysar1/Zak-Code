@@ -3401,6 +3401,8 @@ class AgentLoop:
         # perception is the world reporting itself, is latest-wins, and is worthless once
         # superseded. Sub-agents must never set this.
         self._consume_observation_inbox = consume_observation_inbox
+        # Says whether the run this loop serves is ending (ADR-0463); None outside a served run.
+        self._run_ending: Callable[[], bool] | None = None
         # Monotonic moment the last perception reached THIS turn (ADR-0271); the mid-turn bound
         # measures from it. Reset per turn, so a turn's first perception is never held.
         self._observation_delivered_at: float | None = None
@@ -9003,6 +9005,22 @@ class AgentLoop:
         self._session_started = True
         self._session_start_done = True
 
+    def hold_world_input_while(self, run_ending: Callable[[], bool]) -> None:
+        """Leave perceptions and viewer suggestions staged while ``run_ending()`` (ADR-0463).
+
+        A run's ending is work the turn finishes: the stop command and the steps that save. The
+        world does not stop reporting meanwhile, and a frame folded in at the next boundary is new
+        input the model answers, so the turn went on after its stop was done. The web app calls
+        this for every turn it builds a loop for. It is asked at each boundary, before any inbox
+        is read, so what it holds stays on disk for the next run. Says are not held: the ending
+        itself is one.
+        """
+        self._run_ending = run_ending
+
+    def _world_input_held(self) -> bool:
+        """True while the run is ending: perceptions and suggestions stay where they are."""
+        return self._run_ending is not None and self._run_ending()
+
     def end_turn_on_quota_refusal(self) -> None:
         """End this loop's turns on a quota refusal, without asking a Stop hook (ADR-0393).
 
@@ -9728,7 +9746,7 @@ class AgentLoop:
         nudge lands mid-step: a suggestion is a suggestion, not a message that keeps its
         meaning across a step boundary, so holding it would only delay it.
         """
-        if not self._consume_say_inbox:
+        if not self._consume_say_inbox or self._world_input_held():
             return None
         # ADR-0320: while another process serves the workspace, a nudge in the slot was
         # written for the chat that server has open, so a turn here leaves it there.
@@ -9773,7 +9791,7 @@ class AgentLoop:
         model can answer the frame instead and never run the command. Like the bound, the hold
         is checked before the read, so the held frame stays staged.
         """
-        if not self._consume_observation_inbox:
+        if not self._consume_observation_inbox or self._world_input_held():
             return False
         # A command turn's start (ADR-0273), before the read like the bound below.
         if self._turn_skill is not None and not self._turn_did_work:
@@ -9819,7 +9837,7 @@ class AgentLoop:
         whatever has queued by then. Skipping would leave an event queued behind a sleep that
         nothing wakes again, since its one wake was spent on the frame that is waiting.
         """
-        if not self._consume_observation_inbox:
+        if not self._consume_observation_inbox or self._world_input_held():
             return False
         # A command turn's start (ADR-0273), before the read, so the queue is not consumed.
         if self._turn_skill is not None and not self._turn_did_work:
@@ -9831,6 +9849,8 @@ class AgentLoop:
             wait = _URGENT_INTERVAL_S - (time.monotonic() - self._urgent_delivered_at)
             if wait > 0:
                 await asyncio.sleep(wait)
+                if self._world_input_held():  # the run's ending began during the wait
+                    return False
         # The queue is shaped like a staged frame, so the same reader consumes it (exactly
         # once: read then delete) and the same renderer frames it as untrusted DATA (P1).
         envelope = read_observation(path)

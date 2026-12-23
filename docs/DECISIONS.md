@@ -29497,3 +29497,51 @@ that fails mid-batch; a withheld batch and a restart boundary; a process killed 
 command runs; a history an older build left; a batch that finishes is stored as before; and the
 number of saves. `tests/test_unanswered_tool_calls.py`: two tests that took the missing answer as their
 premise now pin the answer.
+
+## ADR-0463: a run that is ending takes nothing more from the world
+
+Status: accepted. 2026-12-23. Amends ADR-0264 (what reaches the turn that ends a run), ADR-0271 and ADR-0454
+(when a perception and a viewer suggestion are delivered) and ADR-0270 (when the wake hook runs).
+
+Context. A served run ends by a line in the say inbox (ADR-0264), and the turn that reads it does the host's
+stop: it saves what the run learned. The vessel does not know when that turn is done, so it goes on sending
+perceptions, and the loop folded each into the turn at its next boundary. That is new input, so the model
+answered it, and the run is over only when the turn that read the line ends. Measured on development homes over
+three days: 34 stops of homes with one Mind whose host had finished stopping; a perception came after that point
+in 21 of them, and in all 21 the model went on. Its session then lasted 39 s (median) after the finished stop,
+against 13 s without one; the longest was 497 s. Homes with a Mind per character: 70 stops, 5 of them with such
+a perception, all 5 went on.
+
+Decision.
+
+1. From the moment any ending of the run begins, perceptions, urgent events and viewer suggestions stay in their
+   inboxes. `/run/stop`, the spend gate's soft trip, the cap and the idle bound all count, and it holds for the
+   rest of the process. The server gives each turn's loop the question (`hold_world_input_while`), and the loop
+   asks it at every boundary before it reads an inbox, and again after the wait of an urgent delivery.
+2. The server's own two uses of a suggestion follow the same rule: it opens no turn on an idle server, and it is
+   not folded in front of a turn.
+3. `POST /observe` still stages and answers `accepted`, but runs no `ObservationReceived` hook: `wake` reads
+   `not-attempted`.
+4. Nothing is deleted. What was accepted before the stop and not yet read, and what comes later, waits for the
+   next run on the workspace, under the rules each inbox has always had: a newer frame replaces an older one, the
+   parts marked `keepUntilRead` ride along, urgent events queue up to 32, one suggestion fills its slot.
+5. The run's own work is not held. A say is delivered, since the ending is one. A wake-up the session armed and
+   the note of a finished background command still open a turn inside the window, because after a turn that failed
+   they can be what finishes the save.
+
+Rejected: a hold in the environment server that sends the frames. It has several senders, a frame can be on its
+way when the stop is accepted, and it does not see the endings this process starts by itself. Here every ending
+passes one place, for a home with one Mind and for one with a Mind per character, where each has its own server.
+Rejected: refusing `POST /observe` while the run ends. A body's last report is sent once, and a refusal loses it.
+Rejected: deleting what is staged. It would lose what was accepted before the stop.
+
+Consequences. A suggestion sent while a run ends is read by the next one, and a second is refused (429) until
+then. A Mind may read in its next run what was said to it after the stop, with the time it was observed.
+
+Left open. A stop command typed as a say, with no `/run/stop`, is not an ending the server knows of, so
+perceptions still reach that turn. A say that arrives after the ending line is delivered as before.
+
+The proof. `tests/test_run_ending_holds_world_input.py`, with the real loop and routes and a scripted model that
+answers whatever reaches it: input at every model call of the ending; input staged before the stop and unread,
+and the next run that reads it; input after the run's end; two servers of which one is stopped; the cap; a stop
+during the wait of an urgent delivery; the wake hook; and a wake-up that finishes a failed save.

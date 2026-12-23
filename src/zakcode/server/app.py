@@ -1560,6 +1560,9 @@ def create_app(
         end_on_quota = getattr(getattr(agent, "loop", None), "end_turn_on_quota_refusal", None)
         if client_waits and end_on_quota is not None:
             end_on_quota()
+        hold_world_input = getattr(getattr(agent, "loop", None), "hold_world_input_while", None)
+        if hold_world_input is not None:
+            hold_world_input(_run_is_ending)
         return agent
 
     async def _release_turn_agent(agent: AgentLike | None, session_id: str) -> None:
@@ -2777,7 +2780,9 @@ def create_app(
         woke = False
         wake_attempted = False
         delivered: bool | None = None
-        if request.kind in WAKING_KINDS:
+        # A run that is ending is not woken for the world: the frame stays staged for the next run
+        # (ADR-0463).
+        if request.kind in WAKING_KINDS and not _run_is_ending():
             try:
                 hooks = _observation_hook_manager()
                 if hooks.has_lifecycle_hooks(HookEvent.OBSERVATION_RECEIVED):
@@ -3047,10 +3052,13 @@ def create_app(
         """Consume a queued viewer nudge (POST /nudge), returning its framed preamble.
 
         Read-then-delete, same exactly-once discipline as the say slot; empty string
-        when nothing is queued or the read fails (a lost nudge must never block a turn).
+        when nothing is queued or the read fails (a lost nudge must never block a turn), and
+        while the run is ending, which leaves the slot for the next run (ADR-0463).
         The slot is read through :func:`read_nudge`, so this and the loop's mid-turn
         delivery share one definition of the slot's contract.
         """
+        if _run_is_ending():
+            return ""
         queued = read_nudge(nudge_path(resolved_settings.workspace_root))
         return NUDGE_FRAME.format(text=queued) if queued else ""
 
@@ -3068,6 +3076,8 @@ def create_app(
         failure. The peek shares the slot's one definition (``nudge_pending``), so the
         write-then-check contract cannot drift between the endpoint and this reader.
         """
+        if _run_is_ending():  # it waits for the next run (ADR-0463)
+            return False
         return nudge_pending(nudge_path(resolved_settings.workspace_root))
 
     # The last AgentDone.stop_reason seen from any turn — used by the DONE check
@@ -3627,6 +3637,14 @@ def create_app(
     def _ending_window_open() -> bool:
         """True while the ending has an open window."""
         return run_ending_until is not None
+
+    def _run_is_ending() -> bool:
+        """True from the moment any ending of the run begins, and for good (ADR-0463).
+
+        Every door is covered: ``/run/stop`` and the spend gate set ``run_stopping``, the cap
+        and the idle bound open the window, and a cap with no ending configured ends the run.
+        """
+        return run_stopping.is_set() or run_ending_until is not None or run_ended.is_set()
 
     def _begin_run_ending() -> None:
         """Queue the configured line through the say inbox and open the ending window.

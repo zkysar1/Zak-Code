@@ -203,7 +203,8 @@ Four distinct mechanisms, each for a different job:
 - `POST /run/stop` — the **run contract** (ADR-0047): ask the whole run, not a turn, to end
   gracefully with a reason token; the consumer takes the same ending path a cap-hit takes
   (digest → `run_end_command` → `on_run_end`), so a bound outside the process can end a run
-  with its receipt. A process whose start kept this boot's `duration_cap` ending comes up ended
+  with its receipt. From then on perceptions and viewer suggestions stay in their inboxes for the
+  next run, so the turn that saves is not kept going by the world (ADR-0463). A process whose start kept this boot's `duration_cap` ending comes up ended
   (ADR-0256, amended), so there the call answers `ended` and raises nothing.
 - **A stop of the process** (SIGTERM: a member's hard Stop, a supervisor's stop) runs the lifespan shutdown, which asks
   the consumer to stop and gives it the digest budget to sign off. A say turn still in flight with no ending window open is
