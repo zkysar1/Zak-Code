@@ -48,12 +48,13 @@ LINE, WINDOW = "wrap up", 0.5
 class _Works:
     """An agent whose turn goes on until it is cancelled. ``log`` records how it went.
 
-    With ``asks`` it asks for a permission first. The prompt looks for the interrupt file far more
-    often than the turn's watcher does, so it is the prompt that finds it."""
+    With ``asks`` it asks for a permission first. The prompt looks for the interrupt file at each
+    step of the event loop, so it is the prompt that finds it. Were it to wait for a time only, it
+    would be done with that before the turn is cancelled."""
 
     def __init__(self, session: Session, prompter: Any, log: list[str], *, asks: bool) -> None:
         self.session, self.log, self.asks = session, log, asks
-        prompter._poll = 0.01
+        prompter._poll = 0
         self.prompter: SayInboxPrompter = prompter
 
     async def _turn(self) -> None:
@@ -229,7 +230,7 @@ async def test_no_model_call_follows_a_stop_at_the_prompt_and_the_call_reads_as_
     asked: list[bool] = []
 
     def real_loop(session: Session, prompter: Any) -> AgentLoop:
-        prompter._poll = 0.01
+        prompter._poll = 0
         told = prompter._waiting
         prompter._waiting = lambda waits: (asked.append(waits), told(waits))
         registry = ToolRegistry()

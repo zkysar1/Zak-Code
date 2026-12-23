@@ -637,7 +637,8 @@ class SayInboxPrompter:
 
     ``stop`` is the Stop of a turn that ends on the interrupt file. The turn's own watcher
     looks for that file too, and whoever comes first takes it, so a prompt that finds it
-    sets the Stop: the file asks the turn to end, not only this one call (ADR-0462).
+    sets the Stop and waits to be cancelled with the turn: the file asks the turn to end,
+    not only this one call (ADR-0462).
 
     ``waiting`` is told ``True`` as a prompt starts and ``False`` once it ends,
     however it ends: the server's chat list marks the chat meanwhile, so a page
@@ -681,7 +682,7 @@ class SayInboxPrompter:
                 if take_interrupt(self._interrupt):
                     if self._stop is not None:
                         self._stop.set()
-                        await asyncio.sleep(self._poll)  # the turn is cancelled here
+                        await asyncio.sleep(deadline - loop.time())  # the turn is cancelled here
                     return PermissionOutcome.DENY_ONCE
                 text = read_say(self._inbox)
                 if text is not None:
