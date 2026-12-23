@@ -29486,15 +29486,21 @@ Amended 2026-12-23 (after this ADR's two reviews), for three cases they found.
   running batch of the next turn on its loop, so those calls had two results and the model was sent
   the wrong one. And it saved its older copy over a turn that another loop had completed. Now a turn
   that unwinds after a later turn of its loop began writes nothing, and a closed stream leaves the
-  session file alone when that is no longer the file its loop saved last. Told by the file's inode,
-  time and size, so each save also reads those once.
+  stored session alone when that is gone, or holds other messages than its loop does. A chat that was
+  only renamed is still the turn's own. This is asked before the stream's end saves anything. The
+  session is read back only when its file is not the one the loop saved last, told by the file's
+  inode, time and size, so each save also reads those once. The old turn also took the workspace's
+  busy marker (ADR-0060) away from the turn that runs now: a lease now drops the marker only when no
+  later lease of its process has claimed it.
 - A compaction somebody asks for between turns (`compact_now`, for `/compact` and a resume) answers an
   open batch first, as a turn does at its start. When a SessionStart hook spoke after the compaction,
   its words closed the batch, and what a killed process had finished was lost.
 - A delegation that had ended keeps its result when the stream stops on one of its last steps, which
   are relayed after its end. It read as interrupted.
-The tests are with the others below, and one more pins that a turn's start answers the batch before a
-compaction of its own.
+The tests are with the others below, that of the marker in `tests/test_busy_marker.py`, and one more
+pins that a turn's start answers the batch before a compaction of its own. Left as it was: a stream
+that ends that late still marks its process's live status file (ADR-0266) as interrupted, also when
+another loop of the process runs a turn on the same session by then.
 
 What it costs. One more save of the session at each of those points: none for a batch of one or for
 calls that only read, N-1 for N calls that write. On the machine it was measured on, a save took 1 ms

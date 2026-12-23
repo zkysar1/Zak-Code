@@ -618,29 +618,96 @@ async def test_a_dropped_stream_leaves_the_next_turn_of_its_loop_alone(
         await turn
 
 
-async def test_a_dropped_stream_does_not_save_over_a_turn_of_another_loop(tmp_path: Path) -> None:
+@pytest.mark.parametrize("at", [AgentToolResult, AgentToolProgress], ids=["call", "delegation"])
+async def test_a_dropped_stream_does_not_save_over_a_turn_of_another_loop(
+    tmp_path: Path, at: type[AgentToolProgress | AgentToolResult]
+) -> None:
     ledger = tmp_path / "ledger.txt"
     store = SessionStore(base_dir=tmp_path / "sessions")
-    batch = [_add("a", "one"), _add("b", "two")]
-    first = _loop(tmp_path, Scripted([LLMResult(tool_calls=batch)]), [Add(ledger)], store=store)
-    dropped = await _dropped(first, AgentToolResult)
+    first_call = _add("a", "one")
+    if at is AgentToolProgress:
+        first_call = ToolCall(id="a", name="task", arguments={})
+    model = Scripted([LLMResult(tool_calls=[first_call, _add("b", "two")])])
+    first = _loop(tmp_path, model, [Add(ledger), Delegate()], store=store)
+    dropped = await _dropped(first, at)
+    left = first.session.model_dump()
 
-    model = DoesItsList(LLMResult(tool_calls=[_add("c", "two")]), ["one", "two"])
+    model = DoesItsList(LLMResult(tool_calls=[_add("c", "two")]), ["two"])
     taken = store.load(first.session.id)
     second = _loop(tmp_path, model, [Add(ledger)], session=taken, store=store)
     await second.arun_turn("continue")
-    assert ledger.read_text().split() == ["one", "two"], "premise"
+    assert ledger.read_text().split()[-1:] == ["two"], "premise"
     done = store.load(first.session.id)
     await dropped.aclose()
 
     assert store.load(first.session.id) == done
+    left["turn_ends"] = first.session.model_dump()["turn_ends"]
+    assert first.session.model_dump() == left
+
+
+def _two_adds(tmp_path: Path, store: SessionStore) -> AgentLoop:
+    model = Scripted([LLMResult(tool_calls=[_add("a", "one"), _add("b", "two")])])
+    return _loop(tmp_path, model, [Add(tmp_path / "ledger.txt")], store=store)
+
+
+async def test_a_dropped_stream_does_not_bring_a_deleted_chat_back(tmp_path: Path) -> None:
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    loop = _two_adds(tmp_path, store)
+    dropped = await _dropped(loop, AgentToolResult)
+    store.trash(loop.session.id)
+    await dropped.aclose()
+
+    assert not store.exists(loop.session.id)
+
+
+async def test_a_dropped_stream_does_not_undo_a_compaction(tmp_path: Path) -> None:
+    """Another turn has the session, however many messages it left in it."""
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    loop = _two_adds(tmp_path, store)
+    dropped = await _dropped(loop, AgentToolResult)
+    taken = store.load(loop.session.id)
+    taken.messages[:] = [Message.user("the summary"), Message.assistant_text("Done.")]
+    assert len(taken.messages) == len(loop.session.messages), "premise"
+    store.save(taken)
+    await dropped.aclose()
+
+    assert store.load(loop.session.id).messages == taken.messages
+
+
+async def test_a_stream_closed_after_a_rename_keeps_what_had_finished(tmp_path: Path) -> None:
+    """The file was written since, but not by a turn: the finished call is still this turn's."""
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    loop = _two_adds(tmp_path, store)
+    stream = await _dropped(loop, AgentToolResult)
+    page = store.load(loop.session.id)
+    page.title = "a name"
+    store.save(page, keep_time=True)
+    await stream.aclose()
+
+    answers = _answers(store.load(loop.session.id).messages[-1])
+    assert (answers["a"].is_error, answers["a"].output) == (False, "added one")
+    assert answers["b"].output.startswith("Not executed")
+
+
+async def test_a_stream_closed_with_its_file_untouched_reads_nothing_back(tmp_path: Path) -> None:
+    class WriteOnly(SessionStore):
+        def load(self, session_id: str) -> Session:
+            raise AssertionError("read back")
+
+    loop = _two_adds(tmp_path, WriteOnly(base_dir=tmp_path / "sessions"))
+    stream = await _dropped(loop, AgentToolResult)
+    await stream.aclose()
+
+    stored = SessionStore(base_dir=tmp_path / "sessions").load(loop.session.id)
+    assert sorted(_answers(stored.messages[-1])) == ["a", "b"]
 
 
 @BOTH
-async def test_a_stop_is_saved_although_the_chat_was_renamed_meanwhile(
-    tmp_path: Path, stream: bool
+@pytest.mark.parametrize("deleted", [False, True], ids=["renamed", "deleted"])
+async def test_a_stop_is_saved_whatever_became_of_the_file(
+    tmp_path: Path, stream: bool, deleted: bool
 ) -> None:
-    """The page renames a chat by saving its file, and the turn that runs there goes on."""
+    """A turn that is stopped had the session until now."""
     add = Add(tmp_path / "ledger.txt")
     store = SessionStore(base_dir=tmp_path / "sessions")
     model = Scripted([LLMResult(tool_calls=[_add("a", "one", then_wait=True)])])
@@ -650,6 +717,8 @@ async def test_a_stop_is_saved_although_the_chat_was_renamed_meanwhile(
     page = store.load(loop.session.id)
     page.title = "a name"
     store.save(page, keep_time=True)
+    if deleted:
+        store.trash(loop.session.id)
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
         await turn

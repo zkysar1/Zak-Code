@@ -3760,7 +3760,7 @@ class AgentLoop:
         # dumped to a JSONL file per turn. Tracing is best-effort and must never raise into a turn.
         self._trace: TurnTrace = TurnTrace()
         self._turn_count = 0
-        #: The session file as this loop last saved it, to tell whether another turn has it now
+        #: The session file as this loop last saved it, to tell whether anybody wrote it since
         #: (ADR-0456). ``None`` before the first save, or when the store's sessions are no files.
         self._saved: tuple[Path, int, int, int] | None = None
         # Network-egress sandbox (opt-in): a lazily-started localhost allowlisting proxy that
@@ -9586,24 +9586,43 @@ class AgentLoop:
         The calls of a batch the turn was cut off in are answered first (ADR-0456), so the turn's
         end is kept after them and not between a call and its answer.
 
-        A stream that its reader dropped without closing it unwinds when Python collects it, which
-        can be long after. Another turn may have the session by then, and nothing is written into
-        that one's: neither its messages, when it runs on this loop, nor its file.
+        Nothing is written into a session that another turn has by now (:meth:`_is_taken_over`).
         """
         if turn != self._turn_count:
             return
-        dropped = isinstance(exc, GeneratorExit) and self._saved_by_another_turn()
-        if not dropped:
+        taken_over = self._is_taken_over(exc, turn)
+        if not taken_over:
             with contextlib.suppress(Exception):
                 self._close_cut_off_batch()
         self._status_leave_turn(exc)
-        if not dropped:
+        if not taken_over:
             with contextlib.suppress(Exception):
                 self._persist()
 
-    def _saved_by_another_turn(self) -> bool:
-        """Whether the session file has been written, or deleted, since this loop saved it."""
-        return self._saved is not None and _file_mark(self._saved[0]) != self._saved
+    def _is_taken_over(self, exc: BaseException, turn: int) -> bool:
+        """Whether another turn has the session, now that ``turn`` unwinds by ``exc``.
+
+        A stream that its reader dropped without closing it unwinds when Python collects it, which
+        can be long after. By then a later turn of this loop may have the session, or one of
+        another loop its file. Asked before anything is saved: a save makes the file this loop's.
+        """
+        if turn != self._turn_count:
+            return True
+        return isinstance(exc, GeneratorExit) and self._is_saved_by_another_turn()
+
+    def _is_saved_by_another_turn(self) -> bool:
+        """Whether the stored session is gone, or holds other messages than this loop's.
+
+        One that was only given a name is a new file with the same messages.
+        """
+        if self.store is None or self._saved is None or _file_mark(self._saved[0]) == self._saved:
+            return False
+        try:
+            stored = self.store.load(self.session.id)
+        except Exception:  # deleted, or not one that this build reads
+            return True
+        said = {"messages"}
+        return stored.model_dump_json(include=said) != self.session.model_dump_json(include=said)
 
     def _status_leave_turn(self, exc: BaseException) -> None:
         """Close the live status file's turn when the turn unwinds by ``exc`` (ADR-0266).
@@ -13873,10 +13892,10 @@ class AgentLoop:
                         try:
                             async for relayed in _relay_until(running, relayed_steps):
                                 yield relayed
-                        except BaseException:
+                        except BaseException as exc:
                             # The stream stopped on one of the last steps, with the delegation over:
                             # its result is known, so its batch keeps it (ADR-0456).
-                            if turn == self._turn_count and running.done():
+                            if running.done() and not self._is_taken_over(exc, turn):
                                 with contextlib.suppress(Exception, asyncio.CancelledError):
                                     self._hold_result(running.result())
                             raise
