@@ -2983,6 +2983,15 @@ _CUT_OFF_READ = (
 _CUT_OFF_BEFORE = "Not executed: the turn was cut off before this call started."
 
 
+def _file_mark(path: Path) -> tuple[Path, int, int, int] | None:
+    """What differs once a saved session is written again. ``None`` for one that is no file."""
+    try:
+        stat = path.stat()
+    except (OSError, AttributeError):
+        return None
+    return path, stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
 def _denial_remedy(tier: PermissionTier | None) -> str:
     """Name the concrete way to grant a denied tool, keyed by its required permission tier.
 
@@ -3751,6 +3760,9 @@ class AgentLoop:
         # dumped to a JSONL file per turn. Tracing is best-effort and must never raise into a turn.
         self._trace: TurnTrace = TurnTrace()
         self._turn_count = 0
+        #: The session file as this loop last saved it, to tell whether another turn has it now
+        #: (ADR-0456). ``None`` before the first save, or when the store's sessions are no files.
+        self._saved: tuple[Path, int, int, int] | None = None
         # Network-egress sandbox (opt-in): a lazily-started localhost allowlisting proxy that
         # subprocess tools route through. Kept per running loop (see _egress_env).
         self._egress_proxy: EgressProxy | None = None
@@ -3895,7 +3907,7 @@ class AgentLoop:
             # FIRST, so the cursor the document saves is the one the file really reached; a
             # crash between the two can only leave a message in the file twice, never out.
             self._flush_transcript()
-            self.store.save(self.session)
+            self._saved = _file_mark(self.store.save(self.session))
 
     def _elide_ended_skill_bodies(self) -> int:
         """Drop the skill body from every composed ``/<skill>`` user message whose turn has
@@ -4892,6 +4904,7 @@ class AgentLoop:
         """
         if self.compactor is None:
             return False
+        self._close_cut_off_batch()  # what follows may put a hook's words behind it (ADR-0456)
         await self._fire_pre_compact(trigger)
         compacted, _ = await self._compact_or_elide(trigger=trigger)
         return compacted
@@ -9091,6 +9104,7 @@ class AgentLoop:
         # Reset the per-turn decision trace before any work (this turn's events only).
         self._trace = TurnTrace()
         self._turn_count += 1
+        turn = self._turn_count
         _status_writer().set_turn_start(self.session.id, plan=self._plan_position)
         lease = self._busy_lease()
         if lease is not None:
@@ -9100,7 +9114,7 @@ class AgentLoop:
         except BaseException as exc:
             # Cancellation is a control signal, not a stop reason, and a crash is not one either:
             # the session is left whole and saved, and the exception goes on.
-            self._unwind_turn(exc)
+            self._unwind_turn(exc, turn)
             raise
         finally:
             self._complete_transcript()  # the record holds the whole turn (ADR-0206)
@@ -9565,18 +9579,31 @@ class AgentLoop:
             return None
         return BusyLease(busy_path(self.workspace_root), self.session.id)
 
-    def _unwind_turn(self, exc: BaseException) -> None:
-        """Leave the session whole, and saved, when a turn unwinds by ``exc``. Never raises, so
+    def _unwind_turn(self, exc: BaseException, turn: int) -> None:
+        """Leave the session whole, and saved, when ``turn`` unwinds by ``exc``. Never raises, so
         ``exc`` is what the caller of the turn sees.
 
         The calls of a batch the turn was cut off in are answered first (ADR-0456), so the turn's
         end is kept after them and not between a call and its answer.
+
+        A stream that its reader dropped without closing it unwinds when Python collects it, which
+        can be long after. Another turn may have the session by then, and nothing is written into
+        that one's: neither its messages, when it runs on this loop, nor its file.
         """
-        with contextlib.suppress(Exception):
-            self._close_cut_off_batch()
+        if turn != self._turn_count:
+            return
+        dropped = isinstance(exc, GeneratorExit) and self._saved_by_another_turn()
+        if not dropped:
+            with contextlib.suppress(Exception):
+                self._close_cut_off_batch()
         self._status_leave_turn(exc)
-        with contextlib.suppress(Exception):
-            self._persist()
+        if not dropped:
+            with contextlib.suppress(Exception):
+                self._persist()
+
+    def _saved_by_another_turn(self) -> bool:
+        """Whether the session file has been written, or deleted, since this loop saved it."""
+        return self._saved is not None and _file_mark(self._saved[0]) != self._saved
 
     def _status_leave_turn(self, exc: BaseException) -> None:
         """Close the live status file's turn when the turn unwinds by ``exc`` (ADR-0266).
@@ -11804,6 +11831,7 @@ class AgentLoop:
         # Reset the per-turn decision trace before any work (streaming twin of arun_turn).
         self._trace = TurnTrace()
         self._turn_count += 1
+        turn = self._turn_count
         _status_writer().set_turn_start(self.session.id, plan=self._plan_position)
         lease = self._busy_lease()
         if lease is not None:
@@ -13845,6 +13873,13 @@ class AgentLoop:
                         try:
                             async for relayed in _relay_until(running, relayed_steps):
                                 yield relayed
+                        except BaseException:
+                            # The stream stopped on one of the last steps, with the delegation over:
+                            # its result is known, so its batch keeps it (ADR-0456).
+                            if turn == self._turn_count and running.done():
+                                with contextlib.suppress(Exception, asyncio.CancelledError):
+                                    self._hold_result(running.result())
+                            raise
                         finally:
                             ctx.progress = None
                             if not running.done():
@@ -14033,7 +14068,7 @@ class AgentLoop:
             # Cancellation is a control signal, not a stop reason: it is raised again, and never
             # becomes a normal AgentDone. So is GeneratorExit, a consumer that closes the stream
             # mid-turn, and so is a crash.
-            self._unwind_turn(exc)
+            self._unwind_turn(exc, turn)
             raise
         finally:
             self._reply_parts = None  # a Stop mid-reply saves none of it (ADR-0363)

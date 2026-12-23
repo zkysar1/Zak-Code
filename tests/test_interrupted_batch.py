@@ -21,10 +21,11 @@ from typing import Any
 
 import pytest
 
+from zakcode.agent.compact import Compactor
 from zakcode.agent.loop import AgentLoop
 from zakcode.config import load_settings
-from zakcode.events import AgentToolCall, AgentToolResult
-from zakcode.hooks import HookEvent, HookManager, HookPayload
+from zakcode.events import AgentToolCall, AgentToolProgress, AgentToolResult
+from zakcode.hooks import HookEvent, HookManager, HookPayload, HookSpec
 from zakcode.messages import Message, ToolResultBlock
 from zakcode.permissions import (
     PermissionMode,
@@ -94,6 +95,22 @@ class Look(Tool):
         return ToolResult.ok(output="seen")
 
 
+class Delegate(Tool):
+    """Stands in for the task tool: its sub-agent took two steps and is done."""
+
+    spec = ToolSpec(
+        name="task",
+        description="Delegate.",
+        required_permission=PermissionTier.WORKSPACE_WRITE,
+    )
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        assert ctx.progress is not None
+        for step in ("s1", "s2"):
+            ctx.progress("general-purpose", AgentToolCall(id=step, name="look", arguments={}))
+        return ToolResult.ok(output="the report")
+
+
 def _add(call_id: str, line: str, **more: Any) -> ToolCall:
     return ToolCall(id=call_id, name="add", arguments={"line": line, **more})
 
@@ -150,6 +167,7 @@ def _loop(
     store: SessionStore | None = None,
     policy: PermissionPolicy | None = None,
     hooks: HookManager | None = None,
+    compactor: Compactor | None = None,
     **settings: Any,
 ) -> AgentLoop:
     registry = ToolRegistry()
@@ -163,6 +181,7 @@ def _loop(
         settings=load_settings(workspace_root=tmp_path, **settings),
         store=store,
         hook_manager=hooks,
+        compactor=compactor,
     )
 
 
@@ -265,6 +284,23 @@ async def test_a_stream_closed_between_two_calls_keeps_the_first(tmp_path: Path)
     assert add.ledger.read_text().split() == ["one"], "premise"
     assert answers["a"].output == "added one"
     assert answers["b"].output.startswith("Not executed")
+
+
+async def test_a_stream_closed_on_a_delegations_last_steps_keeps_its_result(tmp_path: Path) -> None:
+    """The steps reach the stream one by one, and the last ones after the delegation ended."""
+    batch = [ToolCall(id="d", name="task", arguments={}), _add("a", "one")]
+    tools = [Delegate(), Add(tmp_path / "ledger.txt")]
+    loop = _loop(tmp_path, Scripted([LLMResult(tool_calls=batch)]), tools)
+
+    stream: AsyncIterator[Any] = loop.astream_turn("start")
+    async for event in stream:
+        if isinstance(event, AgentToolProgress):
+            break
+    await stream.aclose()  # type: ignore[attr-defined]
+
+    answers = _answers(loop.session.messages[-1])
+    assert (answers["d"].is_error, answers["d"].output) == (False, "the report")
+    assert answers["a"].output.startswith("Not executed")
 
 
 async def test_a_stream_closed_before_any_call_ran_says_none_did(tmp_path: Path) -> None:
@@ -483,6 +519,142 @@ async def test_a_history_an_older_build_cut_off_claims_nothing(
     await _turn(loop, "continue", stream=stream)
 
     assert [m.role for m in model.requests[0]] == ["user", "assistant", "user"]
+
+
+async def _left_by_a_kill(tmp_path: Path) -> Session:
+    """What is on disk while the second of three calls runs, late in a longer conversation."""
+    add = Add(tmp_path / "ledger.txt")
+    batch = [_add("a", "one"), _add("b", "two", then_wait=True), _add("c", "three")]
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    session = Session(cwd=str(tmp_path), model="scripted/test")
+    for number in range(12):
+        session.add_message(Message.user(f"line {number}"))
+    model = Scripted([LLMResult(tool_calls=batch)])
+    turn = asyncio.create_task(
+        _loop(tmp_path, model, [add], session=session, store=store).arun_turn("start")
+    )
+    await asyncio.wait_for(add.waiting.wait(), timeout=10)
+    left = store.load(session.id)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    return left
+
+
+@pytest.mark.parametrize("asked_for", [True, False], ids=["resume", "full window"])
+@BOTH
+async def test_a_compaction_before_the_next_turn_does_not_lose_what_had_finished(
+    tmp_path: Path, stream: bool, asked_for: bool
+) -> None:
+    """A SessionStart hook speaks after a compaction, and what it says enters the history."""
+    speak = "import json, sys; json.load(sys.stdin)['source'] == 'compact' and print('go on')"
+    hook = HookSpec(event=HookEvent.SESSION_START, command=[sys.executable, "-c", speak])
+    model = Scripted([LLMResult(text="a summary")])
+    model.count_tokens = lambda messages, **_: 0 if asked_for else 10_000 * len(messages)  # type: ignore[method-assign]
+    session = await _left_by_a_kill(tmp_path)
+    loop = _loop(
+        tmp_path,
+        model,
+        [Add(tmp_path / "ledger.txt")],
+        session=session,
+        hooks=HookManager([hook]),
+        compactor=Compactor(),
+    )
+
+    if asked_for:
+        assert await loop.compact_now(trigger="resume")
+    await _turn(loop, "continue", stream=stream)
+
+    texts = [m.text for m in loop.session.messages]
+    assert any("a summary" in text for text in texts), "premise"
+    assert any("go on" in text for text in texts), "premise"
+    results = [m for m in loop.session.messages if m.role == "tool"]
+    [answers] = [_answers(m) for m in results]
+    assert (answers["a"].is_error, answers["a"].output) == (False, "added one")
+    assert answers["b"].output.startswith("Interrupted")
+    assert answers["c"].output.startswith("Not executed")
+
+
+# ── a stream nobody closed ─────────────────────────────────────────────────────
+
+
+async def _dropped(loop: AgentLoop, at: type[AgentToolProgress | AgentToolResult]) -> Any:
+    """A turn's stream whose reader walked off at its first such event, without closing it."""
+    stream = loop.astream_turn("start")
+    async for event in stream:
+        if isinstance(event, at):
+            break
+    return stream
+
+
+@pytest.mark.parametrize("at", [AgentToolResult, AgentToolProgress], ids=["call", "delegation"])
+async def test_a_dropped_stream_leaves_the_next_turn_of_its_loop_alone(
+    tmp_path: Path, at: type[AgentToolProgress | AgentToolResult]
+) -> None:
+    """Python closes such a stream when it collects it, here while the next turn runs a call."""
+    add = Add(tmp_path / "ledger.txt")
+    first = _add("a", "one")
+    if at is AgentToolProgress:
+        first = ToolCall(id="a", name="task", arguments={})
+    model = Scripted(
+        [
+            LLMResult(tool_calls=[first, _add("b", "two")]),
+            LLMResult(tool_calls=[_add("c", "three", then_wait=True), _add("d", "four")]),
+        ]
+    )
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    loop = _loop(tmp_path, model, [add, Delegate()], store=store)
+    dropped = await _dropped(loop, at)
+
+    turn = asyncio.create_task(loop.arun_turn("continue"))
+    await asyncio.wait_for(add.waiting.wait(), timeout=10)
+    before = loop.session.model_dump()
+    await dropped.aclose()
+
+    assert loop.session.model_dump() == before
+    assert store.load(loop.session.id).turn_ends == []
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+
+
+async def test_a_dropped_stream_does_not_save_over_a_turn_of_another_loop(tmp_path: Path) -> None:
+    ledger = tmp_path / "ledger.txt"
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    batch = [_add("a", "one"), _add("b", "two")]
+    first = _loop(tmp_path, Scripted([LLMResult(tool_calls=batch)]), [Add(ledger)], store=store)
+    dropped = await _dropped(first, AgentToolResult)
+
+    model = DoesItsList(LLMResult(tool_calls=[_add("c", "two")]), ["one", "two"])
+    taken = store.load(first.session.id)
+    second = _loop(tmp_path, model, [Add(ledger)], session=taken, store=store)
+    await second.arun_turn("continue")
+    assert ledger.read_text().split() == ["one", "two"], "premise"
+    done = store.load(first.session.id)
+    await dropped.aclose()
+
+    assert store.load(first.session.id) == done
+
+
+@BOTH
+async def test_a_stop_is_saved_although_the_chat_was_renamed_meanwhile(
+    tmp_path: Path, stream: bool
+) -> None:
+    """The page renames a chat by saving its file, and the turn that runs there goes on."""
+    add = Add(tmp_path / "ledger.txt")
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    model = Scripted([LLMResult(tool_calls=[_add("a", "one", then_wait=True)])])
+    loop = _loop(tmp_path, model, [add], store=store)
+    turn = asyncio.create_task(_turn(loop, "start", stream=stream))
+    await asyncio.wait_for(add.waiting.wait(), timeout=10)
+    page = store.load(loop.session.id)
+    page.title = "a name"
+    store.save(page, keep_time=True)
+    turn.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+
+    assert "a" in _answers(store.load(loop.session.id).messages[-1])
 
 
 # ── the cost ───────────────────────────────────────────────────────────────────

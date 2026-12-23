@@ -29480,6 +29480,22 @@ Decision.
   the batch before it does anything else.
 - No result is ever made up, and no call without one reads as done.
 
+Amended 2026-12-23 (after this ADR's two reviews), for three cases they found.
+- A stream whose reader walked off without closing it. Python closes it when it collects it, which can
+  be long after, and the old turn then wrote into a session that another turn had. It answered the
+  running batch of the next turn on its loop, so those calls had two results and the model was sent
+  the wrong one. And it saved its older copy over a turn that another loop had completed. Now a turn
+  that unwinds after a later turn of its loop began writes nothing, and a closed stream leaves the
+  session file alone when that is no longer the file its loop saved last. Told by the file's inode,
+  time and size, so each save also reads those once.
+- A compaction somebody asks for between turns (`compact_now`, for `/compact` and a resume) answers an
+  open batch first, as a turn does at its start. When a SessionStart hook spoke after the compaction,
+  its words closed the batch, and what a killed process had finished was lost.
+- A delegation that had ended keeps its result when the stream stops on one of its last steps, which
+  are relayed after its end. It read as interrupted.
+The tests are with the others below, and one more pins that a turn's start answers the batch before a
+compaction of its own.
+
 What it costs. One more save of the session at each of those points: none for a batch of one or for
 calls that only read, N-1 for N calls that write. On the machine it was measured on, a save took 1 ms
 for a session of 0.08 MB and 12 ms for one of 3.9 MB (1,000 tool calls).
