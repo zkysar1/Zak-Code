@@ -29462,27 +29462,33 @@ not run it, the harness does. Two things went wrong in served runs.
   the run stayed open until its window closed: about six minutes with nothing to do.
 
 Decision.
-- The last statement of a command is read by itself (`_statements`): the exit status is its own, so a
-  run there is proven. Statements end at a line end or a `;` that is shell syntax. Text in quotes, in
+- Only the last statement of a command can prove a run (`_statements`, `_answering_part`): the exit
+  status is its own. Statements end at a line end or a `;` that is shell syntax. Text in quotes, in
   a comment or in a here-document's body is data. A run on an earlier line is not credited, because
-  a later command's success would hide its failure; nor is one put in the background with `&`. Inside
-  the statement, `&&`, `||` and `|` are read as the gate already read them.
+  a later command's success would hide its failure; nor is one put in the background with `&`. Both
+  hold for a run on the first line too, which used to count. Inside the statement, `&&`, `||` and `|`
+  are read as the gate already read them.
 - The harness runs a script only if it has not run since it was last written, by the model or the
-  harness, whether or not it failed (`already_ran`). After that the remaining attempts are nudges. The
-  model knows whether a second run is safe and which arguments the script needs; the harness does not.
+  harness, whether or not it failed (`unrun_target`). An older script that never ran still gets its
+  run. After that the remaining attempts are nudges. The model knows whether a second run is safe and
+  which arguments the script needs; the harness does not. So the nudge for a script that ran says so,
+  and asks for another run only if that is safe.
 - A run's ending is DONE when the turn that took it ended `completed` or `recipe_stalled`. In both, the
   model ended the turn itself and the turn-end hook let it stand, so an ending that is not finished
   is still held by that hook. `provider_error`, `veto_stall` and the rest keep the window open. The log
   line is the same, `run ending: completed after <s>`.
 
 What it costs. A model that ran a script the wrong way (a package module by its path) used to get
-one correct run from the harness. It now gets the nudge, which names that command.
+one correct run from the harness. It now gets the nudge, which names that command. A model that runs
+two scripts on two lines, or prints something after a run, has proven only the last command: it gets
+the nudge for the rest.
 
 Not done. A script run through another script (`tool.sh` that calls `tool.py`), behind `VAR=x` or
-`timeout 60`, or on a line inside a loop is still not seen as run. The harness may then run it, once
-instead of three times.
+`timeout 60`, on a line inside a loop, or in a here-document fed to a shell is still not seen as
+run. The harness may then run it, once instead of three times.
 
-The proof. `tests/test_recipe.py`: five command shapes that prove a run and five that do not; an
+The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last line and on the
+first; the nudge for a script that ran; an older script that never ran gets its one run; an
 append script the model ran leaves one line; an append script that fails is run once by the harness,
 on both loops; a script that needs arguments is verified by the model's own run.
 `tests/test_run_stop_message.py`: a taken line whose turn ends `recipe_stalled` ends the run at once,

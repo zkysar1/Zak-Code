@@ -285,6 +285,17 @@ def _statements(command: str) -> list[str]:
     return [s.strip() for s in statements if s.strip()]
 
 
+def _answering_part(statements: list[str]) -> str:
+    """The part of a command whose exit status is the command's own: its last statement.
+
+    What a ``&`` puts in the background is left out: the shell answers before that ends.
+    """
+    tokens = _tokenize(statements[-1]) if statements else []
+    if "&" in tokens:
+        tokens = tokens[len(tokens) - tokens[::-1].index("&") :]
+    return " ".join(tokens)
+
+
 #: ``import a.b`` / ``from a.b import c`` inside a ``-c`` snippet: the dotted module names.
 _IMPORTED_MODULES = re.compile(r"\b(?:import|from)\s+([\w.]+)")
 
@@ -935,12 +946,8 @@ class RecipeCursor:
                 # that merely names it). With an acceptance string, the run output must ALSO
                 # contain it (catches "exits 0 but prints the wrong thing"); without one,
                 # exit-0 suffices.
-                # The last statement is read by itself too: the exit status is its own, so a run
-                # on the last line of the command that wrote the file is proven (ADR-0455). Not
-                # one put in the background: the shell answers before that ends.
-                executed = _executed_targets(command, self._targets)
-                if statements and not statements[-1].endswith("&"):
-                    executed |= _executed_targets(statements[-1], self._targets)
+                # Only a run the exit status can speak for: see _answering_part (ADR-0455).
+                executed = _executed_targets(_answering_part(statements), self._targets)
                 for statement in statements:
                     self._ran |= _executed_targets(statement, self._targets)
                 output_ok = self.acceptance is None or self.acceptance in (result.output or "")
@@ -1036,6 +1043,13 @@ class RecipeCursor:
                 return path
         return None
 
+    def unrun_target(self) -> str | None:
+        """The newest written script that is neither verified nor run yet: the harness's to run."""
+        for path in reversed(self._abs_targets):
+            if os.path.basename(path) not in self._verified and not self.already_ran(path):
+                return path
+        return None
+
     def already_ran(self, path: str) -> bool:
         """Whether ``path`` has run since it was last written, by whoever and however it ended.
 
@@ -1090,11 +1104,20 @@ class RecipeCursor:
     def nudge(self) -> str:
         """Consume one attempt and return the one-step corrective instruction to inject."""
         self.nudges += 1
-        message = (
-            "You created or edited a runnable script but have not run it successfully yet. "
-            f"{self._run_hint(self.pending_target())} to verify it works; if it errors, fix "
-            "the file and run it again. Do not finish until the program runs without error."
-        )
+        target = self.pending_target()
+        if target is not None and self.already_ran(target):
+            message = (
+                f"{os.path.basename(target)} has run, but nothing shows that it worked: it failed, "
+                "or the exit status was another command's. If it failed, fix the file. Then, and "
+                f"only if a second run is safe, {self._run_hint(target)}, with nothing after it. "
+                "If a second run would repeat a change, do not run it: check its result instead."
+            )
+        else:
+            message = (
+                "You created or edited a runnable script but have not run it successfully yet. "
+                f"{self._run_hint(target)} to verify it works; if it errors, fix "
+                "the file and run it again. Do not finish until the program runs without error."
+            )
         if self.acceptance is not None:
             message += (
                 f" The program must print `{self.acceptance}`; if it ran but did not "

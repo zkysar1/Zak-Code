@@ -1596,6 +1596,7 @@ def test_a_run_on_the_last_line_of_the_writing_command_verifies(command: str) ->
         "touch edit.py\npython3 edit.py\necho done",
         # Started in the background: the shell answers 0 before the script ends.
         "touch edit.py\npython3 edit.py &",
+        "touch edit.py\npython3 edit.py & echo started",
     ],
 )
 def test_a_command_that_does_not_prove_the_run_does_not_verify(command: str) -> None:
@@ -1603,6 +1604,29 @@ def test_a_command_that_does_not_prove_the_run_does_not_verify(command: str) -> 
     _observe(cursor, command)
     assert cursor.wrote_runnable is True
     assert cursor.needs_verification() is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["python3 edit.py\necho done", "python3 edit.py &\necho started", "python3 edit.py &"],
+)
+def test_a_run_on_the_first_line_is_held_to_the_same_rule(command: str) -> None:
+    cursor = RecipeCursor(enabled=True)
+    _observe(cursor, "touch edit.py")
+    _observe(cursor, command)
+    assert cursor.needs_verification() is True
+    assert cursor.already_ran("edit.py") is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    ['& "C:\\py\\python.exe" "edit.py"', 'python3 edit.py "a & b"', "python3 edit.py 2>&1"],
+)
+def test_an_ampersand_that_starts_no_background_run_keeps_the_proof(command: str) -> None:
+    cursor = RecipeCursor(enabled=True)
+    _observe(cursor, "touch edit.py")
+    _observe(cursor, command)
+    assert cursor.needs_verification() is False
 
 
 def test_a_script_that_ran_is_marked_until_it_is_written_again() -> None:
@@ -1615,6 +1639,20 @@ def test_a_script_that_ran_is_marked_until_it_is_written_again() -> None:
     assert cursor.already_ran("edit.py") is False  # a new text has not run
     _observe(cursor, "python3 edit.py", is_error=True)
     assert cursor.already_ran("edit.py") is True
+    cursor.observe([_c("w", "write_file", path="edit.py")], [_r("w", path="edit.py")])
+    assert cursor.already_ran("edit.py") is False
+
+
+def test_the_nudge_does_not_order_a_second_run() -> None:
+    cursor = RecipeCursor(enabled=True)
+    _observe(cursor, "touch edit.py")
+    assert "run it now" in cursor.nudge()
+    _observe(cursor, "python3 edit.py\necho done")
+    message = cursor.nudge()
+    assert "have not run it" not in message
+    assert "edit.py has run" in message
+    assert "only if a second run is safe" in message
+    assert (resolve_run_command("edit.py") or "edit.py") in message  # the command is still named
 
 
 _APPEND = "with open('log.txt', 'a') as f:\n    f.write('line\\n')\n"
@@ -1651,8 +1689,31 @@ def test_the_harness_runs_an_unchanged_script_once(tmp_path: Path, streaming: bo
         reason = asyncio.run(loop.arun_turn("make edit.py")).stop_reason
     assert reason == "recipe_stalled"
     assert (tmp_path / "log.txt").read_text() == "line\n"
-    nudges = [m for m in loop.session.messages if "not run it successfully" in (m.text or "")]
+    nudges = [m for m in loop.session.messages if "edit.py has run" in (m.text or "")]
     assert len(nudges) == 2  # the rest of the attempts ask the model
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_the_harness_runs_an_older_script_that_never_ran(tmp_path: Path, streaming: bool) -> None:
+    run = _python_or_skip()
+    # b.py, the newer one, ran without proof. That must not leave a.py unrun.
+    writes = [
+        _c(name, "write_file", path=f"{name}.py", content=_APPEND.replace("log.txt", f"{name}.txt"))
+        for name in ("a", "b")
+    ]
+    run_b = run.replace("edit.py", "b.py")
+    script = [
+        LLMResult(tool_calls=writes),
+        LLMResult(tool_calls=[_c("r1", "bash", command=f"true\n{run_b}\necho done")]),
+        LLMResult(text="done"),
+    ]
+    loop = _loop(_ScriptedProvider(script), tmp_path)
+    if streaming:
+        _drain_stream(loop, "make both")
+    else:
+        asyncio.run(loop.arun_turn("make both"))
+    assert (tmp_path / "a.txt").read_text() == "line\n"
+    assert (tmp_path / "b.txt").read_text() == "line\n"
 
 
 def test_the_model_can_verify_a_script_that_needs_arguments(tmp_path: Path) -> None:

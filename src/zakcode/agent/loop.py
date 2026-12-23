@@ -8016,8 +8016,8 @@ class AgentLoop:
         injected as a user message. Returns the ``(call, block)`` it ran (so the streaming
         path can surface it as AgentToolCall/AgentToolResult), else ``None``.
         """
-        target = cursor.pending_target()
-        if target is None or cursor.already_ran(target):
+        target = cursor.unrun_target()
+        if target is None:
             return None  # never run a script a second time (ADR-0455): the nudge asks the model
         command = resolve_run_command(target)
         if command is None:
