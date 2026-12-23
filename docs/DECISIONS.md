@@ -11445,7 +11445,7 @@ steps, each read from the provider's own usage on main-conversation calls (the t
    joins `Session.tail_sparse_models`, one `intervention` note says so with the numbers, and
    from then on the tail rests whenever the previous main call carried one. Never two
    tail-less calls in a row; a turn's first call is always tailed; the finished plan's
-   ADR-0108 "answer now" line always rides. Anything else is a miss, counted per model in
+   ADR-0108 "answer now" line always rides (amended below). Anything else is a miss, counted per model in
    `Session.tail_probe_misses`; at 2 (`_CACHE_PROBE_LIMIT`) the model is left alone for the
    rest of the session. A probe that measured nothing — the "answer now" line rode it, a
    compaction rewrote the history before the reading, another model answered — is not a
@@ -11565,6 +11565,38 @@ for Anthropic models, which today cache the system block alone (since done: ADR-
 to its sub-agents; and the fresh-eyes reviewer's blind spot (ADR-0194) — it flagged the
 correct answer in all four luna runs that kept a transcript here, and in neither gpt-5-mini
 run; it cannot see the tool results.
+
+**Amendment (2026-12-23): the finished plan's line rides the first call after the plan closes,
+then rests like any reminder.** Read on a served resident on `openai/gpt-6-luna`: three runs of
+one build, each measured and confirmed for this cache shape. After the measurement had settled,
+two of the three still held long stretches where the cache read sat at one value while the prompt
+grew: 101,923 tokens for 11 calls, then 21,732 for 25 and 21,656 for 40 (a compaction between
+them dropping the read) in one run, and 74,573 for 17 and 20,672 for 28 in the other. Every
+frozen stretch of 9 or more calls after confirmation lay between a plan's last step closing and
+the next plan being authored. The exception above kept the finished plan's line on every call for
+as long as the model went on working, so no prompt after the close was a prefix of the next. It
+also blocked the measurement itself on an unmeasured model: a probe call that carried the line
+measures nothing, so every probe raised there was thrown away.
+
+The line is meant for the call that produces the answer, the first one after the plan closes. A
+model that goes on working past it has not ended its turn, so from then on the line follows the
+reminder's own rule: on a measured model it rides every other call, and on an unmeasured one a
+probe can rest it. "Carried" is recorded when a completion the transcript keeps answers a call
+that carried the line, keyed to the plan log's last event: an empty completion the harness asks
+again for, or a request rebuilt after an overflow, leaves the line owed, and a new or reopened
+plan gets its own first call.
+
+Two more cases follow from it. ADR-0217's "already answered" line is also owed to one call, so a
+rest no longer holds it back: on a measured model with an open plan it could fall on a resting
+call and be lost. A finished plan kept silent (ADR-0205, ADR-0208) is owed no line at all,
+so it no longer holds the tail back. This replaces "a finished plan still never rests its tail" in
+those two decisions; whether their line is sent, which is what they measured, is unchanged, and a
+resting call still records the plan as silenced.
+
+Not measured: the cache read of a live run after this change, and the quality of an answer that
+arrives on a resting call after work that followed a closed plan. `tests/test_cache_friendly_tail.py`
+drives a turn that closes its plan and then works seven more units, for a measured model and an
+unmeasured one, in both turn paths.
 
 ## ADR-0194: the broken-record guard speaks twice for one text, then the answer stands
 
@@ -12440,9 +12472,11 @@ the bench's placement fails. The reminder and the trace label read one predicate
 
 What is left alone. A finished plan still never rests its tail (ADR-0193), silenced or not: with a
 non-plan tail on a sparse-cache model that costs a few uncached calls until the next plan, and changing
-it would ship something the bench did not run. The fence is untouched (ADR-0187): three deliveries with
-no skill run between them and the fourth such veto ends the turn `veto_stall`, with the line silent
-throughout. At the next turn start a finished plan leaves the board as before, which forgets it too.
+it would ship something the bench did not run (changed 2026-12-23, see the amendment to ADR-0193: a
+silenced finished plan rests like any reminder, and so does one whose line has been answered). The
+fence is untouched (ADR-0187): three deliveries with no skill run between them and the fourth such
+veto ends the turn `veto_stall`, with the line silent throughout. At the next turn start a finished
+plan leaves the board as before, which forgets it too.
 
 What is not claimed. The bench does not separate "this line" from "any change to the last message of
 the request", so nothing here says WHY the silence works; that every miss began in words and R had none
@@ -12671,10 +12705,10 @@ Decision.
 
 What is left alone. The OPEN checklist still rides in a governed turn; only the finished plan's line is
 withheld. The fence is untouched (ADR-0187): three deliveries with no skill run between them and the
-fourth such veto ends the turn `veto_stall`. A finished plan still never rests its tail (ADR-0193). A
-session with no turn-end hook, or one whose hook never names a skill, never sets the flag, so nothing
-changes outside a hook-governed loop. Claude Code has no such line, so the host framework changes nothing and the
-two harnesses stay on one contract.
+fourth such veto ends the turn `veto_stall`. A finished plan still never rests its tail (ADR-0193;
+changed 2026-12-23, see its amendment). A session with no turn-end hook, or one whose hook never names
+a skill, never sets the flag, so nothing changes outside a hook-governed loop. Claude Code has no such
+line, so the host framework changes nothing and the two harnesses stay on one contract.
 
 What differs from the bytes the sample ran. The measurement build drew lots and kept HALF the plans in
 scope silent; this keeps all of them silent. The scope rule, the single predicate, the note and the two
