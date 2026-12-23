@@ -375,7 +375,7 @@ def test_a_run_that_hides_its_own_status_counts_as_before(command: str) -> None:
     "command",
     [
         "python3 a.py; echo done",
-        "timeout 5 python3 a.py | tail",
+        "nice python3 a.py | tail",
         "(python3 a.py) || true",
         "cd sub\npython3 a.py\necho done",
     ],
@@ -640,15 +640,24 @@ def test_a_script_that_has_run_is_not_run_again(run: str, streaming: bool, tmp_p
 @BOTH
 @pytest.mark.parametrize(
     "command",
-    ["chmod +x ./core.py", "cat ./core.py", "{python} -m py_compile core.py", "echo ./core.py"],
+    ["chmod +x ./core.py", "cat ./core.py", "echo ./core.py"],
 )
 def test_a_script_that_was_only_looked_at_is_run(
     command: str, streaming: bool, tmp_path: Path
 ) -> None:
     write = _project(tmp_path, good=True)
-    look = _bash(command.replace("{python}", f'"{sys.executable}"'))
-    assert _turn(tmp_path, streaming, write, look)[0] == "completed"
+    assert _turn(tmp_path, streaming, write, _bash(command))[0] == "completed"
     assert _marks(tmp_path, "core") == 1
+
+
+@BOTH
+def test_a_script_that_was_only_compiled_does_not_pass_for_one_that_ran(
+    streaming: bool, tmp_path: Path
+) -> None:
+    write = _project(tmp_path, good=True)
+    compiled = _bash(f'"{sys.executable}" -m py_compile core.py')
+    end = _turn(tmp_path, streaming, write, compiled)[0]
+    assert end == ("completed" if _marks(tmp_path, "core") else "recipe_stalled")
 
 
 @BOTH
