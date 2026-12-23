@@ -4,7 +4,7 @@
 says when it is done: the turn that took the line ended ``completed``. The server kept the stop
 reason of a turn on two of the roads one can end by, so an earlier turn's ``completed`` could stand
 in for a turn that crashed or never ran, and a ``/chat`` turn that did the work was waited for until
-the window closed.
+the window closed. The turn of another chat says nothing about it either way.
 """
 
 from __future__ import annotations
@@ -21,11 +21,13 @@ import httpx
 import pytest
 
 from tests.test_run_stop_message import STOP_LINE, _post_stop, _until
+from zakcode import Agent
 from zakcode.agent.loop import TurnResult
 from zakcode.config import PermissionTier, Settings
 from zakcode.events import AgentDone, AgentEvent
 from zakcode.messages import Message
 from zakcode.permissions import PermissionRequest
+from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
 from zakcode.server.app import create_app
 from zakcode.session.say_inbox import read_say, say_path, say_pending, write_say
 from zakcode.session.store import Session, SessionStore
@@ -39,10 +41,11 @@ PATIENCE = 10.0
 
 
 class _Agent:
-    """Every turn completes at once, but the one that gets the ending's line, which goes the way
-    ``then`` says. A turn asked to "work" goes on until it finds a line in the inbox, as the loop
-    reads one between two of its steps, and one asked to "ask" first asks for a permission.
-    ``refuses`` are the commands it may not run, each once."""
+    """Every turn completes at once, but for one whose text ``then`` gives another end ("crash"
+    breaks it) or ``gates`` an event to wait for. A turn asked to "work" goes on until it finds a
+    line in the inbox, as the loop reads one between two of its steps, and is about that line from
+    there. One asked to "ask" first asks for a permission. ``refuses`` are the commands it may not
+    run, each once."""
 
     def __init__(
         self,
@@ -50,49 +53,58 @@ class _Agent:
         prompter: Any,
         workspace: Path,
         log: list[str],
-        then: str,
+        then: dict[str, str],
+        gates: dict[str, asyncio.Event],
         refuses: list[str],
     ) -> None:
         self.session = session
+        self.loop = SimpleNamespace(taken_says=[])
         self._prompter = prompter
         self._inbox = say_path(workspace)
         self._log = log
         self._then = then
+        self._gates = gates
         self._refuses = refuses
 
     async def compose_skill_turn(self, name: str, args: str = "", **_: Any) -> Any:
         line = f"/{name} {args}".strip()
         if line not in self._refuses:
             return SimpleNamespace(invoked=False)
+        self._log.append(f"composing {line}")
+        await self._wait(line)
         self._refuses.remove(line)
         self._log.append(f"refused {line}")
         return SimpleNamespace(
             invoked=True, name=name, error=None, denied_reason="not yours to run", turn_text=None
         )
 
-    async def _turn(self, text: str) -> None:
+    async def _wait(self, text: str) -> None:
+        if text in self._gates:
+            await self._gates[text].wait()
+
+    async def _turn(self, text: str) -> str:
         self.session.add_message(Message.user(text))
         self._log.append(text)
         if text == "work":
             while (line := read_say(self._inbox)) is None:
                 await asyncio.sleep(0.02)
+            self.loop.taken_says.append(line)
             self._log.append(text := line)
         if text == "ask":
             asked = PermissionRequest(tool_name="bash", tier=PermissionTier.WORKSPACE_WRITE)
             self._log.append(await self._prompter.confirm(asked))
-        if text == STOP_LINE and self._then == "crash":
+        await self._wait(text)
+        stop_reason = self._then.get(text, "completed")
+        if stop_reason == "crash":
             raise RuntimeError("the turn broke")
-        if text == STOP_LINE and self._then == "wait":
-            await asyncio.Event().wait()
         self.session.add_message(Message.assistant_text("ok"))
+        return stop_reason
 
     async def arun_turn(self, user_text: str, **_: Any) -> TurnResult:
-        await self._turn(user_text)
-        return TurnResult(stop_reason="completed", iterations=1)
+        return TurnResult(stop_reason=await self._turn(user_text), iterations=1)
 
     async def astream_turn(self, user_text: str, **_: Any) -> AsyncIterator[AgentEvent]:
-        await self._turn(user_text)
-        yield AgentDone(stop_reason="completed", iterations=1, usage=Usage())
+        yield AgentDone(stop_reason=await self._turn(user_text), iterations=1, usage=Usage())
 
 
 @pytest.fixture(autouse=True)
@@ -109,7 +121,14 @@ def _ending(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 def _served(
-    tmp_path: Path, window: float, log: list[str], then: str = "", refuses: tuple[str, ...] = ()
+    tmp_path: Path,
+    window: float,
+    log: list[str],
+    *,
+    then: dict[str, str] | None = None,
+    gates: dict[str, asyncio.Event] | None = None,
+    refuses: tuple[str, ...] = (),
+    digest: str | None = None,
 ) -> Any:
     """A server whose run ends by the line, within ``window`` seconds."""
     refused = list(refuses)
@@ -118,13 +137,48 @@ def _served(
             default_model="scripted/test",
             workspace_root=tmp_path,
             run_consolidation_reserve=window,
+            run_consolidation_message=digest,
             run_stop_message=STOP_LINE,
         ),
         store=SessionStore(base_dir=tmp_path / "sessions"),
         agent_factory=lambda session, model, prompter: _Agent(
-            session, prompter, tmp_path, log, then, refused
+            session, prompter, tmp_path, log, then or {}, gates or {}, refused
         ),
     )
+
+
+@contextlib.asynccontextmanager
+async def _running(app: Any) -> AsyncIterator[_Run]:
+    """A run under way."""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        chats = [(await client.post("/sessions")).json()["id"] for _ in range(2)]
+        beats = asyncio.create_task(app.state.consume_say_loop())
+        run = _Run(app, client, *chats, beats)
+        try:
+            yield run
+        finally:
+            for task in (beats, *run.posts):
+                task.cancel()
+            await asyncio.gather(*run.posts, return_exceptions=True)  # a crashed turn's error
+
+
+class _Run:
+    """``chat`` is the current one, which the messages in the inbox go to; ``other`` is not."""
+
+    def __init__(
+        self, app: Any, client: httpx.AsyncClient, chat: str, other: str, beats: asyncio.Task[None]
+    ) -> None:
+        self.app, self.client, self.chat, self.other, self.beats = app, client, chat, other, beats
+        self.posts: list[asyncio.Task[httpx.Response]] = []
+
+    def post(self, door: str, message: str, chat: str) -> asyncio.Task[httpx.Response]:
+        body = {"message": message, "session_id": chat}
+        self.posts.append(asyncio.create_task(self.client.post(door, json=body)))
+        return self.posts[-1]
+
+    async def ends(self) -> None:
+        await asyncio.wait_for(asyncio.shield(self.beats), PATIENCE)
 
 
 def _a_run_that_ends(
@@ -134,58 +188,50 @@ def _a_run_that_ends(
     first: str | None = "hello",
     then_said: str | None = None,
     door: str | None = None,
-    then: str = "",
+    then: str = "completed",
     refuses: tuple[str, ...] = (),
 ) -> list[str]:
     """A run is given its ``first`` message, then ``door`` a turn that works, then it is asked to
-    end. Returns what the turns were given, and what was refused, in order. ``then_said`` is said
-    while the first message's turn waits for a permission, ahead of the ending's line."""
+    end, by a turn that ends as ``then`` says. Returns what the turns were given, and what was
+    refused, in order. ``then_said`` is said while the first message's turn waits for a permission,
+    ahead of the ending's line."""
     log: list[str] = []
     inbox = say_path(tmp_path)
-    app = _served(tmp_path, window, log, then, refuses)
+    gates = {STOP_LINE: asyncio.Event()} if then == "wait" else {}
+    app = _served(tmp_path, window, log, then={STOP_LINE: then}, gates=gates, refuses=refuses)
 
     async def scenario() -> None:
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            chat = (await client.post("/sessions")).json()["id"]
-            run = asyncio.create_task(app.state.consume_say_loop())
-            posted = None
-            try:
-                if first is not None:
-                    assert write_say(inbox, first)
-                    await _until(lambda: bool(log))
-                    await asyncio.sleep(0.1)  # its turn is over, or waits for an answer
-                if door is not None:
-                    body = {"message": "work", "session_id": chat}
-                    posted = asyncio.create_task(client.post(door, json=body))
-                    await _until(lambda: "work" in log)
-                if then_said is not None:
-                    assert write_say(inbox, then_said)
-                    await _until(lambda: not say_pending(inbox))
-                await _post_stop(app)
-                if first == "ask":
-                    await _until(lambda: not say_pending(inbox))  # the prompt holds the line
-                    await asyncio.sleep(0.2)  # and the watcher has seen the slot empty
-                    assert write_say(inbox, "y")
-                if then == "wait":
-                    await _until(lambda: STOP_LINE in log)
-                    stopped = await client.post("/interrupt", json={"session_id": chat})
-                    assert stopped.json() == {"requested": True}
-                await asyncio.wait_for(run, PATIENCE)
-            finally:
-                run.cancel()
-                if posted is not None:
-                    with contextlib.suppress(RuntimeError):  # the turn's own error, for its client
-                        await posted
+        async with _running(app) as run:
+            if first is not None:
+                assert write_say(inbox, first)
+                await _until(lambda: bool(log))
+                await asyncio.sleep(0.1)  # its turn is over, or waits for an answer
+            if door is not None:
+                run.post(door, "work", run.chat)
+                await _until(lambda: "work" in log)
+            if then_said is not None:
+                assert write_say(inbox, then_said)
+                await _until(lambda: not say_pending(inbox))
+            await _post_stop(app)
+            if first == "ask":
+                await _until(lambda: not say_pending(inbox))  # the prompt holds the line
+                await asyncio.sleep(0.2)  # and the watcher has seen the slot empty
+                assert write_say(inbox, "y")
+            if then == "wait":
+                await _until(lambda: STOP_LINE in log)
+                stopped = await run.client.post("/interrupt", json={"session_id": run.chat})
+                assert stopped.json() == {"requested": True}
+            await run.ends()
 
     asyncio.run(scenario())
     return log
 
 
-def test_a_line_whose_turn_crashed_is_not_a_completed_ending(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("then", ["crash", "max_iterations"])
+def test_a_line_whose_turn_did_not_complete_is_not_a_completed_ending(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, then: str
 ) -> None:
-    log = _a_run_that_ends(tmp_path, 1.0, then="crash")
+    log = _a_run_that_ends(tmp_path, 1.0, then=then)
 
     assert log == ["hello", STOP_LINE], "premise"
     assert "taken" in _ending(caplog)
@@ -203,7 +249,7 @@ def test_a_chat_turn_that_did_the_work_ends_the_wait(
 
 
 @CHAT
-@pytest.mark.parametrize("then", ["crash", "wait"], ids=["crashed", "stopped"])
+@pytest.mark.parametrize("then", ["crash", "wait", "max_iterations"])
 def test_a_chat_turn_that_did_not_do_the_work_is_not_a_completed_ending(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, door: str, then: str
 ) -> None:
@@ -220,7 +266,7 @@ def test_a_refused_line_ends_the_wait_and_says_why(
     """No turn will ever act on it, so there is nothing to wait for, and nothing was completed."""
     log = _a_run_that_ends(tmp_path, LONG, refuses=(STOP_LINE,))
 
-    assert log == ["hello", f"refused {STOP_LINE}"], "premise"
+    assert log == ["hello", f"composing {STOP_LINE}", f"refused {STOP_LINE}"], "premise"
     assert "completed" not in _ending(caplog)
     assert "the configured line was refused (not yours to run)" in _ending(caplog)
 
@@ -230,7 +276,7 @@ def test_the_same_line_refused_before_the_ending_opened_does_not_end_it(
 ) -> None:
     log = _a_run_that_ends(tmp_path, LONG, first=STOP_LINE, refuses=(STOP_LINE,))
 
-    assert log == [f"refused {STOP_LINE}", STOP_LINE]
+    assert log == [f"composing {STOP_LINE}", f"refused {STOP_LINE}", STOP_LINE]
     assert _ending(caplog).count("completed") == 1
 
 
@@ -247,7 +293,7 @@ def test_another_line_refused_inside_the_window_does_not_end_it(
         await asyncio.wait_for(app.state.consume_say_loop(), PATIENCE)
 
     asyncio.run(scenario())
-    assert log == ["refused /other", STOP_LINE]
+    assert log == ["composing /other", "refused /other", STOP_LINE]
     assert _ending(caplog).count("completed") == 1
 
 
@@ -265,3 +311,251 @@ def test_a_line_that_a_permission_prompt_held_is_still_to_be_taken(
 
     assert log == ["ask", "allow_once", *([ahead] if ahead else []), STOP_LINE]
     assert _ending(caplog).count("completed") == 1
+
+
+@pytest.mark.parametrize(
+    ("then", "refuses", "completed"),
+    [("completed", (), 1), ("crash", (), 0), ("completed", (STOP_LINE,), 0)],
+    ids=["completed", "crashed", "refused"],
+)
+def test_the_digest_turn_behind_the_ending_does_not_complete_it(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    then: str,
+    refuses: tuple[str, ...],
+    completed: int,
+) -> None:
+    log: list[str] = []
+    app = _served(tmp_path, 1.0, log, then={STOP_LINE: then}, refuses=refuses, digest="sum up")
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            await _post_stop(app)
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log[-1] == "sum up", "premise"
+    assert _ending(caplog).count("completed") == completed
+
+
+# ── two chats ────────────────────────────────────────────────────────────────
+
+
+@CHAT
+@pytest.mark.parametrize("then", ["crash", "max_iterations"])
+def test_another_chats_turn_does_not_complete_the_ending(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, door: str, then: str
+) -> None:
+    log: list[str] = []
+    app = _served(tmp_path, 1.0, log, then={STOP_LINE: then})
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            await _post_stop(app)
+            await _until(lambda: STOP_LINE in log)
+            assert (await run.post(door, "hello", run.other)).status_code == 200
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == [STOP_LINE, "hello"], "premise"
+    assert "taken" in _ending(caplog)
+    assert "completed" not in _ending(caplog)
+
+
+def test_nor_does_a_turn_in_the_chat_that_a_person_opened_next(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    log: list[str] = []
+    app = _served(tmp_path, 1.0, log, then={STOP_LINE: "max_iterations"})
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            await _post_stop(app)
+            await _until(lambda: STOP_LINE in log)
+            await asyncio.sleep(0.1)  # its turn is over
+            opened = await run.client.put("/sessions/current", json={"session_id": run.other})
+            assert opened.status_code == 200
+            assert write_say(say_path(tmp_path), "hello")
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == [STOP_LINE, "hello"], "premise"
+    assert "completed" not in _ending(caplog)
+
+
+@CHAT
+def test_nor_does_a_chat_that_took_another_line(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, door: str
+) -> None:
+    log: list[str] = []
+    app = _served(tmp_path, 1.0, log, then={STOP_LINE: "max_iterations"})
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            await _post_stop(app)
+            await _until(lambda: STOP_LINE in log)
+            await asyncio.sleep(0.1)  # its turn is over
+            reply = run.post(door, "work", run.other)
+            await _until(lambda: "work" in log)
+            assert write_say(say_path(tmp_path), "hello")
+            assert (await reply).status_code == 200
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == [STOP_LINE, "work", "hello"], "premise"
+    assert "completed" not in _ending(caplog)
+
+
+@CHAT
+def test_a_later_turn_of_the_same_chat_completes_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, door: str
+) -> None:
+    """ADR-0264: the run stays open until a clean turn. This one has the line in its chat."""
+    log: list[str] = []
+    app = _served(tmp_path, LONG, log, then={STOP_LINE: "max_iterations"})
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            await _post_stop(app)
+            await _until(lambda: STOP_LINE in log)
+            await asyncio.sleep(0.1)  # its turn is over
+            assert (await run.post(door, "go on", run.chat)).status_code == 200
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == [STOP_LINE, "go on"], "premise"
+    assert _ending(caplog).count("completed") == 1
+
+
+@CHAT
+def test_a_completed_ending_waits_for_another_chats_turn_however_that_ends(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, door: str
+) -> None:
+    log: list[str] = []
+    gates = {STOP_LINE: asyncio.Event(), "long": asyncio.Event()}
+    app = _served(tmp_path, LONG, log, then={"long": "max_iterations"}, gates=gates)
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            await _post_stop(app)
+            await _until(lambda: STOP_LINE in log)
+            run.post(door, "long", run.other)
+            await _until(lambda: "long" in log)
+            gates[STOP_LINE].set()
+            await asyncio.sleep(0.3)
+            assert not run.beats.done()  # the other chat's reply is not cut off
+            gates["long"].set()
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert _ending(caplog).count("completed") == 1
+
+
+@CHAT
+@pytest.mark.parametrize(
+    ("then", "elsewhere"), [("completed", "max_iterations"), ("max_iterations", "completed")]
+)
+def test_a_line_that_another_chat_took_rests_on_that_chat(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, door: str, then: str, elsewhere: str
+) -> None:
+    """The workspace has one slot, so the first turn that looks gets the line."""
+    log: list[str] = []
+    completes = then == "completed"
+    app = _served(
+        tmp_path, LONG if completes else 1.0, log, then={STOP_LINE: then, "hello": elsewhere}
+    )
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            assert write_say(say_path(tmp_path), "hello")
+            await _until(lambda: "hello" in log)
+            await asyncio.sleep(0.1)
+            run.post(door, "work", run.other)
+            await _until(lambda: "work" in log)
+            await _post_stop(app)
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == ["hello", "work", STOP_LINE], "premise"
+    assert _ending(caplog).count("completed") == int(completes)
+
+
+class _Works(Provider):
+    """A model that looks around until the ending's line is in the inbox, then says it is done."""
+
+    def __init__(self, workspace: Path, log: list[str]) -> None:
+        self._inbox = say_path(workspace)
+        self._log = log
+
+    async def acomplete(self, messages: list[Message], **_: Any) -> LLMResult:
+        if any(STOP_LINE in message.text for message in messages):
+            return LLMResult(text="Stopped.", usage=Usage())
+        self._log.append("looks around")
+        await _until(lambda: say_pending(self._inbox))
+        look = ToolCall(id="look", name="glob", arguments={"pattern": "*"})
+        return LLMResult(text="", tool_calls=[look], usage=Usage())
+
+    def count_tokens(self, messages: list[Message], *, system: str | None = None) -> int:  # noqa: ARG002
+        return 0
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities(context_window=200_000)
+
+
+@CHAT
+def test_a_real_loop_says_that_it_took_the_line(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, door: str
+) -> None:
+    settings = Settings(
+        default_model="scripted/test",
+        workspace_root=tmp_path,
+        run_consolidation_reserve=LONG,
+        run_stop_message=STOP_LINE,
+    )
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    log: list[str] = []
+    app = create_app(
+        settings=settings,
+        store=store,
+        agent_factory=lambda session, model, prompter: Agent(
+            session=session, settings=settings, provider=_Works(tmp_path, log), session_store=store
+        ),
+    )
+
+    async def scenario() -> str:
+        async with _running(app) as run:
+            run.post(door, "work", run.other)
+            await _until(lambda: bool(log))
+            await _post_stop(app)
+            await run.ends()
+            return run.other
+
+    other = asyncio.run(scenario())
+    assert store.load(other).messages[-1].text == "Stopped.", "premise"
+    assert _ending(caplog).count("completed") == 1
+
+
+@CHAT
+def test_a_refused_line_does_not_cut_off_another_chats_reply(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, door: str
+) -> None:
+    log: list[str] = []
+    gates = {STOP_LINE: asyncio.Event(), "long": asyncio.Event()}
+    app = _served(tmp_path, LONG, log, gates=gates, refuses=(STOP_LINE,))
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            await _post_stop(app)
+            await _until(lambda: f"composing {STOP_LINE}" in log)
+            reply = run.post(door, "long", run.other)
+            await _until(lambda: "long" in log)
+            gates[STOP_LINE].set()
+            await _until(lambda: f"refused {STOP_LINE}" in log)
+            await asyncio.sleep(0.3)
+            assert not run.beats.done()
+            gates["long"].set()
+            assert (await reply).status_code == 200
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert "completed" not in _ending(caplog)

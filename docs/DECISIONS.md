@@ -29469,14 +29469,23 @@ puts that back once it is over. The server took the empty slot for a line that h
 the turn that had asked completed, the run ended with its line never given to any turn.
 
 Decision.
-- The server keeps how its newest turn ended, whichever door it came by, and forgets the one before as
-  a turn starts. A turn that ends without saying how leaves nothing, and nothing is not `completed`.
+- The server keeps how each chat's newest turn ended, whichever door it came by, and forgets the one
+  before as a turn starts. A turn that ends without saying how leaves nothing, and nothing is not
+  `completed`.
+- The ending is read off the chat whose turn took the line. A say turn that was given the line is the
+  taker. A turn that read it between two of its steps says so: the loop keeps the lines it took from the
+  slot (`taken_says`). The workspace has one slot, so that can be any chat's turn. When no turn says it,
+  because another process on the workspace read the line, the current chat stands in.
+- What another chat's turn does says nothing about the ending. A run still waits until nothing is in
+  flight, so no chat's reply is cut off, but that reply need not succeed.
+- A later turn of the same chat that completes is DONE, as ADR-0264 has it: the line is in its chat.
 - An empty slot is not read as TAKEN while a permission prompt waits, or while a line it held is on its
   way back.
-- A configured line that is refused as a command ends the wait at once, with the warning
-  `run ending: the configured line was refused (<why>)` and no `completed`. No turn will ever act on
-  it, so there is nothing to wait for.
-- A turn that took the line and crashed is not DONE, as ADR-0264 says of `provider_error`.
+- A configured line that is refused as a command ends the wait as soon as nothing is in flight, with the
+  warning `run ending: the configured line was refused (<why>)` and no `completed`. No turn will ever act
+  on it, so there is nothing to wait for.
+- A turn that took the line and crashed is not DONE, as ADR-0264 says of `provider_error`. Nor does the
+  digest turn (`run_consolidation_message`), which runs once the wait is over, complete the ending.
 
 What it costs. A run whose ending crashed waits for the rest of its window, where it used to end at once
 under a false `completed`.
@@ -29485,7 +29494,9 @@ Not done. A line that is refused inside a running turn (a skill no person may in
 steps) is told to whoever watches, and that turn's own end still decides. Nothing sends the line again
 after a crash.
 
-The proof. `tests/test_run_ending_own_turn.py`: a turn that crashed on the line; a chat turn, buffered
-and streamed, that did the work, crashed or was stopped; a refused line, the same line refused before
-the ending opened, and another line refused inside the window; and a line that a permission prompt
-held, which gets its own turn before the run ends.
+The proof. `tests/test_run_ending_own_turn.py`: a turn that crashed on the line, or ran out of steps; a
+chat turn, buffered and streamed, that did the work, crashed, was stopped or ran out of steps; two chats,
+where the other one's turn completes, fails, is still running, or takes the line itself, that also with
+the real loop; a refused line, the same line refused before the ending opened, and another line refused
+inside the window; the digest turn behind each kind of ending; and a line that a permission prompt held,
+which gets its own turn before the run ends.

@@ -3381,6 +3381,9 @@ class AgentLoop:
         # must never set this: they would steal the user's message into a child
         # conversation. Consumption is exactly-once (read_say deletes).
         self._consume_say_inbox = consume_say_inbox
+        #: The lines this loop read from that inbox in the middle of a turn, in order. A server
+        #: finds in it which chat's turn took the line that ends its run (ADR-0457).
+        self.taken_says: list[str] = []
         # Perception delivery (Portability P4): when True — the MAIN loop only — every
         # iteration boundary consumes whatever the vessel last staged at
         # <workspace>/.observation and folds it in as framed, untrusted DATA. Separate from
@@ -9625,6 +9628,8 @@ class AgentLoop:
         self._say_waited = 0
         if text is None:
             return None
+        if not typed:
+            self.taken_says.append(text)
         self._loop_floor = False  # a person has spoken (ADR-0421)
         if text.startswith("/") and self._compose_skill is not None:
             return await self._deliver_midturn_skill(text, source=source)

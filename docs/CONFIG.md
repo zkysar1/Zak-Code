@@ -414,9 +414,9 @@ strictly inside the host's own reaper rather than replacing it: an environment s
 an idle vessel through the seeded file world's tick at roughly 33 minutes, nothing here
 touches that dial, and that bound remains the backstop.
 
-A `run_stop_message` that is refused as a command (a skill no person may invoke, a body that cannot be
-read) ends the run's wait at once, with the reason in a warning and no `run ending: completed` line: no
-turn will ever act on it (ADR-0457).
+A `run_stop_message` that is refused as a command before its turn (a skill no person may invoke, a body
+that cannot be read) ends the run's wait as soon as nothing is in flight, with the reason in a warning
+and no `run ending: completed` line: no turn will ever act on it (ADR-0457).
 
 **Learned refusals last one turn here.** The server builds a new agent, and so a new
 provider, for each turn: each `POST /chat` and `POST /chat/stream`, and each say a served

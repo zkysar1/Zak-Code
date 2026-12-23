@@ -945,10 +945,14 @@ def create_app(
     # honors the SAME per-session reservation (in addition to its per-connection guard),
     # so a WS turn cannot overlap another WS client's or a REST turn on one session.
     inflight: set[str] = set()
-    # How the newest turn here ended, whichever door it came by; None from its start until it says.
-    # One that ends without saying (a crash, a refused command, a client that went away) leaves
-    # None, never the reason of the turn before it. The run ending's DONE check reads it (ADR-0457).
-    last_turn_stop_reason: str | None = None
+    # How each chat's newest turn here ended, whichever door it came by; None from its start until
+    # it says. One that ends without saying (a crash, a refused command, a client that went away)
+    # leaves None, never the reason of the turn before it (ADR-0457).
+    turn_ends: dict[str, str | None] = {}
+    # The chat whose turn took the line that ends the run. While no turn says that it did (another
+    # process on this workspace read it, or an agent that keeps no account), the current chat stands
+    # in. The ending's DONE check reads how that chat's newest turn ended (ADR-0457).
+    run_ending_chat: str | None = None
     # The Stop of each turn POST /chat and POST /chat/stream run, by session: POST /interrupt
     # naming the session sets it (ADR-0327). The say consumer's turns watch the workspace's
     # `.interrupt` file instead, as they always have.
@@ -1519,14 +1523,13 @@ def create_app(
     def _claim_session(session: Session) -> asyncio.Event:
         """Reserve a session for a turn, or 409 if one is already in flight. Hands back the
         turn's Stop, which ``POST /interrupt`` naming the session sets (ADR-0327)."""
-        nonlocal last_turn_stop_reason
         if session.id in inflight:
             raise HTTPException(
                 status_code=409,
                 detail=f"a turn is already running for session {session.id!r}",
             )
         inflight.add(session.id)
-        last_turn_stop_reason = None
+        turn_ends[session.id] = None
         stop = turn_stops[session.id] = asyncio.Event()
         return stop
 
@@ -1574,8 +1577,12 @@ def create_app(
         ended before then (a refused slash command, a Stop while the hooks ran or before their
         words were added) leaves the next one to run them. Counted before the release's await,
         which a client's disconnect can cancel."""
-        if getattr(getattr(agent, "loop", None), "session_started", False) is True:
+        nonlocal run_ending_chat
+        loop = getattr(agent, "loop", None)
+        if getattr(loop, "session_started", False) is True:
             started_chats.add(session_id)
+        if run_ending_until is not None and _own_line() in getattr(loop, "taken_says", ()):
+            run_ending_chat = session_id
         await _release_agent(agent)
 
     def _inbox_prompter(session_id: str) -> SayInboxPrompter:
@@ -1591,7 +1598,6 @@ def create_app(
 
     @app.post("/chat")
     async def chat(request: ChatRequest) -> ChatResponse:
-        nonlocal last_turn_stop_reason
         from zakcode.events import (
             AgentDone,
             AgentStatus,
@@ -1664,7 +1670,7 @@ def create_app(
                     )
                 )
                 raise
-            last_turn_stop_reason = result.stop_reason
+            turn_ends[session.id] = result.stop_reason
             # arun_turn and not astream_turn: only the buffered turn carries seam B (best-of-N).
             # So the turn reaches the bus once it is done, in the order a streamed turn's frames
             # would have: each reply's text, then its tool calls each with its result.
@@ -1753,11 +1759,10 @@ def create_app(
                 stopped = object()
 
                 async def run() -> None:
-                    nonlocal last_turn_stop_reason
                     try:
                         async for event in agent.astream_turn(slash.turn_text or request.message):
                             if isinstance(event, AgentDone):
-                                last_turn_stop_reason = event.stop_reason
+                                turn_ends[session.id] = event.stop_reason
                             # Tee into the watch bus (P0-3) BEFORE the turn-driver gets it.
                             # suppress: the read-only fan-out must NEVER break the turn stream.
                             # get_or_create returns an OPEN bus (a closed one is replaced), so
@@ -3103,7 +3108,7 @@ def create_app(
     async def _run_turn_for_say(
         text: str, *, wakeup: bool = False, verbatim: bool = False, harness_line: bool = False
     ) -> None:
-        nonlocal last_turn_stop_reason, restart_carry
+        nonlocal restart_carry, run_ending_chat
         sid = _current_session_id()
         session: Session | None = None
         if sid is not None:
@@ -3127,7 +3132,9 @@ def create_app(
                 WatchMarkerRequest(event="user_message", text=fired_line(text) if wakeup else text)
             )
         inflight.add(session.id)
-        last_turn_stop_reason = None
+        turn_ends[session.id] = None
+        if run_ending_until is not None and text.strip() == _own_line():
+            run_ending_chat = session.id
         # The turn's own Stop, which `POST /interrupt` naming this chat sets, as it sets a
         # `POST /chat` turn's (ADR-0336). The `.interrupt` file stays the workspace's unaddressed
         # signal, the one `zakcode interrupt` and a cockpit's Esc write.
@@ -3169,7 +3176,7 @@ def create_app(
             finished = False  # the turn's own done frame is on the bus
 
             async def _run() -> None:
-                nonlocal last_turn_stop_reason, finished
+                nonlocal finished
                 from zakcode.events import AgentDone as _AgentDone
 
                 assert agent is not None
@@ -3184,7 +3191,7 @@ def create_app(
                         bus.publish(event)
                     # Capture the turn's stop_reason for the DONE check.
                     if isinstance(event, _AgentDone):
-                        last_turn_stop_reason = event.stop_reason
+                        turn_ends[session.id] = event.stop_reason
                         finished = True
 
             async def _watch_interrupt() -> None:
@@ -3204,7 +3211,7 @@ def create_app(
                     # nothing: the done frame already ended it, and an "interrupted" after it was
                     # drawn on the page as a second end, a footer of nothing.
                     if not finished:
-                        last_turn_stop_reason = "interrupted"
+                        turn_ends[session.id] = "interrupted"
                         from zakcode.events import AgentStatus
 
                         with contextlib.suppress(Exception):
@@ -3257,7 +3264,7 @@ def create_app(
                 # Host-neutral ending: check SEEN and DONE after every turn.
                 if run_ending_until is not None:
                     _check_run_ending_seen()
-                    _check_run_ending_done(last_turn_stop_reason)
+                    _check_run_ending_done(_ending_stop_reason())
 
     def _load_current_session() -> Session | None:
         sid = _current_session_id()
@@ -3736,6 +3743,10 @@ def create_app(
         run_ending_taken = True
         logger.info("run ending: taken after %.1fs", _run_ending_age())
 
+    def _ending_stop_reason() -> str | None:
+        """How the newest turn of the chat that took the line ended (ADR-0457)."""
+        return turn_ends.get(run_ending_chat or _current_session_id() or "")
+
     def _check_run_ending_done(last_stop_reason: str | None) -> None:
         """Record DONE when the host's stop has finished.
 
@@ -3743,9 +3754,11 @@ def create_app(
         1. The line was TAKEN by some turn.
         2. The last turn's ``stop_reason`` is ``completed``.
         3. Nothing is in flight.
+
+        Not once the wait is over: the digest turn that comes then is no part of the ending.
         """
         nonlocal run_ending_done
-        if run_ending_done or not run_ending_taken:
+        if run_ending_done or not run_ending_taken or run_ended.is_set():
             return
         if last_stop_reason != "completed":
             return
@@ -3802,15 +3815,15 @@ def create_app(
         """Whether the say consumer gets another beat.
 
         While the ending window is open we keep beating, bounded BOTH ways: the DONE check
-        (the line taken, its turn completed, nothing in flight) or a refused line ends the wait
-        early, and the window ends it at all. A wedged mind can never hold a paid vessel open,
-        which is why the window is checked FIRST. With no window open the consumer beats until a
-        stop is requested.
+        (the line taken, its turn completed, nothing in flight) or a refused line, once nothing is
+        in flight, ends the wait early, and the window ends it at all. A wedged mind can never hold
+        a paid vessel open, which is why the window is checked FIRST. With no window open the
+        consumer beats until a stop is requested.
         """
         if run_ending_until is not None:
             if time.monotonic() >= run_ending_until:
                 return False
-            return not (run_ending_done or run_ending_refused)
+            return not (run_ending_done or (run_ending_refused and not inflight))
         return not run_stopping.is_set()
 
     def _set_every_turn_stop() -> None:
@@ -4019,7 +4032,7 @@ def create_app(
                 if run_ending_until is not None:
                     _retry_run_ending_write()
                     _check_run_ending_seen()
-                    _check_run_ending_done(last_turn_stop_reason)
+                    _check_run_ending_done(_ending_stop_reason())
                 await asyncio.sleep(_ACTIVE_BEAT_SECONDS if ran else _IDLE_BEAT_SECONDS)
         finally:
             # BEFORE `_end_run()`, always, on every exit path — the consolidation turn
