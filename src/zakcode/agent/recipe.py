@@ -7,9 +7,9 @@ written a **runnable script** this turn (a file whose extension maps to a known 
 — ``.py``/``.js``/``.ts``/``.sh``/``.rb``/``.ps1``/... see :data:`_INTERPRETER_BY_EXT`),
 the turn may not end ``completed`` until the model has RUN that file successfully (a
 ``bash``/``powershell`` result with no error whose command actually *executes* the written
-file — run by an interpreter or directly, not merely ``echo``/``cat``-ing it). If it cannot
-get there within ``attempt_cap`` nudges, the turn ends gracefully as ``recipe_stalled``
-rather than deadlocking or claiming a false success.
+file — run by an interpreter or directly, not merely ``echo``/``cat``-ing it; see
+:mod:`zakcode.agent.shell`). If it cannot get there within ``attempt_cap`` nudges, the turn
+ends gracefully as ``recipe_stalled`` rather than deadlocking or claiming a false success.
 
 The gate is **always on and self-arms from the observed write** — it is not a feature flag.
 A turn that writes no runnable script is wholly unaffected (``needs_verification`` stays
@@ -30,8 +30,9 @@ import re
 import shlex
 import shutil
 import sys
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 
+from zakcode.agent.shell import Step, runs_a_shell, steps, without_texts
 from zakcode.messages import ToolResultBlock
 from zakcode.providers.base import ToolCall
 
@@ -238,6 +239,103 @@ _IMPORTED_MODULES = re.compile(r"\b(?:import|from)\s+([\w.]+)")
 def _executed_targets(command: str, targets: set[str]) -> set[str]:
     """The subset of ``targets`` (basenames) that ``command`` actually *executes*.
 
+    What counts is a run that the exit status speaks for (:mod:`zakcode.agent.shell`), whatever
+    stands in front of it: ``PYTHONPATH=. timeout 60 python x.py``. A run whose own exit status the
+    command hides, as in ``python x.py | tail``, counts where it did before ADR-0460. A hidden
+    suite does not: its text decides (:func:`_suite_run_is_green`).
+    """
+    if not command or not targets:
+        return set()
+    proven: set[str] = set()
+    hidden: set[str] = set()
+    for words, spoken_for in steps(command):
+        if spoken_for or not _is_a_suite(words):
+            (proven if spoken_for else hidden).update(_run_by(words, targets))
+    return proven | (hidden and hidden & _named_in_a_run(command, targets))
+
+
+#: Options of what runs a script whose value is the next word, unless that is a script itself:
+#: python's ``-s`` and ``-I`` have none.
+_VALUE_OPTIONS = frozenset(
+    {
+        *("-I", "-W", "-X", "-o", "-p", "-s", "-ExecutionPolicy", "--directory", "--env-file"),
+        *("--extra", "--group", "--package", "--project", "--python", "--tsconfig", "--with"),
+    }
+)
+#: node's options that load a script before the one it runs.
+_PRELOAD_OPTIONS = frozenset({"-r", "--import", "--loader", "--require"})
+#: Interpreters' options that check a script and run nothing.
+_CHECK_OPTIONS = {
+    "bash": re.compile(r"-\w*n\w*"),
+    "node": re.compile(r"--check"),
+    "ruby": re.compile(r"-\w+c"),
+    "sh": re.compile(r"-\w*n\w*"),
+    "zsh": re.compile(r"-\w*n\w*"),
+}
+#: Python modules that run the script they are given. Any other is taken to read it: ``mypy``.
+_SCRIPT_MODULES = frozenset({"cprofile", "coverage", "pdb", "profile", "trace"})
+
+
+def _program(word: str) -> str:
+    """:func:`_interpreter_name`, and ``python`` for ``python3.12``."""
+    return re.sub(r"^python[\d.]+$", "python", _interpreter_name(word))
+
+
+def _behind_options(words: list[str]) -> tuple[list[str], list[str]]:
+    """``words`` up to where a script, a program or the value of ``-m`` or ``-c`` stands, and from
+    there on."""
+    at = 0
+    while at < len(words) and words[at].startswith("-"):
+        option, value = words[at], "".join(words[at + 1 : at + 2])
+        at += 1
+        if option in ("-m", "-c"):
+            break
+        if option in _PRELOAD_OPTIONS or (
+            option in _VALUE_OPTIONS and not _is_runnable_target(value)
+        ):
+            at += 1
+    return words[:at], words[at:]
+
+
+def _run_by(words: list[str], targets: set[str]) -> set[str]:
+    """Which of ``targets`` (basenames) one command executes: the script it is or the one that an
+    interpreter or a package runner is given, the module of ``python -m`` (ADR-0114), what the
+    snippet of ``python -c`` imports, and the files a test runner names. A file that is only
+    checked (``bash -n x.sh``) or handed to another program (``python lint.py x.py``) is not run.
+    """
+    program, rest = _program(words[0]), words[1:]
+    if program in _RUNNERS and rest[:1] == ["run"]:
+        options, inner = _behind_options(rest[1:])
+        if options[-1:] == ["-m"]:
+            inner = ["python", "-m", *inner]
+        return _run_by(inner, targets) if inner else set()
+    if program in {"bun", "coverage", "deno"} and rest[:1] == ["run"]:
+        rest = rest[1:]
+    named = words[:1]
+    if program in _TEST_RUNNER_HEADS:
+        named = [] if _runs_no_test(rest) else rest
+    elif program in _INTERPRETERS or program in _SCRIPT_MODULES:
+        options, behind = _behind_options(rest)
+        named = behind[:1]
+        check = _CHECK_OPTIONS.get(program)
+        if check is not None and any(map(check.fullmatch, options)):
+            named = []
+        elif options[-1:] == ["-c"]:
+            modules = _IMPORTED_MODULES.findall("".join(named))
+            named = [module.rsplit(".", 1)[-1] + ".py" for module in modules]
+        elif options[-1:] == ["-m"]:
+            module, given = "".join(named), behind[1:]
+            named = [module.rsplit(".", 1)[-1] + ".py"]
+            if module in _TEST_RUNNER_MODULES and not _runs_no_test(given):
+                named = given
+            elif module.lower() in _SCRIPT_MODULES:
+                return _run_by(behind, targets)
+    return {base for name in named if (base := _basename_any(name)) in targets}
+
+
+def _named_in_a_run(command: str, targets: set[str]) -> set[str]:
+    """What :func:`_executed_targets` counted before ADR-0460.
+
     Unlike a naive ``basename in command`` substring test, each target must appear as a
     whole path token in an execution position — run by an interpreter
     (``py``/``python``/``node``/...), by a package runner (``uv run x.py``), by a test runner
@@ -295,77 +393,99 @@ _TEST_RUNNER_HEADS = {"pytest", "py.test", "jest", "vitest", "mocha", "ava", "rs
 _TEST_RUNNER_MODULES = {"pytest", "unittest", "nose2"}
 
 
+#: Options with which a test runner runs no test: it lists them, only builds, or describes itself.
+_NO_TEST_OPTIONS = frozenset(
+    {
+        *("-h", "-list", "--co", "--collect-only", "--dry-run", "--fixtures", "--help", "--list"),
+        *("--listtests", "--markers", "--no-run", "--setup-only", "--setup-plan", "--version"),
+    }
+)
+
+
+def _runs_no_test(options: list[str]) -> bool:
+    return not _NO_TEST_OPTIONS.isdisjoint(option.lower() for option in options)
+
+
 def _runs_test_suite(command: str) -> bool:
-    """True if any segment of ``command`` invokes a recognized test runner.
+    """True if any command in ``command`` invokes a recognized test runner.
 
     A green run of one satisfies the verify-before-finish gate (a test runner exercises the
     written modules through their tests, importing them rather than naming them as execution
     tokens). Covers bare runners (``pytest``), the ``<launcher> -m <module>`` form
     (``python -m pytest`` / ``py -m unittest``), and the ``<tool> test`` subcommand of common
     toolchains (``npm``/``pnpm``/``yarn`` ``test``, ``deno``/``bun``/``go`` ``test``,
-    ``cargo test``, ``node --test``). Per-segment, so ``cd sub && pytest`` is handled, and an
-    env-manager run-wrapper (``uv run pytest``, ``poetry run pytest``) is unwrapped first.
+    ``cargo test``, ``node --test``). Per command, so ``cd sub && pytest`` is handled, and an
+    env-manager run-wrapper (``uv run pytest``, ``poetry run pytest``) is unwrapped first. A
+    runner that is only named, or told to run no test (``pytest --collect-only``), is no suite run.
     """
-    if not command:
+    return next(_suite_runs(command), None) is not None
+
+
+def _suite_runs(command: str) -> Iterator[Step]:
+    return (step for step in steps(command) if _is_a_suite(step.words))
+
+
+def _is_a_suite(words: list[str]) -> bool:
+    """Whether one command runs tests: see :func:`_runs_test_suite`."""
+    # Strip an env-manager run-wrapper (`uv run pytest`, `poetry run pytest`, ...) so the
+    # WRAPPED command is what we classify — mirrors _run_by's _RUNNERS handling.
+    # zakcode's own CI runs `uv run pytest`; without this a green suite run through the
+    # project's env manager is not credited as a suite, so the gate falls back to per-file
+    # runs that fail on the project's dependencies and false-stalls a correct turn (ADR-0136).
+    if _program(words[0]) in _RUNNERS and words[1:2] == ["run"]:
+        words = words[2:]
+        # Then drop the run-wrapper's OWN options, or a flag between `run` and the command
+        # hides it: `uv run --no-sync pytest` is what this project's CI actually invokes,
+        # and it classified as NOT a suite until 2026-09-11 -- the original fix below was
+        # written against the flagless `uv run pytest` and measured only that. A
+        # value-taking option in the separated form (`uv run --extra server pytest`) still
+        # leaves its VALUE at the head and is NOT recognized; the `--opt=value` form is.
+        while words and words[0].startswith("-"):
+            words = words[1:]
+    if not words or _runs_no_test(words):
         return False
-    for seg in _segments(command):
-        if not seg:
-            continue
-        # Strip an env-manager run-wrapper (`uv run pytest`, `poetry run pytest`, ...) so the
-        # WRAPPED command is what we classify — mirrors _executed_targets' _RUNNERS handling.
-        # zakcode's own CI runs `uv run pytest`; without this a green suite run through the
-        # project's env manager is not credited as a suite, so the gate falls back to per-file
-        # runs that fail on the project's dependencies and false-stalls a correct turn (ADR-0136).
-        if (
-            _interpreter_name(seg[0]) in _RUNNERS
-            and len(seg) >= 2
-            and _interpreter_name(seg[1]) == "run"
-        ):
-            seg = seg[2:]
-            # Then drop the run-wrapper's OWN options, or a flag between `run` and the command
-            # hides it: `uv run --no-sync pytest` is what this project's CI actually invokes,
-            # and it classified as NOT a suite until 2026-09-11 -- the original fix below was
-            # written against the flagless `uv run pytest` and measured only that. A
-            # value-taking option in the separated form (`uv run --extra server pytest`) still
-            # leaves its VALUE at the head and is NOT recognized; the `--opt=value` form is.
-            while seg and seg[0].startswith("-"):
-                seg = seg[1:]
-            if not seg:
-                continue
-        head = _interpreter_name(seg[0])
-        body = [t.strip().strip("'\"").lower() for t in seg[1:]]
-        if head in _TEST_RUNNER_HEADS:
-            return True
+    head, body = _program(words[0]), [word.lower() for word in words[1:]]
+    return (
+        head in _TEST_RUNNER_HEADS
         # `python -m pytest` / `py -m unittest`: an interpreter head with `-m <runner module>`.
-        if head in _INTERPRETERS and "-m" in body:
-            i = body.index("-m")
-            if i + 1 < len(body) and body[i + 1] in _TEST_RUNNER_MODULES:
-                return True
+        or (head in _INTERPRETERS and not _TEST_RUNNER_MODULES.isdisjoint(_module(body)))
         # `<tool> test` subcommand forms.
-        if head in {"npm", "pnpm", "yarn"} and "test" in body:
-            return True
-        if head in {"deno", "bun", "go"} and body[:1] == ["test"]:
-            return True
-        if head == "cargo" and "test" in body:
-            return True
-        if head == "node" and "--test" in body:
-            return True
-    return False
+        or (head in {"npm", "pnpm", "yarn"} and "test" in body)
+        or (head in {"pnpm", "yarn"} and not _TEST_RUNNER_HEADS.isdisjoint(body[:1]))
+        or (head in {"deno", "bun", "go"} and body[:1] == ["test"])
+        or (head == "cargo" and "test" in body)
+        or (head == "node" and "--test" in body)
+    )
+
+
+def _module(words: list[str]) -> list[str]:
+    """The module of ``python -m module``, if there is one."""
+    return words[words.index("-m") + 1 :][:1] if "-m" in words else []
 
 
 #: A single ``|`` (not ``||``): the stage separator that DISCARDS the left side's exit status.
 _PIPE_SPLIT = re.compile(r"(?<!\|)\|(?!\|)")
 #: A test-runner summary that reports passes. Needed because a PIPED run's exit status is not the
-#: runner's, so the verdict has to come from the text instead.
-_SUITE_PASSED = re.compile(r"\b\d+\s+passed\b", re.IGNORECASE)
+#: runner's, so the verdict has to come from the text instead. A runner that says on another line
+#: what failed is only here if that line is next: mocha's ``2 passing`` stands in a red run too.
+_SUITE_PASSED = re.compile(
+    r"\b\d+\s+(?:tests?\s+)?passed\b"
+    r"|\bRan\s+[1-9]\d*\s+tests?\s+in\s+\S+\s+OK\b"  # unittest
+    r"|\bpass\s+[1-9]\d*\n\S?\s*fail\s+0\b"  # node --test
+    r"|\b[1-9]\d*\s+pass\n\s*0\s+fail\b"  # bun test
+    r"|\b[1-9]\d*\s+examples?,\s+0\s+failures\b",  # rspec
+    re.IGNORECASE,
+)
 #: A summary (or per-test line) that reports failure. The counted forms require a NON-ZERO count,
 #: so a runner that prints ``0 failed, 0 errors`` on a clean run is not read as red.
 _SUITE_FAILED = re.compile(
-    r"\b[1-9]\d*\s+(?:failed|errors?)\b"
-    r"|\bFAILED\s+\S+::"
+    r"\b[1-9]\d*\s+(?:tests?\s+)?(?:fail(?:ed|ing|ures?)?|errors?)\b"
+    r"|\bfail[ \t]+[1-9]"
+    r"|\bFAILED\s+(?:\S+::|\()"
+    r"|(?-i:^(?:---\s+)?FAIL\b)"
     r"|\berrors?\s+during\s+collection\b"
     r"|\bno\s+tests\s+ran\b",
-    re.IGNORECASE,
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -373,20 +493,19 @@ def _suite_exit_belongs_to_the_runner(command: str) -> bool:
     """Whether the shell exit status the harness saw is the TEST RUNNER's own.
 
     ``pytest | tail -10`` reports *tail's* status, so a suite with failures exits 0 and the
-    harness sees success. ``&&`` and ``;`` are fine: the shell returns the LAST segment's status
-    and ``&&`` short-circuits on failure, so a red runner still propagates. Only a pipe whose
-    final stage is something other than the runner throws the verdict away.
+    harness sees success. So it does behind ``pytest; echo done``, ``pytest || true`` and ``pytest
+    &`` (ADR-0460). ``pytest && echo ok`` is fine: ``&&`` short-circuits on failure, so a red
+    runner still propagates. A command that runs two suites needs both of them.
     """
-    stages = _PIPE_SPLIT.split(command)
-    return len(stages) == 1 or _runs_test_suite(stages[-1])
+    return all(step.proven for step in _suite_runs(command))
 
 
 def _suite_run_is_green(command: str, output: str) -> bool:
     """Whether a recognized test-runner run actually DEMONSTRATES a green suite.
 
     Called only for a non-error result, so when the exit status is the runner's own it is 0 and
-    the suite really did pass. When a pipe threw that status away the success is meaningless and
-    the verdict has to come from the text, which is the whole of ADR-0139.
+    the suite really did pass. When the command threw that status away the success is meaningless
+    and the verdict has to come from the text, which is the whole of ADR-0139.
     """
     return _suite_exit_belongs_to_the_runner(command) or _piped_suite_output_is_green(output)
 
@@ -406,16 +525,11 @@ def _suite_run_is_scoped(command: str) -> bool:
     A DIRECTORY argument (``pytest tests/``) is deliberately NOT scoping: it is how most
     projects spell "the whole suite", and calling it scoped would fire the rail on the
     common case. Only a test FILE, a ``::`` node id, or an explicit narrowing flag counts.
-    Checked per segment and only on the segment the existing classifier already recognises
-    as the runner, so a ``| grep foo.py`` downstream of a full run is not read as a selector.
+    Checked only on the commands the existing classifier already recognises as the runner, so
+    a ``| grep foo.py`` downstream of a full run is not read as a selector.
     """
-    for seg in _segments(command):
-        if not seg or not _runs_test_suite(" ".join(seg)):
-            continue
-        for raw in seg:
-            token = raw.strip().strip("'\"")
-            if not token:
-                continue
+    for step in _suite_runs(command):
+        for token in step.words:
             if "::" in token:
                 return True
             low = token.lower()
@@ -431,17 +545,12 @@ def _selected_test_files(command: str) -> frozenset[str] | None:
     when it narrows by something a file census cannot answer for: a ``::`` node id or a
     narrowing flag runs PART of a file, and no count of files says what part.
 
-    Same walk as :func:`_suite_run_is_scoped` (runner segments only), so the two agree on
+    Same walk as :func:`_suite_run_is_scoped` (runner commands only), so the two agree on
     what a selector is; this one collects where that one returns.
     """
     files: set[str] = set()
-    for seg in _segments(command):
-        if not seg or not _runs_test_suite(" ".join(seg)):
-            continue
-        for raw in seg:
-            token = raw.strip().strip("'\"")
-            if not token:
-                continue
+    for step in _suite_runs(command):
+        for token in step.words:
             if "::" in token:
                 return None
             low = token.lower()
@@ -500,7 +609,7 @@ def workspace_test_files(root: str | os.PathLike[str] | None) -> frozenset[str] 
 
 
 def _piped_suite_output_is_green(output: str) -> bool:
-    """Read a piped run's verdict from its TEXT, since its exit status is not the runner's.
+    """Read a run's verdict from its TEXT, where the exit status is not the runner's.
 
     Requires a pass count AND no failure marker: ``1 failed, 3647 passed`` is red, and a run
     whose summary got cut off by ``| head -5`` yields no verdict at all (so it is not credited).
@@ -559,8 +668,17 @@ def _shell_write_targets(command: str) -> list[str]:
     as it did before, which is the safe direction.
 
     Returns raw tokens; the caller applies the SAME runnable test as :func:`_runnable_path`, so
-    ``pytest > out.log`` and ``echo x >> notes.md`` arm nothing.
+    ``pytest > out.log`` and ``echo x >> notes.md`` arm nothing. Nor does the ``cp a.py b.py`` in a
+    README that a here-document writes: such a text counts only where the command can run it, that
+    is where a shell reads it or it goes into a script (ADR-0460).
     """
+    written = _written_in(without_texts(command))
+    if runs_a_shell(command) or any(map(_is_runnable_target, written)):
+        return _written_in(command)
+    return written
+
+
+def _written_in(command: str) -> list[str]:
     targets: list[str] = []
     for seg in _segments(command):
         if not seg:

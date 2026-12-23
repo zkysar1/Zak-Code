@@ -29443,3 +29443,53 @@ another process serves the workspace (ADR-0320); the sub-agent loop never consum
 the exactly-once read-then-delete. The streaming twin delivers and announces it too.
 ``tests/test_server_consumer.py``: a blank slot, a byte-order mark alone, a
 directory and a UTF-16 file start no turn on any beat.
+
+## ADR-0460: a run counts if the shell made it, and a green suite if something says it was green
+
+Status: accepted. 2026-12-23. Amends ADR-0139 (whose exit status it is), ADR-0136 and ADR-0140.
+
+Context. The gate for written scripts lets a turn end once each script, or a test suite, has run without
+an error. It read that off the command with `shlex`, which knows neither a line end, a `;` that touches a
+word, a subshell, a here-document nor what stands in front of a command. That went wrong both ways.
+- What ran nothing counted as a run. `chmod +x ./a.sh`, `cat ./a.py`, `bash -n a.sh`, `python -m
+  py_compile a.py` and `pytest --collect-only` each let a script that fails, or a red suite, end
+  `completed`. So did writing a README that says `setup && pytest`.
+- A red suite counted as green behind `; echo done`, a new line, `|| true`, `&` and `> out.txt; tail
+  out.txt`. ADR-0139 reads the text of a piped run, and took `;` for safe. But the exit status of `pytest;
+  echo done` is that of `echo`.
+- What ran was not seen, so the harness ran it again: `PYTHONPATH=. python a.py`, `timeout 60 pytest`,
+  `(cd app && ./a.sh)`, `bash -c '...'`, a comment line or `set -e` above the run.
+
+Measured. Of 125 commands around a script or a suite, held against a real shell, 78 ran it and 41 of those
+were not seen, while 37 of the 47 that did not run it counted. In whole turns, 13 of 23 spellings of a red
+suite ended `completed`, and 27 of 38 spellings of a good run were run twice.
+
+Decision. `agent/shell.py` reads a command line as the shell does: which commands it is made of, and which
+of them its exit status speaks for. One it speaks for is proven: it has run and has ended with 0 when the
+line has. `a && b` speaks for both, a list for its last entry (behind `set -e` for each), a pipe for its
+last stage, `a || b` for neither, `a &` for nothing. `a || exit 1` still speaks for `a`.
+- A script counts if a proven command runs it, whatever stands in front. One that is only named, checked,
+  or handed to another program does not (`python lint.py a.py`, `uv run mypy a.py`).
+- A suite counts if every run of it in the command is proven. Otherwise its text decides, as ADR-0139 has
+  it for pipes. The text of unittest, `node --test`, `bun test`, ava and rspec is now read too.
+- A test file that a hidden suite run names no longer counts by itself.
+- What a here-document holds writes no script, unless a shell reads it or it goes into a script.
+
+With this, 2 of the 78 runs are not seen and none of the 47 others counts. No red suite of the 23 ends
+`completed`, and 14 of the 38 good runs are still run twice. The gate's limits, its attempts and its
+permissions are as they were.
+
+What it costs. Where the exit status is hidden and the text shows no verdict (`pytest > out.txt; echo
+done`, mocha's and Go's summaries behind a `;`), a green suite no longer counts and the harness runs the
+script once. `make setup || pytest` did count, and one line of a test said so. It does not any more: where
+`make setup` succeeds, no test has run.
+
+Not done. A script that hides its own exit status, as in `python a.py | tail` or `./a.sh || true`, counts
+where it did before, also when it failed. The gate cannot ask about it yet, and running it again would
+repeat what it did. ADR-0455 brings that question. The 14 that are still run twice are such ones too, or
+hide behind a loop, a condition, a glob, a variable, `exec`, `xargs` or `eval`. A suite that was moved to
+the background at the time limit counts as before.
+
+The proof. `tests/test_what_a_command_runs.py`. The reading is held against bash: 120 random lines, each
+with every way its commands can end, and 49 commands around a real script. Whole turns run on both turn
+paths, with real files. 149 of its 302 tests fail on the gate before this change.

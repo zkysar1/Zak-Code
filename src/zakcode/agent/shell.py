@@ -1,0 +1,328 @@
+"""What a shell command line proves: the commands it is made of, and which of them its exit status
+speaks for (ADR-0460).
+
+A finish gate sees one number for a whole command line. When that is 0, the commands it speaks for
+have run and ended with 0 themselves. ``a && b`` speaks for both, a list for its last entry (behind
+``set -e`` for each) and a pipe for its last stage. ``a || b`` speaks for neither, ``a &`` for
+nothing. A command that is quoted, substituted or written into a here-document is text here, except
+for ``bash -c "a"``, which runs it.
+
+This reads the grammar that ``sh``, ``bash``, ``zsh`` and PowerShell share. Of what it does not
+follow, a loop, a condition or a function, it says that the exit status does not speak for it. No
+shell is started and nothing is expanded.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import deque
+from collections.abc import Iterator
+from typing import NamedTuple
+
+
+class Step(NamedTuple):
+    """One command of a command line."""
+
+    #: Its words without their quotes, its redirects and what stands in front of it:
+    #: ``python a.py`` for ``PYTHONPATH=. timeout 60 python a.py > log``. A file that it reads is
+    #: the last one: ``python a.py`` for ``python < a.py`` too.
+    words: list[str]
+    #: Whether it has run and ended with 0 when the command line has ended with 0.
+    proven: bool
+
+
+#: What may stand in front of a command, runs it as it is and ends with its exit status, with those
+#: of its options whose value is the next word.
+_FRONTS: dict[str, frozenset[str]] = {
+    ".": frozenset(),
+    "command": frozenset(),
+    "env": frozenset({"-u", "-C"}),
+    "nice": frozenset({"-n"}),
+    "nohup": frozenset(),
+    "source": frozenset(),
+    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "sudo": frozenset({"-u", "-g"}),
+    "time": frozenset({"-f", "-o"}),
+    "timeout": frozenset({"-k", "-s"}),
+    # Ways to run a tool that the project or a cache holds.
+    "bundle exec": frozenset(),
+    "bunx": frozenset(),
+    "npm exec": frozenset(),
+    "npx": frozenset({"-p"}),
+    "pnpm dlx": frozenset(),
+    "pnpm exec": frozenset(),
+    "uvx": frozenset({"-p", "--from", "--with"}),
+}
+#: ``X=1`` in front of a command, or PowerShell's ``$env:X="1"``.
+_ASSIGNMENT = re.compile(r"(?:\$env:)?\w+=.*", re.DOTALL)
+#: The words that open a compound command, each with the one that closes it.
+_COMPOUNDS = {
+    "{": "}",
+    "case": "esac",
+    "for": "done",
+    "if": "fi",
+    "select": "done",
+    "until": "done",
+    "while": "done",
+}
+#: The words that end a list inside of one.
+_ENDS = frozenset(("word", end) for end in ("then", "elif", "else", "do", *_COMPOUNDS.values()))
+
+_REDIRECT = re.compile(r"(?:\d*|\*)(?:<<<|<<-?|<>|<&|<|>>|>&|>\||>)|&>>?")
+_OPERATOR = re.compile(r"&&|\|\||\|&|;+|[|&()\n]")
+_SUBSTITUTIONS = ("$(", "<(", ">(")
+
+_SHELLS = frozenset({"bash", "dash", "ksh", "powershell", "pwsh", "sh", "zsh"})
+#: Behind these the shell runs nothing more.
+_EXITS = ("exec", "exit", "return")
+
+
+def _past(text: str, at: int) -> int:
+    """Where the character, the quote or the substitution that starts at ``at`` ends.
+
+    Raises :class:`IndexError` when it does not.
+    """
+    char = text[at]
+    if char == "\\":
+        return at + 2
+    if text.startswith(_SUBSTITUTIONS, at):
+        at, closing = at + 2, ")"
+    elif char in "'\"`(":
+        at, closing = at + 1, ")" if char == "(" else char
+    else:
+        return at + 1
+    while text[at] != closing:
+        # In single quotes nothing has a meaning; in double ones, quotes and parentheses have none.
+        literal = char == "'" or (char == '"' and text[at] in "'(")
+        at = at + 1 if literal else _past(text, at)
+    return at + 1
+
+
+def _bare(word: str) -> str:
+    """``word`` without its quotes. Other backslashes than those in front of a quote stay: they may
+    be a Windows path's."""
+
+    def inside(quoted: re.Match[str]) -> str:
+        text = quoted[0][1:-1]
+        return text if quoted[0][0] == "'" else re.sub(r'\\(["$`\\])', r"\1", text)
+
+    return re.sub(r"""'[^']*'|"(?:\\.|[^"\\])*\"""", inside, word, flags=re.DOTALL)
+
+
+def _pieces(command: str) -> Iterator[tuple[str, int, int]]:
+    """The words, the operators, the files read by ``<`` and the here-documents' texts of
+    ``command``, each with where it starts and ends. Other redirects, comments and blanks are left
+    out."""
+    at = 0
+    redirect = ""  # whose file, or ending, is the next word
+    endings: list[tuple[str, bool]] = []  # of the here-documents opened on this line
+    while at < len(command):
+        start = at
+        if command[at] in " \t\r":
+            at += 1
+        elif command.startswith(("\\\n", "\\\r\n"), at):
+            at = command.index("\n", at) + 1
+        elif command[at] == "#":
+            at = command.find("\n", at) % (len(command) + 1)
+        elif not command.startswith(_SUBSTITUTIONS, at) and (m := _REDIRECT.match(command, at)):
+            redirect, at = m[0], m.end()
+        elif m := _OPERATOR.match(command, at):
+            at = m.end()
+            yield "operator", start, at
+            while m[0] == "\n" and endings:
+                ending, tabs = endings.pop(0)
+                body = at
+                while at < len(command):
+                    end = command.find("\n", at) % (len(command) + 1)
+                    line, at = command[at:end].rstrip("\r"), end + 1
+                    if (line.lstrip("\t") if tabs else line) == ending:
+                        break
+                yield "text", body, min(at, len(command))
+        else:
+            while at < len(command) and (
+                command.startswith(_SUBSTITUTIONS, at) or command[at] not in " \t\r\n;|&<>()"
+            ):
+                at = _past(command, at)
+            if redirect.startswith("<<") and redirect != "<<<":
+                endings.append((_bare(command[start:at]).replace("\\", ""), redirect == "<<-"))
+            elif redirect in ("", "<"):
+                yield "input" if redirect else "word", start, at
+            redirect = ""
+
+
+def without_texts(command: str) -> str:
+    """``command`` without what its here-documents hold: a line of the script or the README that it
+    writes is no command of its own."""
+    try:
+        texts = [(start, end) for kind, start, end in _pieces(command) if kind == "text"]
+    except (IndexError, RecursionError):
+        return command
+    for start, end in reversed(texts):
+        command = command[:start] + command[end:]
+    return command
+
+
+def runs_a_shell(command: str) -> bool:
+    """Whether a word of ``command`` is a shell, which may run what a here-document holds."""
+    return any(_name(word) in _SHELLS for step in steps(command) for word in step.words)
+
+
+def steps(command: str) -> list[Step]:
+    """The commands that ``command`` is made of, in order.
+
+    One that cannot be read, for an unfinished quote say, is split at each operator, and none of
+    its commands is proven.
+    """
+    try:
+        pieces = [(kind, command[start:end]) for kind, start, end in _pieces(command)]
+        found = _until(deque(piece for piece in pieces if piece[0] != "text"), None)
+    except (IndexError, RecursionError):
+        parts = [[_bare(word) for word in part.split()] for part in _OPERATOR.split(command)]
+        return [Step(words, False) for part in parts if (words := _behind_the_front(part))]
+    for i, step in enumerate(found):
+        if step.words[0] in _EXITS and not _fails(step):
+            return found[: i + 1] + _unproven(found[i + 1 :])  # `exit 0; pytest`
+    return found
+
+
+_Pieces = deque[tuple[str, str]]  # its kind and its text
+
+
+def _fails(step: Step) -> bool:
+    """Whether ``step`` cannot end with 0: ``exit 1``."""
+    return bool(re.fullmatch(r"(?:exit|return) [1-9]\d*|false", " ".join(step.words)))
+
+
+def _next_is(pending: _Pieces, *operators: str) -> bool:
+    return bool(pending) and pending[0][0] == "operator" and pending[0][1] in operators
+
+
+def _skip_line_ends(pending: _Pieces) -> None:
+    """A line may end behind ``&&``, ``||`` and ``|``."""
+    while _next_is(pending, "\n"):
+        pending.popleft()
+
+
+def _unproven(found: list[Step]) -> list[Step]:
+    return [Step(step.words, False) for step in found]
+
+
+def _until(pending: _Pieces, closing: tuple[str, str] | None) -> list[Step]:
+    """The lists up to ``closing``, which is taken too, and as for the exit status one list."""
+    found: list[Step] = []
+    while pending:
+        found = _unproven(found) + _list(pending, outermost=closing is None)
+        if pending and pending.popleft() == closing:
+            break
+    while pending and pending[0][0] == "input":  # `{ a; b; } < file`
+        pending.popleft()
+    return found
+
+
+def _list(pending: _Pieces, *, outermost: bool) -> list[Step]:
+    """``a; b``. Its exit status is its last entry's, and ``a &`` has none. Behind ``set -e`` the
+    shell ends where a command fails, but goes on behind ``a && b``, and in ``(set -e; a; b) && c``
+    it does not listen."""
+    found: list[Step] = []
+    kept: list[Step] = []  # proven whatever comes next
+    stops = False
+    while pending and not _next_is(pending, ")") and pending[0] not in _ENDS:
+        if pending[0][1].strip(";\n") == "":
+            pending.popleft()
+            continue
+        one, entry = _and_or(pending)
+        if _next_is(pending, "&"):
+            pending.popleft()
+            one, entry = False, _unproven(entry)
+        kept += entry if one and stops else _unproven(entry)
+        found = kept[: -len(entry) or None] + entry
+        if outermost and one and entry[-1].words[0] == "set":
+            stops = bool(re.search(r" -\w*e| -o errexit", " ".join(entry[-1].words)))
+    return found
+
+
+def _and_or(pending: _Pieces) -> tuple[bool, list[Step]]:
+    """Whether it is only one pipe, and its commands. ``a && b`` needs both sides. With ``a || b``
+    nobody knows which side it was, unless the other one cannot end with 0: ``a || exit 1``."""
+    found = _pipe(pending)
+    one = bool(found)
+    while _next_is(pending, "&&", "||"):
+        one = False
+        either = pending.popleft()[1] == "||"
+        other = _pipe(pending)
+        if either and not any(step.proven and _fails(step) for step in other):
+            found = _unproven(found)
+        found += _unproven(other) if either else other
+    return one, found
+
+
+def _pipe(pending: _Pieces) -> list[Step]:
+    """``a | b``. Its exit status is its last stage's, and ``!`` turns it round."""
+    _skip_line_ends(pending)
+    turned = bool(pending) and pending[0] == ("word", "!")
+    if turned:
+        pending.popleft()
+    found = _command(pending)
+    while _next_is(pending, "|", "|&"):
+        pending.popleft()
+        found = _unproven(found) + _command(pending)
+    return _unproven(found) if turned else found
+
+
+def _command(pending: _Pieces) -> list[Step]:
+    """One command, a subshell or a compound command."""
+    _skip_line_ends(pending)
+    if _next_is(pending, "("):
+        pending.popleft()
+        return _until(pending, ("operator", ")"))
+    if pending and pending[0][0] == "word" and pending[0][1] in _COMPOUNDS:
+        return _compound(pending)
+    words: list[str] = []
+    inputs: list[str] = []
+    while pending and (pending[0][0] != "operator" or (words and _next_is(pending, "("))):
+        kind, text = pending.popleft()
+        if kind != "operator":
+            (words if kind == "word" else inputs).append(_bare(text))
+            continue
+        _until(pending, ("operator", ")"))
+        if pending and pending[0] == ("word", "{"):  # `f() { ...; }`
+            return _unproven(_compound(pending))
+    words = _behind_the_front(words)
+    if words and _name(words[0]) in _SHELLS:
+        for option, line in zip(words, words[1:], strict=False):
+            if re.fullmatch(r"-\w*c|(?i:-command)", option):  # `bash -lc "a; b"`
+                return steps(line)
+    return [Step(words + inputs, True)] if words else []
+
+
+def _compound(pending: _Pieces) -> list[Step]:
+    """``{ a; b; }`` is a list. Which commands of a loop or a condition ran, nobody knows."""
+    opening = pending.popleft()[1]
+    while opening in ("case", "for", "select") and pending and pending[0][0] == "word":
+        if pending[0] in _ENDS:
+            break
+        pending.popleft()  # what it goes through
+    found = _until(pending, ("word", _COMPOUNDS[opening]))
+    return found if opening == "{" else _unproven(found)
+
+
+def _behind_the_front(words: list[str]) -> list[str]:
+    """The command that ``words`` run, without what stands in front of it."""
+    while words:
+        names = [_name(word) for word in words[:2]]
+        front = " ".join(names) if " ".join(names) in _FRONTS else names[0]
+        if _ASSIGNMENT.fullmatch(words[0]):
+            words = words[1:]
+        elif front in _FRONTS and words[1:2] not in (["-v"], ["-V"]):  # `command -v` looks it up
+            words = words[len(front.split()) :]
+            while words and words[0].startswith("-"):
+                words = words[2 if words[0] in _FRONTS[front] else 1 :]
+            words = words[1:] if front == "timeout" else words  # how long
+        else:
+            break
+    return words
+
+
+def _name(word: str) -> str:
+    """A program's name: ``timeout`` for ``/usr/bin/timeout`` and ``timeout.exe``."""
+    return re.sub(r"\.(?:exe|cmd|bat|com)$", "", re.split(r"[\\/]", word)[-1].lower())
