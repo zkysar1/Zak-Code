@@ -296,6 +296,55 @@ def _answering_part(statements: list[str]) -> str:
     return " ".join(tokens)
 
 
+#: A line in which a shell or an interpreter speaks for itself: ``/usr/bin/bash: line 1: ...``,
+#: ``python3: can't open file ...``. A script's own complaint opens with its own name, if any.
+_LAUNCHER_LINE = re.compile(
+    r"^(?:[A-Za-z]:)?(?:[^\n:]*[\\/])?(?:pythonw?|py|(?:ba|da|z|k)?sh|node|deno|bun|ruby|pwsh|powershell)"
+    r"[\d.]*(?:\.exe)?: (.*)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_NOT_THERE = re.compile(
+    r"not found|No such file|Permission denied|can't open file|cannot open", re.IGNORECASE
+)
+_NO_SUCH_MODULE = re.compile(r"(?:specification for|No module named) '?([\w.]+)")
+#: ``cd <folder> &&``: when the folder is not there, what follows does not run.
+_CD_AND = re.compile(r"(?:^|&&)\s*cd\s+(['\"]?)([^'\"&|;]+?)\1\s*&&")
+
+
+def _never_started(statements: list[str], base: str, output: str) -> bool:
+    """Whether the one run of ``base`` in a command did not start, by the command's own output.
+
+    A mistyped path, folder or interpreter runs nothing, so the script's first run is still to
+    come (ADR-0455). Only the shell's or the interpreter's own words count. In doubt it ran: also
+    when the command tries it more than once, as in ``py a.py || python3 a.py``.
+    """
+    tries = [
+        (statement, seg[0].strip("'\""))
+        for statement in statements
+        for seg in _segments(statement)
+        if _executed_targets(" ".join(seg), {base})
+    ]
+    if len(tries) != 1:
+        return False
+    statement, head = tries[0]
+    if f"The term '{head}' is not recognized" in output:  # PowerShell
+        return True
+    named = re.compile(rf"(?:^|[\s'\"\\/]){re.escape(base)}(?:['\":\s]|$)")
+    if "requireStack: []" in output:  # node, whose entry script is not there
+        return any(named.search(m) for m in re.findall(r"Cannot find module (.*)", output))
+    folders = [m[1] for m in _CD_AND.findall(statement)]
+    for line in _LAUNCHER_LINE.findall(output):
+        no_head = re.match(rf"(?:line )?\d+: {re.escape(head)}: ", line)
+        if (no_head or named.search(line)) and _NOT_THERE.search(line):
+            return True
+        if any(f"cd: {folder}: " in line for folder in folders):
+            return True
+        module = _NO_SUCH_MODULE.search(line)
+        if module and module[1].rsplit(".", 1)[-1] + ".py" == base:
+            return True
+    return False
+
+
 #: ``import a.b`` / ``from a.b import c`` inside a ``-c`` snippet: the dotted module names.
 _IMPORTED_MODULES = re.compile(r"\b(?:import|from)\s+([\w.]+)")
 
@@ -832,6 +881,10 @@ class RecipeCursor:
         self._released: list[str] = []  # paths a turn-end hook took over (ADR-0244)
         self._verified: set[str] = set()  # basenames that have been run successfully
         self._ran: set[str] = set()  # basenames run since their last write, however it ended
+        self._asked: set[str] = set()  # those of them the model has been asked about since
+        #: Commands sent to the background, by task id: the command (None once a script was written
+        #: after it started, so it cannot speak for the suite) and the basenames its end can prove.
+        self._background: dict[str, tuple[str | None, set[str]]] = {}
         self.harness_runs = 0  # how many harness-issued verification runs were issued
         # A green run of a recognized test runner (pytest/unittest/jest/...) verifies the
         # written code THROUGH its tests — the modules are imported, never named as execution
@@ -878,9 +931,11 @@ class RecipeCursor:
                 continue
             command = call.arguments.get("command") if call.name in _RUN_TOOLS else None
             statements = _statements(command) if isinstance(command, str) else []
+            if call.name == "TaskOutput":
+                self._observe_background_end(result)
+                continue
             if result.is_error:
-                for statement in statements:
-                    self._ran |= _executed_targets(statement, self._targets)
+                self._note_runs(statements, result)
                 # A failed run verifies nothing — EXCEPT a usage refusal: an
                 # args-required script run without arguments that prints its
                 # synopsis and exits nonzero has run and refused CORRECTLY.
@@ -905,8 +960,7 @@ class RecipeCursor:
                     base = os.path.basename(path)
                     self._targets.add(base)
                     self._abs_targets.append(path)
-                    self._verified.discard(base)  # a fresh write must be re-verified
-                    self._ran.discard(base)
+                    self._forget_runs(base)  # a fresh write must be re-verified
                     # ...and it invalidates a prior green test run: the new/edited code has
                     # not been exercised by the suite yet, so re-require verification.
                     self._suite_verified = False
@@ -936,8 +990,7 @@ class RecipeCursor:
                     base = os.path.basename(written)
                     self._targets.add(base)
                     self._abs_targets.append(written)
-                    self._verified.discard(base)  # a fresh write must be re-verified
-                    self._ran.discard(base)
+                    self._forget_runs(base)  # a fresh write must be re-verified
                     self._suite_verified = False  # ...and a prior green suite did not see it
                     self._suite_unscoped = False  # ADR-0141: scoped or not, it predates this
                 if not self.wrote_runnable:
@@ -948,31 +1001,79 @@ class RecipeCursor:
                 # exit-0 suffices.
                 # Only a run the exit status can speak for: see _answering_part (ADR-0455).
                 executed = _executed_targets(_answering_part(statements), self._targets)
-                for statement in statements:
-                    self._ran |= _executed_targets(statement, self._targets)
-                output_ok = self.acceptance is None or self.acceptance in (result.output or "")
-                if executed and output_ok:
-                    self._verified |= executed
-                # A green run of a recognized test runner (this is the success path — is_error
-                # is False here) verifies the written modules through their tests even though
-                # their filenames are imported, not named as run tokens. It satisfies the gate
-                # as a whole — but only when no exact-output literal was demanded (a suite run
-                # does not demonstrate a specific stdout string, so an acceptance check still
-                # requires a direct run that prints it).
-                # ...and only when the exit status the harness saw is the RUNNER's own. A model
-                # that writes `uv run pytest 2>&1 | tail -10` hands us TAIL's status, so a suite
-                # with failures arrived here as a SUCCESS and credited the gate GREEN (ADR-0139;
-                # measured over six probe runs in which nearly every pytest invocation was piped).
-                # Where the status is not the runner's, the verdict is read from the text instead,
-                # and a text carrying no verdict credits nothing.
-                if (
-                    self.acceptance is None
-                    and _runs_test_suite(command)
-                    and _suite_run_is_green(command, result.output or "")
-                ):
-                    self._suite_verified = True
-                    if not _suite_run_is_scoped(command) or self._selection_is_the_suite(command):
-                        self._suite_unscoped = True
+                executed &= self._note_runs(statements, result)
+                data = result.data or {}
+                if data.get("background"):
+                    # Answered before the command ended: TaskOutput shows how it did (ADR-0455).
+                    self._background[str(data.get("task_id"))] = (command, executed)
+                    continue
+                self._credit(command, executed, result.output or "")
+
+    def _note_runs(self, statements: list[str], result: ToolResultBlock) -> set[str]:
+        """Mark the written scripts a command ran, however that ended; return their basenames.
+
+        A call that was refused ran nothing: it is an error without an exit code. A command
+        stopped at its timeout has none either, but it ran.
+        """
+        data = result.data or {}
+        if result.is_error and data.get("exit_code") is None and not data.get("timed_out"):
+            return set()
+        named: set[str] = set()
+        for statement in statements:
+            named |= _executed_targets(statement, self._targets)
+        output = result.output or ""
+        ran = {base for base in named if not _never_started(statements, base, output)}
+        self._ran |= ran
+        self._asked -= ran
+        return ran
+
+    def _forget_runs(self, base: str) -> None:
+        """A script was written: what ran or runs before it says nothing about the new text."""
+        self._verified.discard(base)
+        self._ran.discard(base)
+        self._asked.discard(base)
+        for task_id, (_, executed) in self._background.items():
+            self._background[task_id] = (None, executed - {base})
+
+    def _observe_background_end(self, result: ToolResultBlock) -> None:
+        """Credit a background command once TaskOutput shows that it ended well."""
+        data = result.data or {}
+        task_id = str(data.get("task_id"))
+        if data.get("exit_code") is None or task_id not in self._background:
+            return
+        command, executed = self._background.pop(task_id)
+        self._asked -= executed
+        if data["exit_code"] == 0:
+            self._credit(command, executed, result.output or "")
+
+    def _credit(self, command: str | None, executed: set[str], output: str) -> None:
+        """Count a command that ended without an error: ``executed`` are the scripts it proves.
+
+        ``command`` is None when it can no longer speak for the suite (see ``_background``).
+        """
+        if self.acceptance is None or self.acceptance in output:
+            self._verified |= executed
+        # A green run of a recognized test runner (this is the success path — is_error
+        # is False here) verifies the written modules through their tests even though
+        # their filenames are imported, not named as run tokens. It satisfies the gate
+        # as a whole — but only when no exact-output literal was demanded (a suite run
+        # does not demonstrate a specific stdout string, so an acceptance check still
+        # requires a direct run that prints it).
+        # ...and only when the exit status the harness saw is the RUNNER's own. A model
+        # that writes `uv run pytest 2>&1 | tail -10` hands us TAIL's status, so a suite
+        # with failures arrived here as a SUCCESS and credited the gate GREEN (ADR-0139;
+        # measured over six probe runs in which nearly every pytest invocation was piped).
+        # Where the status is not the runner's, the verdict is read from the text instead,
+        # and a text carrying no verdict credits nothing.
+        if (
+            self.acceptance is None
+            and command is not None
+            and _runs_test_suite(command)
+            and _suite_run_is_green(command, output)
+        ):
+            self._suite_verified = True
+            if not _suite_run_is_scoped(command) or self._selection_is_the_suite(command):
+                self._suite_unscoped = True
 
     def _selection_is_the_suite(self, command: str) -> bool:
         """Whether a run that narrowed itself to test FILES named every test file the workspace
@@ -1033,8 +1134,13 @@ class RecipeCursor:
         walks pending_target in reverse write order, spends its three attempts on the last three
         files, and never reaches the first-written library module. ``attempt_cap`` stays the
         floor, so the common 1-3 file case is unchanged.
+
+        Nor is there one when each script left has run and the model has been asked about it
+        since: the same question again would only spend the attempts (ADR-0455).
         """
-        return self.nudges < max(self.attempt_cap, len(self._targets))
+        return self.nudges < max(self.attempt_cap, len(self._targets)) and (
+            self._target_to_ask() is not None or not self._targets
+        )
 
     def pending_target(self) -> str | None:
         """The most-recently-written runnable script still needing verification, else None."""
@@ -1057,6 +1163,14 @@ class RecipeCursor:
         harness does not run one a second time. The model, which knows what it does, is asked.
         """
         return os.path.basename(path) in self._ran
+
+    def _target_to_ask(self) -> str | None:
+        """The newest unverified script the model still has something to be told about."""
+        for path in reversed(self._abs_targets):
+            base = os.path.basename(path)
+            if base not in self._verified and base not in self._asked:
+                return path
+        return None
 
     def consume_attempt(self) -> None:
         """Count one verification attempt (e.g. a harness-issued run) toward the cap."""
@@ -1104,10 +1218,20 @@ class RecipeCursor:
     def nudge(self) -> str:
         """Consume one attempt and return the one-step corrective instruction to inject."""
         self.nudges += 1
-        target = self.pending_target()
+        target = self._target_to_ask() or self.pending_target()
+        base = os.path.basename(target or "")
+        running = [task_id for task_id, (_, ran) in self._background.items() if base in ran]
         if target is not None and self.already_ran(target):
+            self._asked.add(base)
+        if running:
             message = (
-                f"{os.path.basename(target)} has run, but nothing shows that it worked: it failed, "
+                f"{base} was started in the background and nothing shows yet how it ended. Do not "
+                f'start it again: call TaskOutput(task_id="{running[-1]}", timeout=600000) to see '
+                "it end. If it is meant to keep running, check that it works and say so."
+            )
+        elif target is not None and self.already_ran(target):
+            message = (
+                f"{base} has run, but nothing shows that it worked: it failed, "
                 "or the exit status was another command's. If it failed, fix the file. Then, and "
                 f"only if a second run is safe, {self._run_hint(target)}, with nothing after it. "
                 "If a second run would repeat a change, do not run it: check its result instead."

@@ -3743,7 +3743,9 @@ def create_app(
         run_ending_done = True
         # The only trace a completed ending leaves. Without it a count of completed endings was
         # the endings that began minus the overruns, which a restart or a torn-down host corrupts.
-        logger.info("run ending: completed after %.1fs", _run_ending_age())
+        # A turn that ended otherwise says so, or an unmet script check would read as a clean end.
+        why = "" if last_stop_reason == "completed" else f" (its turn ended {last_stop_reason})"
+        logger.info("run ending: completed after %.1fs%s", _run_ending_age(), why)
 
     def _retract_own_line() -> bool:
         """Delete the pending say only when it holds exactly our line; True when it did.
