@@ -10959,7 +10959,10 @@ its own and is not changed). The stored history is not changed, so the record st
 happened. Since these requests can no longer carry either shape, no special handling of those
 refusals is added; ADR-0181 already bounds the vetoes a provider error gets. Tests:
 `tests/test_unanswered_tool_calls.py`, against a gateway that refuses a mis-paired history,
-including a turn cancelled while its tool runs and a stream closed before it does.
+including a turn cancelled while its tool runs and a stream closed before it does. (Since ADR-0456
+the loop answers the calls of a turn that was cut off itself, with what is known about each. This
+answer stays for a history that holds none: one an older build cut off, or one saved in the old
+order.)
 
 ## ADR-0188: function tools on the gpt-5.6 chat route ride with `reasoning_effort="none"`, a remedy the provider names is applied in place, and the sidecar signs the stop it raises
 
@@ -29443,6 +29446,57 @@ another process serves the workspace (ADR-0320); the sub-agent loop never consum
 the exactly-once read-then-delete. The streaming twin delivers and announces it too.
 ``tests/test_server_consumer.py``: a blank slot, a byte-order mark alone, a
 directory and a UTF-16 file start no turn on any beat.
+
+## ADR-0456: a turn cut off in a batch of tool calls keeps what is known about each call
+
+Status: accepted. 2026-12-23. Adds to ADR-0187's amendment of 2026-12-04, whose answer in the request
+stays for a history that holds none.
+
+Context. The results of a batch of tool calls enter the history together, once every call has one.
+Until then they were in a local variable of the turn. A turn that was stopped, whose stream was
+closed, that crashed, or whose process was killed never got that far, so the history ended at the
+calls and the results of the ones that had finished were gone. The next request then said the same of
+every call: no result was recorded, whether it ran is unknown. A model that reads that does the
+finished work again. Reproduced with a scripted provider on both turn paths: a batch of three commands
+that each add a line to a file, stopped while the third waits, then a turn that asks for every line no
+result shows as added. The file read `one two one two three`. A commit, a deploy, a message or a paid
+call repeats the same way.
+
+Decision.
+- `Session.open_batch` holds the result of each finished call of the last message's batch until the
+  batch's results enter the history. Every road that answers a batch call by call fills it, in the
+  order of the calls: the ordinary batch on both paths, the batch the plan-first gate withholds
+  (ADR-0247), and the restart at a skill boundary (ADR-0101).
+- When a turn unwinds, whatever raised, the calls are answered before anything else: a finished call
+  with its own result; the one that was running as interrupted, which may have done all, some or none
+  of its work, with the words to check its effects before repeating it; one that never started as not
+  executed. A call that only reads is said to be safe to run again. The turn's end ("interrupted") is
+  kept after those answers. The session is then saved, now also for a closed stream and a crash.
+- A call counts as running from the moment its tool is called, after the permission prompt and the
+  PreToolUse hooks. One stopped at the prompt reads as not executed.
+- A killed process runs nothing, so what is known has to be on disk already. The session is saved with
+  the held results when a call that can change something has just finished with others behind it, or
+  comes next. At most one call is then in doubt, the first without a result, and the next turn answers
+  the batch before it does anything else.
+- No result is ever made up, and no call without one reads as done.
+
+What it costs. One more save of the session at each of those points: none for a batch of one or for
+calls that only read, N-1 for N calls that write. On the machine it was measured on, a save took 1 ms
+for a session of 0.08 MB and 12 ms for one of 3.9 MB (1,000 tool calls).
+
+Not done. The harness does not look at the effects of the call that was running: that is left to the
+model, which is told so. What a stopped command had printed is not kept. Reads that run side by side
+keep no result one by one. A history that an older build cut off has no account of its batch, and nor
+has one whose process was killed when an embedding host adds a message before the next turn
+(`Agent.invoke_skill`): its calls then say what they said before.
+
+The proof. `tests/test_interrupted_batch.py`, on both turn paths: what each call of a cut-off batch
+says, in memory and on disk; a model that goes on after a stop adds each line once, in three calls; a
+stream closed between two calls and before the first; a stop at the permission prompt; reads; a save
+that fails mid-batch; a withheld batch and a restart boundary; a process killed while its second
+command runs; a history an older build left; a batch that finishes is stored as before; and the
+number of saves. `tests/test_unanswered_tool_calls.py`: two tests that took the missing answer as their
+premise now pin the answer.
 
 ## ADR-0458: a project check speaks for the code it has seen, once it has ended
 
