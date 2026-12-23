@@ -27,7 +27,8 @@ The contract, matching Claude Code's:
   :meth:`BackgroundTasks.take_notifications`: every exited task not yet reported is
   reported ONCE, as one harness line carrying a ``<task-notification>`` block per task —
   the shape Claude Code delivers, so a rule written for it ("read the log before
-  accepting the exit code") reads the same text here. Never mid-turn.
+  accepting the exit code") reads the same text here. Never mid-turn. A task whose end the
+  model has read in a ``TaskOutput`` or ``TaskStop`` result is reported already (ADR-0459).
 * ``TaskOutput`` returns status, exit code and the latest output (a bounded tail);
   ``TaskStop`` kills the whole process group. A session's end kills what it started.
 * A FOREGROUND command runs here too (ADR-0236, :meth:`BackgroundTasks.run_foreground`): it
@@ -92,6 +93,9 @@ NOTIFICATION_HEAD = (
     "code."
 )
 
+#: What :func:`task_status` calls a task that is over.
+_ENDED = ("completed", "killed", "lost")
+
 #: Live handles for the tasks THIS process spawned: the watcher task (so it is never
 #: garbage-collected before the child is reaped) and the process (for an in-process kill).
 #: Module-level on purpose — a served mind builds an agent per turn, and the child outlives it.
@@ -119,7 +123,8 @@ class BackgroundTask(BaseModel):
     #: on (:func:`prepare_restart`), so the new process can still kill the task's whole tree
     #: by this name. ``None`` elsewhere, when the spawn got no job, or on an older record.
     job_name: str | None = None
-    #: Its exit was reported to the session (a notification is delivered once).
+    #: Its exit was reported to the session: by a notification, which is delivered once, or by a
+    #: tool result that the model has answered (:meth:`BackgroundTasks.note_answered`).
     notified: bool = False
     #: ``TaskStop`` asked for it: a missing exit code then means "killed", not "lost".
     stopped: bool = False
@@ -671,6 +676,20 @@ class BackgroundTasks:
         return killed
 
     # ── the idle doors ────────────────────────────────────────────────────────────
+
+    def note_answered(self) -> None:
+        """The model has just answered the session's messages. A task whose end the results since
+        its last reply say is reported by them: a notification would start a turn for no news
+        (ADR-0459). Not persisted here: it is saved with the reply."""
+        for message in reversed(self._session.messages):
+            if message.role == "assistant":
+                return
+            for block in message.blocks:
+                data = getattr(block, "data", None) or {}
+                if data.get("stopped") is True or data.get("status") in _ENDED:
+                    task = self.get(str(data.get("task_id")))
+                    if task is not None:
+                        task.notified = True
 
     def take_notifications(self) -> str | None:
         """One harness line reporting every exited task not yet reported — each marked

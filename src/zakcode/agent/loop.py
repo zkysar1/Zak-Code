@@ -10379,6 +10379,7 @@ class AgentLoop:
                         )
                 break
             provider_error_vetoes = 0  # a completed call resets the consecutive count
+            self.background_tasks.note_answered()
 
             logger.debug(
                 "iteration %d: model returned %d tool call(s)",
@@ -12579,6 +12580,7 @@ class AgentLoop:
                     )
                     break
                 provider_error_vetoes = 0  # a completed call resets the consecutive count
+                self.background_tasks.note_answered()
                 _status_writer().set_model_call_end(self.session.id)
 
                 tool_calls = accumulator.finalize()
