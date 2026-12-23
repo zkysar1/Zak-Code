@@ -29514,20 +29514,25 @@ it with `TaskOutput` (ADR-0236). Measured with a scripted model behind the real 
 background command, a wait for it and "done" took 2 turns and 4 model calls. A real model may also take the
 notice for something left to do, and do it again.
 
-Decision. A result that says how a command ended is its report, once the model has answered it. After each
-completed model call, the loop looks at the results since the model's last reply. A `TaskOutput` result that
-says completed, killed or lost, and a `TaskStop` result that says stopped, mark their command as reported.
-The mark is saved with the reply. In the measured case that leaves 1 turn and 3 model calls.
-- Until the model has answered, the end is still news. When the provider fails first, the door reports it.
+Decision. A result that says how a command ended is its report, once the model has answered it. At each reply
+that says or does something, the loop looks at the results before it. A `TaskOutput` result that says
+completed or killed, and a `TaskStop` result that says stopped, mark their command as reported. The mark is
+saved with the reply. In the measured case that leaves 1 turn and 3 model calls.
+- Until the model has answered, the end is still news. When the provider fails first, the door reports it. So
+  it does when every reply was empty or was thrown away as a repetition (ADR-0018).
+- A result whose text a compaction cut out before the model read it (ADR-0083) reports nothing. Its `data`
+  still says how the command ended, but the model never saw that.
+- `lost` is no end. Where there is no bash, the harness records the exit code itself, and a look can fall
+  between the exit and the record. The door looks again later, and has the code then.
 - A command nobody asked about, or that was still running when asked, is reported as before. "Background
   the suite, end the turn, the harness notifies" is unchanged.
 
 What it costs. Nothing starts a turn after such a command any more. A framework that counted on that extra
 turn has to arm a wake-up.
 
-Not done. A result that a compaction takes away before the model's next reply is not seen, so its command
-is reported once more. A wake-up that the model armed for the same command still fires.
+Not done. A result that a compaction folds into its summary before the model's next reply is not seen, so its
+command is reported once more. A wake-up that the model armed for the same command still fires.
 
 The proof. `tests/test_background_end_told_once.py`, with a real shell, on both turn paths and behind the
-real server. Of its 23 tests of whole turns, 16 fail without this change. The others hold what must
+real server. Of its 39 tests of whole turns, 24 fail without this change. The others hold what must
 still be reported.

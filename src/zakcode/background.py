@@ -68,6 +68,7 @@ from zakcode._subprocess import (
     terminate_process_tree,
 )
 from zakcode.config import zakcode_home
+from zakcode.messages import ToolResultBlock
 
 #: The output tail ``TaskOutput`` returns. It was the foreground bash tool's budget until ADR-0234.
 MAX_OUTPUT_CHARS = 64_000
@@ -93,8 +94,9 @@ NOTIFICATION_HEAD = (
     "code."
 )
 
-#: What :func:`task_status` calls a task that is over.
-_ENDED = ("completed", "killed", "lost")
+#: What :func:`task_status` says of a task whose end is known. "lost" is no such word: where the
+#: watcher records the exit code, a look can fall between the exit and the record.
+_ENDED = ("completed", "killed")
 
 #: Live handles for the tasks THIS process spawned: the watcher task (so it is never
 #: garbage-collected before the child is reaped) and the process (for an in-process kill).
@@ -678,18 +680,19 @@ class BackgroundTasks:
     # ── the idle doors ────────────────────────────────────────────────────────────
 
     def note_answered(self) -> None:
-        """The model has just answered the session's messages. A task whose end the results since
-        its last reply say is reported by them: a notification would start a turn for no news
-        (ADR-0459). Not persisted here: it is saved with the reply."""
-        for message in reversed(self._session.messages):
-            if message.role == "assistant":
-                return
+        """The model has just answered the session's messages. A task whose end one of them says
+        is reported by it: a notification would start a turn for no news (ADR-0459). The text
+        must still name the task, because a compaction may have put a stub in its place before
+        the model read it. Not persisted here: it is saved with the reply."""
+        due = {task.id: task for task in self._session.background_tasks if not task.notified}
+        for message in self._session.messages if due else []:
             for block in message.blocks:
-                data = getattr(block, "data", None) or {}
-                if data.get("stopped") is True or data.get("status") in _ENDED:
-                    task = self.get(str(data.get("task_id")))
-                    if task is not None:
-                        task.notified = True
+                if not isinstance(block, ToolResultBlock) or block.data is None:
+                    continue
+                over = block.data.get("stopped") is True or block.data.get("status") in _ENDED
+                task = due.get(str(block.data.get("task_id")))
+                if over and task is not None and task.id in block.output:
+                    task.notified = True
 
     def take_notifications(self) -> str | None:
         """One harness line reporting every exited task not yet reported — each marked
