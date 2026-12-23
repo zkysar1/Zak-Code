@@ -305,69 +305,128 @@ def _counted_parts(statements: list[str]) -> list[str]:
     return [*parts, " ".join(rest)]
 
 
-#: A line in which a shell or an interpreter speaks for itself: ``/usr/bin/bash: line 1: ...``,
-#: ``python3: can't open file ...``. A script's own complaint opens with its own name, if any.
-_LAUNCHER_LINE = re.compile(
-    r"^(?:[A-Za-z]:)?(?:[^\n:]*[\\/])?(?:pythonw?|py|(?:ba|da|z|k)?sh|node|deno|bun|ruby|pwsh|powershell)"
-    r"[\d.]*(?:\.exe)?: (.*)$",
-    re.IGNORECASE | re.MULTILINE,
-)
-_NOT_THERE = re.compile(
-    r"not found|No such file|Permission denied|can't open file|cannot open", re.IGNORECASE
-)
-_NO_SUCH_MODULE = re.compile(r"(?:specification for|No module named) '?([\w.]+)")
-#: ``cd <folder> &&``: when the folder is not there, what follows does not run.
-_CD_AND = re.compile(r"(?:^|&&)\s*cd\s+(['\"]?)([^'\"&|;]+?)\1\s*&&")
+#: Commands that only read, move or write the files they name. Any other command that names a
+#: script may run it: ``timeout 60 python3 x.py``, ``bash -c "./x.sh"``, ``nohup ./x.sh``.
+_NAMES_ONLY = {
+    "cat",
+    "cd",
+    "chmod",
+    "cp",
+    "cut",
+    "diff",
+    "dos2unix",
+    "du",
+    "echo",
+    "file",
+    "git",
+    "grep",
+    "head",
+    "less",
+    "ln",
+    "ls",
+    "md5sum",
+    "mkdir",
+    "more",
+    "mv",
+    "nl",
+    "printf",
+    "pwd",
+    "rg",
+    "rm",
+    "sed",
+    "sha256sum",
+    "sort",
+    "stat",
+    "tail",
+    "tee",
+    "test",
+    "touch",
+    "tr",
+    "wc",
+    "[",
+}
 
 
-def _status_is_own(statements: list[str], base: str) -> bool:
-    """Whether a command that ended with exit code 0 can only have done so by running ``base``."""
-    last = statements[-1] if statements else ""
-    return bool(_executed_targets(last, {base})) and not {"|", "||", "&"} & set(_tokenize(last))
+def _may_run(statement: str, base: str) -> list[list[str]]:
+    """The segments of ``statement`` that may run ``base``: in doubt, one does (ADR-0455)."""
+    named = re.compile(rf"(?<![\w.-]){re.escape(base)}(?![\w.-])")
+    segments = [seg for seg in _segments(statement) if seg]
+    # ``cat x.sh | bash``: the shell that runs it does not name it.
+    piped = "|" in _tokenize(statement) and any(
+        _interpreter_name(seg[0]) in _INTERPRETERS for seg in segments
+    )
+    found = []
+    for seg in segments:
+        text = " ".join(seg)
+        only_named = (
+            (_interpreter_name(seg[0]) in _NAMES_ONLY or seg[0].startswith(">"))
+            and "$(" not in text
+            and "`" not in text
+            and not piped
+        )
+        if _executed_targets(text, {base}) or (named.search(text) and not only_named):
+            found.append(seg)
+    return found
 
 
-def _never_started(statements: list[str], base: str, output: str, *, failed: bool) -> bool:
-    """Whether the one run of ``base`` in a command did not start, by the command's own output.
+def _never_started(statements: list[str], base: str, output: str, exit_code: int | None) -> bool:
+    """Whether it is proven that a command which names a run of ``base`` did not start it.
 
-    A mistyped path, folder or interpreter runs nothing, so the script's first run is still to
-    come (ADR-0455). Only the shell's or the interpreter's own words count, and a program the
-    script starts can use the same ones. So a command that ended with exit code 0 did run it, unless
-    that code can be another command's. In doubt it ran: also when the command tries it more than
-    once, as in ``py a.py || python3 a.py``.
+    One shape proves it: the command ended with 127, that code can only be the one attempt's own,
+    the shell says that it did not find the attempt's program, and it is not found here either. A
+    script that starts another program can print the shell's words and pass on its exit code, so
+    neither is enough alone. Whatever is less clear may have run (ADR-0455).
     """
-    if not failed and _status_is_own(statements, base):
+    tries = [seg for statement in statements for seg in _may_run(statement, base)]
+    if exit_code != 127 or len(tries) != 1 or not _may_run(statements[-1], base):
         return False
-    tries = [
-        (statement, seg)
-        for statement in statements
-        for seg in _segments(statement)
-        if _executed_targets(" ".join(seg), {base})
-    ]
-    if len(tries) != 1:
+    if {"|", "||", "&"} & set(_tokenize(statements[-1])):
         return False
-    statement, seg = tries[0]
-    head = seg[0].strip("'\"")
-    if f"The term '{head}' is not recognized" in output:  # PowerShell
-        return True
-    named = re.compile(rf"(?:^|[\s'\"\\/]){re.escape(base)}(?:['\":\s]|$)")
-    if "requireStack: []" in output:  # node, whose entry script is not there
-        return any(named.search(m) for m in re.findall(r"Cannot find module (.*)", output))
-    # Only a folder change before the run can keep it from starting.
-    folders = [m[1] for m in _CD_AND.findall(statement[: statement.find(base)])]
-    for line in _LAUNCHER_LINE.findall(output):
-        no_head = re.match(rf"(?:line )?\d+: {re.escape(head)}: ", line)
-        if (no_head or named.search(line)) and _NOT_THERE.search(line):
-            return True
-        if any(f"cd: {folder}: " in line for folder in folders):
-            return True
-        module = _NO_SUCH_MODULE.search(line)
-        if "-m" in seg and module and module[1].rsplit(".", 1)[-1] + ".py" == base:
-            return True
-    return False
+    head = tries[0][0].strip("'\"")
+    if ("/" in head and not os.path.isabs(head)) or shutil.which(head) is not None:
+        return False
+    return bool(
+        re.search(
+            rf": (?:line )?\d+: {re.escape(head)}: (?:command not found|not found|No such file)",
+            output,
+        )
+    )
+
+
+#: Words of a shell or an interpreter that did not find what it should start.
+_NOT_FOUND = re.compile(
+    r"not found|: No such file or directory|can't open file|No module named|Cannot find module"
+    r"|is not recognized as",
+    re.IGNORECASE,
+)
+
+
+def _hides_a_start(command: str, output: str) -> bool:
+    """Whether a command ended without an error although its script may never have started.
+
+    Behind ``| tail`` or ``|| true`` the exit code is another command's, and the output says that
+    something was not found. It proves nothing, so the model is asked (ADR-0455).
+    """
+    statements = _statements(command)
+    last = set(_tokenize(statements[-1])) if statements else set()
+    return bool({"|", "||"} & last and _NOT_FOUND.search(output))
 
 
 #: ``import a.b`` / ``from a.b import c`` inside a ``-c`` snippet: the dotted module names.
 _IMPORTED_MODULES = re.compile(r"\b(?:import|from)\s+([\w.]+)")
+
+
+def _unwrapped(seg: list[str]) -> list[str]:
+    """A segment without what may stand before its program, as in ``X=1 timeout 9 ./x``."""
+    while seg:
+        head = _interpreter_name(seg[0])
+        if re.match(r"\w+=", seg[0]) or head in {"env", "nohup", "time"}:
+            seg = seg[1:]
+        elif head == "timeout" and len(seg) > 1 and not seg[1].startswith("-"):
+            seg = seg[2:]
+        else:
+            break
+    return seg
 
 
 def _executed_targets(command: str, targets: set[str]) -> set[str]:
@@ -385,7 +444,7 @@ def _executed_targets(command: str, targets: set[str]) -> set[str]:
     if not command or not targets:
         return set()
     executed: set[str] = set()
-    for seg in _segments(command):
+    for seg in map(_unwrapped, _segments(command)):
         if not seg:
             continue
         head = _interpreter_name(seg[0])
@@ -905,7 +964,9 @@ class RecipeCursor:
         self._abs_targets: list[str] = []  # their paths, in write order (for the harness run)
         self._released: list[str] = []  # paths a turn-end hook took over (ADR-0244)
         self._verified: set[str] = set()  # basenames that have been run successfully
-        self._ran: set[str] = set()  # basenames run since their last write, however it ended
+        #: Basenames a command may have run since their last write, however it ended, with what the
+        #: model is told of the last one: its text and how it stands.
+        self._ran: dict[str, tuple[str, str]] = {}
         self._asked: set[str] = set()  # those of them the model has been asked about since
         #: Commands sent to the background, by task id: the command (None once a script was written
         #: after it started, so it cannot speak for the suite), the basenames its end can prove, and
@@ -1042,31 +1103,37 @@ class RecipeCursor:
                 self._credit(command, executed, result.output or "")
 
     def _note_runs(self, statements: list[str], result: ToolResultBlock) -> set[str]:
-        """Mark the written scripts a command ran, however that ended; return their basenames.
+        """Mark the written scripts a command may have run, however it ended; return them.
 
         A call that was refused ran nothing: it is an error without an exit code. A command
-        stopped at its timeout has none either, but it ran.
+        stopped at its timeout has none either, but it ran, and one that broke off while it was
+        started, whose result holds only the command, may have.
         """
         data = result.data or {}
-        if result.is_error and data.get("exit_code") is None and not data.get("timed_out"):
+        code = data.get("exit_code")
+        broke_off = data.get("timed_out") or set(data) == {"command"}
+        if result.is_error and code is None and not broke_off:
             return set()
-        named: set[str] = set()
-        for statement in statements:
-            named |= _executed_targets(statement, self._targets)
         output = result.output or ""
-        ran = {
-            base
-            for base in named
-            if not _never_started(statements, base, output, failed=result.is_error)
-        }
+        if data.get("background"):
+            stands = "is in the background"
+        elif code is None:
+            stands = "was cut off" if result.is_error else "ended"
+        else:
+            stands = f"ended with exit code {code}"
+        ran: dict[str, tuple[str, str]] = {}
+        for base in self._targets:
+            shown = [statement for statement in statements if _may_run(statement, base)]
+            if shown and not _never_started(statements, base, output, code):
+                ran[base] = (shown[-1], stands)
         self._ran |= ran
-        self._asked -= ran
-        return ran
+        self._asked -= set(ran)
+        return set(ran)
 
     def _forget_runs(self, base: str) -> None:
         """A script was written: what ran or runs before it says nothing about the new text."""
         self._verified.discard(base)
-        self._ran.discard(base)
+        self._ran.pop(base, None)
         self._asked.discard(base)
         for task_id, (_, executed, first) in self._background.items():
             self._background[task_id] = (None, executed - {base}, first - {base})
@@ -1090,8 +1157,12 @@ class RecipeCursor:
                 continue
             del self._background[task_id]
             statements = _statements(command or "")
-            never = {b for b in executed if _never_started(statements, b, output, failed=code != 0)}
-            self._ran -= never & first
+            never = {b for b in executed if _never_started(statements, b, output, code)}
+            for base in executed:
+                if base in never & first:
+                    self._ran.pop(base, None)
+                elif base in self._ran and code is not None:
+                    self._ran[base] = (self._ran[base][0], f"ended with exit code {code}")
             if status != "completed" or code == 0:
                 self._credit(command, executed - never, output)
 
@@ -1100,6 +1171,8 @@ class RecipeCursor:
 
         ``command`` is None when it can no longer speak for the suite (see ``_background``).
         """
+        if command is not None and _hides_a_start(command, output):
+            executed = set()
         if self.acceptance is None or self.acceptance in output:
             self._verified |= executed
         # A green run of a recognized test runner (this is the success path — is_error
@@ -1276,11 +1349,16 @@ class RecipeCursor:
         base = os.path.basename(target or "")
         if target is not None and self.already_ran(target):
             self._asked.add(base)
+            command, stands = self._ran[base]
+            if len(command) > 200:
+                command = command[:200] + "..."
             message = (
-                f"{base} has run, but nothing shows that it worked: it failed, "
-                "or the exit status was another command's. If it failed, fix the file. Then, and "
-                f"only if a second run is safe, {self._run_hint(target)}, with nothing after it. "
-                "If a second run would repeat a change, do not run it: check its result instead."
+                f"{base} may have run, but nothing shows that it worked. The command that starts "
+                f"it was `{command}`, and it {stands}. Read what it printed and decide: the "
+                "script failed, it did not start, or the exit code is another command's. If it "
+                "failed, fix the file. Then, and only if a second run is safe, "
+                f"{self._run_hint(target)}, with nothing after it. If a second run would repeat a "
+                "change, do not run it: check its result instead."
             )
         else:
             message = (

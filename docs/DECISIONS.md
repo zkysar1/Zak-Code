@@ -29476,12 +29476,16 @@ Decision.
   which arguments the script needs; the harness does not. So the nudge for a script that ran says so,
   and asks for another run only if that is safe. It is given once, until the script is written or run
   again: a model that checked the result instead has nothing new to say to a second one.
-- An attempt that never started is not a run (`_never_started`): a call the tool refused, which has no
-  exit code, or one where the shell or the interpreter itself says that it found no such script,
-  folder or command. The harness then still gives the script its run. A script's own children print
-  the same words, so they are not believed when the command ended with exit code 0 and that code can
-  only be the run's own (`_status_is_own`), and a `cd` counts only when it stands before the run. A
-  command that tries the script more than once is taken to have run it.
+- A script that may have run is never run again by the harness (`_may_run`). Any command that names
+  it may have run it, except one that only reads, moves or writes files (`cat`, `chmod`, `cp`). The
+  harness gives a script its run after an attempt only when that provably started nothing: a call the
+  tool refused, which has no exit code, or a program that is not there (`_never_started`): exit code
+  127 that can only be the attempt's own, the shell's words that it did not find the program, and the
+  program not found by the harness either. Words alone prove nothing, because a script's own children
+  print the same ones.
+- In every other case the model decides. The nudge shows it the command and how that stands, and says
+  that the script failed, did not start, or that the exit code is another command's. That includes a
+  pipe or `|| true` with exit code 0 whose output says that something was not found.
 - A run in the background is no failure while it goes on: starting a server and leaving it running is
   ordinary work. For a command the shell tool runs in the background, or moves there at its timeout,
   the task table is asked when the turn wants to end (`_judge_background`). Still running: it holds
@@ -29498,23 +29502,22 @@ What it costs. A model that ran a script the wrong way (a package module by its 
 one correct run from the harness. It now gets the nudge, which names that command. A model that runs
 two scripts on two lines, or prints something after a run, has proven only the last command: it gets
 the nudge for the rest. A run put in the background with `&` counts although it may have failed, and
-one in the shell tool's background counts if it fails only after the turn ended.
+one in the shell tool's background counts if it fails only after the turn ended. After an attempt that
+did not start for another reason than a missing program (`cd` into the wrong folder, a file that is
+not there), the harness used to run the script and the turn ended `completed`. The model is now asked
+instead, and if it does nothing the turn ends `recipe_stalled`.
 
-Not done. A script run through another script (`tool.sh` that calls `tool.py`), behind `VAR=x` or
-`timeout 60`, on a line inside a loop, or in a here-document fed to a shell is still not seen as
-run. The harness may then run it, once instead of three times. A script is also still run again when
-one of its children prints such a line about the same script or interpreter and the exit code does not
-settle it: the script failed, or the code is another command's (`| tail`, `|| true`, a later line).
-An attempt stopped by `test -f x &&`
-or by a missing PowerShell script leaves no such words and is taken for a run.
+Not done. A script run through another script that does not name it (`tool.sh` that calls `tool.py`,
+when only `tool.sh` stands in the command) or in a here-document fed to a shell is still not seen as
+run. The harness may then run it, once instead of three times.
 
 The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last
-line and on the first; the nudge for a script that ran; attempts that never started, on both loops,
-and failures of the script itself that read alike; background runs, with real processes on both
-loops: a server left running, one moved at its timeout, one that ended with 0 and one with 2; an
-older script that never ran gets its one run; an append script the model ran leaves one line; an
-append script that fails is run once by the harness, on both loops; a script that needs arguments
-is verified by the model's own run.
+line and on the first; the nudge for a script that ran; attempts that provably never started and
+attempts that may have run, on both loops, with children of the script that print the shell's words;
+background runs, with real processes on both loops: a server left running, one moved at its timeout,
+one that ended with 0 and one with 2; an older script that never ran gets its one run; an append
+script the model ran leaves one line; an append script that fails is run once by the harness, on both
+loops; a script that needs arguments is verified by the model's own run.
 `tests/test_run_stop_message.py`: a taken line whose turn ends `recipe_stalled` ends the run at once,
 and `provider_error` and `veto_stall` still wait.
 

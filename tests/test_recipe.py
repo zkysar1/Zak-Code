@@ -1669,7 +1669,7 @@ def test_the_nudge_does_not_order_a_second_run() -> None:
     _observe(cursor, "python3 edit.py\necho done")
     message = cursor.nudge()
     assert "have not run it" not in message
-    assert "edit.py has run" in message
+    assert "edit.py may have run" in message
     assert "only if a second run is safe" in message
     assert (resolve_run_command("edit.py") or "edit.py") in message  # the command is still named
 
@@ -1708,7 +1708,7 @@ def test_the_harness_runs_an_unchanged_script_once(tmp_path: Path, streaming: bo
         reason = asyncio.run(loop.arun_turn("make edit.py")).stop_reason
     assert reason == "recipe_stalled"
     assert (tmp_path / "log.txt").read_text() == "line\n"
-    nudges = [m for m in loop.session.messages if "edit.py has run" in (m.text or "")]
+    nudges = [m for m in loop.session.messages if "edit.py may have run" in (m.text or "")]
     assert len(nudges) == 1  # then the model is asked, once
 
 
@@ -1735,61 +1735,169 @@ def test_the_harness_runs_an_older_script_that_never_ran(tmp_path: Path, streami
     assert (tmp_path / "b.txt").read_text() == "line\n"
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize(
-    "first",
-    [
-        "python3 sub/edit.py",  # refused by the tool: no such file
-        "cd / && python3 edit.py",
-        "cd nosuch && python3 edit.py",
-        "/nosuch/python3 edit.py",
-        "cd / && python3 edit.py | tail -3",  # the pipe's exit status is 0
-    ],
-)
-def test_an_attempt_that_never_started_leaves_the_harness_its_run(
-    tmp_path: Path, first: str, streaming: bool
-) -> None:
-    _python_or_skip()
-    if shutil.which("python3") is None or os.name == "nt":
-        pytest.skip("needs python3 and a POSIX shell")
-    script = [
-        LLMResult(tool_calls=[_c("w1", "write_file", path="edit.py", content=_APPEND)]),
-        LLMResult(tool_calls=[_c("r1", "bash", command=first)]),
-        LLMResult(text="done"),
-    ]
+def _play(tmp_path: Path, streaming: bool, *calls: Any) -> tuple[str | None, list[str]]:
+    """One turn of these calls: how it ended, and what the harness said in it."""
+    script = [*(LLMResult(tool_calls=[call]) for call in calls), LLMResult(text="done")]
     loop = _loop(_ScriptedProvider(script), tmp_path)
     if streaming:
         events = _drain_stream(loop, "make edit.py")
         reason = next(e for e in events if isinstance(e, AgentDone)).stop_reason
     else:
         reason = asyncio.run(loop.arun_turn("make edit.py")).stop_reason
+    said = [m.text or "" for m in loop.session.messages if "[harness]" in (m.text or "")]
+    return reason, said
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("first", ["python3 sub/edit.py", "/nosuch/python3 edit.py"])
+def test_an_attempt_that_provably_never_started_leaves_the_harness_its_run(
+    tmp_path: Path, first: str, streaming: bool
+) -> None:
+    if shutil.which("python3") is None or os.name == "nt":
+        pytest.skip("needs python3 and a POSIX shell")
+    write = _c("w1", "write_file", path="edit.py", content=_APPEND)
+    reason, _ = _play(tmp_path, streaming, write, _c("r1", "bash", command=first))
     assert reason == "completed"
     assert (tmp_path / "log.txt").read_text() == "line\n"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("first", "stands"),
+    [
+        ("cd nosuch && python3 edit.py", "ended with exit code 1"),
+        ("cd / && python3 edit.py", "ended with exit code 2"),
+        ("/nosuch/python3 edit.py | tail -3", "ended with exit code 0"),
+        ("/nosuch/python3 edit.py || true", "ended with exit code 0"),
+        ("/nosuch/python3 edit.py\necho done", "ended with exit code 0"),
+    ],
+)
+def test_an_attempt_that_may_have_run_is_the_models_to_repeat(
+    tmp_path: Path, first: str, stands: str, streaming: bool
+) -> None:
+    if shutil.which("python3") is None or os.name == "nt":
+        pytest.skip("needs python3 and a POSIX shell")
+    write = _c("w1", "write_file", path="edit.py", content=_APPEND)
+    reason, said = _play(tmp_path, streaming, write, _c("r1", "bash", command=first))
+    assert reason == "recipe_stalled"
+    assert not (tmp_path / "log.txt").exists()
+    assert len(said) == 1  # asked once, and shown the command and how it ended
+    assert first.split("\n")[0] in said[0]
+    assert stands in said[0]
 
 
 _SH = "/usr/bin/bash: line 1: "
 
 
 @pytest.mark.parametrize(
-    ("command", "output"),
+    ("command", "output", "code", "found", "proven"),
     [
-        ("py edit.py", _SH + "py: command not found"),
-        ("cd nosuch && py edit.py", _SH + "cd: nosuch: No such file or directory"),
-        ("cd / && py edit.py", "/usr/bin/python3: can't open file '//edit.py': [Errno 2] No such"),
-        ("cd / && py edit.py", "C:\\py\\python.exe: can't open file 'C:\\\\edit.py': [Errno 2]"),
-        ("py -m pkg.edit", "/usr/bin/python3: No module named pkg.edit"),
-        ('& "py" "edit.py"', "py: The term 'py' is not recognized as a name of a cmdlet"),
+        ("py edit.py", _SH + "py: command not found", 127, False, True),
+        ("touch x\npy edit.py", _SH + "py: command not found", 127, False, True),
+        ("py edit.py", "/bin/sh: 1: py: not found", 127, False, True),
+        ("/no/py edit.py", _SH + "/no/py: No such file or directory", 127, False, True),
+        # Each of these leaves a doubt.
+        ("py edit.py", _SH + "py: command not found", 127, True, False),  # py is there
+        ("py edit.py", _SH + "py: command not found", 1, False, False),
+        ("py edit.py", _SH + "node: command not found", 127, False, False),
+        ("bin/py edit.py", _SH + "bin/py: No such file or directory", 127, False, False),
+        ("py edit.py | nosuch", _SH + "py: command not found", 127, False, False),
+        ("py edit.py || nosuch", _SH + "py: command not found", 127, False, False),
+        ("py edit.py & nosuch", _SH + "py: command not found", 127, False, False),
+        ("py edit.py\nnosuch", _SH + "py: command not found", 127, False, False),
+        ("py edit.py; bash edit.py", _SH + "py: command not found", 127, False, False),
+        ("X=1 py edit.py", _SH + "py: command not found", 127, False, False),
+        ("cd / && py edit.py", "/usr/bin/python3: can't open file '//edit.py'", 2, False, False),
+        ("py -m pkg.edit", "/usr/bin/python3: No module named pkg.edit", 1, False, False),
+        ('& "py" "edit.py"', "py: The term 'py' is not recognized as a name", 1, False, False),
     ],
 )
-def test_the_shell_or_interpreter_saying_it_found_nothing_is_no_run(
-    command: str, output: str
+@pytest.mark.parametrize("background", [False, True])
+def test_only_a_program_that_is_not_there_proves_that_nothing_started(
+    command: str,
+    output: str,
+    code: int,
+    found: bool,
+    proven: bool,
+    background: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        "zakcode.agent.recipe.shutil.which", lambda name: name if found or name == "bash" else None
+    )
+    if background:
+        cursor = _in_background(command, [("completed", code, output)])
+    else:
+        cursor = RecipeCursor(enabled=True)
+        _observe(cursor, "touch edit.py")
+        _observe(cursor, command, is_error=True, output=output, exit_code=code)
+    assert cursor.needs_verification() is True
+    assert cursor.already_ran("edit.py") is not proven
+    assert cursor.unrun_target() == ("edit.py" if proven else None)
+
+
+def test_a_pipe_hides_a_start_only_when_something_was_not_found() -> None:
+    for command in ("python3 edit.py | tail -3", "python3 edit.py || true"):
+        for output, asked in (("fine", False), (_SH + "python3: command not found", True)):
+            cursor = RecipeCursor(enabled=True)
+            _observe(cursor, "touch edit.py")
+            _observe(cursor, command, output=output)
+            assert cursor.needs_verification() is asked
+            assert cursor.unrun_target() is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "MODE=x python3 edit.py",
+        "timeout 60 python3 edit.py",
+        "env MODE=x timeout 60 ./edit.py",
+        "nohup python3 edit.py > out.log 2>&1 &",
+    ],
+)
+def test_a_run_behind_a_prefix_counts_like_one_without(command: str) -> None:
     cursor = RecipeCursor(enabled=True)
     _observe(cursor, "touch edit.py")
-    _observe(cursor, command, is_error=True, output=output)
-    assert cursor.already_ran("edit.py") is False
-    _observe(cursor, command + " || true", output=output)
-    assert cursor.needs_verification() is True
+    _observe(cursor, command)
+    assert cursor.needs_verification() is False
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "timeout -k 5 60 python3 edit.py",
+        "bash -c 'python3 edit.py'",
+        "test -f edit.py && python3 edit.py",
+        "for i in 1; do python3 edit.py; done",
+        "echo $(python3 edit.py)",
+        "echo `python3 edit.py`",
+        "cat edit.py | bash",
+        "unknown-tool --file=./edit.py",
+    ],
+)
+def test_a_command_that_may_run_the_script_takes_the_harness_its_run(command: str) -> None:
+    cursor = RecipeCursor(enabled=True)
+    _observe(cursor, "touch edit.py")
+    _observe(cursor, command)
+    assert cursor.unrun_target() is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat edit.py",
+        "chmod +x edit.py && ls -l edit.py",
+        "grep line edit.py | head -3",
+        "echo 'python3 edit.py'",
+        "python3 other.py",
+        "python3 old-edit.py; ./edit.py.bak",
+    ],
+)
+def test_a_command_that_only_names_the_script_leaves_the_harness_its_run(command: str) -> None:
+    cursor = RecipeCursor(enabled=True)
+    _observe(cursor, "touch edit.py")
+    _observe(cursor, command)
+    assert cursor.unrun_target() == "edit.py"
 
 
 @pytest.mark.parametrize(
@@ -1837,24 +1945,50 @@ def test_a_command_that_succeeded_did_run_its_script(output: str, background: bo
     assert cursor.already_ran("edit.py") is True
 
 
-@pytest.mark.parametrize("command", ["node edit.js | tail -3", "node edit.js || true"])
-def test_node_that_finds_no_entry_script_ran_nothing(command: str) -> None:
-    output = (
-        "Error: Cannot find module '/w/edit.js'\n  code: 'MODULE_NOT_FOUND',\n  requireStack: []"
-    )
-    cursor = RecipeCursor(enabled=True)
-    _observe(cursor, "touch edit.js")
-    _observe(cursor, command, output=output)
-    assert cursor.already_ran("edit.js") is False
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python3 edit.py",  # it fails and passes on its child's exit code, 127
+        "python3 edit.py | tail -3",
+        "python3 edit.py || true",
+        "python3 edit.py\necho done",
+        "cd . && python3 edit.py",
+        "timeout 60 python3 edit.py",
+        "python3 edit.py && cd .nosuch",
+        "python3 edit.py && cd .nosuch && ls || true",
+    ],
+)
+@pytest.mark.parametrize(
+    "child",
+    [
+        "['/bin/bash', '-c', 'PATH=/nonexistent; python3 -V']",
+        "['/bin/bash', '-c', 'cd .nosuch']",
+        "[sys.executable, 'tools/edit.py']",
+        "[sys.executable, '-m', 'pkg.edit']",
+        "[sys.executable, '-V']",  # and one whose child is fine
+    ],
+)
+def test_a_child_with_the_shells_words_never_gets_the_script_run_twice(
+    tmp_path: Path, command: str, child: str, streaming: bool
+) -> None:
+    if shutil.which("python3") is None or os.name == "nt":
+        pytest.skip("needs python3 and a POSIX shell")
+    log = tmp_path / "log.txt"
+    source = "import sys\nfrom subprocess import run\n"
+    source += f"open({str(log)!r}, 'a').write('line\\n')\nsys.exit(run({child}).returncode)\n"
+    write = _c("w1", "write_file", path="edit.py", content=source)
+    reason, said = _play(tmp_path, streaming, write, _c("r1", "bash", command=command))
+    assert log.read_text() == "line\n"
+    if reason != "completed":
+        assert len(said) == 1
+        assert "edit.py may have run" in said[0]
 
 
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize(
     ("path", "tail", "command"),
     [
-        # The folder change stands behind the run.
-        ("edit.py", "", "python3 edit.py && cd build && ls || true"),
-        ("edit.py", "", "python3 edit.py && cd build && cat edit.py || true"),
         # The script's own children complain in the shell's and the interpreter's words.
         ("app/edit.py", "run(['bash', '-c', 'cd app'])", "cd app && python3 edit.py"),
         ("edit.py", "run(['bash', '-c', 'PATH=/nonexistent python3 -V'])", "python3 edit.py"),
@@ -1891,6 +2025,11 @@ def test_a_timed_out_run_is_a_run_and_a_refused_call_is_not() -> None:
     call = _c("x", "bash", command="python3 edit.py")
     cursor.observe([call], [_r("x", is_error=True, output="denied")])
     assert cursor.already_ran("edit.py") is False
+    broke_off = _r("x", is_error=True, output="Failed to run command: broken pipe")
+    broke_off.data = {"command": "python3 edit.py"}
+    cursor.observe([call], [broke_off])
+    assert cursor.already_ran("edit.py") is True
+    _observe(cursor, "touch edit.py")
     timed_out = _r("x", is_error=True, output="Command timed out after 120s")
     timed_out.data = {"command": "python3 edit.py", "timed_out": True}
     cursor.observe([call], [timed_out])
@@ -1955,7 +2094,9 @@ def test_a_run_that_was_alive_is_judged_again_once_it_ended() -> None:
     seen.append(("completed", 2, "Traceback"))
     assert cursor.needs_verification() is True
     assert cursor.unrun_target() is None  # it ran: the harness does not run it again
-    assert "edit.py has run" in cursor.nudge()
+    message = cursor.nudge()
+    assert "edit.py may have run" in message
+    assert "`python3 edit.py`, and it ended with exit code 2" in message
     assert cursor.can_nudge() is False
 
 
@@ -1975,19 +2116,12 @@ def test_a_background_run_says_nothing_of_a_script_written_after_it_started() ->
             assert cursor.needs_verification() is True
 
 
-def test_a_background_attempt_that_never_started_leaves_the_script_its_run() -> None:
-    output = "/usr/bin/python3: can't open file '//edit.py': [Errno 2] No such file or directory"
-    cursor = _in_background("cd / && python3 edit.py", [("completed", 2, output)])
-    assert cursor.needs_verification() is True
-    assert cursor.unrun_target() == "edit.py"
-
-
 def test_a_background_attempt_that_never_started_does_not_hide_an_earlier_run() -> None:
-    output = "/usr/bin/bash: line 1: cd: nosuch: No such file or directory"
-    cursor = RecipeCursor(enabled=True, background_run=lambda _: ("completed", 1, output))
+    output = "/usr/bin/bash: line 1: /nosuch/python3: No such file or directory"
+    cursor = RecipeCursor(enabled=True, background_run=lambda _: ("completed", 127, output))
     _observe(cursor, "touch edit.py")
     _observe(cursor, "python3 edit.py", is_error=True, output="Traceback")
-    command = "cd nosuch && python3 edit.py"
+    command = "/nosuch/python3 edit.py"
     _observe(cursor, command, background=True, task_id=_TASK, exit_code=None)
     assert cursor.needs_verification() is True
     assert cursor.unrun_target() is None
@@ -2039,7 +2173,7 @@ def test_a_turn_with_a_background_run_ends_as_the_run_stands(
             ended = asyncio.run(loop.arun_turn("make edit.py")).stop_reason
         assert ended == reason
         assert (tmp_path / "up.txt").read_text() == "up\n"  # nobody ran it a second time
-        asked = [m for m in loop.session.messages if "edit.py has run" in (m.text or "")]
+        asked = [m for m in loop.session.messages if "edit.py may have run" in (m.text or "")]
         assert len(asked) == (0 if reason == "completed" else 1)
     finally:
         asyncio.run(loop.background_tasks.kill_all())
