@@ -11,6 +11,7 @@ import asyncio
 import itertools
 import os
 import random
+import re
 import stat
 import subprocess
 import sys
@@ -77,6 +78,7 @@ posix = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
         ("set -euo pipefail\na\nb && c\nd", ["a", "d"], ["set -euo pipefail", "b", "c"]),
         ("set -e; set +e; a; b", ["set +e", "b"], ["set -e", "a"]),
         ("(set -e; a; b) && c", ["b", "c"], ["set -e", "a"]),
+        ("set -e; (a && b); { a && b; }; c", ["a", "b", "c"], ["set -e", "a", "b"]),
         ("bash -c 'set -e; a; b' && c", ["a", "b", "c"], ["set -e"]),
         ("exit 0; a", [], ["exit 0", "a"]),
         ("exec a; b", [], ["exec a", "b"]),
@@ -99,6 +101,14 @@ posix = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
         ("bash -c 'a; b'", ["b"], ["a"]),
         ('bash -lc "a \\"b c\\" && d" | e', ["e"], ["a b c", "d"]),
         ("powershell -NoProfile -Command 'a; b'", ["b"], ["a"]),
+        ("sudo bash -eu <<'E' && d\na; b\nE\n", ["bash -eu", "a", "b", "d"], []),
+        ("bash -ec 'a; b' && sh -o errexit -c 'c; d'", ["a", "b", "c", "d"], []),
+        ("cat <<A | bash -s x <<-B\n1\nA\n\ta && b\n\tB\nc", ["c"], ["cat", "bash -s x", "a", "b"]),
+        ("bash -xo pipefail - <<< 'a; b'", ["bash -xo pipefail -", "b"], ["a"]),
+        ("bash <<E\na", ["bash", "a"], []),
+        ("a 3<<E\nb\nE\nc", ["c"], ["a"]),
+        ("bash x.sh <<E && { a; } <<E\nb\nE\nc\nE", ["bash x.sh", "a"], []),
+        ("pwsh <<E\na\nE", ["pwsh"], []),
         # what stands in front
         ("X=1 Y='a b' Z=\"$(c; d)\" a", ["a"], []),
         ("env -u X Y=1 timeout -k 5 10s nice -n 3 a b", ["a b"], []),
@@ -153,6 +163,9 @@ class _Lines:
         chance = self.random.random()
         if not depth or chance < 0.75:
             return self._simple()
+        if chance < 0.80:
+            shell, end = self.random.choice(["bash", "bash -e"]), f"D{depth}"
+            return f"{shell} <<'{end}'\n{self._list(depth - 1)}\n{end}\n"
         if chance < 0.86:
             return f"( {self._list(depth - 1)})"
         if chance < 0.93:
@@ -177,6 +190,7 @@ def test_the_exit_status_speaks_for_no_more_than_in_a_real_shell(tmp_path: Path)
     lines = [_Lines(seed).line() for seed in range(120)]
     script = ['r() { printf "%s" "$1" >> "$LOG"; eval "return \\$S$1"; }']
     script += [f"t{i}() {{ r {i}; }}" for i in range(1, 5)]
+    script += ["export LOG S1 S2 S3 S4; export -f r t1 t2 t3 t4"]  # for a shell inside of it
     plays = []
     for number, line in enumerate(lines):
         (tmp_path / f"{number}.line").write_text(line, encoding="utf-8")
@@ -205,7 +219,7 @@ def test_the_exit_status_speaks_for_no_more_than_in_a_real_shell(tmp_path: Path)
             int(step.words[0][1]) for step in found if step.words[0] != "true" and step.proven
         }
         assert proven <= ended, lines[number]
-        left_out = "\nthen " in lines[number] or lines[number].startswith("set -e")
+        left_out = "\nthen " in lines[number] or re.search(r"\bset -e|bash -e", lines[number])
         assert proven == ended or left_out, lines[number]
 
 
@@ -252,6 +266,9 @@ RUNS = [
     "yes | ./a.sh",
     "python3 < a.py",
     "bash -s arg < a.sh > out.txt",
+    "bash <<'E'\npython3 a.py\nE",
+    "cat <<'A' | sh -e - <<-'B' && echo ok\n./gone.sh\nA\n\tpython3 a.py\n\techo done\n\tB",
+    "bash -s x <<< './a.sh'",
 ]
 #: Each of these ends with 0, with the script untouched.
 RUNS_NOTHING = [
@@ -273,6 +290,9 @@ RUNS_NOTHING = [
     "sh -vn ./a.sh",
     "command -v python3 a.py || true",
     "cat <<'E'\npython3 a.py\n./a.sh\nE",
+    "cat <<'A' | bash <<'B'\n./a.sh\nA\ntrue\nB",
+    "bash -n <<'E'\n./a.sh\nE",
+    "python3 gen.py <<'E'\n./a.sh\nE",
     "if false; then ./a.sh; fi",
 ]
 

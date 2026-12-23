@@ -29528,6 +29528,8 @@ last stage, `a || b` for neither, `a &` for nothing. `a || exit 1` still speaks 
   it for pipes. The text of unittest, `node --test`, `bun test`, ava and rspec is now read too.
 - A test file that a hidden suite run names no longer counts by itself.
 - What a here-document holds writes no script, unless a shell reads it or it goes into a script.
+- The commands that a shell is given are read like the rest: with `-c`, behind `<<<` or in a
+  here-document (`bash <<'EOF'`), and behind `bash -e` as behind `set -e`.
 
 With this, 2 of the 78 runs are not seen and none of the 47 others counts. No red suite of the 23 ends
 `completed`, and 14 of the 38 good runs are still run twice. The gate's limits, its attempts and its
@@ -29536,7 +29538,9 @@ permissions are as they were.
 What it costs. Where the exit status is hidden and the text shows no verdict (`pytest > out.txt; echo
 done`, mocha's and Go's summaries behind a `;`), a green suite no longer counts and the harness runs the
 script once. `make setup || pytest` did count, and one line of a test said so. It does not any more: where
-`make setup` succeeds, no test has run.
+`make setup` succeeds, no test has run. A `./a.sh` used to count wherever it stood in a command. Behind a
+program that is not known to run it (`strace ./a.sh`, `xargs ./a.sh`) it no longer does, and the harness
+runs it once more.
 
 Not done. A script that hides its own exit status, as in `python a.py | tail` or `./a.sh || true`, counts
 where it did before, also when it failed. The gate cannot ask about it yet, and running it again would
@@ -29545,5 +29549,5 @@ hide behind a loop, a condition, a glob, a variable, `exec`, `xargs` or `eval`. 
 the background at the time limit counts as before.
 
 The proof. `tests/test_what_a_command_runs.py`. The reading is held against bash: 120 random lines, each
-with every way its commands can end, and 49 commands around a real script. Whole turns run on both turn
-paths, with real files. 149 of its 302 tests fail on the gate before this change.
+with every way its commands can end, and 55 commands around a real script. Whole turns run on both turn
+paths, with real files. 153 of its 317 tests fail on the gate before this change.
