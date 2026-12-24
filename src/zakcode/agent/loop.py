@@ -8412,9 +8412,8 @@ class AgentLoop:
         if not network.context.request:
             self._anchor_request(user_text)
         step = Task(
-            # Cross-repo: the env-server's ``SseTextRunGate.quotes`` knows this step by the 100
-            # characters and the "…" of ``clip``, and drops it from a public watch link because
-            # it quotes the member. Change both together.
+            # Cross-repo: the env-server's ``SseTextRunGate`` knows this step by the form of its
+            # title. Change both together.
             title=clip(network.context.request or user_text, 100),
             status="in_progress",
             anchor=True,
@@ -12246,9 +12245,8 @@ class AgentLoop:
                     shown = (
                         delivered_say if len(delivered_say) <= 200 else delivered_say[:200] + "…"
                     )
-                    # Cross-repo: the env-server's ``SseTextRunGate.MIDTURN_MESSAGE_STATUS``
-                    # finds this status by its words and cuts the message off for a public
-                    # watch link. Change both together.
+                    # Cross-repo: the env-server's ``SseTextRunGate`` knows this status by its
+                    # words. Change both together.
                     yield AgentStatus(message=f"user message delivered mid-turn: {shown}")
                 elif self._say_waited == 1:
                     # The hold just began (the counter is 1 only on a hold's first boundary):

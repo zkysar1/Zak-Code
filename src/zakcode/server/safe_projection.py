@@ -161,11 +161,9 @@ class SafeUserMessage(BaseModel):
     text: str = ""
 
 
-# Cross-repo: the env-server's ``SseTextRunGate`` stands between this stream and a browser. It
-# holds ``text`` frames until they are screened, and passes a public watch link only the other
-# events on its ``PUBLIC_EVENTS`` list, blanking a ``task_update``'s ``request`` and ``receipt``
-# and dropping the ``tasks`` whose ``description`` quotes the request. A renamed field or event
-# has to change there too, or the member's words reach a link.
+# Cross-repo: the env-server's ``SseTextRunGate`` stands between this stream and a browser, and
+# reads these events by name and field. An event or a field that is added, renamed or given
+# another meaning here has to change there too.
 SafeEvent = (
     SafeText
     | SafeStatus
