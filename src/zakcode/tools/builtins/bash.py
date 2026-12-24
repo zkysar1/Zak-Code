@@ -1052,6 +1052,44 @@ def _cwd_before(prefix: str, root: Path) -> Path | None:
     return p if p.is_absolute() else root / p
 
 
+#: The shell text that moves the cwd, read left to right: an escaped character, a comment or a
+#: quoted string (skipped: what they hold is text), a subshell's parentheses (its ``cd``s end
+#: with it), or a ``cd`` at a command start.
+_CWD_TOKEN_RE = re.compile(
+    r"""\\.|(?<![^\s;&|(])#[^\n]*|'[^']*'|"(?:\\.|[^"\\])*"|(\()|(\))|"""
+    r"""(?:^|(?<=[;&|\n(]))[ \t]*cd[ \t]+((?:"[^"]*"|'[^']*'|[^\s;&|()'"])+)"""
+)
+
+
+def _cwd_following_cds(prefix: str, root: Path) -> Path | None:
+    """The directory the shell is in after the ``cd``s in ``prefix``, applied in order.
+
+    :func:`_cwd_before` reads the last ``cd`` alone, so ``cd a/b && ls; cd ../..`` reads as two
+    levels above the workspace. Here each ``cd`` starts where the one before it left the shell,
+    with ``..`` collapsed textually as bash's default logical ``cd`` does, and a subshell's
+    ``cd``s end at its ``)``. A target with a ``$`` or backtick in it, or starting ``~`` or ``-``,
+    leaves the directory unknown until an absolute one.
+    """
+    cwd: Path | None = root
+    outer: list[Path | None] = []
+    # A backslash-newline continues a line, so a `cd` right after it starts no command.
+    for m in _CWD_TOKEN_RE.finditer(prefix.replace("\\\n", " ")):
+        opened, closed, raw = m.groups()
+        if opened:
+            outer.append(cwd)
+        elif closed and outer:
+            cwd = outer.pop()
+        elif raw:
+            target = raw.strip("\"'")
+            if "$" in target or "`" in target or "\0" in target or target.startswith(("~", "-")):
+                cwd = None
+            elif Path(target).is_absolute():
+                cwd = Path(target)
+            elif cwd is not None:
+                cwd = Path(os.path.normpath(cwd / target))
+    return cwd
+
+
 def _script_path_missing(
     command: str,
     root: Path,
@@ -1071,7 +1109,9 @@ def _script_path_missing(
 
     Fail-open by construction: a path this preflight cannot resolve (a `$VAR`, a `cd` to
     an unexpandable target, a heredoc body) is not checked. A file written earlier in the
-    SAME command (`… > x.sh && bash x.sh`) is not checked either.
+    SAME command (`… > x.sh && bash x.sh`) is not checked either. A script the last `cd`
+    alone misses is looked for again where all the `cd`s lead in order
+    (:func:`_cwd_following_cds`) before anything is refused.
     """
     head = command.split("<<", 1)[0]
     for m in _SCRIPT_INVOCATION_RE.finditer(head):
@@ -1083,6 +1123,13 @@ def _script_path_missing(
         candidates = [base / path, *(Path(r) / path for r in extra_roots)]
         if any(_exists(c) for c in candidates):
             continue
+        # A second reading that can only let a command run: the `cd`s taken in order.
+        followed = _cwd_following_cds(before, root)
+        if followed is None or _exists(followed / path):
+            continue
+        # Speak for where the `cd`s lead, unless that is no directory: then a `cd` failed and
+        # the shell stayed put, which the last-`cd` reading shows better.
+        base = followed if os.path.isdir(followed) else base
         where = f"'{path}' does not exist" + ("" if base == root else f" under {base}")
         lead = _virtual_prefix_lead(path, virtual_roots or {}) or _enoent_fix(
             f"bash: {path}: No such file or directory", base, list(extra_roots)

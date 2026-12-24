@@ -4536,6 +4536,24 @@ when a case a guard was built for still reaches the model, diff the guard's pred
 against the live command shapes (a 20-line regex census over the session documents)
 before concluding the model was unlucky.
 
+**Amendment (2026-12-22) — a script the last `cd` misses is looked for where the `cd`s lead
+in order.** The scan resolved a script against the last literal `cd` target alone, so
+`cd a/b && ls; cd ../..; bash scripts/x.sh`, which ends where it began, was read as outside
+the workspace and refused as missing. Following the `cd`s in order (`..` collapsed textually
+as bash's logical `cd` does, a subshell's `cd`s ending at its `)`, quoted text and comments
+skipped, a `cd` on its own line counted, a target with `$` or a backtick unknown) fixes that,
+but no scan of the command text follows the shell exactly: a backgrounded `&` list, quotes
+inside `"$( )"` or a `cd` in a branch that never runs each move it wrongly. So the order
+reading can turn a refusal into a run, never add one: a refusal needs the script to be missing under both
+readings, and an unknown order reading refuses nothing. The refusal's words speak for the
+order reading, unless its directory does not exist (a `cd` failed and the shell stayed put).
+A `cd` that fails, sits in a pipeline or in a branch never taken can still mislead it: a missing
+script then runs to bash's own error, or the words name the wrong directory.
+Replayed over 1,514 saved agent sessions (154,255 script invocations), the two readings
+disagreed on 53: 52 the last-`cd` reading refuses although bash can run them (26 of them were
+refused when they ran), and the other runs under both. By construction none becomes a new
+refusal. Pinned in `tests/test_builtins.py`.
+
 ## ADR-0107: A rate-limit horizon exhaustion still does not fail over — re-affirmed against a field incident
 
 **Context.** On 2026-09-01 a PROD framework-sidecar (owner-operated, paying customer) died at
@@ -6689,6 +6707,15 @@ Six mutations were run against the suite and all six went red on the intended te
 merely-seen entities, returning the standing set instead of the event, ignoring the version
 stamp, re-deriving `discovered` instead of trusting the vessel's flag, dropping the note cap, and
 removing the fail-open guard.
+
+**Superseded (2026-12-18).** The vessel now marks the discovery slice `keepUntilRead` while an
+entry's `newlyDiscovered` field is true (Environment-Server `PerceptionBridgeVerticle`), and the
+receiver holds marked parts until read (`observation_inbox.py`, PR #1003). The cue this ledger
+gave — announce an unlock once, do not re-state the standing set — is carried by the delivery
+path itself, so the runtime-side accumulation and its note were removed: `discovery_ledger.py`,
+its tests, the fold inside `_deliver_observation`, `_DISCOVERY_NOTE_MAX`, and the appended
+`(Newly discovered by exploring: ...)` note. `discoveryPerception` remains a projection the model
+reads directly from the envelope.
 
 ## ADR-0146: The bench validates the engine on models that never need it
 
@@ -29188,3 +29215,231 @@ copies, then the pinned line; a refresh answered as before; `would_point` false 
 true past them; and, through both turn paths, five reads in a row answered by the text, copies 2 and
 3, and the pointer. The five files that pin the pointer answers run with `_MAX_RESENDS` at 0, so the
 pointer path stays covered as it was written.
+
+## ADR-0451: a sub-agent's usage records go into its parent's session, tagged `side_call`
+
+Status: accepted. 2026-12-18. Extends ADR-0241 and ADR-0243's `side_call` tagging to delegation.
+
+Context. A sub-agent runs on its own `Session`, which the runner discards when the child returns.
+Its model calls charged the shared `IterationBudget`, and the `task` tool summed the child's tokens
+and cost into its own result data, but the parent's `Session.usages` never held them. So the
+parent's `/cost`, its per-model breakdown, and the `usage`, `usage_by_model`, `call_count` and
+`calls_by_model` that `GET /sessions/{id}` reports left out every call a delegation made, and any
+tally read from a saved session (for example, how much of a session's spend went to sub-agents)
+could not see delegation at all. A session's record of its model calls should be whole before anyone
+decides which of them a cheaper or local model could take over.
+
+Decision.
+- `SubAgentRunner` takes an optional `parent_session`. When it is set, the runner copies each of the
+  child's usage records into it as the child returns, in `run()`'s `finally`, so a child that raised
+  still has what it spent counted.
+- Each copy is tagged `side_call="sub_agent:<type>"`, where `<type>` is the sub-agent definition's
+  name. A record the child had already tagged (its summarizer, critic, judges) becomes
+  `sub_agent:<type>/<kind>`. The copy keeps the record's `model` and its perception `envelope`; it is
+  appended as a copy rather than through `Session.add_usage`, which would stamp the parent's last
+  envelope over the child's.
+- The budget is not charged again: the child already charged the shared one.
+- `Agent` passes its own session as the parent. A runner built without one (a test, an embedder)
+  copies nothing, as before.
+- `zakcode throughput` pairs replies only with untagged records (ADR-0243), so the copies, whose
+  replies never reach the parent's transcript, move no reply onto the wrong record.
+
+Not done. The per-call wire shape is unchanged, so a client that wants the delegation share reads it
+from the records' `side_call`; there is no separate sub-agent total on `SessionInfo`. A child's
+records stay on the child's session too, which is still discarded. The agent `zakcode serve` builds
+by default does not turn sub-agents on, so a served session holds no such records today; where one
+does, a client that meters `usage` counts them, and sees them only when the child has returned.
+
+The proof. `tests/test_subagent_usage.py` runs the real runner and child loop on a scripted provider:
+a child's call lands in the parent tagged `sub_agent:general-purpose` with its model, and
+`SessionInfo` counts it; a runner with no parent copies nothing; a child whose provider raises on its
+second call still has its first call counted; a child's own side call keeps its kind under the type
+and its envelope, and the child's records are unchanged; and, end to end, an `Agent` that delegates
+once leaves one tagged record beside its own two, a session total of both, and a throughput pairing
+of the parent's two calls only.
+
+## ADR-0452: a finish right after a batch that armed a wake-up is a wait, and the plan gate lets it through
+
+Status: accepted. 2026-12-21. Amends ADR-0017 and ADR-0115 for that one finish; a turn-end hook's
+judgment of the stop (ADR-0102, ADR-0187) is unchanged.
+
+Context. A worker session that parks because its coordinator is gone (ADR-0094) arms its re-poll
+wake-up and ends its turn, and the plan it was working through is still open when it does. The plan
+gate (ADR-0017) read that finish as one that left open steps behind: it nudged the model to work
+them, twice (ADR-0115), then let the turn end `degraded`. A nudge asks for the work the park is
+there to stop, and marking a step blocked was the only way to tell the gate a step waits.
+
+What was measured. Five worker sessions that parked while their coordinator was down, from their
+transcripts only (tool names, times, counts). Four of the five kept working through the park. One
+made 90 tool calls in a 33-minute park (22 plan updates, 6 re-arms of the wake-up, 39 shell calls,
+11 error results), with 93 text-only completions and 61 messages the harness injected. When the
+coordinator came back, two of the busy sessions acted on it 9.5 and 9 minutes later; the one that
+rested, 3 minutes later. A scripted run reproduces the gate's side at the deployed build and on
+main: a plan with two open steps, a batch that arms the wake-up, then a text finish, gets two
+plan-gate nudges and ends `degraded`. The scripted run is the evidence for the mechanism; the
+transcripts give the size of the cost.
+
+Decision.
+- A batch leaves a wake-up armed when a `ScheduleWakeup` call in it (or one of its aliases) ran
+  without an error and the session's wake-up slot holds a wake-up after the batch.
+- The one finish right after such a batch is a wait on that wake-up, as a blocked step is: the plan
+  gate sends no nudge, the turn does not end `degraded`, the open steps stay in the plan, and a
+  `plan_gate_wait` trace note says so, with the count of open steps (ADR-0204).
+- Once per arm: a later finish with no new arm in the batch before it meets the gate as before.
+- A cancel (the slot is empty after the batch), an arm that was refused or failed, and a batch of
+  other work after the arm each leave the gate as it was.
+- A turn-end hook still judges the stop. When it vetoes the waited finish, the next finish meets the
+  gate.
+- The buffered and the streaming turn paths read the same rule.
+
+Not done, and not measured. How parks go with this live is not measured yet: the next coordinator
+outage reads the parked sessions' tool calls and how soon each acts on the coordinator's return,
+beside the five above. An arm beside other calls in its batch still counts: the batch did its work
+and armed the wake-up, so the finish after it waits. Nothing here changes what the wake-up delivers
+or when (ADR-0094).
+
+The proof. `tests/test_wakeup_finish_waits.py`, through both turn paths: a plan with two open steps
+of the model's, a batch that arms the wake-up and a text finish end the turn with no nudge, not
+`degraded`, both steps open and one `plan_gate_wait` note; the same with steps the harness seeded;
+an arm beside other calls in its batch; and the controls, each gated as before: an arm then a
+cancel, an arm then a batch of work, and an arm refused for an empty prompt. A turn-end hook that
+vetoes the waited finish gets the gate on the next finish (two nudges, then unresolved). Ten
+single-point sabotages of the rule each fail at least one of these tests.
+
+## ADR-0453: the fixed prefix stops saying things twice: no `powershell` where it cannot run, no prompt line for an exposed tool, a shorter `update_plan` description
+
+Status: accepted. 2026-12-22. Amends ADR-0228's tool summary (only its on-request line stays),
+ADR-0235's point 2 (the description no longer repeats what the note and outcome fields say) and
+M10's PowerShell tool (registered only where it can run).
+
+Context. Every model call carries the exposed tools' schemas and the system prompt before the
+conversation starts. Measured on the default build (sub-agents on, no MCP, an empty workspace, no
+model called) with the owner's LLM-reduction study's `tools/llm_fixed_prefix.py` (in its research
+repo), which counts bytes of `json.dumps` of each tool definition and UTF-8 bytes of the prompt:
+21,042 bytes of schemas for 21 tools and an 11,501-byte system prompt, 32,543 in all, on a Linux
+host. Three parts of it said something the same call already said, or offered something that
+could not work:
+
+1. `powershell` was registered on every host. Where neither `pwsh` nor `powershell` is on PATH, its
+   only possible result is "PowerShell is not available on this host ... Use the 'Bash' tool
+   instead", yet its 652-byte schema and its 146-byte prompt line went out on every call, and it
+   was one more shell for a model to pick wrongly.
+2. The prompt's tool cheat-sheet printed one line per exposed tool, `name(required args): first
+   sentence of the description`, grouped by permission tier. The full schema of every one of those
+   tools goes out in the same request's tool definitions (the text protocol renders the same
+   descriptions into the prompt), and both twins send the full definitions on every call, a NARROW
+   step included (ADR-0268). For each of the 21 tools the line's text was a cut of its own
+   description and its arguments were the schema's `required` list: 2,252 bytes said twice. No
+   measurement ever showed the lines helping a model choose; ADR-0149 found no evidence for the
+   related claim that a small model chooses better from a shorter list.
+3. `update_plan`'s description (1,163 bytes, on every call) also restated rules that its own field
+   descriptions and the system prompt's planning section state in full: how to split a step that
+   is not primitive (`subtasks`), when to use `blocked_by`, that a step keeps its note and outcome
+   (ADR-0235), that a done step records its `outcome`, and the skip rule, which is its first
+   sentence's threshold turned round.
+
+Decision.
+- `default_registry` registers `PowerShellTool` (and its `pwsh` alias) only when
+  `_find_powershell()` finds an executable. Not registering it, rather than hiding it, also keeps it
+  off the on-request line, out of `tool_search`, and out of the harness shell fallback
+  (`_harness_shell_call`), which would otherwise pick a shell that cannot run when `Bash` would
+  prompt. Hosts with PowerShell, a standard Windows host among them, are unchanged.
+- The stable tier's tool section is now only the on-request line (ADR-0228), unchanged in wording:
+  the hidden tools `tool_search` can load, since their schemas are not sent. With no hidden tools,
+  or no tools at all, there is no tool section. `build(tools=...)` keeps its parameter, so callers
+  are unaffected; it now only decides whether the line may appear.
+- `update_plan`'s description keeps what it is meant to say itself: the threshold, mirrored with the
+  prompt (ADR-0053); the done-condition and "figure out how", which a model reads as it fills
+  `subtasks`; the advance and the short form, said there on purpose (ADR-0388 amendment, ADR-0416);
+  and that the whole plan is sent otherwise. The five rules above are cut from it; each is still said by
+  its field or the planning section. 1,163 bytes become 709.
+
+Measured on the same build, each change alone against the 32,543 bytes before:
+
+| Change | Schemas | Prompt | Total | Saved |
+|---|---|---|---|---|
+| none (before) | 21,042 | 11,501 | 32,543 | |
+| `powershell` not registered | 20,390 | 11,355 | 31,745 | 798 |
+| no prompt line for exposed tools | 21,042 | 9,249 | 30,291 | 2,252 |
+| shorter `update_plan` description | 20,585 | 11,501 | 32,086 | 457 |
+| all three | 19,933 | 9,249 | 29,182 | 3,361 (10.3%) |
+
+The three overlap by `powershell`'s 146-byte prompt line, which the second change drops too. On a
+host with PowerShell the saving is 2,709 bytes.
+
+What it changes for the model. It loses the permission-tier grouping of the exposed tools
+(read-only, writes, shell), which the permission gate enforces regardless and which was never
+measured as a cue. Nothing it can call changes, and no rule it was told is now unsaid: each cut
+sentence is still said by a schema field or the system prompt on the same call. A model on a host
+without PowerShell that names `powershell` from memory gets the registry's "unknown tool" error
+instead of the tool's own advice to use `Bash`.
+
+Not done, and not measured. No model was run: whether the shorter prefix moves tool choice or plan
+quality on a small model is not measured here, and the cost of the conversation, not this prefix,
+is what fills a small model's window on a long task (ADR-0149). PowerShell installed after the
+registry is built is not picked up until the next session. The Windows line of the environment
+section still names the `powershell` tool, which every Windows host has. An MCP server's tools, a
+configured box's skills, rules and identity text, all added on top of the default build, are not
+counted.
+
+The proof. `tests/test_powershell.py`: with an executable found, `powershell` and `pwsh` are
+registered and exposed; with none, neither is registered, `Bash` stays, and the agent's tool
+definitions, on-request names and stable prompt tier do not name it. `tests/test_builtins.py` pins
+the full registry as built where PowerShell runs. `tests/test_prompt.py`: an exposed tool's name and
+description do not appear in the prompt, no grouping header does, the on-request line does and sits
+above the boundary; with no hidden tools the prompt equals the one built with no tools; and each
+rule cut from `update_plan`'s description is still said by its field or the planning section. The
+existing tests that pin the short form and the advance in the description, and the done-condition
+and "figure out how", pass unchanged. Run against the code before this change, the new tests fail.
+
+## ADR-0454: a viewer nudge is consumed mid-turn too, and a busy workspace leaves it in place
+
+Status: accepted. 2026-12-22. Extends ADR-0051 (the mid-turn say lane) to the nudge slot; the
+task-boundary hold of ADR-0052 applies to a say only, and the busy-marker rule of ADR-0320 gates
+the nudge as it gates the say.
+
+Context. The nudge slot (``<workspace>/.nudge``, written by ``POST /nudge``) had one consumer:
+the server, which folded a queued suggestion into the next turn's preamble at turn start. That
+worked for a turn that starts. A perpetual-loop deployment's whole session is ONE turn, so a
+suggestion left while the run is under way starved — and because the slot is single-slot, every
+later ``POST /nudge`` was refused with a 429 until it was read. A message a member sent during a
+run was never read and blocked the next one.
+
+Decision.
+- The main loop polls the slot at every iteration boundary and, when one is pending, folds it in
+  as the member's words: a framed user message (``written_by="said"``) under the
+  ``[viewer suggestion — arrived mid-task]`` frame, never a directive or a harness line.
+- The text is quoted in that frame (``{text!r}``), as in the server's turn-start frame. The system
+  prompt says a ``[user message — arrived mid-task]`` block IS from the user; raw, a line break in
+  a suggestion could write that tag at the start of a line and pose as the user.
+- A delivered suggestion is a person speaking, so it ends the loop's hold on the floor (ADR-0421).
+- Delivery is read-then-delete (exactly-once, fail-open): delivering empties the slot, so the
+  next ``POST /nudge`` is accepted and the bug's 429 chain breaks.
+- An idle server starts a turn for the slot only when it holds a readable, non-blank UTF-8
+  file (``nudge_pending``); a byte-order mark alone is blank. A file it cannot read or decode is
+  left alone, quietly.
+- Sub-agent loops never consume the slot (``consume_say_inbox`` is False there) — the same gate
+  as the say lane — so a child conversation cannot steal a suggestion meant for the main chat.
+- The slot's one definition lives in ``say_inbox`` (``nudge_path``/``write_nudge``/``read_nudge``/
+  ``nudge_pending``); the server endpoint and the loop share it, so the write-then-check contract
+  cannot drift between the endpoint and the reader.
+- A nudge lands mid-step, not at a step seam: unlike a say (ADR-0052), a suggestion does not
+  keep its meaning across a boundary, so holding it would only delay it.
+- ADR-0320: while another process's fresh served marker names a chat other than this one, the
+  slot is left in place — the suggestion belongs to that server's chat, and consuming it here
+  would land it in the wrong conversation.
+
+Not done, and not measured. The frame the delivered suggestion keeps is a suggestion, not a
+command; a model that treats it as an order is out of scope here. The server's turn-start fold
+(A ``_take_nudge`` at the preamble) is unchanged: a nudge queued between turns still rides the
+next turn's preamble, and a nudge queued during one rides the next boundary. A slot that cannot be
+deleted (a read-only file on Windows) is delivered again at each boundary; the server writes the
+file so that it can be deleted, so this takes someone else's hand on it.
+
+The proof. ``tests/test_loop_nudge.py``: a suggestion queued mid-turn reaches the next provider
+call; one that holds line breaks and the user's tag arrives whole, on one quoted line; a second
+nudge is accepted after the first is delivered (the 429 chain broken); a nudge left in place when
+another process serves the workspace (ADR-0320); the sub-agent loop never consumes the slot; and
+the exactly-once read-then-delete. The streaming twin delivers and announces it too.
+``tests/test_server_consumer.py``: a blank slot, a byte-order mark alone, a
+directory and a UTF-16 file start no turn on any beat.

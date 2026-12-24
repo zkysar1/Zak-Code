@@ -140,12 +140,16 @@ from zakcode.session.say_inbox import (
     busy_path,
     busy_session_elsewhere,
     interrupt_path,
+    nudge_path,
+    nudge_pending,
+    read_nudge,
     read_say,
     request_interrupt,
     say_path,
     say_pending,
     served_path,
     take_interrupt,
+    write_nudge,
     write_say,
 )
 from zakcode.session.store import (
@@ -2286,7 +2290,7 @@ def create_app(
         computed here and never reconstructed later.
 
         TWO SHAPES REACH THIS, AND BOTH ARE REAL. This receiver's own tests and
-        ``discovery_ledger`` speak ISO-8601; the vessel's ``PerceptionBridgeVerticle``
+        the receiver's own tests speak ISO-8601; the vessel's ``PerceptionBridgeVerticle``
         puts ``System.currentTimeMillis()`` — a NUMBER — into the same field, which
         ``ObserveRequest`` declares ``str``. Parsing one shape and guessing at the other
         would make the age silently wrong for whichever side lost, so both are handled
@@ -2306,7 +2310,7 @@ def create_app(
                 return round(now - (int(raw) / 1000.0), 3)
             except (ValueError, OverflowError):
                 return None
-        try:  # ISO-8601 — this receiver's tests and the discovery ledger
+        try:  # ISO-8601 — this receiver's tests
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             return None
@@ -2510,12 +2514,9 @@ def create_app(
         if not text:
             raise HTTPException(status_code=400, detail="text required")
         text = text[:NUDGE_MAX_CHARS]
-        root = Path(resolved_settings.workspace_root)
-        target = root / ".nudge"
-        if target.exists():
+        target = nudge_path(resolved_settings.workspace_root)
+        if not write_nudge(target, text):
             raise HTTPException(status_code=429, detail="a suggestion is already pending")
-        root.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(target, text + "\n")
         return {"queued": True}
 
     # ── user say (watch/talk unification) ──────────────────────────────────────────
@@ -3047,14 +3048,10 @@ def create_app(
 
         Read-then-delete, same exactly-once discipline as the say slot; empty string
         when nothing is queued or the read fails (a lost nudge must never block a turn).
+        The slot is read through :func:`read_nudge`, so this and the loop's mid-turn
+        delivery share one definition of the slot's contract.
         """
-        target = Path(resolved_settings.workspace_root) / ".nudge"
-        try:
-            queued = target.read_text(encoding="utf-8").strip()
-        except OSError:  # includes FileNotFoundError — nothing pending
-            return ""
-        with contextlib.suppress(OSError):
-            target.unlink()
+        queued = read_nudge(nudge_path(resolved_settings.workspace_root))
         return NUDGE_FRAME.format(text=queued) if queued else ""
 
     def _nudge_pending() -> bool:
@@ -3068,14 +3065,10 @@ def create_app(
 
         If the slot vanishes between this peek and that take, ``_take_nudge`` returns ""
         and the turn simply runs with the harness line alone — a benign no-op turn, not a
-        failure. There is exactly one consumer of the slot by construction, so that race
-        needs a second writer to occur at all.
+        failure. The peek shares the slot's one definition (``nudge_pending``), so the
+        write-then-check contract cannot drift between the endpoint and this reader.
         """
-        target = Path(resolved_settings.workspace_root) / ".nudge"
-        try:
-            return bool(target.read_text(encoding="utf-8").strip())
-        except OSError:  # includes FileNotFoundError — nothing pending
-            return False
+        return nudge_pending(nudge_path(resolved_settings.workspace_root))
 
     # The last AgentDone.stop_reason seen from any turn — used by the DONE check
     # in the host-neutral ending path.  Declared here (before _run_turn_for_say)

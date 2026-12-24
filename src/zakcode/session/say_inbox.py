@@ -41,6 +41,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from zakcode.session.atomic_write import write_text_atomic
+
 #: The inbox filename under the workspace root.
 SAY_FILENAME = ".say"
 
@@ -87,6 +89,68 @@ def requeue_say(path: Path, text: str) -> None:
 def say_pending(path: Path) -> bool:
     """True while a message sits in the inbox unconsumed."""
     return path.exists()
+
+
+# ── the nudge slot: .nudge, the viewer-suggestion sibling of .say ────────────────────
+# Where a say is a MESSAGE ("here is your next input"), a nudge is a viewer SUGGESTION
+# ("explore this if it fits"). Same one-contract discipline and the same single-slot
+# queue: ``POST /nudge`` writes it, the server folds it into the next turn's preamble at
+# turn start, and — since the mid-turn delivery change — the main loop's iteration
+# boundary also consumes it mid-turn, so a suggestion left while a run is under way no
+# longer starves (and no longer blocks the next one: consuming empties the slot, so a
+# second POST /nudge is accepted). The frame it is delivered under lives in the loop
+# (member's words); this module owns only the slot's read-then-delete contract.
+
+#: The nudge-slot filename under the workspace root.
+NUDGE_FILENAME = ".nudge"
+
+
+def nudge_path(workspace_root: str | os.PathLike[str]) -> Path:
+    """The nudge-slot file for a workspace."""
+    return Path(workspace_root) / NUDGE_FILENAME
+
+
+def read_nudge(path: Path) -> str | None:
+    """Consume a queued viewer nudge, if any: read then DELETE (exactly-once). Fail-open.
+
+    The same discipline as :func:`read_say`; a lost nudge must never block a turn.
+    """
+    try:
+        text = path.read_text(encoding="utf-8-sig").strip()  # -sig: a byte-order mark is no text
+    except (OSError, ValueError):  # no file, or not one we can read as UTF-8
+        return None
+    with contextlib.suppress(OSError):
+        path.unlink()
+    return text or None
+
+
+def write_nudge(path: Path, text: str) -> bool:
+    """Queue ``text`` as the pending viewer nudge. Returns False (unwritten) while one is.
+
+    The writer side of ``POST /nudge``, so the slot's one definition lives here. The
+    publish goes through :func:`~zakcode.session.atomic_write.write_text_atomic`, whose
+    temp name is unique per call (ADR-0318): a pid-based temp is shared by every thread
+    of the server, and two overlapping writers would rename the same temp file, so the
+    second found nothing to rename. Creates the parent directory if missing.
+    """
+    if path.exists():
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, text + "\n")
+    return True
+
+
+def nudge_pending(path: Path) -> bool:
+    """True while the slot holds a nudge :func:`read_nudge` would deliver (a peek, not a take).
+
+    An idle server starts a turn on this answer, so a path that merely exists is not enough:
+    a directory, a blank file or one that is not UTF-8 delivers nothing, and two of those are
+    never removed, which would start a turn on every beat.
+    """
+    try:
+        return bool(path.read_text(encoding="utf-8-sig").strip())
+    except (OSError, ValueError):
+        return False
 
 
 # ── the interrupt file: .say's sibling control signal ──────────────────────────────

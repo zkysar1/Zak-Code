@@ -3,11 +3,12 @@ name: Dev channel
 # Publish a CANDIDATE build to the DEV artifact channel, zak-code-deployments/dev/ (g-370-47).
 # The only trigger is a dispatch:  gh workflow run dev-channel.yml --ref main -f lane=dev -f ref=<ref>
 #
-# WHY A DISPATCH ON MAIN AND NOT A BRANCH. This repository has no dev branch and must not get one
-# (the SDLC charter: its dev plane is the artifact CHANNEL). A candidate zakcode change reaches a
-# dev vessel by being built from its ref into dev/, with no merge to main, so a change that has to
-# be tried on a vessel no longer has to ride the hotfix lane to main first (the 2026-09-01
-# ZAKCODE_FALLBACK_MODEL fix, #336).
+# WHY A DISPATCH ON MAIN. This repository has a dev branch, and a push to it
+# publishes the standing dev build (ci.yml, publish-dev-sidecar). This workflow stays for a
+# CANDIDATE: a branch, tag or sha that has not merged to dev is built into dev/ with no merge at
+# all, so a change that has to be tried on a vessel no longer has to ride the hotfix lane to main
+# first (the 2026-09-01 ZAKCODE_FALLBACK_MODEL fix, #336). The next push to dev replaces whatever a
+# dispatch wrote.
 #
 # WHY A FILE OF ITS OWN. A skipped job in ci.yml posts a check run on whatever ref a dispatch
 # targets, required contexts included, so a dispatch aimed at a pull request's branch would stamp
@@ -15,9 +16,10 @@ name: Dev channel
 # ci.yml has no dispatch trigger.
 #
 # THE CONTROL IS THE PUBLISH ROLE'S TRUST POLICY, NOT THE CHECKS BELOW. The role trusts this
-# repository's main ref and carries no condition on which workflow file runs, so any dispatch on
-# main can assume it. A dispatch from a candidate branch runs the candidate's own copy of this
-# file, which could drop every check here; what stops it is that its OIDC subject is not main. The
+# repository's main ref (and its dev ref) and carries no condition on which
+# workflow file runs, so any dispatch on main can assume it. A dispatch from a candidate branch
+# runs the candidate's own copy of this file, which could drop every check here; what stops it is
+# that its OIDC subject is neither main nor dev. The
 # first step exists so a wrong dispatch fails early, before a checkout or a credential, with a
 # message that says what to do instead. The candidate is only checked out and archived: nothing
 # from it runs here. Its tests are the checks of its own pull request.

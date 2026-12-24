@@ -1047,10 +1047,15 @@ def test_harness_shell_call_prefers_bash_verbatim(tmp_path: Path) -> None:
     assert call.id == "verify_run_0"
 
 
-def test_harness_shell_call_falls_back_to_powershell_with_call_operator(tmp_path: Path) -> None:
+def test_harness_shell_call_falls_back_to_powershell_with_call_operator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # A powershell-preferred host: the operator granted `powershell` but not `bash`, so the
     # synthetic bash would prompt. The harness falls back to powershell, and the command is
-    # prefixed with the call operator `&` so a *quoted* exe path executes (issue #33).
+    # prefixed with the call operator `&` so a *quoted* exe path executes (issue #33). The host
+    # has PowerShell: elsewhere the tool is not registered (ADR-0453).
+    factory = importlib.import_module("zakcode.tools.builtins.default_registry")
+    monkeypatch.setattr(factory, "_find_powershell", lambda: "/usr/bin/pwsh")
     policy = PermissionPolicy(PermissionMode.ASK)
     policy._session_allow.add("powershell")  # granted powershell, NOT bash
     loop = _loop(_ScriptedProvider([LLMResult(text="noop")]), tmp_path, permission_policy=policy)
