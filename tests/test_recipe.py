@@ -1674,6 +1674,15 @@ def test_the_nudge_does_not_order_a_second_run() -> None:
     assert (resolve_run_command("edit.py") or "edit.py") in message  # the command is still named
 
 
+def test_the_nudge_does_not_call_a_command_that_only_names_the_script_its_start() -> None:
+    cursor = RecipeCursor(enabled=True)
+    _observe(cursor, "touch edit.py")
+    _observe(cursor, "ruff check edit.py")
+    message = cursor.nudge()
+    assert "The last command that names it was `ruff check edit.py`" in message
+    assert "that starts it" not in message
+
+
 _APPEND = "with open('log.txt', 'a') as f:\n    f.write('line\\n')\n"
 
 

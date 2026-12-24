@@ -1353,8 +1353,8 @@ class RecipeCursor:
             if len(command) > 200:
                 command = command[:200] + "..."
             message = (
-                f"{base} may have run, but nothing shows that it worked. The command that starts "
-                f"it was `{command}`, and it {stands}. Read what it printed and decide: the "
+                f"{base} may have run, but nothing shows that it worked. The last command that "
+                f"names it was `{command}`, and it {stands}. Read what it printed and decide: the "
                 "script failed, it did not start, or the exit code is another command's. If it "
                 "failed, fix the file. Then, and only if a second run is safe, "
                 f"{self._run_hint(target)}, with nothing after it. If a second run would repeat a "

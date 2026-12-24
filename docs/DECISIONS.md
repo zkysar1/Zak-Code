@@ -29505,7 +29505,9 @@ the nudge for the rest. A run put in the background with `&` counts although it 
 one in the shell tool's background counts if it fails only after the turn ended. After an attempt that
 did not start for another reason than a missing program (`cd` into the wrong folder, a file that is
 not there), the harness used to run the script and the turn ended `completed`. The model is now asked
-instead, and if it does nothing the turn ends `recipe_stalled`.
+instead, and if it does nothing the turn ends `recipe_stalled`. The same holds for a command that only
+looks at a script with a tool outside the list, a linter for example (`ruff check a.py`): it counts as
+one that may have run it, so the harness no longer gives that script its run.
 
 Not done. A script run through another script that does not name it (`tool.sh` that calls `tool.py`,
 when only `tool.sh` stands in the command) or in a here-document fed to a shell is still not seen as
