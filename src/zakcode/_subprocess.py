@@ -1,11 +1,12 @@
 """Shared subprocess group-spawn + tree-teardown helpers.
 
-Every place that spawns a child process (the shell tools, the shell hook runners, the MCP
-stdio transport) uses these so teardown is UNIFORM: spawn the child in its own process group
-/ session via :func:`create_group_subprocess_exec` / :func:`create_group_subprocess_shell`,
-and, on timeout or cancellation, kill the WHOLE tree (:func:`terminate_process_tree`) rather
-than orphaning grandchildren that hold ports / file locks. Centralizing the two primitives
-means a fix or platform quirk is handled once for all spawners. (audit3 #3 / audit4 #2 / #3)
+The shell tools, background commands, shell hooks, the status-line command, the MCP stdio
+transport and the server's run-end command all use these, so teardown is UNIFORM: spawn the
+child in its own process group / session via :func:`create_group_subprocess_exec` /
+:func:`create_group_subprocess_shell`, and, on timeout or cancellation, kill the WHOLE tree
+(:func:`terminate_process_tree`) rather than orphaning grandchildren that hold ports / file
+locks. Centralizing the two primitives means a fix or platform quirk is handled once for all
+spawners. (audit3 #3 / audit4 #2 / #3)
 
 Windows job objects
 ~~~~~~~~~~~~~~~~~~~

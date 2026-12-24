@@ -27,8 +27,8 @@ from zakcode.tools.base import ToolContext
 from zakcode.tools.builtins.web_fetch import WebFetchTool
 from zakcode.tools.builtins.web_search import WebSearchTool
 
-# The research project (a deliberate bit of dogfooding -- it validates the very SSRF design we
-# just shipped against the wider world).
+# The research project (a deliberate bit of dogfooding -- it checks web_fetch's own SSRF design,
+# which connects to the address it validated, against the wider world).
 QUESTION = (
     "In 2026, what is the recommended way to defend an HTTP-fetch tool against SSRF -- "
     "is 'resolve the host then connect to the validated IP' the consensus, and what do "

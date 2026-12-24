@@ -66,8 +66,8 @@ async def test_run_capturing_times_out_promptly() -> None:
 
 
 async def test_run_capturing_cancel_propagates_promptly() -> None:
-    # Cancelling the turn (as a WS interrupt / disconnect does) must re-raise CancelledError
-    # quickly after tearing the child down, not run the command to completion in a stuck thread.
+    # Cancelling the turn (as an interrupt does) must re-raise CancelledError quickly after
+    # tearing the child down, not run the command to completion in a stuck thread.
     task = asyncio.ensure_future(run_capturing(shell_command=_sleep_cmd(30), cwd=".", timeout=30))
     await asyncio.sleep(0.5)  # let the child actually spawn
     task.cancel()

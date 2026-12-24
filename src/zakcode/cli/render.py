@@ -107,8 +107,9 @@ _COMMAND_LIMIT = 160
 #: Map a tool name to the bold display name on the call line; unknown tools
 #: title-case their parts (``some_tool`` -> ``SomeTool``).
 _DISPLAY_NAME = {
-    # Canonical names since ADR-0190 (Claude Code's); the snake_case rows below are the
-    # pre-0190 aliases, kept so a stored transcript from an older session renders the same.
+    # Canonical names since ADR-0190 (Claude Code's). Most snake_case rows below are the
+    # pre-0190 names, kept so a stored transcript from an older session renders the same;
+    # ``powershell``, ``update_plan`` and ``task`` are still what those tools are called.
     "Read": "Read",
     "Write": "Write",
     "Edit": "Edit",
@@ -194,10 +195,11 @@ def split_on_safe_boundary(text: str) -> tuple[str, str]:
 def iter_segments(text: str) -> list[tuple[str, object]]:
     """Split a fence-safe ``text`` into ordered ``('prose', str)`` / ``('code', (lang, body))``.
 
-    ``text`` comes from :func:`split_on_safe_boundary`, so every fence here is already
-    closed — we only have to *classify* the lines. The trailing line terminator is
-    dropped (so ``"a\\nb\\n"`` is two lines, not three) while genuine blank lines are
-    preserved.
+    While text streams it comes from :func:`split_on_safe_boundary`, so every fence is
+    closed and the lines only need *classifying*; the flush before a tool call or at the
+    end of a turn can hold an open one, which then runs to the end of ``text``. The
+    trailing line terminator is dropped (so ``"a\\nb\\n"`` is two lines, not three)
+    while genuine blank lines are preserved.
     """
     if not text:
         return []

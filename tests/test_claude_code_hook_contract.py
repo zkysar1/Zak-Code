@@ -1,7 +1,7 @@
 """Zak Code honors the **Claude Code hook contract**, so Claude-Code-targeted frameworks
 (e.g. a host framework) run on it unmodified.
 
-The contract, in five parts (each a fix proven here):
+The contract, by part (the section headings below carry the same numbers):
   1. shell hooks run at the **workspace cwd** (so a hook's relative ``bash tools/scripts/...``
      resolves), guarded against a bogus cwd;
   2. a hook's stdout ``hookSpecificOutput.updatedInput`` rewrites the tool args, and
@@ -9,7 +9,10 @@ The contract, in five parts (each a fix proven here):
   3. shell executables resolve to a real path on Windows (dodging the WSL app-exec stub);
   4. the hook stdin carries a top-level ``session_id``;
   5. the hook stdin names tool args ``tool_input`` (not Zak-native ``arguments``);
-  6. the hook stdin names the tool as Claude Code does (``write_file`` → ``Write``) and the
+  6. a matcher written for Claude Code's tool names fires on the Zak Code counterpart
+     (``Read`` → ``read_file``), and is read as Claude Code reads it (ADR-0267);
+  7. ``$CLAUDE_PROJECT_DIR`` is the workspace root, in the command and in the hook's environment;
+  8. the hook stdin names the tool as Claude Code does (``write_file`` → ``Write``) and the
      file tools' argument ``file_path`` (workspace-resolved); an ``updatedInput`` rewrite
      maps back onto ``path`` (ADR-0071);
   9. a BLOCK's reason is stdout's message or, when there is none, the hook's **stderr** —

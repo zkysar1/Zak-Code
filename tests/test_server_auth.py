@@ -1,5 +1,4 @@
-"""Tests for the server's multi-tenant hardening: bearer auth, the model allowlist,
-and the genericized WebSocket error frame.
+"""Tests for the server's multi-tenant hardening: bearer auth and the model allowlist.
 
 Hermetic: fake agent/provider factories (no network, no model) + a tmp-dir SessionStore.
 The auth middleware is only registered when ``Settings.auth_token`` is set, so the
@@ -46,7 +45,7 @@ class _EchoAgent:
 
 
 class _BoomAgent:
-    """Raises inside the stream, to exercise the WS error catch-all."""
+    """Raises inside the stream. No test in this file uses it."""
 
     def __init__(self, session: Session) -> None:
         self.session = session
@@ -152,8 +151,7 @@ def test_non_bearer_scheme_rejected(tmp_path: Path) -> None:
 
 def test_token_matches_non_ascii_returns_false_without_raising() -> None:
     # A non-ASCII presented token must compare False, never raise: str hmac.compare_digest
-    # raises TypeError on non-ASCII, so we compare UTF-8 bytes. (HTTP headers can't carry
-    # non-ASCII, but the WS ``?token=`` query param can.)
+    # raises TypeError on non-ASCII, so we compare UTF-8 bytes.
     from zakcode.server.app import _extract_bearer, _token_matches
 
     assert _token_matches("tøken-with-ünicode", TOKEN) is False
@@ -176,7 +174,7 @@ def test_auth_token_never_in_config(tmp_path: Path) -> None:
     assert TOKEN not in json.dumps(body)
 
 
-# ── auth on: WebSocket ─────────────────────────────────────────────────────────────
+# ── the model allowlist ──────────────────────────────────────────────────────────
 
 
 def test_complete_disallowed_model_400(tmp_path: Path) -> None:
@@ -208,6 +206,3 @@ def test_empty_allowlist_permits_any_model(tmp_path: Path) -> None:
     client, _ = _app(tmp_path)  # no allowlist
     r = client.post("/complete", json={"prompt": "hi", "model": "openai/gpt-4o"})
     assert r.status_code == 200
-
-
-# ── WS error frame does not leak internals ─────────────────────────────────────────

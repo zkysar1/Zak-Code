@@ -2,7 +2,8 @@
 """The REWRITE arm: is description fidelity CAUSAL? Pre-registered in
 bench/results/rewrite-arm-preregistration.log before any rewrite existed.
 
-Three phases, each persisting its output before the next runs (a killed run keeps what finished):
+Three phases, each persisting its output before the next runs (a killed run keeps what finished),
+and a fourth that only re-reads the last one's:
   prepare  no model calls: pick the lowest-coverage tertile, build HOLDOUT bodies, count exclusions
   rewrite  one call per target -- the model writes a new description from the holdout body
   score    840 calls -- ORIG and REWRITE catalogues over all 420 queries; W0-W4 verdicts
@@ -15,7 +16,7 @@ better, not from copying the test. Skills with fewer than 2 long paragraphs left
 counted, never silently kept.
 
 Usage:  source bench/results/_podenv.sh &&
-        ./.venv/bin/python bench/rewrite_arm.py prepare|rewrite|score
+        ./.venv/bin/python bench/rewrite_arm.py prepare|rewrite|score|verdict
 """
 
 from __future__ import annotations

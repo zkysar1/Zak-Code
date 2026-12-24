@@ -6,9 +6,10 @@ turns verbatim, so the agent can continue without losing the plot.
 
 Design notes:
 
-* **Real token thresholds** — the trigger uses the provider's ``count_tokens`` (a
-  real tokenizer), not a character heuristic. If the provider doesn't declare a
-  context window, a conservative fallback is used.
+* **Real token thresholds** — the trigger compares a token count, not a message count,
+  with a share of the model's context window. The loop passes its own count: the
+  provider's estimate, floored by the last call's measured prompt plus what arrived
+  since. An unknown window raises; no stand-in number is used (ADR-0066).
 * **Tool-pair safety** — the boundary between "old" (summarized) and "recent" (kept)
   is never placed such that a ``tool`` result is separated from the assistant message
   that requested it. We walk the boundary backwards past any leading ``tool`` message.

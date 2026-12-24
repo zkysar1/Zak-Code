@@ -10,11 +10,13 @@ primitives a quality loop composes:
 * :func:`pairwise_judge` — one judge: which of A / B better satisfies the criteria? Pairwise is far
   more reliable than absolute 1–10 scoring (RankPrompt), so it is the basis of SELECTION.
 * :func:`best_of` — the best of N candidates by a pairwise ROUND-ROBIN (most wins). The selection
-  primitive a best-of-N generator will stand on.
+  primitive :func:`~zakcode.quality.bestof.best_of_n` and
+  :func:`~zakcode.quality.select.select_best` stand on.
 
 By design these are **LLM judges** (the project's call: a judge assesses QUALITY — completeness,
 design, requirement coverage — which a deterministic oracle cannot). An oracle's result (tests
-passed, lints clean) can later be folded in as additional ``criteria`` context, but the verdict is
+passed, lints clean) can be folded in as additional ``criteria`` context
+(:func:`~zakcode.quality.hooks.set_judge_hook`), but the verdict is
 the model's. All are vendor-agnostic, **fail-safe** (an error abstains, never crashes the
 caller — binary → APPROVE, pairwise → TIE), and use **json_object** mode so they sidestep
 litellm's Groq ``json_schema``→tool-calling

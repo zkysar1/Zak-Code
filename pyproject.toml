@@ -41,7 +41,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# API server layer (FastAPI exposing the core over HTTP / SSE / WebSocket).
+# API server layer (FastAPI exposing the core over HTTP and SSE).
 server = [
   "fastapi>=0.111",
   "uvicorn[standard]>=0.30",

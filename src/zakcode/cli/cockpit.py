@@ -323,11 +323,12 @@ def launch_cockpit(
             ]
         )
         main_cmd = shlex.join([*zakcode, "cockpit-main", "--workspace", str(workspace)])
-        # Leaving the chat (double ctrl-c / EOF / a crash) closes the WHOLE cockpit:
-        # the pane command tears the tmux session down when zakcode exits, so a dead
-        # chat never strands a headless say box (operator report 2026-08-25 — ctrl-c
-        # closed zakcode but the cockpit session lived on). tmux runs the string via
-        # sh -c, so the trailing kill-session fires on any exit path.
+        # Closing the chat pane closes the WHOLE cockpit. When the chat ends, cockpit-main
+        # offers to relaunch it; ctrl-c or EOF there (or a crash of its own) ends it, and the
+        # pane command then tears the tmux session down, so a dead chat never strands a
+        # headless say box (operator report 2026-08-25 — ctrl-c closed zakcode but the
+        # cockpit session lived on). tmux runs the string via sh -c, so the trailing
+        # kill-session fires on any exit path.
         main_cmd = f"{main_cmd}; tmux kill-session -t {shlex.quote(session)}"
         # The say box is created FIRST so the session-scoped history-limit is already
         # set when the chat pane (split -b, placed above it) is created — tmux
@@ -453,9 +454,8 @@ def cockpit_main(
             subprocess.run([str(hook)], cwd=workspace, check=False)
         # Ctrl-C in this pane must reach ONLY chat (which handles it: interrupt a
         # running reply, double-press to exit). Without this, the same SIGINT also
-        # raises KeyboardInterrupt here, the relaunch loop dies, the pane closes,
-        # and the say box below becomes the sole pane — its own send-keys target
-        # (observed live on a self-hosted pod, 2026-08-25).
+        # raises KeyboardInterrupt here, the relaunch loop dies, and the pane
+        # command's kill-session closes the whole cockpit over one interrupted reply.
         prev = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
             subprocess.run(

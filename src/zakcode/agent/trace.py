@@ -9,9 +9,8 @@ is set — written to a JSONL file per turn, so debugging a turn never again req
 a transcript dumper.
 
 Deliberately a flat, append-only **in-memory** event list keyed by a free-form ``kind`` (a fresh
-JSONL file is written per turn, not appended) so new decision types -- notably a future best-of-N /
-critic-ensemble **fan-out** (each small-model sub-call one ``"fanout"`` event) -- stay observable
-without a schema change here.
+JSONL file is written per turn, not appended) so a new decision type is observable without a
+schema change here.
 """
 
 from __future__ import annotations

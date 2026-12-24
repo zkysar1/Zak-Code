@@ -1,6 +1,6 @@
 """The say-inbox permission prompter: approvals ride the ONE contract on the server.
 
-Server-run turns (REST /chat, /chat/stream — every turn the autonomous driver runs)
+Server-run turns (REST /chat, /chat/stream)
 used to get no prompter at all, so `ask` mode denied with nobody asked (2026-08-25
 operator ruling: the say-inbox file is THE input contract, and approvals must be
 answerable through it on every surface)."""

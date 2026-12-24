@@ -20,7 +20,9 @@ Design rules (mirroring :mod:`zakcode.agent.recipe` / :mod:`zakcode.agent.stuck`
 
 * **Pure and vendor-agnostic.** No provider, transport, or I/O — just the data structure and
   the deterministic logic over it. The *model* authors the plan (via the ``update_plan`` tool);
-  the harness only tracks it, re-injects it, and enforces structural discipline.
+  the harness tracks it, re-injects it and enforces structural discipline. The steps the harness
+  adds itself (a skill's sections, an investigation, the request anchor) carry
+  ``origin="harness"``.
 * **Derived parent status.** A compound task's status is COMPUTED from its children, never set
   directly, so a parent can never be marked ``done`` while a child is still ``pending`` — the
   central HTN invariant, enforced rather than trusted.
@@ -29,6 +31,19 @@ Design rules (mirroring :mod:`zakcode.agent.recipe` / :mod:`zakcode.agent.stuck`
   invariants from scratch every edit, so the stored network is always internally consistent.
   The whole tree is every step's title and status; a note or outcome the resend leaves out is
   kept from the step's record (ADR-0235), so the model does not re-type what did not change.
+
+Parts of this file, roughly in order:
+
+* helpers for one line of text and for a plan as the model sent it (``looks_null_result``,
+  ``clip``, ``clip_ends``, ``author_fields``, ``author_signature``);
+* the records :class:`PlanEvent`, :class:`PlanContext` and :class:`Task`;
+* :class:`TaskNetwork`: authoring (``normalize``, ``insert_before``, ``replace_from_author``);
+  history and evidence (``record``, ``attach_evidence``, ``harness_advance``, ``recent_closed``,
+  ``moved_at``); the rows the working-memory form folds (``_expand_collapsed_rows``,
+  ``_restore_dropped_done``); derived state (``current``, ``actionable_remaining``,
+  ``is_complete``, ``progress``, the signatures); ``quality``; ``render``;
+* a skill body as plan steps and as pages: ``skill_skeleton``, ``_outline`` (the one reading of
+  a body both use), ``step_skill``, :class:`SkillPage`, :class:`SkillPages`, ``skill_pages``.
 """
 
 from __future__ import annotations
@@ -261,9 +276,12 @@ class PlanEvent(BaseModel):
     step's status moved — ``detail`` carries ``old -> new`` and the outcome), ``seeded`` (the
     harness added steps: a skill skeleton, an investigation, the request anchor), ``cleared``
     (the model emptied the plan), ``dropped`` (a full replace left an OPEN step out — ADR-0113),
+    ``restored`` (done steps a fold hid, left out of a full replace, were put back — ADR-0184),
+    ``advanced`` (the harness closed a worked-on step the model resent unchanged — ADR-0168),
     ``challenged`` (the harness reopened a step closed on a null result with no done-condition
-    — ADR-0116) or ``reset`` (the loop dropped a finished or abandoned plan at
-    a turn start — ``detail`` summarises what it achieved). The log is what makes the plan a
+    — ADR-0116) or ``reset`` (the plan left the board: the loop dropped a finished or abandoned
+    one at a turn start, or the model replaced it with one that keeps none of its steps —
+    ``detail`` summarises what it achieved). The log is what makes the plan a
     RECORD and not only a checklist: "what did I do a few steps ago" is answered here after the
     conversation that did it has been compacted away.
     """
@@ -298,7 +316,7 @@ class Task(BaseModel):
     not by the author: the ``update_plan`` tool hands a tree by position and the network
     re-numbers it, so ids are always consistent with the current structure. ``children`` is
     non-empty only for compound tasks that have actually been decomposed; a ``compound`` task
-    with no children is *under-decomposed* and is what the plan gate nudges the model to expand.
+    with no children is *under-decomposed*, and the plan reminder asks the model to break it down.
     """
 
     id: str = ""
@@ -338,7 +356,7 @@ class Task(BaseModel):
     #: it blank, so a closed step never reads as "done, no record".
     outcome: str = ""
     #: ADR-0110 — the tool calls that ran while this step was current, one compact line each
-    #: ("read_file app/users.py ✓", "bash pytest -q ✗"), oldest first, bounded to
+    #: ("Read app/users.py ✓", "Bash pytest -q ✗"), oldest first, bounded to
     #: :data:`MAX_EVIDENCE_PER_STEP` (older lines drop). Attached by the harness at the tool
     #: execution seam; the model never writes it. This is the step's own record of what it did.
     evidence: list[str] = Field(default_factory=list)
@@ -1123,8 +1141,9 @@ class TaskNetwork(BaseModel):
     def actionable_remaining(self) -> list[Task]:
         """Leaves that still owe work — neither finished (``done``/``cancelled``) nor blocked.
 
-        This is the set the completion gate guards: a turn must not end ``completed`` while it
-        is non-empty (the model must either do the work or explicitly mark it done/cancelled).
+        This is the set the completion gate guards: while it is non-empty, a turn about to end
+        ``completed`` is asked to do the work or to mark it done/cancelled. The loop bounds those
+        nudges, so a turn can still end with steps in it.
         """
         return [t for t in self.leaves() if t.status not in _TERMINAL and t.status != "blocked"]
 

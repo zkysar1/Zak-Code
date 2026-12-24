@@ -30,6 +30,10 @@ UIDs), not something a tool-layer substitution can provide.
 The file is re-read on every access (bounded by the 64 KiB cap below): a freshly
 saved secret is usable on the next tool call without a daemon restart, and there is
 no cache to invalidate.
+
+Cross-repo: on a served machine the env-server's ``ops/mind-sidecar/scripts/vault-sync.sh`` writes
+the secrets file with the same name rule and reads ``name`` and ``used_at`` from the usage log.
+``bootstrap.sh`` beside it sets both variables.
 """
 
 from __future__ import annotations

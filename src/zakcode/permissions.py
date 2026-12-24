@@ -17,7 +17,7 @@ Two-layer design, so it is trivially testable:
   decision is *ask* — prompting an injected :class:`PermissionPrompter`. With no
   prompter available it **fails closed** (ask → deny).
 
-Authorization combines two independent checks, and the stricter wins:
+Authorization starts from two independent checks, and the stricter wins:
 
 1. **Tier vs. mode.** Each tool declares the narrowest
    :class:`~zakcode.config.PermissionTier` it needs. The operator's
@@ -28,9 +28,14 @@ Authorization combines two independent checks, and the stricter wins:
 2. **Dangerous-pattern blocklist.** Shell commands matching :data:`DANGEROUS_PATTERNS`
    (``rm -rf /``, ``sudo``, ``mkfs``, fork bombs, raw device writes, ``DROP TABLE`` …)
    can only ever *tighten* a decision: an otherwise-allowed catastrophic command is
-   escalated to a confirmation prompt — except in ``autonomous`` mode, where it is a
-   deterministic hard DENY (no prompt exists to escalate to) — and is denied outright
-   in ``deny`` mode. It never loosens.
+   escalated to a confirmation prompt — except in ``autonomous`` and
+   ``bypassPermissions`` modes, where it is a deterministic hard DENY (neither mode
+   prompts) — and is denied outright in ``deny`` mode. It never loosens.
+
+:meth:`PermissionPolicy.decide` adds three more checks that only tighten: tools the operator
+wants confirmed on every call, installs of a package no manifest declares
+(:mod:`zakcode.deps_gate`), and writes to :data:`PROTECTED_PATH_PATTERNS`. A tool denied by
+configuration is refused before any of them.
 """
 
 from __future__ import annotations
@@ -294,9 +299,9 @@ DANGEROUS_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         "recursive Remove-Item of a drive or home path",
     ),
     (
-        # cmd.exe recursive delete (bash runs through cmd.exe on Windows): rd/rmdir/del/
-        # erase with the /s switch targeting an absolute drive or profile path, in any
-        # argument order. Plain `del file.txt` (no /s and no drive path) stays benign.
+        # cmd.exe recursive delete (Bash falls back to cmd.exe on a Windows host with no Git
+        # Bash): rd/rmdir/del/erase with the /s switch targeting an absolute drive or profile
+        # path, in any argument order. Plain `del file.txt` (no /s, no drive path) stays benign.
         re.compile(
             r"\b(rd|rmdir|del|erase)\b"
             r"(?=[^\n]*\s/[sS]\b)"
@@ -349,8 +354,11 @@ _SHELL_ARG_KEYS = ("command", "cmd", "script")
 #: workspace's own settings are the sole authority over it.
 #: Matched against a write/edit tool's file-path arg;
 #: ``.env.example`` / ``.gitignore`` / ``.github/`` deliberately do NOT match. Tighten-only, like
-#: :data:`DANGEROUS_PATTERNS`. (Shell-driven writes are NOT scanned — a path in an arbitrary
-#: command is usually a read/execute; that residual is the Step 3 sandbox's job.)
+#: :data:`DANGEROUS_PATTERNS`. (A shell command is NOT matched against these — a path in an
+#: arbitrary command is usually a read/execute. Of the locations above, a shell command is stopped
+#: only at ``.git``, by the entries of :data:`DANGEROUS_PATTERNS` for a redirect into it and for its
+#: removal. Containing the rest would take the execution sandbox of Step 3 in
+#: docs/SELF-REMEDIATION.md, which is not built.)
 PROTECTED_PATH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(r"(?:^|[\\/\s\"'=>])\.git[\\/]", re.IGNORECASE),
@@ -383,8 +391,8 @@ PROTECTED_PATH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 #: Argument keys whose string values are filesystem paths checked against
-#: :data:`PROTECTED_PATH_PATTERNS` (write/edit tools use ``path``; the shell-arg keys are also
-#: scanned so a redirect into a protected path is caught best-effort).
+#: :data:`PROTECTED_PATH_PATTERNS`. The built-in file tools use ``path``; the others are names
+#: a plugin or MCP tool may use. A shell command's text is not matched against them.
 _FILE_ARG_KEYS = ("path", "file_path", "filename", "dest", "destination", "output")
 
 #: Built-in protected classes that are WRITE-sensitive only: reading them is normal operation
@@ -405,8 +413,8 @@ _WRITE_ONLY_PROTECTED = frozenset(
 #: Settings-ingested ``deny Edit|Write|MultiEdit(glob)`` gestures compile with
 #: ``compile_protected_paths(..., write_only=True)`` so READ_ONLY-tier tools skip them —
 #: CC semantics: an Edit deny does not block reading the path. ``deny Read(glob)`` gestures
-#: and operator ``ZAKCODE_PROTECTED_PATHS`` regexes (no verb available — strict) never
-#: carry it and bind reads and writes alike (strict — no verb available for env regexes).
+#: and operator ``ZAKCODE_PROTECTED_PATHS`` regexes (which name no verb) never carry it and
+#: bind reads and writes alike.
 _WRITE_ONLY_MARK = " (write-only)"
 
 logger = logging.getLogger("zakcode.permissions")
@@ -513,8 +521,9 @@ def parse_permission_answer(answer: str) -> PermissionOutcome | None:
 class PermissionPrompter(Protocol):
     """Asks the operator to confirm an escalated tool call.
 
-    Implemented by clients (the CLI shows a console prompt; tests use a scripted
-    one). The core never imports a UI; it only depends on this protocol.
+    Implemented by clients: the CLI shows a console prompt, and the server publishes the
+    question to its clients and reads the answer from the workspace's say inbox. The core
+    never imports a UI; it only depends on this protocol.
     """
 
     async def confirm(self, request: PermissionRequest) -> PermissionOutcome: ...
@@ -724,7 +733,7 @@ class PermissionPolicy:
         a path inside an arbitrary command is far more often a READ/EXECUTE (``.venv/bin/python
         x``, ``cat .git/config``) than a write, so matching it over-blocks legitimate commands —
         the same "don't parse shell intent" lesson as the dependency gate. A shell-driven write
-        to a protected path is part of the best-effort residual the Step 3 sandbox contains.
+        to a protected path is therefore not caught here.
         """
         for key in _FILE_ARG_KEYS:
             value = arguments.get(key)
@@ -971,8 +980,8 @@ class PermissionPolicy:
         # can NEVER waive (D12: grants resolve ASK→ALLOW only): the dangerous-command
         # blocklist (a dangerous call re-decides below), an UNDECLARED package install (the
         # dependency gate — a blanket "allow bash" must not silently authorize fetching and
-        # running an unvetted package), a write to a PROTECTED PATH (.git/.env/venv/config —
-        # Step 2: a blanket grant must not silently authorize a sensitive write), and a static
+        # running an unvetted package), a write to a PROTECTED PATH (.git/.env/venv or an
+        # operator extra: a blanket grant must not silently authorize it), and a static
         # DENY — re-decide so a grant restored into a tighter posture cannot override a block.
         if (
             self._session_allows(tool_name)

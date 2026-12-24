@@ -1,4 +1,8 @@
-"""Tests for the vendor-agnostic structured-output helpers."""
+"""Tests for the vendor-agnostic structured-output helpers (``zakcode.providers.structured``).
+
+Finding the JSON in a model's reply, checking it against a schema, and asking the model again when
+it does not fit. ``complete_structured`` reports a failure in its result instead of raising.
+"""
 
 from __future__ import annotations
 

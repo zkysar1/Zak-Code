@@ -195,13 +195,11 @@ def test_startup_gate_catches_unset_zakpick_categories() -> None:
     through to the built-in metered defaults. Checking only the configured overrides would
     report this clean, which is the most expensive possible false negative.
 
-    NOTE: this case deliberately configures NO ``api_base``. The built-in
-    defaults moved from ``groq/`` to ``openai/`` when Groq was retired, and ``openai`` is in
-    ``GENERIC_OPENAI_PROVIDERS`` — so WITH a generic ``api_base`` set, the defaults are
-    redirected to that self-hosted base and correctly classify as local, and this gate does
-    not fire. That is a real behaviour change for unset categories (``deep_code``/``delegate``
-    already had the property before this goal); without an ``api_base`` the defaults go to
-    api.openai.com and are metered, which is what this test pins.
+    NOTE: this case configures NO ``api_base``, and with the built-in defaults it makes no
+    difference: they are ``anthropic/`` models (``routing.DEFAULT_CATEGORY_MODELS``), a named
+    cloud with a base URL of its own, so they are metered with or without one. It would matter
+    for an ``openai/`` default: ``openai`` is in ``GENERIC_OPENAI_PROVIDERS``, so a generic
+    ``api_base`` sends it to the self-hosted server and it classifies as local.
     """
     settings = Settings(
         default_model="openai/gpt-4o-mini",  # already resolved from the zakpick sentinel
@@ -215,21 +213,17 @@ def test_startup_gate_catches_unset_zakpick_categories() -> None:
         _assert(settings, zakpick=True)
     message = str(exc.value)
     # Every defaulted category is named, so the operator fixes them in one pass.
-    # 'delegate' JOINED this list: its default is openai/gpt-4o-mini, and with
-    # no api_base that goes to api.openai.com and IS metered. It was absent here before only
-    # because this case used to set an api_base (see the docstring note).
     for category in ("quick_code", "summarize", "plan", "classify", "delegate"):
         assert f"zakpick category '{category}'" in message
     # ...and the one they DID point at a local runtime is not falsely accused.
     assert "zakpick category 'deep_code'" not in message
-    # THE api_base-SET VARIANT IS NOT A COST HOLE, and it is worth stating because it looks
-    # like one. With api_base configured, every openai/ default is a generic-OpenAI name, so
+    # AN openai/ CATEGORY WITH api_base SET IS NOT A COST HOLE, and it is worth stating because it
+    # looks like one. With api_base configured, an openai/ model is a generic-OpenAI name, so
     # litellm sends it to the POD rather than to OpenAI and no money is spent — local_only is
     # right to permit it. What the operator gets instead is a request for a model the pod does
     # not host, which the proxy answers from its default engine with x-zds-fallback: true —
     # wrong model, right invoice. That is a ROUTING hazard, not a cost one, and it belongs to
-    # the separate "fail loudly on an unknown alias" fix. Retiring Groq widened that variant
-    # from one category to all six, so it matters more than it did.
+    # the separate "fail loudly on an unknown alias" fix.
 
 
 def test_startup_gate_is_inert_when_local_only_is_off() -> None:

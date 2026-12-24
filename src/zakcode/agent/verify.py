@@ -14,9 +14,10 @@ the loop builds one gate per turn, feeds it each iteration's ``(calls, results)`
 **no provider/transport knowledge** and never runs anything itself — the loop performs the run (so
 permission gating and the right shell are reused) and reports the outcome back here.
 
-Deliberately **domain-agnostic**: the engine never guesses the command. With no ``command`` the
-gate is wholly inert, so an ordinary turn (and the entire existing recipe-gate behavior) is
-unchanged.
+Deliberately **domain-agnostic**: the engine never guesses the command. It is the configured
+``verify_command`` or, where ``verify_auto`` is on, what the workspace itself declares
+(:func:`derive_verify_command`). With no ``command`` the gate is wholly inert, so an ordinary turn
+(and the entire existing recipe-gate behavior) is unchanged.
 
 What proves the check (ADR-0458): the whole command ran, by itself, to its end, and no code changed
 after it. Anything else leaves the gate open, and the harness then runs the check once more.

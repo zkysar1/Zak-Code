@@ -1,4 +1,9 @@
-"""Tests for workspace-scoped artifact metadata and download resolution."""
+"""Tests for workspace-scoped artifact metadata and download resolution (``zakcode.artifacts``).
+
+``artifact_from_path`` records a file a tool made (path, type, size, sha256) and refuses one
+outside the workspace; ``resolve_artifact_path`` finds it again and refuses it once its bytes have
+changed.
+"""
 
 from __future__ import annotations
 

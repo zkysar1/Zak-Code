@@ -58,6 +58,8 @@ _SECRET_ENV_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
 #: trivial values like ``"1"`` or ``"true"`` that would mangle ordinary text).
 _MIN_SECRET_VALUE_LEN = 8
 #: High-entropy catch-all: only tokens at least this long are entropy-tested.
+#: Cross-repo: the framework's ``core/scripts/knowledge_projection.py`` redacts the knowledge pages
+#: with the same two limits. Change both together.
 _ENTROPY_MIN_LEN = 25
 #: Shannon entropy (bits/char) above which a long token is treated as a credential.
 _ENTROPY_THRESHOLD = 4.5
@@ -140,17 +142,17 @@ class SafeDone(BaseModel):
 
 
 class SafeSessionRotated(BaseModel):
-    """A driver session-rotation notice: the watched session was re-minted (e.g. after a daemon
-    restart dropped it), so an observer should reconnect to the current session rather than treat
-    the stream close as an error. A watch meta-event, NOT an AgentEvent — it carries only a
-    redacted reason, no session ids or internals."""
+    """A session-rotation notice: another chat is the workspace's current one (it was opened, or
+    the watched one was deleted), so an observer should reconnect to the current session rather
+    than treat the stream close as an error. A watch meta-event, NOT an AgentEvent — it carries
+    only a redacted reason, no session ids or internals."""
 
     event: Literal["session_rotated"] = "session_rotated"
     reason: str = ""
 
 
 class SafeUserMessage(BaseModel):
-    """A user message consumed by the driver (the watch/talk unification): the question that
+    """A user message a turn took (the watch/talk unification): the question that
     became this turn's message, surfaced so every watcher sees it before the reply streams.
     A watch meta-event, NOT an AgentEvent. The text already crossed the gateway's
     sanitization boundary; it is redacted again here as defense in depth."""
@@ -159,6 +161,11 @@ class SafeUserMessage(BaseModel):
     text: str = ""
 
 
+# Cross-repo: the env-server's ``SseTextRunGate`` stands between this stream and a browser. It
+# holds ``text`` frames until they are screened, and passes a public watch link only the other
+# events on its ``PUBLIC_EVENTS`` list, blanking a ``task_update``'s ``request`` and ``receipt``
+# and dropping the ``tasks`` whose ``description`` quotes the request. A renamed field or event
+# has to change there too, or the member's words reach a link.
 SafeEvent = (
     SafeText
     | SafeStatus
@@ -526,11 +533,11 @@ class SafeEventProjection:
                 label=_done_label(event),
             )
         if kind == "session_rotated":
-            # A watch meta-event (not an AgentEvent): the driver rotated the watched session.
+            # A watch meta-event (not an AgentEvent): another chat became the current one.
             # Only the redacted reason escapes — no session ids or internals.
             return SafeSessionRotated(reason=self.redact(str(getattr(event, "reason", ""))))
         if kind == "user_message":
-            # A watch meta-event (not an AgentEvent): the question the driver just consumed.
+            # A watch meta-event (not an AgentEvent): the question the turn just took.
             # Gateway-sanitized upstream; redacted again here as defense in depth.
             return SafeUserMessage(text=self.redact(str(getattr(event, "text", ""))))
         # "usage", "action_required", and any unrecognized/future event type: DROP.
