@@ -11,6 +11,7 @@ import logging
 import shutil
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -200,6 +201,17 @@ async def test_shell_commands_run_under_real_bash(tmp_path) -> None:
     )
     assert code == 0
     assert "real-bash" in out
+
+
+#: Without a space, which is all that Python looks at when it puts an argument in quotes.
+WITHOUT_A_SPACE = [":>one\n:>two", ":>'one'\n:>two", ":>one;:>two"]
+
+
+@pytest.mark.parametrize("command", WITHOUT_A_SPACE)
+async def test_a_command_without_a_space_runs_whole(command: str, tmp_path: Path) -> None:
+    out, code = await run_capturing(shell_command=command, cwd=str(tmp_path), timeout=10.0)
+    assert (out, code) == ("", 0)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["one", "two"]
 
 
 async def test_workspace_env_hook_extends_path(tmp_path) -> None:
