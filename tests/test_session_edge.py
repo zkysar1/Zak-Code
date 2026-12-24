@@ -124,6 +124,15 @@ def test_load_invalid_json_raises_corrupt_and_preserves_file(tmp_path: Path) -> 
     assert bad.read_text(encoding="utf-8") == "{ this is not valid json "
 
 
+def test_load_what_is_no_utf8_raises_corrupt_and_preserves_file(tmp_path: Path) -> None:
+    store = SessionStore(base_dir=tmp_path)
+    bad = tmp_path / "abc.json"
+    bad.write_bytes(b'{"id": "\xff"}')
+    with pytest.raises(SessionCorruptError):
+        store.load("abc")
+    assert bad.read_bytes() == b'{"id": "\xff"}'
+
+
 def test_load_json_that_is_not_an_object_raises_corrupt(tmp_path: Path) -> None:
     store = SessionStore(base_dir=tmp_path)
     (tmp_path / "arr.json").write_text("[1, 2, 3]", encoding="utf-8")

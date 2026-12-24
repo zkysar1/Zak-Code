@@ -1,4 +1,4 @@
-"""What a task runner ran: ``make x``, ``npm run x``, ``just x``, ``poe x`` (ADR-0466).
+"""What a task runner ran: ``make x``, ``npm run x``, ``just x``, ``poe x`` (ADR-0467).
 
 The words of ``make x`` do not say what it runs. A file does, and the runner prints each command
 before it runs it. So a command of the task that stands in the output has run. One that it runs

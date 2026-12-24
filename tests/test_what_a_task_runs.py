@@ -1,4 +1,4 @@
-"""Which scripts and suites a task runner ran: ``make x``, ``npm run x`` (ADR-0466).
+"""Which scripts and suites a task runner ran: ``make x``, ``npm run x`` (ADR-0467).
 
 The outputs are what the runners print, taken from GNU make 4.3, npm 11, pnpm 9, yarn 1, bun 1.5,
 just 1.60, deno 2.9 and poe 0.49. Only the whole turns at the end start a runner: ``poe``, which the
@@ -537,6 +537,11 @@ def test_a_task_in_a_script_and_a_file_that_the_command_writes(tmp_path: Path) -
     makefile = "gen:\n\tpython3 a.py\n"
     for command in ("bash ci.sh", f"cat > Makefile <<'E'\n{makefile}E\nmake gen"):
         assert _verdict(tmp_path, {"Makefile": makefile}, command, _RAN) == "ran"
+    for command in ("make -s gen", "make gen > log"):  # nothing shows it
+        (tmp_path / "ci.sh").write_text(f"{command}\n", encoding="utf-8")
+        assert _verdict(tmp_path, {"Makefile": makefile}, "bash ci.sh", "") == "ran"
+        (tmp_path / "ci.sh").write_text(f"{command}\necho ok\n", encoding="utf-8")
+        assert _verdict(tmp_path, {"Makefile": makefile}, "bash ci.sh", "ok\n") == "may have"
 
 
 def test_a_task_that_runs_itself_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

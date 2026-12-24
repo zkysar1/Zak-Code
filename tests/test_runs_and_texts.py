@@ -9,8 +9,10 @@ ran.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 import random
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -18,8 +20,10 @@ from typing import Any
 
 import pytest
 
+from zakcode.agent import recipe, shell
 from zakcode.agent.loop import AgentLoop
 from zakcode.agent.recipe import RecipeCursor
+from zakcode.agent.shell import MOST_ADDED, Step, steps
 from zakcode.config import Settings
 from zakcode.events import AgentDone
 from zakcode.messages import Message, ToolResultBlock
@@ -33,10 +37,11 @@ PYTHON = f'"{sys.executable}"'
 
 class _Model(Provider):
     """Makes the calls it is given, one answer for each list of them, then only says that it is
-    done. It waits for what it sent to the background."""
+    done, or what else it is given to say. It waits for what it sent to the background."""
 
-    def __init__(self, calls: list[list[ToolCall]]) -> None:
+    def __init__(self, calls: list[list[ToolCall]], says: str) -> None:
         self.calls = list(calls)
+        self.says = says
         self.loop: AgentLoop | None = None
         self.asked: list[str] = []
 
@@ -50,7 +55,7 @@ class _Model(Provider):
         if self.calls:
             return LLMResult(tool_calls=self.calls.pop(0))
         self.asked = [m.text for m in messages if m.role == "user" and "Hint: " in (m.text or "")]
-        return LLMResult(text="Everything is done.")
+        return LLMResult(text=self.says)
 
     def count_tokens(self, messages: list[Message], *, system: str | None = None) -> int:
         return 0
@@ -68,6 +73,7 @@ class _Turn:
         self.log = root / "log.txt"
         self.streaming = streaming
         self.asked: list[str] = []
+        self.says = "Everything is done."
 
     def good(self, mark: str = "a") -> str:
         return f"open({self.log.as_posix()!r}, 'a').write({mark!r})\n"
@@ -92,7 +98,7 @@ class _Turn:
 
     @staticmethod
     def sh(command: str, **more: Any) -> ToolCall:
-        command = command.replace("python ", f"{PYTHON} ")
+        command = re.sub(r"\bpython ", lambda _: f"{PYTHON} ", command)
         return ToolCall(id="b", name="Bash", arguments={"command": command, **more})
 
     @staticmethod
@@ -104,7 +110,7 @@ class _Turn:
         answers = [call if isinstance(call, list) else [call] for call in calls]
         for i, call in enumerate(call for answer in answers for call in answer):
             call.id = f"c{i}"
-        model = _Model(answers)
+        model = _Model(answers, self.says)
         model.loop = loop = AgentLoop(
             model,
             default_registry(),
@@ -123,6 +129,12 @@ class _Turn:
             return done.stop_reason
 
         reason, self.asked = asyncio.run(turn()), model.asked
+        # To be read where a test fails.
+        for block in (block for message in loop.session.messages for block in message.blocks):
+            if isinstance(block, ToolResultBlock):
+                print(block.output)
+        for file in sorted(path for path in self.root.rglob("*") if path.is_file()):
+            print(file, file.read_bytes()[:500])
         return reason, self.log.read_text(encoding="utf-8") if self.log.exists() else ""
 
 
@@ -233,19 +245,37 @@ def test_a_copy_that_may_do_something_else_there_is_run(turn: _Turn, text: str) 
 
 
 @pytest.mark.parametrize(
-    ("more", "line", "ran"),
+    ("more", "line", "ends"),
     [
-        ("", "cp a.py b.txt; python b.txt", "a"),
-        ("", "ln -s a.py b; python b", "a"),
-        ("", "mkdir sub; cp a.py sub/b; python sub/b", "a"),
-        ("print(__file__)\n", "mkdir sub; cp a.py sub/b; python sub/b", "aa"),
+        ("", "cp a.py b.txt; python b.txt", "completed"),
+        ("", "ln -s a.py b; python b", "completed"),
+        ("", "mkdir sub; cp a.py sub/b; python sub/b", "completed"),
+        ("print(__file__)\n", "mkdir sub; cp a.py sub/b; python sub/b", "recipe_stalled"),
     ],
 )
 def test_a_copy_that_no_name_shows_as_a_script_runs_for_it(
-    turn: _Turn, more: str, line: str, ran: str
+    turn: _Turn, more: str, line: str, ends: str
 ) -> None:
+    """It is asked about if the text may do something else there. None of them runs again."""
     calls = turn.write("a.py", turn.good() + more), turn.sh(line)
-    assert turn.play(*calls) == ("completed", ran)
+    assert turn.play(*calls) == (ends, "a")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "cp a.py b.py && python b.py",
+        "cat a.py > b.py && python b.py",
+        "mkdir -p out && cp a.py out/ && python out/a.py",
+    ],
+)
+def test_the_run_of_a_copy_counts_for_the_script(turn: _Turn, line: str) -> None:
+    assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
+
+
+def test_the_run_of_a_copy_counts_for_each_script_with_its_text(turn: _Turn) -> None:
+    line = "mkdir -p src && cp a.py src && cp -r src out && python out/a.py"
+    assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
 
 
 def test_a_test_does_not_get_the_run_of_a_script(turn: _Turn) -> None:
@@ -330,14 +360,22 @@ def test_a_script_is_found_by_its_full_path_too(turn: _Turn) -> None:
     assert turn.play(turn.write("a.py", turn.good()), run) == ("completed", "a")
 
 
-def test_a_script_is_found_through_a_link(turn: _Turn) -> None:
+@pytest.mark.parametrize(
+    ("path", "run"),
+    [
+        ("sub/a.py", "python link/a.py"),
+        ("sub/a.py", "python link/a.py | tail -3"),  # counts for the very script, not for a copy
+        ("sub/go.sh", "bash link/go.sh"),  # what a script of the turn writes needs its run too
+    ],
+)
+def test_a_script_is_found_through_a_link(turn: _Turn, path: str, run: str) -> None:
     (turn.root / "sub").mkdir()
     try:
         (turn.root / "link").symlink_to(turn.root / "sub", target_is_directory=True)
     except OSError:
         pytest.skip("this system makes no links")
-    calls = turn.write("sub/a.py", turn.good()), turn.sh("python link/a.py")
-    assert turn.play(*calls) == ("completed", "a")
+    text = turn.good() if path == "sub/a.py" else turn.here("a.py", turn.good())
+    assert turn.play(turn.write(path, text), turn.sh(run)) == ("completed", "a")
 
 
 #: Behind the first nobody can tell from the words where the shell is. The second only it knows.
@@ -464,8 +502,12 @@ print("went on")
         ("loud", "python a.py || ls", "recipe_stalled"),
         ("loud", "time python a.py || true", "recipe_stalled"),
         ("loud", "time -p python a.py | cat", "recipe_stalled"),
-        ("good", "nosuchpython a.py || python a.py", "completed"),
+        ("good", "python3.99 a.py || python a.py", "completed"),
+        ("good", "chmod +x a.py && python a.py || true", "completed"),
+        ("good", "mkdir -p b && cp a.py b/ && cd b && python a.py", "completed"),
         ("good", "x=$(python a.py)", "completed"),
+        ("good", "cat ./a.py | python - | tail -3", "completed"),
+        ("loud", "cat a.py | python - 2>&1 | tail -3", "recipe_stalled"),
         ("good", "set -e\npython a.py\necho done", "completed"),
         ("good", "time (cd . && python a.py) && echo done", "completed"),
         # What could not be told: the model is asked.
@@ -474,6 +516,9 @@ print("went on")
         ("quiet", "{ python a.py || echo failed; } || echo oops", "recipe_stalled"),
         ("quiet", "(python a.py; echo $?) | cat", "recipe_stalled"),
         ("good", 'x=$(python a.py); echo "$x"', "recipe_stalled"),
+        ("quiet", "x=$(python a.py || echo failed)", "recipe_stalled"),
+        ("quiet", 'python -m cProfile a.py; echo "exit=$?"', "recipe_stalled"),
+        ("quiet", 'find a.py -exec python ./{} \\;; echo "exit=$?"', "recipe_stalled"),
     ],
 )
 def test_what_is_known_of_a_run_that_lost_its_status(
@@ -488,7 +533,13 @@ def test_what_is_known_of_a_run_that_lost_its_status(
     "command",
     [
         "(python a.py) | tail -3",
+        "( python ./a.py ) | tail -3",
         "{ python a.py; } || true",
+        "sh -c 'python a.py' | tail -3",
+        "python - <<E | tail -3\nimport a\nE",
+        "timeout -k 5 60 python a.py || true",
+        "time -p python a.py | cat",
+        "mv a.py b.py; python b.py | tail -3",
         "x=$(python a.py) || true",
         "(cd . && python a.py) & wait",
         "bash go | tail -3",
@@ -500,17 +551,44 @@ def test_what_is_known_of_a_run_that_lost_its_status(
     ],
 )
 def test_a_failure_that_nobody_saw_is_asked_about(turn: _Turn, command: str) -> None:
-    """A lost exit status counts for the script that the command names (ADR-0460), and for what it
-    runs in a group or another script, or for a copy, it does not."""
+    """A lost exit status counts where it did before ADR-0460, for a script that the command names
+    in plain words. For what it runs in a group or another script, or for a copy, it does not."""
     turn.old("go", "python a.py\n")
     calls = turn.write("a.py", turn.quiet()), turn.sh(command)
     assert turn.play(*calls) == ("recipe_stalled", "a")
     assert len(turn.asked) == 1
 
 
+@pytest.mark.parametrize(
+    "front",
+    [
+        *("mkdir made", "chmod +x gone", "cp gone kept", "ls gone"),
+        *("test -e gone", "ls gone 2> /dev/null"),  # these do not say why
+    ],
+)
+def test_a_script_behind_a_command_that_failed_has_not_run(turn: _Turn, front: str) -> None:
+    """What the command prints is the only sign of it, if there is one."""
+    (turn.root / "made").mkdir()
+    calls = turn.write("a.py", turn.good()), turn.sh(f"{front} && python a.py || true")
+    assert turn.play(*calls) == ("recipe_stalled", "")
+    assert len(turn.asked) == 1
+
+
+def test_a_script_that_says_it_found_something_missing_is_asked_about(turn: _Turn) -> None:
+    text = turn.good() + "raise SystemExit('settings.toml not found')\n"
+    calls = turn.write("a.py", text), turn.sh("python a.py 2>&1 | tail -3")
+    assert turn.play(*calls) == ("recipe_stalled", "a")
+
+
 def test_nor_does_the_copy_of_a_later_answer_count(turn: _Turn) -> None:
     calls = turn.write("a.py", turn.quiet()), turn.sh("python a.py | tail -3")
     assert turn.play(*calls, turn.sh("cp a.py b.py")) == ("recipe_stalled", "a")
+    assert "b.py may have run, but" in turn.asked[0]
+
+
+def test_nor_does_the_copy_of_an_earlier_one(turn: _Turn) -> None:
+    writes = turn.write("a.py", turn.quiet()), turn.write("b.py", turn.quiet())
+    assert turn.play(*writes, turn.sh("python a.py | tail -3")) == ("recipe_stalled", "a")
     assert "b.py may have run, but" in turn.asked[0]
 
 
@@ -566,22 +644,119 @@ def test_a_shell_script_shows_what_it_runs(turn: _Turn, driver: str, ends: str) 
         ("go.txt", "sh -e < go.txt"),
         ("go.txt", ". ./go.txt"),
         ("go", "chmod +x go && ./go"),
+        ("go.txt", "chmod +x go.txt && ./go.txt"),
     ],
 )
 def test_so_does_a_file_of_any_name_that_a_shell_runs(turn: _Turn, name: str, run: str) -> None:
-    go = turn.write(name, f"#!/usr/bin/env bash\nset -e\n{PYTHON} a.py\n")
-    assert turn.play(turn.write("a.py", turn.good()), go, turn.sh(run)) == ("completed", "a")
+    for first in ("#!/usr/bin/env bash\n", ""):
+        go = turn.write(name, f"{first}set -e\n{PYTHON} a.py\n")
+        assert turn.play(turn.write("a.py", turn.good()), go, turn.sh(run)) == ("completed", "a")
+        turn.log.unlink()
 
 
 def test_a_file_that_no_shell_runs_shows_no_run(turn: _Turn) -> None:
     line = f"echo '{PYTHON} a.py' > go.txt; cat go.txt; python -c 'print(1)' go.txt"
     assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
+    turn.log.unlink()
+    go = turn.write("go", f"#!/bin/cat\n{PYTHON} a.py\n")
+    calls = turn.write("a.py", turn.good("b")), go, turn.sh("chmod +x go && ./go")
+    assert turn.play(*calls) == ("completed", "b")
+
+
+def test_a_python_script_that_starts_another_leaves_a_doubt(turn: _Turn) -> None:
+    turn.old("drive.py", "import subprocess, sys\nsubprocess.run([sys.executable, 'a.py'])\n")
+    calls = turn.write("a.py", turn.good()), turn.sh("python drive.py")
+    assert turn.play(*calls) == ("recipe_stalled", "a")
+    assert len(turn.asked) == 1
+
+
+@pytest.mark.parametrize(
+    "driver",
+    [
+        "import subprocess\nprint('next is ./a.py')\nsubprocess.run(['git', 'status'])\n",
+        "import subprocess\nsubprocess.run(['git', 'status', 'a.py'])\n",
+        "import a\n",
+    ],
+)
+def test_a_python_script_that_starts_something_else_leaves_none(turn: _Turn, driver: str) -> None:
+    """The harness runs a.py. A module that a script imports runs then as a script, too."""
+    turn.old("drive.py", driver)
+    reason, ran = turn.play(turn.write("a.py", turn.good()), turn.sh("python drive.py"))
+    assert (reason, ran) == ("completed", "aa" if "import a\n" in driver else "a")
+    assert not turn.asked
 
 
 def test_a_driver_that_was_written_in_the_same_command_is_read_too(turn: _Turn) -> None:
     driver = f"set -e\n{PYTHON} a.py\n"
     both = turn.sh(turn.here("a.py", turn.good()) + turn.here("go.sh", driver) + "bash go.sh")
     assert turn.play(both) == ("completed", "a")
+
+
+@pytest.mark.parametrize(
+    ("text", "command"),
+    [
+        ('exec "$@"', "bash go.sh python a.py"),
+        ('set -e\npython "$1"\necho "$1 is over"', "bash -u go.sh ./a.py more"),
+        ("python ${1} --at=$2", "bash -eo pipefail go.sh a.py 'x y'"),
+        ("python $*", "chmod +x go.sh && ./go.sh a.py x"),
+        ('python "$1"', "bash -s a.py < go.sh"),
+        ("", "bash -s a.py x <<'E'\nset -e\npython \"$1\"\necho $2\nE"),
+        ('python "$1"', "cat go.sh | bash -es -- a.py x"),
+        ('python "$2"', 'bash -c "$(cat go.sh)" name x a.py'),
+        ("python $1", "bash -c 'python $1' name a.py"),
+    ],
+)
+def test_a_shell_script_is_read_with_what_it_is_given(turn: _Turn, text: str, command: str) -> None:
+    turn.old("go.sh", turn.sh(f"#!/bin/bash\n{text}\n").arguments["command"])
+    known = "$(cat" not in command
+    ends = ("completed", "a") if known else ("recipe_stalled", "a")
+    assert turn.play(turn.write("a.py", turn.good()), turn.sh(command)) == ends
+    assert len(turn.asked) == (not known)
+    turn.log.unlink()
+    assert turn.play(turn.write("a.py", turn.quiet()), turn.sh(command)) == ("recipe_stalled", "a")
+
+
+def test_functions_that_call_the_next_one_twice_add_no_end_of_commands() -> None:
+    calls = "".join(f"f{at + 1}() {{ f{at}; f{at}; }}\n" for at in range(13))
+    found = steps(f"f0() {{ ./a.sh; }}\n{calls}f13; f13\n./b.sh")
+    assert len(found) < MOST_ADDED + 100  # and not 73,700
+    assert found[-1].words == ["./b.sh"]
+
+
+def test_scripts_that_start_the_next_one_many_times_are_not_all_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, then in itertools.pairwise("abcdef"):
+        (tmp_path / f"{name}.sh").write_text(f"bash {then}.sh\n" * 6, encoding="utf-8")
+    read = []
+
+    def run_by_a_step(step: Step, text: str) -> list[Step]:
+        read.append(text)
+        return shell.run_by_a_step(step, text)
+
+    monkeypatch.setattr(recipe, "run_by_a_step", run_by_a_step)
+    _observe(RecipeCursor(enabled=True, workspace_root=tmp_path), "touch a.sh; bash a.sh")
+    assert MOST_ADDED / 6 <= len(read) < MOST_ADDED / 6 + 5  # and not 1,555
+
+
+@pytest.mark.parametrize(
+    ("files", "command", "asked"),
+    [
+        ({"5.sh": "python a.py"}, "bash 1.sh", 0),
+        ({"5.sh": "bash 6.sh", "6.sh": "python a.py"}, "bash 1.sh", 1),
+        ({"5.sh": "", "long.sh": "true\n" * MOST_ADDED}, "bash long.sh; bash go.sh", 1),
+        ({"5.sh": "", "long.sh": "true\n" * MOST_ADDED}, "bash long.sh; python a.py", 0),
+    ],
+)
+def test_a_script_that_is_not_read_any_more_leaves_a_doubt(
+    turn: _Turn, files: dict[str, str], command: str, asked: int
+) -> None:
+    files |= {f"{at}.sh": f"bash {at + 1}.sh" for at in range(1, 5)} | {"go.sh": "python a.py"}
+    for name, text in files.items():
+        turn.old(name, turn.sh(text).arguments["command"])
+    ends = "recipe_stalled" if asked else "completed"
+    assert turn.play(turn.write("a.py", turn.good()), turn.sh(command)) == (ends, "a")
+    assert len(turn.asked) == asked
 
 
 def test_a_driver_is_read_as_it_was_when_it_ran(turn: _Turn) -> None:
@@ -615,6 +790,138 @@ def test_one_question_covers_all_that_one_command_ran(turn: _Turn, command: str,
     assert len(turn.asked) == 1
     assert "a.py and b.py may have run, but" in turn.asked[0]
     assert f"The last command that {how} them was `" in turn.asked[0]
+
+
+# ── what the model says to a question ────────────────────────────────────────────
+
+LOOP = 'for f in {}; do python "$f"; done'
+
+
+@pytest.mark.parametrize(
+    ("says", "ends"),
+    [
+        ("a.py worked: yes, its mark is there\nb.py worked: yes, so is this one", "completed"),
+        ("a.py worked: yes, its mark is there", "recipe_stalled"),
+    ],
+)
+def test_each_script_of_one_question_needs_its_answer(turn: _Turn, says: str, ends: str) -> None:
+    turn.says = says
+    writes = turn.write("a.py", turn.good()), turn.write("b.py", turn.good("b"))
+    assert turn.play(*writes, turn.sh(LOOP.format("*.py"))) == (ends, "ab")
+    assert len(turn.asked) == 1
+    assert "For each that did work, say so in your answer" in turn.asked[0]
+
+
+@pytest.mark.parametrize(
+    ("says", "ends"),
+    [
+        ("x/a.py worked: yes, there is an x\n./y/a.py worked: yes, there is a y", "completed"),
+        ("a.py worked: yes, there is an x and a y", "recipe_stalled"),
+        ("x/a.py worked: yes, there is an x", "recipe_stalled"),
+    ],
+)
+def test_an_answer_says_which_namesake_it_means(turn: _Turn, says: str, ends: str) -> None:
+    turn.says = says
+    writes = turn.write("x/a.py", turn.good("x")), turn.write("y/a.py", turn.good("y"))
+    assert turn.play(*writes, turn.sh(LOOP.format("*/a.py"))) == (ends, "xy")
+    assert "x/a.py and y/a.py may have run, but" in turn.asked[0]
+    assert "`x/a.py worked: yes, `" in turn.asked[0]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python a.py 2>&1 | tail -5",
+        "python a.py; echo $?",
+        "python a.py || echo failed",
+        "python a.py & wait",
+    ],
+)
+def test_no_answer_settles_a_script_that_is_known_to_have_failed(turn: _Turn, command: str) -> None:
+    """ADR-0455 holds it by an exit code. Here its text tells it, or what the shell prints."""
+    turn.says = "a.py worked: yes, it did all that it should"
+    failing = turn.write("a.py", turn.loud())
+    assert turn.play(failing, turn.sh(command)) == ("recipe_stalled", "a")
+    assert turn.asked and "worked: yes" not in turn.asked[-1]
+
+
+def test_a_failure_goes_with_the_text(turn: _Turn) -> None:
+    turn.says = "a.py worked: yes, it did all that it should\nb.py worked: yes, it did too"
+    calls = "python a.py", "cp a.py b.py", LOOP.format("b.py") + "; true"
+    reason, ran = turn.play(turn.write("a.py", turn.quiet()), *map(turn.sh, calls))
+    assert (reason, ran) == ("recipe_stalled", "aa")
+    assert "worked: yes" not in turn.asked[-1]
+
+
+def test_a_failure_stays_when_another_script_changes_the_text(turn: _Turn) -> None:
+    turn.old("fix.py", "open('a.py', 'a').write('# mended\\n')\n")
+    turn.says = "a.py worked: yes, it did all that it should"
+    run = turn.sh("python a.py 2>&1 | tail -5; python fix.py")
+    assert turn.play(turn.write("a.py", turn.loud()), run)[0] == "recipe_stalled"
+
+
+def test_a_failure_stays_with_the_copy_when_the_script_is_mended(turn: _Turn) -> None:
+    turn.says = "b.py worked: yes, it did all that it should"
+    failing = [turn.write(name, turn.loud()) for name in ("a.py", "b.py")]
+    mended = turn.write("a.py", turn.good()), turn.sh("python a.py")
+    run = turn.sh("python a.py 2>&1 | tail -5")
+    assert turn.play(failing, run, *mended)[0] == "recipe_stalled"
+
+
+def test_a_failure_stays_when_the_background_writes_no_new_text(turn: _Turn) -> None:
+    turn.says = "a.py worked: yes, it did all that it should"
+    line = "false && " + turn.here("a.py", turn.good())
+    calls = turn.sh("python a.py 2>&1 | tail -5"), turn.sh(line, run_in_background=True)
+    assert turn.play(turn.write("a.py", turn.loud()), *calls)[0] == "recipe_stalled"
+
+
+def test_a_failure_is_over_once_the_script_has_worked(turn: _Turn) -> None:
+    turn.says = "b.py worked: yes, its mark is there"
+    text = f"open('there').close()\n{turn.good()}"
+    calls = "python a.py", "touch there; python a.py | cat", "cp a.py b.py; " + LOOP.format("b.py")
+    assert turn.play(turn.write("a.py", text), *map(turn.sh, calls)) == ("completed", "aa")
+    assert len(turn.asked) == 1 and "b.py may have run" in turn.asked[0]
+
+
+def test_a_question_names_the_last_command_that_may_have_run_the_script(turn: _Turn) -> None:
+    """Also if another script with the same text is known to have run before."""
+    writes = turn.write("a.py", turn.good()), turn.write("b.py", turn.good())
+    calls = "python a.py; ls", LOOP.format("b.py") + "; ls"
+    assert turn.play(*writes, *map(turn.sh, calls)) == ("recipe_stalled", "aa")
+    assert "The last command that names it was `for f in b.py" in turn.asked[0]
+
+
+def test_an_answer_about_a_copy_goes_for_the_next_one(cursor: RecipeCursor, tmp_path: Path) -> None:
+    """The run before the first copy had lost its end, so that it counted for no copy."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "touch a.py")
+    _observe(cursor, "python3 a.py | tail -3")
+    assert not cursor.needs_verification()
+    (tmp_path / "a.py").rename(tmp_path / "b.py")
+    _observe(cursor, "mv a.py b.py")
+    assert cursor.needs_verification()
+    cursor.nudge()
+    cursor.take_answer("b.py worked: yes, x is 1")
+    (tmp_path / "b.py").rename(tmp_path / "c.py")
+    _observe(cursor, "mv b.py c.py")
+    assert not cursor.needs_verification()
+
+
+@pytest.mark.parametrize("says", ["a.py worked: yes, x is 1", "Everything is done."])
+def test_an_answer_goes_for_a_later_copy_too(
+    cursor: RecipeCursor, tmp_path: Path, says: str
+) -> None:
+    """And if it does not answer the question, that is not asked again under another name."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "touch a.py")
+    _observe(cursor, LOOP.format("a.py"))
+    assert cursor.needs_verification()
+    cursor.nudge()
+    cursor.take_answer(says)
+    (tmp_path / "a.py").rename(tmp_path / "b.py")
+    _observe(cursor, "mv a.py b.py")
+    assert cursor.needs_verification() is ("worked" not in says)
+    assert not cursor.can_nudge()
 
 
 # ── in the background ────────────────────────────────────────────────────────────
@@ -670,6 +977,15 @@ def _observe(cursor: RecipeCursor, command: str, output: str = "", **data: Any) 
     cursor.observe([call], [result])
 
 
+#: A Python text that runs a script by its path without a word for the interpreter,
+LOADS_IT = """import importlib.util as u
+spec = u.spec_from_file_location('a', 'a.py')
+spec.loader.exec_module(u.module_from_spec(spec))
+"""
+#: and one that starts a program.
+STARTS = "import subprocess, sys\nsubprocess.run([{}])\n"
+
+
 @pytest.fixture
 def cursor(tmp_path: Path) -> RecipeCursor:
     return RecipeCursor(enabled=True, workspace_root=tmp_path)
@@ -694,15 +1010,123 @@ def cursor(tmp_path: Path) -> RecipeCursor:
         ("cat <<E | bash\nfor f in ./a.py; do $f; done\nE", True),
         ('run=(python3 a.py); "${run[@]}"', True),
         ("awk 'BEGIN { system(\"python3 a.py\") }'", True),
+        ("cat > go <<'E'\ns=./a.py\npython3 $s\nE\nfor f in g?; do sh $f; done", True),
+        # A text for another program than a shell: what it starts, and what it only names.
+        ("python3 -c \"import runpy; runpy.run_path('a.py')\"", True),
+        (f"python3 - <<E\n{LOADS_IT}E", True),
+        (f"cat > b.py <<E\n{LOADS_IT}E\npython3 b.py", True),
+        ("python3 /dev/stdin x <<E\nimport a\nE", True),
+        ("python3 - a.py <<E\n" + STARTS.format("sys.executable, sys.argv[1]") + "E", True),
+        ("python3 - b.py <<E\n" + STARTS.format("sys.executable, sys.argv[1]") + "E", False),
+        ("python3 - <<E\n" + STARTS.format("'ls', '-l'") + "print('a.py')\nE", False),
+        ("go() { python3 a.py; }\ncat > a.py <<'E'\nx = 2\nE\ngo", True),
+        # What a text that starts programs is given may be what it starts.
+        (
+            "f=a.py; python3 - a.py <<E\n" + STARTS.format("sys.executable, *sys.argv[1:]") + "E",
+            True,
+        ),
+        ("python3 - ?.py <<E\n" + STARTS.format("sys.executable, *sys.argv[1:]") + "E", True),
+        ("f=a.py; python3 - $f <<E\n" + STARTS.format("sys.executable, sys.argv[1]") + "E", True),
+        ("python3 - ?.sh <<E\n" + STARTS.format("sys.executable, *sys.argv[1:]") + "E", False),
+        ("python3 - ?.py <<E\n" + STARTS.format("'ls', *sys.argv[1:]") + "E", False),
+        (
+            "cat <<E | python3 - ?.py\n" + STARTS.format("sys.executable, *sys.argv[1:]") + "E",
+            True,
+        ),
+        ("cat <<E | python3 - ?.py\n" + STARTS.format("'ls', *sys.argv[1:]") + "E", False),
+        (f"python3 -c '{STARTS.format('sys.executable, *sys.argv[1:]')}' ?.py", True),
+        ("python3 starts.py --all ?.py", True),
+        ("./starts.py ?.py", True),
+        ("python3 lists.py ?.py", False),
+        ("perl -e 'system(\"python3 a.py\")'", True),
+        ("perl -e 'print \"a.py\"'", False),
+        ("php -r 'echo \"a.py\";'", False),
+        ("perl -i -pe 's/x/y/' a.py", False),
+        ("node -e \"console.log(require('fs').readFileSync('a.py'))\"", False),
     ],
 )
 def test_a_program_that_only_names_a_script_leaves_no_doubt(
     cursor: RecipeCursor, tmp_path: Path, command: str, may_have: bool
 ) -> None:
+    for name, starts in (("starts", "sys.executable"), ("lists", "'ls'")):
+        driver = STARTS.format(f"{starts}, *sys.argv[1:]")
+        (tmp_path / f"{name}.py").write_text(f"#!/usr/bin/env python3\n{driver}", encoding="utf-8")
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     _observe(cursor, "cat > a.py <<'E'\nx = 1\nE")
     _observe(cursor, command)
     assert cursor.already_ran("a.py") is may_have
+
+
+@pytest.mark.parametrize("driver", ["starts.py", "./starts.py", "starts.sh"])
+def test_a_driver_that_starts_what_it_is_given_has_run_itself(
+    cursor: RecipeCursor, tmp_path: Path, driver: str
+) -> None:
+    """So the question is about the script that it was given, and a suite there proves nothing."""
+    first = "#!/usr/bin/env python3\n" if driver.endswith(".py") else "#!/bin/bash\n"
+    text = (
+        STARTS.format("sys.executable, *sys.argv[1:]") if ".py" in driver else 'python3 $x "$@"\n'
+    )
+    (tmp_path / driver).write_text(first + text, encoding="utf-8")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    command = (
+        driver
+        if driver.startswith("./")
+        else f"{'python3' if '.py' in driver else 'bash'} {driver}"
+    )
+    _observe(cursor, f"touch a.py {driver}")
+    _observe(cursor, f"{command} ?.py")
+    assert cursor.needs_verification()
+    assert cursor.nudge().startswith("a.py may have run")
+    _observe(cursor, f"{command} pytest", "3 passed in 0.10s")
+    assert cursor.needs_verification()
+
+
+@pytest.mark.parametrize(
+    ("command", "ran"),
+    [
+        # What stands behind the program is its argument.
+        ("python3 - a.py < b.py", None),
+        ("cat b.py | python3 - a.py", None),
+        ("python3 - a.py <<E\nprint(1)\nE", None),
+        ("python3 -uc 'print(1)' a.py", None),
+        ("node -p 'process.argv[1]' a.js", None),
+        ("node -e 'console.log(1)' a.js", None),
+        ("ruby -pi -e 'gsub(/x/, %q(y))' a.rb", None),
+        ("bash -s a.sh <<E\nls\nE", None),
+        ("perl -i -pe 's/x/y/' ./a.py", None),
+        ("php b.php ./a.sh", None),
+        ("bash -s <<E\necho 'import a' > b.py\nls ./a.py\nE", None),
+        ("go() { echo $1; }; go ./a.sh", None),
+        # The script is the program.
+        ("python3 - x < a.py", "a.py"),
+        ("cat a.py | python3 -u - x", "a.py"),
+        ("bash -es -- x < a.sh", "a.sh"),
+        ("ruby -rdate a.rb", "a.rb"),
+        ("node --enable-source-maps a.js", "a.js"),
+        # The program loads it.
+        ("python3 - <<E\nfrom a import f\nE", "a.py"),
+        ("echo 'import a' | python3", "a.py"),
+        ("python3 -c 'import importlib as i; i.import_module(\"a\")'", "a.py"),
+        ("node -e 'const a = require(\"./a\")'", "a.js"),
+        ("node --input-type=module - <<E\nimport a from './a.js'\nE", "a.js"),
+        ("node -r ./a.js -e 1", "a.js"),
+        ("tsx --eval 'import \"./a\"'", "a.ts"),
+        ("ruby -e 'load \"./a.rb\"'", "a.rb"),
+        ("ruby -ne 'BEGIN { require \"./a\" }' x", "a.rb"),
+        ("python3 -c '__import__(\"a\")'", "a.py"),
+    ],
+)
+def test_a_script_that_a_given_program_gets_has_not_run(
+    cursor: RecipeCursor, tmp_path: Path, command: str, ran: str | None
+) -> None:
+    """It counted, for its name stands where a script's does. The harness does not run it either:
+    it asks, as wherever the gate before ADR-0455 took it for run."""
+    name = ran or re.findall(r"a\.\w+", command)[-1]
+    (tmp_path / name).write_text("1\n", encoding="utf-8")
+    _observe(cursor, f"cat > {name} <<'E'\n1\nE")
+    _observe(cursor, command)
+    assert cursor.needs_verification() is (ran is None)
+    assert cursor.unrun_target() is None
 
 
 @pytest.mark.parametrize(
@@ -711,15 +1135,16 @@ def test_a_program_that_only_names_a_script_leaves_no_doubt(
         "pytest -q || true",
         "pytest -q\necho done",
         "pytest -q | tail -5",
-        "for x in 1 2; do pytest -q; done",
         "if pytest -q; then echo fine; fi",
         "bash all.sh || true",
+        "for x in 1 2; do pytest -q; done",
         "set -e\npytest -q other || true\npytest -q",
     ],
 )
 def test_a_suite_in_a_script_counts_as_in_the_command(
     cursor: RecipeCursor, tmp_path: Path, script: str
 ) -> None:
+    """One summary does not speak for several runs (ADR-0460)."""
     (tmp_path / "ci.sh").write_text(script, encoding="utf-8")
     (tmp_path / "all.sh").write_text("pytest -q\n", encoding="utf-8")
     seen = []
@@ -728,7 +1153,7 @@ def test_a_suite_in_a_script_counts_as_in_the_command(
         _observe(cursor, f"cat > a.py <<'E'\nx = {at}\nE")
         _observe(cursor, "bash ci.sh", says)
         seen.append(cursor.verified)
-    assert seen == [False, True]
+    assert seen == [False, script.count("pytest") + script.count("for") < 2]
 
 
 @pytest.mark.parametrize("others", [[], ["tests/test_c.py"]])
