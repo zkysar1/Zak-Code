@@ -28895,7 +28895,8 @@ turn in flight running, as before (measured on main and on this change: a stop a
 reason `duration_cap`, which `POST /run/stop` can name as well: a stop naming it ended the chat turn at
 1.5 s. The two other interrupts the watcher raises, when a window opened by `POST /run/stop` runs out (the
 spend gate's soft trip opens the same window), still write the file alone, so a chat turn running then goes
-on. A `POST /chat` that arrives after the Stops were set, on a session no turn holds, is accepted, and
+on (amended 2026-12-23: they set every turn's Stop too, and the run takes the file it wrote with it when it
+ends, ADR-0462). A `POST /chat` that arrives after the Stops were set, on a session no turn holds, is accepted, and
 nothing stops its turn: measured on a loopback uvicorn server wired as `zakcode webapp` wires it, with a cap
 of 3.0 s, a reserve of 2 s and a digest of 1.5 s, a chat posted at 1.41 s was accepted at 1.42 s,
 `on_run_end` fired at 2.51 s, and the server was still up when the probe forced it out at 8.0 s. While that
@@ -29693,3 +29694,52 @@ command is reported once more. A wake-up that the model armed for the same comma
 The proof. `tests/test_background_end_told_once.py`, with a real shell, on both turn paths and behind the
 real server. Of its 39 tests of whole turns, 24 fail without this change. The others hold what must
 still be reported.
+
+## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
+
+Status: accepted. 2026-12-23. Amends ADR-0446 (what an ending whose window closed reaches), follows ADR-0336
+(a say turn's own Stop), ADR-0047 (the first reason wins) and ADR-0256 (a spent cap is kept across a restart).
+
+Context. A run that was over, or a turn a person had stopped, went on in three cases. Each was reproduced
+with the real server and loop, a scripted model and no network. The model asks for one call per reply, 40 in
+all.
+
+1. A say turn that waits on a permission. The interrupt file stops such a turn: `zakcode interrupt`, a
+   cockpit's Esc, a server that shuts down and an ending whose window closes all write it. The turn's watcher
+   looks for it every 0.3 s, and so does the prompt, and whoever comes first takes it. When the prompt came
+   first, it read the file as a "no" to its one question. The model was told so and went on: 39 more model
+   calls and 39 tool runs after the stop, the whole rest of its work.
+2. A `POST /chat` or `POST /chat/stream` turn when the window of an ending closes. ADR-0446 lists it as not
+   covered. The turn waits on its own Stop, which nothing set: 30 model calls after the window had closed.
+3. A second `POST /run/stop` while a run wraps up on its cap or on the idle bound. ADR-0047 says that the
+   first reason wins, and that held between two stops only. After a cap the second one renamed the ending,
+   say to `budget_exhausted`. Only a `duration_cap` is kept across a restart on the same boot, so the
+   supervisor's restart then opened a new run, with a new clock, on whatever the inbox held.
+
+Decision.
+
+1. A prompt that finds the interrupt file sets the Stop of its say turn, and waits to be cancelled with it.
+   The answers `y`, `a`, `n`, a timeout and a prompt outside a say turn are as before: they decide one call.
+2. An ending whose window closed sets the Stop of every turn in flight, from both places that can notice it,
+   as the cap does since ADR-0446. A window of no length still bounds nothing: `/run/stop` with no ending
+   configured, or with a zero reserve, lets the turn in flight finish.
+3. `POST /run/stop` and the spend gate's soft trip name an ending only when nothing has named it yet. The
+   answer gives the reason that stands.
+4. When the consumer's loop has left, an interrupt file that is still on disk is removed. The turn it was for
+   ends on its Stop now, so its watcher no longer takes the file, and the first prompt of the next run would
+   have read it as a "no". ADR-0446 measured the same leftover at the cap.
+
+Consequences. After a stop at a prompt no model call follows, and the call that was asked about reads as not
+run. After a window closes, a chat turn ends within one beat of the loop (0.5 s) or one tick of the watcher
+(1 s). No turn ends that nobody stopped, and no answer to a prompt changes its meaning.
+
+Left open. The cap that lands between two beats of a window something else opened still names the ending
+`duration_cap`, where the watcher leaves the first name. The run is over either way, and a run whose time is
+spent stays ended across a restart under that name. A stop of the process (ADR-0322) still does not set the
+Stop of a chat turn. Neither does the file reach a chat turn that waits on a permission: there it still
+decides that one call, as `POST /interrupt` with no chat named always has.
+
+The proof. `tests/test_a_stop_ends_the_turn.py`: a stop at a prompt through each of its writers, with a stand-in
+for the loop that ends only when it is cancelled, and with the real one; a "no" that is only a no; the closed
+window through each door and with each clock alone; a stop without a window; no interrupt left behind; and the
+second stop after each kind of first one, up to the restart.
