@@ -301,10 +301,10 @@ def test_only_a_bash_on_that_runtime_gets_it_so(
     git_bash: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Others, a port of busybox say, take a command line apart as Python puts it together."""
-    command = "cat a\\\\b\n" * 1_000
+    command = r"cat a\\b;" * 600
     starter = str(tmp_path / "bin" / "bash.exe")  # Git's own, which starts the one in usr/bin
     assert bash_call(starter, command)[1:] == bash_call(git_bash, command)[1:]
-    other = str(tmp_path / "other" / "bash.exe")
+    other = str(tmp_path / "other" / "bin" / "bash.exe")
     assert bash_call(other, command) == [other, "-c", f" {command}"]
     monkeypatch.setattr(sys, "platform", "linux")
     assert bash_call(git_bash, command) == [git_bash, "-c", command]
