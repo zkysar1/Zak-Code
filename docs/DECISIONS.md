@@ -16286,6 +16286,9 @@ in flight, and only inside the window; after the grace nothing retries.
 
 **Amended by ADR-0374 (2026-11-07):** point 5 and the closing paragraph are done: `run_stop_agent` is removed and `run_stop_message` is the only ending. A stale `ZAKCODE_RUN_STOP_AGENT` is ignored, with a warning at start when no message is set.
 
+**Amended by ADR-0457 (2026-12-23):** point 2 is read off the turn that took the line, whichever door
+that turn came by. A line refused as a command ends the wait at once, and is not DONE.
+
 ## ADR-0265: no fresh-eyes review after an operator-only command arrives mid-turn
 
 Status: accepted. 2026-09-28.
@@ -29577,6 +29580,23 @@ is one that may have run, and the model is asked about it. That costs a question
 nothing with it ends `recipe_stalled` where the turn used to end `completed`. An older script is run
 only once the older rule counts each newer one; else the model is asked to run it.
 
+Amended 2026-12-24, second: an answered question ends the turn `completed`. The nudge tells the model
+to check the result where a second run would repeat a change, but the gate could not take that for an
+answer. Played with two real models, 50 of 60 turns whose script had worked ended `recipe_stalled`
+under a correct reply. That ending shows as "stopped", and a turn-end hook that knows only `completed`
+as a normal end treats the lap as a stall. So the nudge now also names the answer: a line `<script>
+worked: yes, <what shows it>` (`take_answer`, `_says_it_worked`). It settles a script only if the
+model was asked about it since its last run, its text as it now is has not failed, the last command
+that may have run it ended without an error, and the turn demands no exact output. Only the reply that
+wants to end the turn is read, never a tool's output, a file or a person's message; in it a code
+block, a quotation, a comment or a `<think>` span does not count, and neither does a line without the
+`yes`: `worked: no, ...` is a report of a failure. A failure stands until a run proves the script or
+it is written again: a later command that ends well may only have looked at it, as a linter or a
+`find` does. Any other reply leaves the script unverified and the turn ends `recipe_stalled` as
+before, so a model that ignores the question gains nothing. A tool call alone is no answer: it does
+not say what the model saw. What it costs: a model that states the line falsely, after a command that
+hides the script's failure, ends `completed`.
+
 Not done. A script run through another script that does not name it (`tool.sh` that calls `tool.py`,
 when only `tool.sh` stands in the command) is still not seen as run. The harness may then run it, once
 instead of three times.
@@ -29664,6 +29684,83 @@ that fails mid-batch; a withheld batch and a restart boundary; a process killed 
 command runs; a history an older build left; a batch that finishes is stored as before; and the
 number of saves. `tests/test_unanswered_tool_calls.py`: two tests that took the missing answer as their
 premise now pin the answer.
+
+## ADR-0457: a run's ending rests on the turn that took its line
+
+Status: accepted. 2026-12-23, amended 2026-12-24. ADR-0264's rule (its point 2) stands; the server now
+follows it.
+
+Context. A run that is asked to stop queues the configured line (`run_stop_message`) and waits for it
+inside a window. It is done when the turn that took the line ended `completed`. The server kept a
+turn's stop reason on two roads only: a say turn that sent its end, and one that was interrupted. On
+every other road an earlier turn's reason stayed, and the check read that one. Reproduced, after one
+ordinary turn that had completed:
+- the turn that took the line crashed, and the log said `run ending: completed`;
+- the line was refused as a command, so no turn ran at all, and the log said the same;
+- a `POST /chat` or `POST /chat/stream` turn read the line between two of its steps, then crashed or
+  was stopped, and the log said the same.
+
+In a run with no earlier turn the opposite happened: such a chat turn read the line, did the work and
+completed, nothing was recorded, and the run stayed open until its window closed.
+
+A permission prompt gave one more. It reads its answer from the same slot, holds what is no answer, and
+puts that back once it is over. The server took the empty slot for a line that had been read, so when
+the turn that had asked completed, the run ended with its line never given to any turn.
+
+Decision.
+- The server keeps how each chat's newest turn ended, whichever door it came by, and forgets the one
+  before as a turn starts. A turn that ends without saying how leaves nothing, and nothing is not
+  `completed`.
+- The ending is read off the chat whose turn took the line. A say turn that was given the line is the
+  taker. A turn that reads it between two of its steps says so at once: the loop tells the server each
+  line it takes from the slot (`on_say_taken`). The workspace has one slot, so that can be any chat's
+  turn. When no turn says it, because another process on the workspace read the line, the current chat
+  stands in.
+- A person can send the same words. A copy that a turn took before the server wrote its own line is not
+  that line. Nor is a later one, while the turn that has the line still works. Once that turn has failed,
+  the turn of a later copy does what the run asked for, and may complete the ending.
+- What another chat's turn does says nothing about the ending. A run still waits until nothing is in
+  flight, so no chat's reply is cut off, but that reply need not succeed.
+- A later turn of the same chat that completes is DONE, as ADR-0264 has it: the line is in its chat. One
+  that fails, or is stopped, while the run only waits for another chat's reply takes nothing back.
+- An empty slot is not read as TAKEN while a permission prompt waits, or while a line it held is on its
+  way back, unless a turn has the line.
+- A say leaves the slot once its chat's file can be read. When it can't be, the beat fails and the next one
+  finds the say. It used to be lost: no turn ran, and the turn before it completed the ending. The line
+  that a restart set aside waits the same way.
+- It does not wait for good. While a say or a suggestion waits, a person can send no other, nor open, start
+  or delete a chat. After 30 s it opens a new chat, and pages that show the old one follow. A file that is
+  no UTF-8 is a damaged one, as one that is no JSON has always been, and needs no wait.
+- An inbox that can't be read just now tells nothing about the line, and breaks neither the beats, nor the
+  watcher, nor a chat turn on its way out. Whatever a chat turn's release runs into, its chat is free
+  again after it.
+- A start drops a line that the process before it left. That is no longer taken for the retraction at an
+  overrun, behind which an empty slot proves nothing: such a run never saw its own line taken, and waited
+  for its window to close.
+- A configured line that is refused as a command ends the wait as soon as nothing is in flight, with the
+  warning `run ending: the configured line was refused (<why>)` and no `completed`. No turn will ever act
+  on it, so there is nothing to wait for.
+- A turn that took the line and crashed is not DONE, as ADR-0264 says of `provider_error`. Nor does the
+  digest turn (`run_consolidation_message`), which runs once the wait is over, complete the ending.
+
+What it costs. A run whose ending crashed waits for the rest of its window, where it used to end at once
+under a false `completed`.
+
+Not done. A line that is refused inside a running turn (a skill no person may invoke, read between two
+steps) is told to whoever watches, and that turn's own end still decides. Nothing sends the line again
+after a crash.
+
+The proof. `tests/test_run_ending_own_turn.py`: a turn that crashed on the line, or ran out of steps; a
+chat turn, buffered and streamed, that did the work, crashed, was stopped or ran out of steps; two chats,
+where the other one's turn completes, fails, is still running, or takes the line itself, that also with
+the real loop; a turn that fails behind a completed ending, whether or not a beat saw that one; a person's
+copy of the line, sent before the run's own or after it; a refused line, the same line refused before the
+ending opened, and another line refused inside the window; the digest turn behind each kind of ending; a
+line that a permission prompt held, which gets its own turn before the run ends, and one that a turn works
+on while such a prompt waits; a line that the process before left; a chat that can't be read just as the
+line is taken; an inbox that can't be read; and a client that leaves while its turn is released.
+`tests/test_what_waits_for_an_unreadable_chat.py`: a say, a suggestion and a restart's line, for a chat
+that can be read again and for one that can't.
 
 ## ADR-0458: a project check speaks for the code it has seen, once it has ended
 
