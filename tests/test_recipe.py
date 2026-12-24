@@ -1745,16 +1745,16 @@ def test_the_harness_runs_an_older_script_that_never_ran(tmp_path: Path, streami
     assert (tmp_path / "b.txt").read_text() == "line\n"
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        "bash <<'E'\n{run}\nE",
-        "sh -s <<-E\n\t{run}\n\tE",
-        "cat <<'E' | bash\n{run}\nE",
-        "cat <<'E' | tee c.txt | bash\n{run}\nE",
-        "bash /dev/stdin <<'E'\n{run}\nE",
-    ],
-)
+_HERE_DOCUMENTS = [
+    "bash <<'E'\n{run}\nE",
+    "sh -s <<-E\n\t{run}\n\tE",
+    "cat <<'E' | bash\n{run}\nE",
+    "cat <<'E' | tee c.txt | bash\n{run}\nE",
+    "bash /dev/stdin <<'E'\n{run}\nE",
+]
+
+
+@pytest.mark.parametrize("command", _HERE_DOCUMENTS)
 @pytest.mark.parametrize("streaming", [False, True])
 def test_a_script_that_a_here_document_ran_is_not_run_again(
     tmp_path: Path, streaming: bool, command: str
@@ -1765,7 +1765,40 @@ def test_a_script_that_a_here_document_ran_is_not_run_again(
     reason, said = _play(tmp_path, streaming, write, ran)
     assert (tmp_path / "log.txt").read_text() == "line\n"
     assert reason == "completed"  # its exit status is the command's (ADR-0460)
+    assert said == []
+
+
+@pytest.mark.parametrize("command", _HERE_DOCUMENTS)
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_script_whose_end_a_here_document_hides_is_asked_about(
+    tmp_path: Path, streaming: bool, command: str
+) -> None:
+    run = _python_or_skip()
+    write = _c("w1", "write_file", path="edit.py", content=_APPEND)
+    ran = _c("r1", "bash", command=command.format(run=f"{run}\necho done"))
+    reason, said = _play(tmp_path, streaming, write, ran)
+    assert (tmp_path / "log.txt").read_text() == "line\n"
+    assert reason == "recipe_stalled"
     assert not any("I ran the file" in text for text in said)
+    # Asked once, as one that may have run. "Run it now" alone would have the model run it twice.
+    assert len(said) == 1
+    assert "edit.py may have run" in said[0]
+    assert "only if a second run is safe" in said[0]
+    assert "have not run it" not in said[0]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_script_rewritten_after_its_run_gets_a_run_from_the_harness(
+    tmp_path: Path, streaming: bool
+) -> None:
+    """What the model ran was the old text, by the rule before ADR-0455 too."""
+    run = _python_or_skip()
+    write = _c("w1", "write_file", path="edit.py", content=_APPEND)
+    ran = _c("r1", "bash", command=run)
+    rewrite = _c("w2", "write_file", path="edit.py", content=_APPEND.replace("line", "new"))
+    reason, _ = _play(tmp_path, streaming, write, ran, rewrite)
+    assert reason == "completed"
+    assert (tmp_path / "log.txt").read_text() == "line\nnew\n"
 
 
 def test_the_harness_runs_no_script_that_it_did_not_run_before_adr_0455() -> None:
