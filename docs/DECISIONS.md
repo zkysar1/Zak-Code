@@ -29576,64 +29576,83 @@ premise now pin the answer.
 
 ## ADR-0460: a run counts if the shell made it, and a green suite if something says it was green
 
-Status: accepted. 2026-12-23. Amends ADR-0139 (whose exit status it is), ADR-0136 and ADR-0140.
+Status: accepted. 2026-12-24. Amends ADR-0455 (which runs a command proves), ADR-0139 (whose exit status it
+is), ADR-0136 and ADR-0140.
 
 Context. The gate for written scripts lets a turn end once each script, or a test suite, has run without
-an error. It read that off the command with `shlex`, which knows neither a line end, a `;` that touches a
-word, a subshell, a here-document nor what stands in front of a command. That went wrong both ways.
+an error. ADR-0455 made it read a command statement by statement, and the harness never runs a script a
+second time since. Which program a statement runs was still read off its words. That went wrong both ways.
 - What ran nothing counted as a run. `chmod +x ./a.sh`, `cat ./a.py`, `bash -n a.sh`, `python -m
   py_compile a.py` and `pytest --collect-only` each let a script that fails, or a red suite, end
   `completed`. So did writing a README that says `setup && pytest`.
 - A red suite counted as green behind `; echo done`, a new line, `|| true`, `&` and `> out.txt; tail
   out.txt`. ADR-0139 reads the text of a piped run, and took `;` for safe. But the exit status of `pytest;
   echo done` is that of `echo`.
-- What ran was not seen, so the harness ran it again: `PYTHONPATH=. python a.py`, `timeout 60 pytest`,
-  `(cd app && ./a.sh)`, `bash -c '...'`, a comment line or `set -e` above the run. `npx jest` was not seen
-  either, and `node a.test.js` cannot stand in for it: the turn ended `recipe_stalled` on a green suite.
+- What ran was not seen: `nice python a.py`, `(cd app && ./a.sh)`, `timeout 60 pytest`, `npx jest`. The model
+  was asked about a run that had worked, and the turn ended `recipe_stalled`. A suite was run again by its
+  file, and `node a.test.js` cannot stand in for `npx jest`.
 
-Measured. Of 125 commands around a script or a suite, held against a real shell, 78 ran it and 41 of those
-were not seen, while 37 of the 47 that did not run it counted. In whole turns, 13 of 23 spellings of a red
-suite ended `completed`, and 27 of 38 spellings of a good run were run twice. With the real mocha, jest,
-vitest, ava, rspec, `node --test` and `bun test`, 10 of 10 turns with a green suite ended `recipe_stalled`.
+Measured with ADR-0455 in place. Of 125 commands around a script or a suite, held against a real shell, 78 ran
+it and 31 of those were not seen, while 37 of the 47 that did not run it counted. In whole turns, 13 of 23
+spellings of a red suite ended `completed`, and 19 of 38 spellings of a good run ended `recipe_stalled`. With
+the real mocha, jest, vitest, ava, rspec, `node --test` and `bun test`, 10 of 10 turns with a green suite did.
 
 Decision. `agent/shell.py` reads a command line as the shell does: which commands it is made of, and which
 of them its exit status speaks for. One it speaks for is proven: it has run and has ended with 0 when the
 line has. `a && b` speaks for both, a list for its last entry (behind `set -e` for each), a pipe for its
 last stage, `a || b` for neither, `a &` for nothing. `a || exit 1` still speaks for `a`.
 - A script counts if a proven command runs it, whatever stands in front. One that is only named, checked,
-  or handed to a program that is known to do something else with it does not (`uv run mypy a.py`). Behind a
-  program that nobody knows, as in `strace ./a.sh`, it counts where it did before.
+  or handed to a program that is known to do something else with it does not (`uv run mypy a.py`). It counts
+  where it did before if the command hides its own exit status (`./a.sh | tail`), or behind a program or an
+  option that nobody knows (`strace ./a.sh`).
 - A suite counts if every run of it in the command is proven, and none says that it tested nothing: no test
   was found, or each was skipped. Otherwise its text decides, as ADR-0139 has it for pipes. It has to say
-  that tests passed, and must not say that one failed, that the run was stopped, or how many tests passed
-  without how many files did. The text of unittest, `node --test`, `bun test`, ava, rspec and mocha is now
-  read too.
+  that tests passed, and must not say that one failed, that the run was stopped or that its tests cover too
+  little. It is read by the whole lines that the runners print, so the name of a test is no verdict. Those of
+  unittest, `node --test`, `bun test`, ava, rspec, mocha, cargo and Go are read now too.
+- What a command cuts off such a text may be what went wrong. So it matters how much of the text is left:
+  - All of it, as in `npm test; echo done`, or behind a `| tail -20` that shows fewer lines: its summary
+    counts.
+  - Its end, as in `npx jest | tail -8`: its summary counts if the text begins above it, and for jest and
+    vitest only if the line that counts the files is there too. Those of ava, cargo and Go do not count
+    then. They speak for a part of the run, or leave what went wrong to a line far above.
+  - Anything else, as behind `| head` and `| grep passed`: a summary counts where it did before and nowhere
+    else. That holds for shorter ends too, so `npm test | tail -4` is still enough for a green suite.
+- Of an output of more than 30,000 characters the gate gets the start only. That cannot say that nothing was
+  tested: one package of several may have no tests.
 - A test file that a hidden suite run names no longer counts by itself. Nor does one whose tests the command
   left out (`jest a.test.js -t name`). One whose tests skip themselves does.
-- A command that only started, in the background, has shown nothing yet. It counts where it did before, and
-  ADR-0455 judges it by its end.
+- A suite in the background is judged once it has ended, by its exit code and by the output it has then.
+  While it runs, and if nobody saw it end, it counts where it did before. A script that still runs counts, as
+  ADR-0455 has it: it may be a server.
 - What a here-document holds writes no script, unless a shell reads it or it goes into a script.
-- The commands that a shell is given are read like the rest: with `-c`, behind `<<<` or in a
-  here-document (`bash <<'EOF'`), and behind `bash -e` as behind `set -e`. So is what PowerShell is given.
+- The commands that a shell is given are read like the rest: with `-c`, behind `<<<`, in a here-document
+  (`bash <<'EOF'`) or by `cat a.sh |`, and behind `bash -e` as behind `set -e`. So is what PowerShell is given.
+  A script that failed in there has run, so the harness does not run it again.
 
-With this, 1 of the 78 runs is not seen and none of the 47 others counts. No red suite of the 23 ends
-`completed`, and 13 of the 38 good runs are still run twice. With the real runners, the 10 green suites end
+With this, each of the 78 runs is seen and none of the 47 others counts. No red suite of the 23 ends
+`completed`, and 10 of the 38 good runs end `recipe_stalled`. With the real runners, the 10 green suites end
 `completed` at once, and none of 16 commands does that ran a red suite, tested nothing or only listed the
-tests. The gate's limits, its attempts and its permissions are as they were.
+tests. Seen through 36,660 command lines, what the runners print at a red end never counts where it did not
+before. The gate's limits, its attempts and its permissions are as they were.
 
 What it costs. Where the exit status is hidden and the text shows no verdict (`pytest > out.txt; echo
-done`, Go's summary behind a `;`, `jest | tail -4`), a green suite no longer counts and the harness runs the
-script once. The same holds for a suite that skipped each of its tests. `make setup || pytest` did count, and
-one line of a test said so. It does not any more: where `make setup` succeeds, no test has run.
+done`), a green suite no longer counts, nor does one that skipped each of its tests. The harness then runs
+the script once. That cannot work for a test file of jest or vitest: the model is asked, and the turn ends
+`recipe_stalled` if it has nothing to add. `make setup || pytest` did count, and one line of a test said so.
+It does not any more: where `make setup` succeeds, no test has run.
 
-Not done. A script that hides its own exit status, as in `python a.py | tail` or `./a.sh || true`, counts
-where it did before, also when it failed. The gate cannot ask about it yet, and running it again would
-repeat what it did. ADR-0455 brings that question. The 13 that are still run twice are such ones too, or
-hide behind a loop, a condition, a glob, a variable, `xargs python` or `eval`. A pipe can still cut off what
-tells a red run: `cargo test | head` before its last part, `pytest | tail -1` after an interrupt. An rspec
-run that `timeout` ends sums up as if it had finished.
+Not done.
+- Where a cut text counted before, it can still hide what went wrong. `| tail -1` and `| grep passed` do that
+  to a pytest run that was stopped or whose tests cover too little, `npm test | tail -4` to a jest suite with
+  a file that did not load, and `cargo test | head` to its last part.
+- A runner whose tests end the process with 0 has passed, as far as its exit status goes. So has a text in
+  which the code under test prints a runner's own summary line.
+- A script that hides its own exit status counts where it did before, also when it failed. Where it did not,
+  as in a loop, a condition, a glob, a variable, `eval` or on an earlier line, the model is asked once. Of
+  the 38 good runs, the 3 in which no word names the script (`python *.py`, `xargs python`) still run twice.
 
 The proof. `tests/test_what_a_command_runs.py`. The reading is held against bash: 120 random lines, each
-with every way its commands can end, and 66 commands around a real script. What the runners print was
-captured from them. Whole turns run on both turn paths, with real files. 277 of its 522 tests fail on the
-gate before this change.
+with every way its commands can end, and 76 commands around a real script. What the runners print was
+captured from them. Whole turns run on both turn paths, with real files. 80 of those 148 turns end
+otherwise on the gate before this change.

@@ -433,7 +433,7 @@ def _unwrapped(seg: list[str]) -> list[str]:
 
 
 def _executed_targets(
-    command: str, targets: set[str], output: str = "", *, cut: bool = False
+    command: str, targets: set[str], output: str = "", *, cut: bool = False, over: bool = True
 ) -> set[str]:
     """The subset of ``targets`` (basenames) that ``command`` actually *executes*.
 
@@ -444,18 +444,21 @@ def _executed_targets(
     names don't count where it hides its status, which leaves it to its text
     (:func:`_suite_run_is_green`), or where that text says that nothing was tested and the command
     may be why: ``jest x.js -t name``. The start of a long text (``cut``) cannot say that.
+
+    A suite in the background that nobody saw end (not ``over``) has shown nothing: the files that
+    it names count where they did before ADR-0460. A script that still runs counts, as a server.
     """
     if not command or not targets:
         return set()
     proven: set[str] = set()
     before: set[str] = set()
     for words, spoken_for in steps(command):
-        if _is_a_suite(words) and not (
-            spoken_for and (cut or _tested_something(output) or _runs_whole_files(words))
-        ):
+        suite = _is_a_suite(words)
+        tested = cut or _tested_something(output) or _runs_whole_files(words)
+        if suite and over and not (spoken_for and tested):
             continue
         ran, sure = _run_by(words, targets)
-        (proven if spoken_for and sure else before).update(ran)
+        (proven if spoken_for and sure and (over or not suite) else before).update(ran)
         if not _is_known(_tool(words)):
             before |= {base for word in words[1:] if (base := _basename_any(word)) in targets}
     return proven | (before and before & _named_in_a_run(command, targets))
@@ -808,16 +811,11 @@ _SOME_PASSED = re.compile(
     r"|^ok\s+\S+\s+(?:[\d.]+s|\(cached\))(?!.*\[no tests)",  # a package that Go tested
     re.IGNORECASE | re.MULTILINE,
 )
-#: The lines on which jest and vitest count the tests and the files, and the two as they belong
-#: together. A file that could not be loaded fails on its line only, and what vitest calls
-#: ``Errors`` stands below them.
+#: The lines on which jest and vitest count the tests and the files. A file that could not be
+#: loaded fails on the second one only, which stands above the first.
 _TESTS_LINE = re.compile(r"^[ \t]*Tests(?::[ \t]+\d.* total|[ \t]+\d.* \(\d+\))$", re.MULTILINE)
 _FILES_LINE = re.compile(
     r"^[ \t]*Test (?:Suites:[ \t]+\d.* total|Files[ \t]+\d.* \(\d+\))$", re.MULTILINE
-)
-_WHOLE_COUNT = re.compile(
-    r"Test Suites:[ \t]+\d.*\n[ \t]*Tests:"
-    r"|Test Files[ \t]+\d.*\n[ \t]*Tests[ \t].*\n(?:[ \t]*Type Errors.*\n)?[ \t]*Start at\b"
 )
 #: A summary (or per-test line) that reports failure. The counted forms require a NON-ZERO count,
 #: so a runner that prints ``0 failed, 0 errors`` on a clean run is not read as red. What follows
@@ -832,7 +830,7 @@ _SUITE_FAILED = re.compile(
     r"|(?-i:^[ \t]*FAIL(?:$|[ \t]+(?:\S+[ \t]+)?\S*\.\w))"  # Go, jest, vitest: with a file or not
     # A run fails too where its tests cover too little. Of that, bun prints the table only.
     r"|^(?:\S )?(?:Jest|Error): .{0,40}\bcoverage\b.{0,80}\b(?:does not meet|not met)\b"
-    r"|^FAIL Required test coverage\b|^Coverage failure: |^File[ \t]+\|[ \t]+% Funcs\b"
+    r"|^FAIL Required test coverage\b|^Coverage failure: |^(?:-+\|){3}-+\n\n[ \t]*\d+ pass$"
     # Stopped before its end: pytest and rspec still sum up what had passed until then.
     r"|^(?:.*:\d+: )?KeyboardInterrupt$|^\(to show a full traceback on KeyboardInterrupt\b"
     r"|^(?=.{60})!+ .* !+$|^RSpec is shutting down\b",
@@ -855,28 +853,38 @@ def _suite_exit_belongs_to_the_runner(command: str) -> bool:
     return all(step.proven for step in _suite_runs(command))
 
 
-def _suite_run_is_green(command: str, output: str, *, cut: bool = False) -> bool:
+def _suite_run_is_green(command: str, output: str, *, cut: bool = False, over: bool = True) -> bool:
     """Whether a recognized test-runner run actually DEMONSTRATES a green suite.
 
     Called only for a non-error result, so when the exit status is the runner's own it is 0 and
     the suite really did pass, unless its text says that no test did (``jest --passWithNoTests``).
     Of a long text only the start is here (``cut``), which cannot say that.
     When the command threw that status away the success is meaningless and the verdict has to come
-    from the text, which is the whole of ADR-0139. Where the command left out a part of it, as in
-    ``| tail -4``, a summary that this may have cut counts where it did before ADR-0460, and no
-    other: ``Tests: 2 passed, 2 total`` without the line on which jest counts the files.
+    from the text, which is the whole of ADR-0139. Where the command left out a part of it, a
+    summary counts where it did before ADR-0460: ``npm test | grep passed``. Another one counts
+    only if nothing next to it can be missing. jest counts the files on the line above the tests,
+    and right above that it says that they cover too little: the end of the text that ``| tail``
+    leaves has to begin higher up.
+    A run in the background that nobody saw end (not ``over``) has shown nothing yet: it counts
+    where it did before ADR-0460, whatever its text or its command.
     """
-    if _suite_exit_belongs_to_the_runner(command):
+    if not over and _was_a_suite(command):
+        return True
+    if over and _suite_exit_belongs_to_the_runner(command):
         return cut or _tested_something(output)
-    whole, to_its_end = (False, False) if cut else _shown(command, output)
+    whole, its_end = _shown(command, output) if over and not cut else (False, False)
     if _SUITE_FAILED.search(output) or (whole and not _tested_something(output)):
         return False
     if _was_a_suite(command, piped=True) and _PASSED_BEFORE.search(output):
         return True
     if whole and _PASSED_IF_WHOLE.search(output) and not _ENDED_EARLY.search(output):
         return True
-    counts = {len(each.findall(output)) for each in (_TESTS_LINE, _FILES_LINE, _WHOLE_COUNT)}
-    return to_its_end and len(counts) == 1 and _piped_suite_output_is_green(output)
+    passed = _SUITE_PASSED.search(output)
+    if passed is None or not its_end:
+        return False
+    above = output[: output.rfind("\n", 0, passed.start()) + 1].strip()
+    counted = len(_TESTS_LINE.findall(output)) == len(_FILES_LINE.findall(output))
+    return counted and (whole or above != "")
 
 
 def _tested_something(output: str) -> bool:
@@ -889,18 +897,19 @@ def _tested_something(output: str) -> bool:
 
 
 def _shown(command: str, output: str) -> tuple[bool, bool]:
-    """Whether ``output`` is all that the suites of ``command`` print, and whether their end is in
-    it. What comes behind them may cut it, but ``| tail -20`` doesn't when it shows fewer lines."""
+    """Whether ``output`` is all that the suites of ``command`` print, and whether it is the end of
+    that, with no gap. What comes behind them may cut it, but ``| tail -20`` doesn't when it shows
+    fewer lines."""
     found = steps(command)
     first = next((at for at, step in enumerate(found) if _is_a_suite(step.words)), len(found))
-    whole = to_its_end = True
+    whole = its_end = True
     for program, *rest in (step.words for step in found[first:] if not _is_a_suite(step.words)):
         most = re.match(r"-(?:n ?)?(\d+)\b", " ".join(rest))
         shorter = most is not None and len(output.splitlines()) <= int(most[1])
         if program not in _HANDS_ON and not (shorter and program in ("head", "tail")):
             whole = False
-            to_its_end = to_its_end and program != "head"
-    return whole, to_its_end
+            its_end = its_end and (program == "tail" or "-last" in map(str.lower, rest))
+    return whole, its_end
 
 
 #: Options that NARROW a test run to a subset. ``-m`` is deliberately absent: as a pytest
@@ -1408,10 +1417,11 @@ class RecipeCursor:
                 data = result.data or {}
                 output = (result.output or "").replace("\r\n", "\n")  # Python's lines on Windows
                 cut = bool(data.get("truncated"))
-                executed = _executed_targets(command, self._targets, output, cut=cut)
+                over = not data.get("background")
+                executed = _executed_targets(command, self._targets, output, cut=cut, over=over)
                 ran_before = set(self._ran)
                 executed &= self._note_runs(command, result)
-                if data.get("background"):
+                if not over:
                     # Answered before the command ended: judged when the turn wants to (ADR-0455).
                     first = executed - ran_before
                     self._background[str(data.get("task_id"))] = (command, executed, first)
@@ -1478,18 +1488,20 @@ class RecipeCursor:
                 self._suite_alive |= self._suite_is_green(command, output, cut=cut, over=False)
                 continue
             del self._background[task_id]
+            over = status == "completed"
+            proven = executed
+            if over and command is not None:  # only now its output is known
+                proven = _executed_targets(command, self._targets, output, cut=cut)
             statements = _statements(command or "")
-            never = {b for b in executed if _never_started(statements, b, output, code)}
-            for base in executed:
+            named = executed | proven
+            never = {b for b in named if _never_started(statements, b, output, code)}
+            for base in named:
                 if base in never & first:
                     self._ran.pop(base, None)
                 elif base in self._ran and code is not None:
                     self._ran[base] = (self._ran[base][0], f"ended with exit code {code}")
-            over = status == "completed"
             if not over or code == 0:
-                if over and command is not None:  # only now its output is known
-                    executed = _executed_targets(command, executed, output, cut=cut)
-                self._credit(command, executed - never, output, cut=cut, over=over)
+                self._credit(command, proven - never, output, cut=cut, over=over)
 
     def _credit(
         self,
@@ -1529,13 +1541,12 @@ class RecipeCursor:
     def _suite_is_green(
         self, command: str | None, output: str, *, cut: bool, over: bool = True
     ) -> bool:
-        """Whether ``command`` ran a green suite. Of a long output a part is left out (``cut``). One
-        that is not ``over``, or that nobody saw end, shows nothing: it counts where it did before
-        ADR-0460."""
-        if self.acceptance is not None or command is None:
-            return False
-        return (_was_a_suite(command) and not over) or (
-            _runs_test_suite(command) and _suite_run_is_green(command, output, cut=cut)
+        """Whether ``command`` ran a green suite: see :func:`_suite_run_is_green`."""
+        return (
+            self.acceptance is None
+            and command is not None
+            and _runs_test_suite(command)
+            and _suite_run_is_green(command, output, cut=cut, over=over)
         )
 
     def _selection_is_the_suite(self, command: str) -> bool:
