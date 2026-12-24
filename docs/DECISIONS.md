@@ -30007,14 +30007,15 @@ cap and of the ending's window is gone by then. A turn that was posted in the be
 fared the same, because the loop looked once more whether the ending was done and not whether anything ran.
 
 Measured on a loopback server that exits as `zakcode webapp` does, with the real loop, a scripted model that
-works for 20 steps of 0.5 s, a digest of 1.5 s and a window of 20 s. Seconds from the server's start.
+works for 20 steps of 0.5 s, a digest of 1.5 s and a window of 20 s, each case in a process of its own.
+Seconds from the server's start.
 
 | posted | before: run ended | before: answered | before: server left | after: answered | after: run ended | after: server left |
 | --- | --- | --- | --- | --- | --- | --- |
-| `/chat`, during the digest, at 1.1 | 2.2 | 11.3 | 11.4 | 1.1, refused | 2.2 | 2.4 |
-| `/chat`, right behind the ending, at 0.6 | 2.1 | 10.9 | 10.9 | 10.9 | 12.7 | 12.8 |
-| `/chat/stream`, during the digest, at 1.0 | 2.1 | 2.6, cut off | 2.6 | 1.0, refused | 2.1 | 2.3 |
-| `/chat/stream`, right behind the ending, at 0.6 | 2.1 | 0.6, cut off | 2.3 | 10.9 | 12.7 | 12.8 |
+| `/chat`, during the digest, at 1.1 | 2.2 | 11.4 | 11.4 | 1.1, refused | 2.2 | 2.3 |
+| `/chat`, right behind the ending, at 0.6 | 2.2 | 10.9 | 11.0 | 10.9 | 12.7 | 12.8 |
+| `/chat/stream`, during the digest, at 1.1 | 2.2 | 2.6, cut off | 2.7 | 1.1, refused | 2.2 | 2.4 |
+| `/chat/stream`, right behind the ending, at 0.6 | 2.2 | 2.6, cut off | 2.7 | 10.9 | 12.7 | 12.8 |
 
 Of the 20 model calls of the first turn, 17 came after the run had ended, and 16 of those of the second.
 
@@ -30024,6 +30025,10 @@ stopped on that chat was still unwinding while the digest read it, and each of t
 the run's end coming while the second is at work. Behind `POST /chat/stream` the first one's result was missing
 from what the digest's model was sent, and from the chat that is kept, in 40 of 40 runs. In a say turn, which
 the loop waits for, it was there in 40 of 40.
+
+And a run could miss its ending altogether. A library may end a call of its own by cancelling it, and then the
+turn around it ends cancelled. The run's loop took that for a stop of its own: nobody read the next message, and
+neither the digest nor `on_run_end` came.
 
 Decision.
 
@@ -30041,6 +30046,8 @@ Decision.
    its turn, and must not hold the run's end. It waits for at most half of the digest's time, and as a part of
    it, so the cap is still the most that a run takes. The result above is now there in 40 of 40 runs, and the
    runs end when they ended before, to 0.02 s.
+4. A turn that ends cancelled though nothing stopped it has failed, as one that raises an error has. The run goes
+   on with its next message, and to its ending.
 
 What it costs. A client that posts to `/chat` in the last seconds of a run gets an error where it used to get an
 answer from a server that should have been gone. The request can be sent again to the next one. A stopped turn
@@ -30050,10 +30057,12 @@ Not covered. A `POST /say` in those seconds is still accepted. It stays in the w
 run finds it. A run that a stop ends with no ending configured lets the chat turn in flight finish, as before.
 The digest runs beside such a turn, and if both are on one chat, the one that ends later saves over the other;
 the digest's text is in the receipt. A buffered `POST /chat` turn keeps no result of its own for reads that run
-side by side (ADR-0456).
+side by side (ADR-0456). A server that is restarted after its cap starts with the run ended (ADR-0256). It
+takes chats, as before, and no cap ends their turns.
 
 The proof. `tests/test_a_run_that_is_over_starts_no_turn.py`, through both doors: a chat posted during the digest
 of a run that the cap, the idle bound or a stop ended, with and without an ending; one posted right behind the
 ending; one that was at work; what the digest reads and what is kept of a turn that the cap or the window
 stopped, of one that does not let go, and of one in another chat; how long the digest waits; a server that goes
-on after its run, because nothing ends it or because that failed; and a receipt that fails.
+on after its run, because nothing ends it or because that failed; a turn that ends cancelled by itself; and a
+receipt that fails.

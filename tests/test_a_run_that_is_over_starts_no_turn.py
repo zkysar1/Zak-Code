@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from zakcode.config import Settings
 from zakcode.events import AgentDone, AgentEvent
 from zakcode.messages import Message
 from zakcode.server.app import create_app
+from zakcode.session.say_inbox import say_path, write_say
 from zakcode.session.store import Session, SessionStore
 from zakcode.usage import Usage
 
@@ -236,6 +238,28 @@ async def test_the_digest_reads_what_the_stopped_chat_turn_had_finished(
     assert len(ends) == 1
 
 
+async def test_the_digest_waits_some_time_for_a_stopped_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It saves a long chat, say, or ends the command that it was running."""
+    monkeypatch.setattr(_Finishes, "needs", 1.0)
+    log: list[str] = []
+    finish = asyncio.Event()
+    finish.set()
+    _, chat = _current_chat(tmp_path)
+    bounds = {"run_max_duration": 4.3, "run_consolidation_reserve": 4.0}
+    app, ends = _app(tmp_path, log, finish, agent=_Finishes, **bounds)
+
+    async with _running(app) as (client, run):
+        body = {"message": "work", "session_id": chat.id}
+        waits = asyncio.create_task(client.post("/chat", json=body))
+        await _soon(asyncio.shield(run))
+        await _soon(waits)
+
+    assert log == ["work", "work: cancelled", "what the turn had finished", DIGEST]
+    assert ends == ["duration_cap"]
+
+
 async def test_the_digest_does_not_wait_long_for_a_turn_that_does_not_let_go(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -353,6 +377,33 @@ async def test_a_server_that_goes_on_after_its_run_still_answers(tmp_path: Path,
         assert answer.status_code == 200
 
     assert log == [DIGEST, LINE]
+
+
+@pytest.mark.parametrize("which", ["work", DIGEST])
+async def test_a_turn_that_ends_cancelled_by_itself_does_not_take_the_run_with_it(
+    tmp_path: Path, which: str
+) -> None:
+    """As when a library cancels a call of its own. The run's loop took it for its own end: nobody
+    read the next message, and nothing ended the server."""
+
+    class Cancels(_Agent):
+        async def _turn(self, text: str) -> None:
+            self.log.append(text)
+            if text == which:
+                raise asyncio.CancelledError
+
+    log: list[str] = []
+    app, ends = _app(tmp_path, log, asyncio.Event(), agent=Cancels)
+
+    async with _running(app) as (client, run):
+        for said in (["work"], ["work", "next"]):
+            assert write_say(say_path(tmp_path), said[-1])
+            await _until(functools.partial(log.__eq__, said))
+        await client.post("/run/stop")
+        await _soon(asyncio.shield(run))
+
+    assert log == ["work", "next", DIGEST]
+    assert ends == ["stopped"]
 
 
 @pytest.mark.parametrize("why", ["an open quote", "no way to start it"])

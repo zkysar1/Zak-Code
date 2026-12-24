@@ -47,7 +47,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -3277,6 +3277,8 @@ def create_app(
 
                         with contextlib.suppress(Exception):
                             bus.publish(AgentStatus(message="interrupted"))
+                elif turn.cancelled():  # no stop did that, and nobody cancels the run's loop
+                    raise RuntimeError("the turn was cancelled from within")
                 elif turn in done:
                     turn.result()  # surface a turn exception to the except below
             finally:
@@ -3632,7 +3634,7 @@ def create_app(
             "unbounded" if budget is None else f"{budget:.0f}s",
             run_stop_reason,
         )
-        began = datetime.now(UTC).isoformat()  # as each message says when it was made
+        asked, began = time.monotonic(), datetime.now(UTC)
         try:
             # The digest prompt is the server's own line, not one a person sent (ADR-0432).
             await asyncio.wait_for(_run_turn_for_say(message, harness_line=True), timeout=budget)
@@ -3640,7 +3642,9 @@ def create_app(
             logger.warning("consolidation turn exceeded its %.0fs reserve", budget)
         except Exception as exc:  # noqa: BLE001 — fail-open; see the docstring
             logger.warning("consolidation turn failed (%s: %s)", type(exc).__name__, exc)
-        return _digest_text(message, began)
+        # As each message says when it was made. The clock may have been set back meanwhile.
+        began = min(began, datetime.now(UTC) - timedelta(seconds=time.monotonic() - asked))
+        return _digest_text(message, began.isoformat())
 
     def _digest_text(prompt: str, began: str) -> str:
         """The assistant's answer to the digest prompt, read back from the session store.

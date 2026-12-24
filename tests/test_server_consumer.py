@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1091,6 +1092,7 @@ def test_a_chat_that_cannot_be_read_does_not_keep_the_run_from_ending(
         ("written all the same, in two steps", "ok"),
         ("silent", ""),
         ("its prompt summarised away", "ok"),
+        ("followed by a line that nobody answers", "ok"),
     ],
 )
 def test_an_answer_from_before_the_digest_is_no_digest(
@@ -1111,6 +1113,8 @@ def test_an_answer_from_before_the_digest_is_no_digest(
             session.messages[-2].created_at = session.messages[-1].created_at
         elif how == "its prompt summarised away":
             session.messages[:] = session.messages[-1:]
+        elif how.startswith("followed"):
+            session.add_message(Message.user("One more thing."))
         elif how.endswith("in two steps"):
             session.messages.insert(-1, Message.assistant_text("Let me look back."))
         path = save(store, session) if how != "lost" else tmp_path
@@ -1136,6 +1140,35 @@ def test_an_answer_from_before_the_digest_is_no_digest(
     assert seen[-1][0].endswith("wrap up")
     assert json.loads(out.read_text(encoding="utf-8"))["digest"] == digest
     assert endings == ["stopped"]
+
+
+def test_a_clock_that_is_set_back_does_not_lose_the_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Clock(datetime):
+        back = timedelta(0)
+
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Any:
+            return datetime.now(tz) - cls.back
+
+    answers = _TimingAgent.astream_turn
+
+    def set_back(self: _TimingAgent, text: str, **said: Any) -> AsyncIterator[AgentEvent]:
+        Clock.back = timedelta(hours=1)
+        return answers(self, text, **said)
+
+    monkeypatch.setattr("zakcode.messages.datetime", Clock)
+    monkeypatch.setattr("zakcode.server.app.datetime", Clock)
+    monkeypatch.setattr(_TimingAgent, "astream_turn", set_back)
+    command, out = _sink_command(tmp_path)
+    app, _, endings, _t0 = _build_bounded(
+        tmp_path, max_duration=0.4, reserve=0.2, message="wrap up", run_end_command=command
+    )
+    asyncio.run(app.state.consume_say_loop())
+
+    assert json.loads(out.read_text(encoding="utf-8"))["digest"] == "ok"
+    assert endings == ["duration_cap"]
 
 
 @pytest.mark.parametrize(
