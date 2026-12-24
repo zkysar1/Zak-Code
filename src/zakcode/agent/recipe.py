@@ -2346,7 +2346,9 @@ class RecipeCursor:
             names = {_basename_any(script.path) for script in self._scripts}
             return {word for name in names for word in _names_in(text, name)[0]}
 
-        def add(step: Step, ours: bool, within: tuple[str, ...], rest: list[Step]) -> None:
+        def add(
+            step: Step, ours: bool, within: tuple[str, ...], rest: list[Step], quiet: bool = False
+        ) -> None:
             nonlocal room
             inner: list[tuple[Step, bool]] = []
             written = [self._at(path, step.folder) for path, _ in _writes(step)]
@@ -2375,8 +2377,9 @@ class RecipeCursor:
                     step = step._replace(reads=" ".join([step.reads, *in_quotes]))
             read = functools.partial(text_of, rest=rest)
             # A task may start others, or itself.
-            if len(tasks) < 50 and (task := self._task(step, ended, read)):
+            if len(tasks) < 50 and (task := self._task(step, ended, read, quiet=quiet)):
                 tasks.append(task)
+                quiet = quiet or task.quiet
                 for text, surely in task.commands:
                     lines.append(text)
                     # It is only sure of a lost exit status if the runner tells that all went well.
@@ -2389,15 +2392,18 @@ class RecipeCursor:
                 names = [word for word in behind if set(".$*?[") & set(word)]
                 inner += [(Step([name], "open", step.folder), ours) for name in names]
             for one, known in inner:
-                add(one, known, within, rest)
+                add(one, known, within, rest, quiet)
 
         for i, step in enumerate(given[: len(given) - len(rest)]):
             add(step, True, (), given[i + 1 :])
         return found, "\n".join(lines)
 
-    def _task(self, step: Step, ended: _Ended, read: Callable[[str], str | None]) -> Ran | None:
-        """What ``step`` ran if it starts a task: ``make x``. Tests that it runs by their name,
-        ``npm test``, are the suite, whatever that is."""
+    def _task(
+        self, step: Step, ended: _Ended, read: Callable[[str], str | None], *, quiet: bool
+    ) -> Ran | None:
+        """What ``step`` ran if it starts a task: ``make x``. If it does so in a ``quiet`` one, it
+        prints no command. Tests that it runs by their name, ``npm test``, are the suite, whatever
+        that is."""
         folder, words = step.folder, _handed_on(step.words)
         if folder is None or not words or _is_a_suite(words) or not runs_tasks(_program(words[0])):
             return None
@@ -2409,7 +2415,7 @@ class RecipeCursor:
 
         words = [_program(words[0]), *words[1:]]
         known = step.status in ("proven", "told")
-        shown = ended.whole and _is_shown(step, ended.output)
+        shown = ended.whole and not quiet and _is_shown(step, ended.output)
         ran = what_it_ran(words, ended.output, text_of, shown=shown, known=known, well=ended.well)
         if ran is None:
             return None

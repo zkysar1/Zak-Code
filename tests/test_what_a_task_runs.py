@@ -179,6 +179,7 @@ def _after(
         ("make gen 2>&1 | tail -2", _BAD, "may have"),
         ("printf x; make gen", "x" + _RAN, "ran"),
         ("printf x; make data", "xpython3 a.py > out/data.txt\necho data\ndata\n", "may have"),
+        ("printf 'python3 '; make gen", "python3 " + _RAN, "ran"),
         # It runs these without a word.
         ("make quiet", "fine\n", "ran"),
         ("make twice", "fine\n", "ran"),
@@ -190,10 +191,21 @@ def _after(
         ("make -s loop gen", "fine\nfine\n", "ran"),
         ("make tests > log.txt", "", "ran"),
         ("make silent", "fine\n", "ran"),
-        ("make silent", "make: 'silent' is up to date.\n", "may have"),
+        ("make silent", "make: 'silent' is up to date.\n", "did not"),
         ("make silent > log.txt", "", "ran"),
         ("make quiet > log.txt", "", "ran"),
-        ("make old", "make: 'old' is up to date.\n", "may have"),
+        ("make old", "make: 'old' is up to date.\n", "did not"),
+        ("make old silent", "make: 'old' is up to date.\nfine\n", "may have"),
+        ("make old silent", "make: 'old' is up to date.\n", "may have"),
+        (
+            "make old; make lint",
+            "make: 'old' is up to date.\necho linted a.py\nlinted a.py\n",
+            "may have",
+        ),
+        ("make -C . old", "make: Entering directory '/w'\nmake: 'old' is up to date.\n", "did not"),
+        ("make old | tail -1", "make: 'old' is up to date.\n", "may have"),
+        ("make gne", "make: *** No rule to make target 'gne'.  Stop.\n", "did not"),
+        ("make gne > log.txt", "", "may have"),
         ("make old", "fine\n", "ran"),
         ("make old > log.txt", "", "may have"),
         ("make docs > log.txt", "", "may have"),
@@ -273,6 +285,7 @@ def test_a_makefile_can_make_a_printed_line_less_sure(
         ("MAKEFLAGS += --silent", "fine\n", "ran"),
         ("MAKEFLAGS += --no-builtin-rules", "fine\n", "ran"),
         ("ifdef X", "", "may have"),
+        (".ONESHELL:", "fine\n", "may have"),
         ("ifeq ($(OS),Windows_NT)\nPY = python\nelse\nPY = python3\nendif", "fine\n", "ran"),
     ],
 )
@@ -293,6 +306,19 @@ def test_a_makefile_says_what_make_alone_does(tmp_path: Path, line: str, verdict
     assert _verdict(tmp_path, files, "make", "ok\n") == verdict
     files = {"Makefile": f".PHONY: gen lint\n{lint}{gen}"}
     assert _verdict(tmp_path, files, "make", "ok\n") == "did not"
+    files = {"Makefile": f"ifdef CI\n{lint}endif\n{gen}"}
+    assert _verdict(tmp_path, files, "make", "fine\n") == "may have"
+
+
+def test_of_what_is_up_to_date_make_says_nothing_if_it_is_to_print_nothing(tmp_path: Path) -> None:
+    files = {"Makefile": _MAKEFILE, "old": ""}
+    assert _verdict(tmp_path, files, "make old", "fine\n") == "ran"
+    assert _verdict(tmp_path, files, "make -s old", "") == "may have"
+    files["Makefile"] = f".SILENT:\n{_MAKEFILE}"
+    assert _verdict(tmp_path, files, "make old", "") == "may have"
+    (tmp_path / "old").unlink()
+    del files["old"]
+    assert _verdict(tmp_path, files, "make old", "") == "ran"
 
 
 @pytest.mark.parametrize("silent", [".SILENT:", "MAKEFLAGS += -s"])
@@ -327,6 +353,18 @@ def test_a_command_that_failed_ran_what_make_printed(tmp_path: Path) -> None:
     files = {"Makefile": "gen:\n\tpython3 b.py\n\tpython3 a.py\n"}
     output = f"python3 b.py\n{failed}"
     assert _verdict(tmp_path, files, "make gen", output, exit_code=2) == "did not"
+    files = {"Makefile": "gen:\n\tpython3 \\\n\t  b.py\n\tpython3 \\\n\t  a.py\n"}
+    output = f"xpython3 \\\n  b.py\nxpython3 \\\n  a.py\n{failed}"  # `x` had no line end
+    assert _verdict(tmp_path, files, "printf x; make gen", output, exit_code=2) == "may have"
+
+
+def test_in_a_quiet_recipe_just_prints_what_an_at_sign_marks(tmp_path: Path) -> None:
+    files = {"justfile": "@gen:\n    @python3 b.py\n    @python3 a.py\n    python3 a.py\n"}
+    failed = "error: recipe `gen` failed on line 2 with exit code 3\n"
+    output = f"python3 b.py\n{failed}"
+    assert _verdict(tmp_path, files, "just gen", output, exit_code=3) == "may have"  # the last one
+    files = {"justfile": files["justfile"].rsplit("    ", 1)[0]}
+    assert _verdict(tmp_path, files, "just gen", output, exit_code=3) == "did not"
 
 
 _SCRIPTS = {
@@ -371,6 +409,7 @@ _NPM = "\n> p@1.0.0 gen\n> python3 a.py\n\nfine\n"
         ("npm run two", _NPM.replace("gen", "pretwo") + "\n> p two\n> echo two\n\ntwo\n", "ran"),
         ("npm run two", "\n> p@1.0.0 two\n> echo two\n\ntwo\n", "did not"),
         ("npm run -s two", "two\n", "may have"),
+        ("npm run -s all", "fine\nlinted a.py\n", "ran"),  # those in it are silent too
         ("npm run both", "\n> p both\n> npm-run-all gen lint\n\n" + _NPM, "may have"),
         ("npm run -s both", "fine\n", "may have"),
         ("npm run each", "[0] \n[0] > p@1.0.0 gen\n[0] > python3 a.py\n[0] \n", "may have"),
@@ -385,6 +424,13 @@ _NPM = "\n> p@1.0.0 gen\n> python3 a.py\n\nfine\n"
         ("pnpm --filter other gen", _NPM, "did not"),
         ("pnpm gen 2>&1 | cat", _NPM, "ran"),
         ("pnpm gen 2>&1 | cat", _NPM.replace("fine", " ELIFECYCLE  Command failed"), "may have"),
+        (
+            "pnpm gen | cat",
+            _NPM.replace("fine", "\u2009ELIFECYCLE\u2009 Command failed"),
+            "may have",
+        ),
+        ("pnpm gen | cat", _NPM.replace("fine\n", "fine ELIFECYCLE  Command failed"), "may have"),
+        ("pnpm gen | cat", _NPM.replace("a.py\n", "a.pyfine\n\n"), "ran"),
         ("pnpm -s gen 2>&1 | cat", "fine\n", "may have"),
         ("yarn gen", "yarn run v1.22.22\n$ python3 a.py\nfine\nDone in 0.05s.\n", "ran"),
         ("yarn gen || true", "yarn run v1.22.22\n$ python3 a.py\nfine\nDone in 0.05s.\n", "ran"),
@@ -432,6 +478,10 @@ lint:
     echo linted a.py
 say word:
     echo {{word}}
+told *args:
+    echo told
+given *args:
+    python3 a.py {{args}}
 script:
     #!/usr/bin/env bash
     python3 a.py
@@ -468,6 +518,8 @@ steps = { sequence = [{ cmd = "echo x" }, { ref = "gen" }, { shell = "python3 b.
         ("just two", "python3 a.py x\nfine\necho both\nboth\n", "ran"),
         ("just low", "echo low\nlow\n", "ran"),
         ("just lint", "echo linted a.py\nlinted a.py\n", "did not"),
+        ("just given", "python3 a.py \nfine\n", "ran"),  # what it is given is no other task
+        ("just told", "echo told\ntold\n", "did not"),
         ("just script", "fine\n", "may have"),
         ("just here", "here\n", "may have"),
         ("just last", "fine\n", "ran"),
@@ -482,6 +534,11 @@ steps = { sequence = [{ cmd = "echo x" }, { ref = "gen" }, { shell = "python3 b.
             "may have",
         ),
         ("just -n gen", "python3 a.py x\n", "did not"),
+        (
+            "just gne",
+            "error: justfile does not contain recipe `gne`\nDid you mean `gen`?\n",
+            "did not",
+        ),
         ("just -s gen", "gen:\n    python3 a.py\n", "did not"),
         ("just --list", "Available recipes:\n    gen\n", "did not"),
         ("poe gen", "Poe => python3 a.py\nfine\n", "ran"),

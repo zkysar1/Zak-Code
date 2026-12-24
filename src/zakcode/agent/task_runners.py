@@ -25,6 +25,8 @@ class Ran(NamedTuple):
     #: Its commands, each with whether it ran and the exit status of the runner speaks for it. Of
     #: the others nobody can tell.
     commands: list[tuple[str, bool]]
+    #: Whether it was told to print no command. Then the runners that it starts print none either.
+    quiet: bool = False
 
 
 class _Runner(NamedTuple):
@@ -85,11 +87,14 @@ _PRINTS_NONE = re.compile(
 #: folder, for the next task of a justfile.
 _CONDITION = re.compile(r"\s*(?:if(?:n?def|n?eq)|(endif))\b")
 _ATTRIBUTE = re.compile(r"\[(?:linux|macos|no-cd|unix|windows|working-directory)\b")
-#: What a runner says if it has nothing to do, or if a command of it failed.
-_IDLE = re.compile(r"is up to date|Nothing to be done")
+#: What a runner says of a task for which it ran nothing, and what may stand around that.
+_IDLE = re.compile(
+    r"is up to date|Nothing to be done|No rule to make target [^,]*$|not contain recipe"
+)
+_ASIDE = re.compile(r"\s*|.*: (?:Entering|Leaving) directory .*|Did you mean .*")
+#: What it says if a command failed.
 _FAILED = re.compile(
-    r"^\S*make\S*: \*\*\* |^ ?ELIFECYCLE|^error Command failed|^error: (?:script|[Rr]ecipe) ",
-    re.MULTILINE,
+    r"make\S*: \*\*\* |\bELIFECYCLE\b|error Command failed|error: (?:script|[Rr]ecipe) "
 )
 #: A line that goes on in the next one.
 _JOINT = re.compile(r"\\\r?\n[ \t]*")
@@ -115,11 +120,14 @@ class _Command(NamedTuple):
     def printed_in(
         self, lines: list[tuple[int, str]], values: dict[str, str]
     ) -> list[tuple[int, str]]:
-        """Those of ``lines`` that are the command, whatever its variables hold and whatever words
-        come behind it. For ``$(PY) $(FILE)`` any would do, so there it is with their ``values``."""
+        """Those of ``lines`` that are the command with these ``values``, or if none is, whatever
+        its variables hold and whatever words come behind it. For ``$(PY) $(FILE)`` any would do."""
         text = f"{self.text} "
+        filled = _filled(text, values)
+        if exact := [one for one in lines if one[1] == filled]:
+            return exact
         if not _FILLED_IN.sub("", text).strip():
-            text = _filled(text, values)
+            text = filled
         first, *others = _FILLED_IN.split(text)
         longest = max(first, *others, key=len)
         near = [one for one in lines if longest in one[1]]  # few, so the rest takes no time
@@ -131,9 +139,12 @@ class _Command(NamedTuple):
 
 
 class _Task(NamedTuple):
-    #: What it needs: the names of other tasks, among other words.
-    needs: list[str]
+    #: What it needs: the names of other tasks, among other words, each with whether it needs that
+    #: whatever holds.
+    needs: list[tuple[str, bool]]
     commands: list[_Command]
+    #: Whether it is there whatever holds: not between `ifdef` and `endif`.
+    there: bool = True
     #: Whether it runs each time that something needs it.
     always: bool = True
 
@@ -182,25 +193,33 @@ def what_it_ran(
             return None  # `npm install`
     else:
         tasks = _in_rules(text, values, always=runner.always)
-    first = [name for name in tasks if not name.startswith(".")][:1]
-    goals = call.goals or values.get(".DEFAULT_GOAL", "").split() or first
+    named = call.goals or values.get(".DEFAULT_GOAL", "").split()
+    first = [name for name in tasks if not name.startswith(".")]
+    surely = next((at for at, name in enumerate(first) if tasks[name].there), 0)
+    goals = named or first[: surely + 1]
     if runner.always:  # what else `just` is given are the values for a task
         goals = [goal for goal in goals if goal in tasks] or goals
-    idle = _IDLE.search(output) is not None
-    quiet = call.quiet or not shown or _PRINTS_NONE.search(text) is not None
+    said = [line for line in output.splitlines() if not _ASIDE.fullmatch(line)]
+    idle = any(map(_IDLE.search, said))
+    if said and shown and len(goals) == 1 and all(map(_IDLE.search, said)):
+        return None  # that is all that it did
+    silent = call.quiet or _PRINTS_NONE.search(text) is not None
+    quiet = silent or not shown
     mute = runner.header != "" and not re.search(runner.header, output, re.MULTILINE)
     would_tell = runner.tells and shown and not call.quiet and not mute
     ended = known or (would_tell and not _FAILED.search(output))
     stops = call.stops and ended and not _ITS_OWN_WAY.search(text)
+    stops = stops and (bool(named) or surely == 0)
+    output = _JOINT.sub(" ", output)
     lines = _printed(runner, output)
     commands: list[tuple[int, str, bool]] = []
     place = -1  # of the command before
     for name, sure in _reached(goals, tasks).items():
-        always = tasks[name].always or (name in goals and shown and not idle)
+        always = tasks[name].always or (name in goals and not quiet and not idle)
         if not always and not runner.always and not idle and "%" not in name:
             always = read(posixpath.join(folder, name)) is None  # `make` runs what is not there
         for one in tasks[name].commands:
-            there = one.printed_in(lines, values)
+            there = one.printed_in(lines, values) if one.printed and not silent else []
             for place, line in there:
                 commands.append((place, line.strip(), sure and one.stops and stops))
             unsaid = quiet or not one.printed or (mute and name in goals)
@@ -208,7 +227,7 @@ def what_it_ran(
                 surely = sure and well and always and one.always and one.stops and stops
                 commands.append((place, _filled(one.text, values), surely))
     commands.sort(key=lambda command: command[0])
-    return Ran(folder, [(command, surely) for _, command, surely in commands])
+    return Ran(folder, [(command, surely) for _, command, surely in commands], call.quiet)
 
 
 def _call(runner: _Runner, words: list[str]) -> _Call | None:
@@ -265,14 +284,16 @@ def _joined(text: str) -> list[str]:
 
 def _printed(runner: _Runner, output: str) -> list[tuple[int, str]]:
     """The lines of ``output`` that may be commands, each with its place, and a blank behind it."""
-    said = [(at, re.match(runner.prompt, line), line) for at, line in enumerate(_joined(output))]
+    said = [
+        (at, re.match(runner.prompt, line), line) for at, line in enumerate(output.splitlines())
+    ]
     return [(at, line[m.end() :] + " ") for at, m, line in said if m and len(line) > m.end()]
 
 
 def _is_hidden_in(output: str, command: _Command) -> bool:
-    """Whether the line of ``command`` stands behind other output that had no line end."""
+    """Whether the line of ``command`` stands there in one line with other output."""
     first = _FILLED_IN.split(command.text)[0].rstrip()
-    return len(first) > 3 and re.search(r"[^\s>$]" + re.escape(first), output) is not None
+    return len(first) > 3 and first in output
 
 
 def _reached(goals: list[str], tasks: dict[str, _Task]) -> dict[str, bool]:
@@ -302,7 +323,7 @@ def _reached(goals: list[str], tasks: dict[str, _Task]) -> dict[str, bool]:
                     (o, False, False) for o in tasks for w in named if fnmatch.fnmatchcase(o, w)
                 ]
             left.append((one, sure, True))
-            left += [(need, sure, False) for need in reversed(tasks[one].needs)]
+            left += [(need, sure and must, False) for need, must in reversed(tasks[one].needs)]
     return reached
 
 
@@ -329,9 +350,11 @@ def _in_rules(text: str, values: dict[str, str], *, always: bool) -> dict[str, _
             next_stops = False
         elif not body and not _VALUE.match(line) and (rule := _RULE.match(line)):
             commands, silent, stops, next_stops = [], line.startswith("@"), next_stops, True
-            for name in _filled(rule[1], values).split():
-                task = tasks.setdefault(name, _Task([], commands))
-                task.needs.extend(re.findall(r"\$\(.*?\)|[^\s()|&]+", _filled(rule[2], values)))
+            names = _filled(rule[1], values).split()
+            for name in names[:1] if always else names:  # `just`: behind it is what it is given
+                task = tasks.setdefault(name, _Task([], commands, conditions == 0))
+                needs = re.findall(r"\$\(.*?\)|[^\s()|&]+", _filled(rule[2], values))
+                task.needs.extend((need, conditions == 0) for need in needs)
                 commands = task.commands
             body = rule[3] or ""
         command = body.lstrip(" \t@-+")
@@ -342,12 +365,17 @@ def _in_rules(text: str, values: dict[str, str], *, always: bool) -> dict[str, _
             commands.append(
                 _Command(
                     command,
-                    printed=not (silent or "@" in marks),
+                    printed=silent == ("@" in marks),  # `@` turns it round
                     stops=stops and "-" not in marks,
                     always=conditions == 0,
                 )
             )
-    phony = tasks[".PHONY"].needs if ".PHONY" in tasks else []
+    phony = {name for name, _ in tasks[".PHONY"].needs} if ".PHONY" in tasks else set()
+    if ".ONESHELL" in tasks:  # the first line says for all whether they are printed
+        for task in tasks.values():
+            task.commands[:] = [
+                one._replace(printed=task.commands[0].printed) for one in task.commands
+            ]
     return {name: task._replace(always=always or name in phony) for name, task in tasks.items()}
 
 
@@ -364,7 +392,7 @@ def _in_a_table(text: str, runner: _Runner) -> dict[str, _Task]:
     around = {f"{when}{name}" for name in table for when in ("pre", "post")}
     return {
         name: _Task(
-            [f"pre{name}", f"post{name}", *(word for word in given if word in table)],
+            [(n, True) for n in (f"pre{name}", f"post{name}", *(w for w in given if w in table))],
             [_Command(word) for word in given if word not in table],
             always=name not in around,
         )
