@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -114,10 +115,10 @@ def _quick_beats(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixtu
 
 
 def _ending(caplog: pytest.LogCaptureFixture) -> list[str]:
-    """What the log says of the ending, each line up to its number."""
+    """What the log says of the ending, each line without its time."""
     lines = [record.getMessage() for record in caplog.records]
     own = [line.removeprefix("run ending: ") for line in lines if line.startswith("run ending")]
-    return [line.split(" after ")[0] for line in own]
+    return [re.sub(r" after [\d.]+s", "", line) for line in own]
 
 
 def _served(
@@ -452,17 +453,144 @@ def test_a_completed_ending_waits_for_another_chats_turn_however_that_ends(
 
 
 @CHAT
+@pytest.mark.parametrize("then", ["crash", "stop"])
+@pytest.mark.parametrize(
+    ("chat_took_it", "beat"),
+    [(False, 0.05), (True, 0.05), (True, 0.5)],
+    ids=["from the inbox", "seen by a beat", "within one beat"],
+)
+def test_a_later_turn_does_not_undo_a_completed_ending(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    door: str,
+    then: str,
+    chat_took_it: bool,
+    beat: float,
+) -> None:
+    """The stop's work is done, and the run waits for another chat's reply only."""
+    monkeypatch.setattr("zakcode.server.app._IDLE_BEAT_SECONDS", beat)
+    log: list[str] = []
+    gates = {text: asyncio.Event() for text in (STOP_LINE, "long", "next")}
+    app = _served(tmp_path, LONG, log, then={"next": then}, gates=gates)
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            taker = run.other if chat_took_it else run.chat
+            if chat_took_it:
+                turn = run.post(door, "work", taker)
+                await _until(lambda: "work" in log)
+            await _post_stop(app)
+            await _until(lambda: STOP_LINE in log)
+            run.post(door, "long", run.chat if chat_took_it else run.other)
+            await _until(lambda: "long" in log)
+            gates[STOP_LINE].set()
+            await (turn if chat_took_it else asyncio.sleep(0.1))  # the line's turn is over
+            if beat < 0.1:
+                await asyncio.sleep(4 * beat)
+            run.post(door, "next", taker)
+            await _until(lambda: "next" in log)
+            if then == "stop":
+                await run.client.post("/interrupt", json={"session_id": taker})
+            gates["next"].set()
+            await asyncio.sleep(0.1)  # that turn is over
+            gates["long"].set()
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == ["work"] * chat_took_it + [STOP_LINE, "long", "next"], "premise"
+    assert _ending(caplog).count("completed") == 1
+
+
+@pytest.mark.parametrize("said", [None, "work"], ids=["its own turn", "between two steps"])
+def test_a_line_that_a_turn_works_on_was_taken_while_another_chat_waits_for_an_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, said: str
+) -> None:
+    """The waiting prompt reads the same slot, so the empty slot alone tells nothing."""
+    monkeypatch.setattr("zakcode.server.app._DEADLINE_WATCH_SECONDS", 0.5)
+    log: list[str] = []
+    app = _served(tmp_path, 1.0, log, gates={STOP_LINE: asyncio.Event()})
+
+    async def scenario() -> list[str]:
+        async with _running(app) as run:
+            if said is not None:
+                assert write_say(say_path(tmp_path), said)
+                await _until(lambda: said in log)
+            await _post_stop(app)
+            await _until(lambda: STOP_LINE in log)
+            run.post("/chat", "ask", run.other)
+            await _until(lambda: any("window" in line for line in _ending(caplog)))
+            return [line for line in _ending(caplog) if "window" in line]
+
+    (overrun,) = asyncio.run(scenario())
+    assert "(taken)" in overrun
+
+
+def test_a_line_that_the_process_before_this_one_left_does_not_hide_the_run_s_own(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The start drops it. The run's own line is taken and done like any other."""
+    assert write_say(say_path(tmp_path), STOP_LINE)
+    log: list[str] = []
+    app = _served(tmp_path, LONG, log)
+
+    async def scenario() -> None:
+        await app.state.start_consumer()
+        await _post_stop(app)
+        await _until(lambda: "completed" in _ending(caplog))
+
+    asyncio.run(scenario())
+    assert log == [STOP_LINE]
+
+
+def test_a_line_whose_chat_cannot_be_read_just_now_waits_for_the_next_beat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No turn ran, so the one before it says nothing about the ending."""
+    log: list[str] = []
+    app = _served(tmp_path, LONG, log)
+    load, loads = SessionStore.load, []
+
+    def load_now_and_then(self: SessionStore, session_id: str) -> Session:
+        if log == ["hello"]:
+            loads.append(session_id)
+            if len(loads) < 4 or len(loads) % 2:
+                raise PermissionError("another program holds the file")
+        return load(self, session_id)
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            assert write_say(say_path(tmp_path), "hello")
+            await _until(lambda: "hello" in log)
+            await asyncio.sleep(0.1)  # its turn is over
+            monkeypatch.setattr(SessionStore, "load", load_now_and_then)
+            await _post_stop(app)
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == ["hello", STOP_LINE]
+    assert _ending(caplog).count("completed") == 1
+    assert len(loads) > 3, "premise"
+
+
+@CHAT
 @pytest.mark.parametrize(
     ("then", "elsewhere"), [("completed", "max_iterations"), ("max_iterations", "completed")]
 )
 def test_a_line_that_another_chat_took_rests_on_that_chat(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, door: str, then: str, elsewhere: str
 ) -> None:
-    """The workspace has one slot, so the first turn that looks gets the line."""
+    """The workspace has one slot, so the first turn that looks gets the line. Until its turn is
+    over nobody knows which it was, and the current chat's older turn does not stand in for good."""
     log: list[str] = []
     completes = then == "completed"
+    gates = {STOP_LINE: asyncio.Event()}
     app = _served(
-        tmp_path, LONG if completes else 1.0, log, then={STOP_LINE: then, "hello": elsewhere}
+        tmp_path,
+        LONG if completes else 1.0,
+        log,
+        then={STOP_LINE: then, "hello": elsewhere},
+        gates=gates,
     )
 
     async def scenario() -> None:
@@ -473,6 +601,9 @@ def test_a_line_that_another_chat_took_rests_on_that_chat(
             run.post(door, "work", run.other)
             await _until(lambda: "work" in log)
             await _post_stop(app)
+            await _until(lambda: "taken" in _ending(caplog))
+            await asyncio.sleep(0.1)  # and a beat has looked how the ending stands
+            gates[STOP_LINE].set()
             await run.ends()
 
     asyncio.run(scenario())

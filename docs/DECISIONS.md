@@ -29503,7 +29503,8 @@ premise now pin the answer.
 
 ## ADR-0457: a run's ending rests on the turn that took its line
 
-Status: accepted. 2026-12-23. ADR-0264's rule (its point 2) stands; the server now follows it.
+Status: accepted. 2026-12-23, amended 2026-12-24. ADR-0264's rule (its point 2) stands; the server now
+follows it.
 
 Context. A run that is asked to stop queues the configured line (`run_stop_message`) and waits for it
 inside a window. It is done when the turn that took the line ended `completed`. The server kept a
@@ -29532,9 +29533,15 @@ Decision.
   because another process on the workspace read the line, the current chat stands in.
 - What another chat's turn does says nothing about the ending. A run still waits until nothing is in
   flight, so no chat's reply is cut off, but that reply need not succeed.
-- A later turn of the same chat that completes is DONE, as ADR-0264 has it: the line is in its chat.
+- A later turn of the same chat that completes is DONE, as ADR-0264 has it: the line is in its chat. One
+  that fails, or is stopped, while the run only waits for another chat's reply takes nothing back.
 - An empty slot is not read as TAKEN while a permission prompt waits, or while a line it held is on its
-  way back.
+  way back, unless a turn has the line.
+- A say leaves the slot once its chat's file can be read. When it can't be, the beat fails and the next one
+  finds the say. It used to be lost: no turn ran, and the turn before it completed the ending.
+- A start drops a line that the process before it left. That is no longer taken for the retraction at an
+  overrun, behind which an empty slot proves nothing: such a run never saw its own line taken, and waited
+  for its window to close.
 - A configured line that is refused as a command ends the wait as soon as nothing is in flight, with the
   warning `run ending: the configured line was refused (<why>)` and no `completed`. No turn will ever act
   on it, so there is nothing to wait for.
@@ -29551,6 +29558,8 @@ after a crash.
 The proof. `tests/test_run_ending_own_turn.py`: a turn that crashed on the line, or ran out of steps; a
 chat turn, buffered and streamed, that did the work, crashed, was stopped or ran out of steps; two chats,
 where the other one's turn completes, fails, is still running, or takes the line itself, that also with
-the real loop; a refused line, the same line refused before the ending opened, and another line refused
-inside the window; the digest turn behind each kind of ending; and a line that a permission prompt held,
-which gets its own turn before the run ends.
+the real loop; a turn that fails behind a completed ending, whether or not a beat saw that one; a refused
+line, the same line refused before the ending opened, and another line refused inside the window; the
+digest turn behind each kind of ending; a line that a permission prompt held, which gets its own turn
+before the run ends, and one that a turn works on while such a prompt waits; a line that the process
+before left; and a chat that can't be read just as the line is taken.

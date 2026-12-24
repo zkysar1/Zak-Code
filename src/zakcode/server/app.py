@@ -1581,8 +1581,11 @@ def create_app(
         loop = getattr(agent, "loop", None)
         if getattr(loop, "session_started", False) is True:
             started_chats.add(session_id)
-        if run_ending_until is not None and _own_line() in getattr(loop, "taken_says", ()):
-            run_ending_chat = session_id
+        if run_ending_until is not None:
+            if _took_the_line(agent):
+                run_ending_chat = session_id
+            _check_run_ending_seen()
+            _check_run_ending_done(_ending_stop_reason())
         await _release_agent(agent)
 
     def _inbox_prompter(session_id: str) -> SayInboxPrompter:
@@ -3106,14 +3109,16 @@ def create_app(
     pending_resume = resume_turn
 
     async def _run_turn_for_say(
-        text: str, *, wakeup: bool = False, verbatim: bool = False, harness_line: bool = False
+        text: str,
+        *,
+        wakeup: bool = False,
+        verbatim: bool = False,
+        harness_line: bool = False,
+        session: Session | None = None,
     ) -> None:
         nonlocal restart_carry, run_ending_chat
-        sid = _current_session_id()
-        session: Session | None = None
-        if sid is not None:
-            with contextlib.suppress(SessionNotFound, SessionCorruptError, SessionVersionError):
-                session = resolved_store.load(sid)
+        if session is None:
+            session = _load_current_session()
         if session is None:
             session = Session(
                 cwd=str(resolved_settings.workspace_root),
@@ -3366,7 +3371,11 @@ def create_app(
             line, pending_resume = pending_resume, None
             await _run_turn_for_say(line, verbatim=True)
             return True
-        text = read_say(say_path(resolved_settings.workspace_root))
+        inbox = say_path(resolved_settings.workspace_root)
+        # The chat first. If its file can't be read just now this beat fails, and the next one
+        # still finds the say (ADR-0457).
+        session = _load_current_session() if say_pending(inbox) else None
+        text = read_say(inbox)
         harness_line = False
         if text is None:
             if _nudge_pending():
@@ -3386,7 +3395,7 @@ def create_app(
                     return False
                 await _run_turn_for_say(fired, wakeup=True)
                 return True
-        await _run_turn_for_say(text, harness_line=harness_line)
+        await _run_turn_for_say(text, harness_line=harness_line, session=session)
         return True
 
     # ── bounded runs ─────────────────────────────────────────────────────────────
@@ -3428,6 +3437,9 @@ def create_app(
     run_ending_written = False
     # Whether the line has been taken by some turn (read from the inbox).
     run_ending_taken = False
+    # How the turn that finished the ending ended, once one of the chat that took the line has. A
+    # later turn of that chat neither undoes nor renames it.
+    run_ending_finish: str | None = None
     # Whether a DONE condition has been observed: taken + completed stop_reason +
     # nothing in flight.
     run_ending_done = False
@@ -3724,11 +3736,15 @@ def create_app(
         an empty slot or a different say is the operator's traffic, not evidence that our line
         was read.  Nor is it while a permission prompt waits: the prompt reads its answer from
         the same slot, holds what is no answer, and puts it back once it is over (ADR-0457).
+        Then a turn that has the line has to tell.
         """
         nonlocal run_ending_taken
-        if run_ending_taken or run_ending_retracted or approvals_waiting or _REQUEUE_TASKS:
+        if run_ending_taken or run_ending_retracted:
             return
         if run_ending_until is None or not run_ending_written:
+            return
+        told = run_ending_chat is not None or any(map(_took_the_line, turn_agents.values()))
+        if (approvals_waiting or _REQUEUE_TASKS) and not told:
             return
         inbox = say_path(resolved_settings.workspace_root)
         if say_pending(inbox):
@@ -3743,6 +3759,10 @@ def create_app(
         run_ending_taken = True
         logger.info("run ending: taken after %.1fs", _run_ending_age())
 
+    def _took_the_line(agent: AgentLike | None) -> bool:
+        """Whether the turn that ``agent`` runs read our line between two of its steps."""
+        return _own_line() in getattr(getattr(agent, "loop", None), "taken_says", ())
+
     def _ending_stop_reason() -> str | None:
         """How the newest turn of the chat that took the line ended (ADR-0457)."""
         return turn_ends.get(run_ending_chat or _current_session_id() or "")
@@ -3752,16 +3772,20 @@ def create_app(
 
         DONE needs three conditions simultaneously:
         1. The line was TAKEN by some turn.
-        2. The last turn's ``stop_reason`` is ``completed``.
+        2. The last turn's ``stop_reason`` is ``completed``, or was: a later turn of the chat that
+           took the line takes nothing back while another chat's reply holds the run open.
         3. Nothing is in flight.
 
         Not once the wait is over: the digest turn that comes then is no part of the ending.
         """
-        nonlocal run_ending_done
+        nonlocal run_ending_done, run_ending_finish
         if run_ending_done or not run_ending_taken or run_ended.is_set():
             return
-        if last_stop_reason != "completed":
+        finish = run_ending_finish or last_stop_reason
+        if finish != "completed":
             return
+        # Kept only of the chat that took the line, not of the one that stands in for it.
+        run_ending_finish = finish if run_ending_chat is not None else None
         if inflight:
             return
         run_ending_done = True
@@ -3783,11 +3807,7 @@ def create_app(
         A PEEK, never a consume: reading the say (which deletes it) and writing a
         different one back would open a window in which the operator's say is lost.
         NEVER deletes a different pending say.
-
-        Remembers that it did: an empty slot after our own retraction is our doing, so the
-        boundary check that follows must not read it as the agent having taken the line.
         """
-        nonlocal run_ending_retracted
         inbox = say_path(resolved_settings.workspace_root)
         if not say_pending(inbox):
             return False
@@ -3799,7 +3819,6 @@ def create_app(
             return False
         with contextlib.suppress(OSError):
             inbox.unlink()
-        run_ending_retracted = True
         return True
 
     def _abandon_run_ending() -> None:
@@ -3807,8 +3826,13 @@ def create_app(
 
         Called at every overrun site so a say the host never took does not survive the
         run and confuse the next boot.
+
+        Remembers that it did: an empty slot after our own retraction is our doing, so the
+        boundary check that follows must not read it as the agent having taken the line.
         """
+        nonlocal run_ending_retracted
         if _retract_own_line():
+            run_ending_retracted = True
             logger.info("run ending: retracted the configured line (never taken)")
 
     def _keep_beating() -> bool:
