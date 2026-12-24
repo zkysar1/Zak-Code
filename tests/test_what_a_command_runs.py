@@ -17,16 +17,19 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from zakcode.agent import recipe
 from zakcode.agent.loop import AgentLoop
 from zakcode.agent.recipe import (
     _LEFT_OUT,
     RecipeCursor,
     _executed_targets,
+    _names_in,
     _runs_test_suite,
     _shell_write_targets,
     _suite_run_is_green,
@@ -1237,6 +1240,33 @@ def test_the_count_of_the_tests_alone_is_enough_where_it_was(line: str) -> None:
     # One of these counts is whole, the other is not.
     both = f"{line}\n\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total"
     assert not _suite_run_is_green("npx jest 2>&1 | tail -9", both)
+
+
+@pytest.mark.parametrize("command", ["python3 - <<'E'\nx = '{}'\nE", "$X <<< {}; $X {}"])
+def test_a_picture_in_a_command_holds_nothing_up(command: str) -> None:
+    """A word of 200,000 letters takes as long as 50,000 short ones, not a minute."""
+    cursor = RecipeCursor(enabled=True)
+    for name, arguments in (
+        ("write_file", {"path": "a.py"}),
+        ("bash", {"command": command.replace("{}", "QUJD" * 50_000)}),
+    ):
+        start = time.perf_counter()
+        call = ToolCall(id=name, name=name, arguments=arguments)
+        cursor.observe([call], [ToolResultBlock(tool_use_id=name, output="")])
+        assert time.perf_counter() - start < 10
+
+
+def test_a_long_script_is_searched_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "go.sh").write_text('$X "$Y"\n' * 500 + "./a.sh\n", encoding="utf-8")
+    searched = []
+
+    def search(text: str, base: str) -> tuple[set[str], bool]:
+        searched.append(len(text))
+        return _names_in(text, base)
+
+    monkeypatch.setattr(recipe, "_names_in", search)
+    assert _after("bash go.sh", tmp_path).already_ran("a.sh")
+    assert sum(size > 3000 for size in searched) == 1
 
 
 def test_the_start_of_a_long_text_does_not_say_that_nothing_was_tested() -> None:
