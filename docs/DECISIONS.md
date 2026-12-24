@@ -29720,9 +29720,19 @@ Decision.
 
 1. A prompt that finds the interrupt file sets the Stop of its say turn, and waits to be cancelled with it.
    The answers `y`, `a`, `n`, a timeout and a prompt outside a say turn are as before: they decide one call.
+   Amended 2026-12-23: a prompt of a `POST /chat` turn that finds the file sets the Stop of the say turn at
+   work too, which the file is for. A second request that comes while the first one still ends the say turn
+   goes with it: left on disk, it was the "no" of the next chat turn's first prompt, which nobody gave. One
+   that comes later still finds no turn to stop. A chat turn that starts then removes the file, as a say
+   turn always did, unless a say turn or another process's turn is at work, whose stop it is.
 2. An ending whose window closed sets the Stop of every turn in flight, from both places that can notice it,
    as the cap does since ADR-0446. A window of no length still bounds nothing: `/run/stop` with no ending
    configured, or with a zero reserve, lets the turn in flight finish.
+   Amended 2026-12-23: the Stops are set before the file is written. On a full disk the write fails, and
+   the turn went on past the window and past the cap. The ending's own line is written before either of
+   them. A disk that does not take it now counts as an inbox that is full: the line is tried again at each
+   beat, and the window closes with or without it. The error used to end the watcher or the consumer's loop,
+   and with it the run's end, and `/run/stop` answered 500.
 3. `POST /run/stop` and the spend gate's soft trip name an ending only when nothing has named it yet. The
    answer gives the reason that stands.
 4. When the consumer's loop has left, an interrupt file that is still on disk is removed. The turn it was for
@@ -29737,9 +29747,14 @@ Left open. The cap that lands between two beats of a window something else opene
 `duration_cap`, where the watcher leaves the first name. The run is over either way, and a run whose time is
 spent stays ended across a restart under that name. A stop of the process (ADR-0322) still does not set the
 Stop of a chat turn. Neither does the file reach a chat turn that waits on a permission: there it still
-decides that one call, as `POST /interrupt` with no chat named always has.
+decides that one call, as `POST /interrupt` with no chat named always has. A chat turn that is at work when
+the run wraps up holds the run until the window closes, which ends it. One that is posted only then, in the
+beat before the run leaves its loop or during the digest, is bounded by nothing: the run ends without it, and
+the server waits for it before it exits.
 
 The proof. `tests/test_a_stop_ends_the_turn.py`: a stop at a prompt through each of its writers, with a stand-in
 for the loop that ends only when it is cancelled, and with the real one; a "no" that is only a no; the closed
-window through each door and with each clock alone; a stop without a window; no interrupt left behind; and the
-second stop after each kind of first one, up to the restart.
+window through each door and with each clock alone; a stop without a window; no interrupt left behind; the
+second stop after each kind of first one, up to the restart; a stop asked for twice, while the turn ends and
+after it; a chat that starts while the file is meant for another turn; a chat's prompt that finds the file while
+a say turn works; and a disk that takes no file, for good and for a while.
