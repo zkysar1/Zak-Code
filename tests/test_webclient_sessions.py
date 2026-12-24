@@ -11,7 +11,8 @@ These run the page's OWN script under node against a REAL loopback server, as
 test_webclient_bus_epoch.py does, and drive it over stdin: CLICK presses a button by id, CHAT opens
 the n-th chat in the list, TYPE and SEND write and send a message, OFFLINE and ONLINE take the
 page's watch connection down and up, HOLD keeps the page's next GET of a path waiting until
-RELEASE sends it, and SNAP reports what is drawn.
+RELEASE sends it, TICK lets the page's repeating timers come round (they don't by themselves
+here), and SNAP reports what is drawn.
 """
 
 from __future__ import annotations
@@ -93,6 +94,8 @@ process.stdin.on("data", (chunk) => {
       __act(() => { document.getElementById("input").value = arg; });
     } else if (cmd === "SEND") {
       __act(() => document.getElementById("send").onclick());
+    } else if (cmd === "TICK") {
+      __act(() => { for (const fire of __repeating) fire(); });  // the page's timers come round
     } else if (cmd === "HOLD") {
       __hold = arg;
       __say({ ok: true });
@@ -264,7 +267,12 @@ def test_an_old_chat_opened_from_the_list_is_drawn_and_the_next_message_continue
             snap = page.settle(6)
             assert _spoken(snap)[4:] == [("user", "and four"), ("assistant", "echo and four")]
             assert snap["errs"] == []
-            # The turn saved the chat, so the list asked for after it puts the chat on top.
+            # The page asks for the list when the turn's end arrives. The server saves the chat just
+            # after it has sent that end, so this list can still have the old order. The page asks
+            # again every 10 s, and its next list puts the chat on top.
+            assert "/sessions/recent" in snap["trace"][snap["trace"].index("/say") :]
+            page._wait_for(lambda _: _spoken_count(base, old) == 6, 15)
+            _act(page, "TICK")
             snap = page._wait_for(
                 lambda s: s["chats"][:1] == [{"title": "one", "current": True}], 15
             )

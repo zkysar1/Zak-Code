@@ -36,7 +36,7 @@ CI runs these on Python 3.11–3.13; run them locally first:
 uv run ruff check .          # lint
 uv run ruff format .         # format (CI checks formatting)
 uv run mypy                  # type check
-uv run pytest                # tests
+uv run poe test              # tests, in eight workers as in CI
 ```
 
 New behavior ships with tests. Prefer small, reviewable changes with clear names.

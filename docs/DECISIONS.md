@@ -29920,3 +29920,56 @@ window through each door and with each clock alone; a stop without a window; no 
 second stop after each kind of first one, up to the restart; a stop asked for twice, while the turn ends and
 after it; a chat that starts while the file is meant for another turn; a chat's prompt that finds the file while
 a say turn works; and a disk that takes no file, for good and for a while.
+
+## ADR-0466: the test suite runs in eight workers, a whole test file to each
+
+Status: accepted. 2026-12-24. Replaces what ADR-0349 says about pytest-xdist under "considered and not
+done". The time bounds of ADR-0349 stay.
+
+Context. A pull request waits for its slowest check. That was the Windows test job: 18 to 24 minutes, median
+21.6. The three Linux jobs took 12 to 18 (the last 12 green runs, 24 December). One process ran all 9,502
+tests one after the other, on runners with four CPUs. ADR-0349 left a parallel run out for two reasons: it
+adds a dependency, and nobody had shown that the tests can run side by side.
+
+The pytest step on GitHub's runners, with the same tests:
+
+| | one process | 4 workers | 8 workers |
+|---|---|---|---|
+| Windows, Python 3.11 | 1,208 s | 434 s | 273 s |
+| Linux, Python 3.11, with coverage | 883 s | 322 s | 247 s |
+
+Decision.
+
+1. CI's two pytest steps, `uv run poe test` (so `uv run poe check` too) and `uv run poe cov` run
+   `pytest -q -n 8 --dist loadfile --max-worker-restart=0`. pytest-xdist joins the dev tools. It is eight
+   workers and not one for each CPU because most of a test's time is waiting: for a process it started, for a
+   loopback server, for a time limit it checks.
+2. `--dist loadfile` keeps a file's tests together, in order, in one worker. They may go on sharing things.
+   Two files may not: `docs/TESTING.md` says what that rules out.
+3. `--max-worker-restart=0` lets a test that hangs end the run, as it did before. pytest-timeout ends such a
+   test by ending its process, which is now a worker. By default xdist starts another worker and hands it the
+   same file, so the test hangs again: 33 times 120 s with eight workers.
+4. `faulthandler_timeout = 100`: pytest itself writes the stack of every thread to the log 20 s before the
+   limit. pytest-timeout's own dump goes to the worker's output, which nobody sees.
+5. A plain `pytest` still runs in one process. That is quicker for one file, and `--pdb` and `-s` need it.
+
+Considered and not done.
+
+- Splitting the suite over more jobs. The names of the four test jobs are required checks, so each would need
+  a last job that collects its parts, and every part would repeat the setup. Workers need neither.
+- `--dist worksteal`, which moves single tests between workers. A hang costs less there: the other tests still
+  run. But a test that leans on an earlier one in its file would then fail only now and then.
+- One worker for each CPU (`-n auto`). It takes 30 % longer on Linux and 60 % longer on Windows.
+
+The proof. On a scratch branch, one test that fails and one that hangs turned all four jobs red, in 5 to 7
+minutes. Each log names both tests and shows where the second one hung. The suite had 9,502 tests and now has
+9,504: `tests/test_suite_runs_side_by_side.py` adds two, and both fail without this change.
+
+One test needed a repair: `test_an_old_chat_opened_from_the_list_is_drawn_and_the_next_message_continues_it`
+failed in one of the first six jobs with eight workers. The page asks for its chat list when the end of a turn
+arrives, and the server saves the chat just after it has sent that end. On a busy machine the list came back
+in its old order. The page asks again every 10 s, which the test never let happen. Now it does. With the save
+held back by 0.3 s, the test failed every time before the repair and passes after it.
+
+Not verified: the suite on a machine with less than 16 GB of memory. On one with 16 GB, the eight workers and
+the programs their tests start took 4.6 GB at most.
