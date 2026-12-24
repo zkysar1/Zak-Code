@@ -221,6 +221,19 @@ def resolve_pinned_url(url: str) -> tuple[str, dict[str, str], dict[str, Any]]:
     return connect_url, {"Host": host_header}, extensions
 
 
+def refuse_encoded_body(headers: Any) -> None:
+    """Raise :class:`BlockedUrlError` when a response says that its body is encoded.
+
+    The readers ask for ``Accept-Encoding: identity`` and read the body as it was sent
+    (``aiter_raw``). A server may encode it all the same; those bytes are not the document.
+    """
+    encoding = str(headers.get("content-encoding") or "")
+    if any(part.strip().lower() not in ("", "identity") for part in encoding.split(",")):
+        raise BlockedUrlError(
+            "the server sent an encoded body although an unencoded one was asked for"
+        )
+
+
 async def fetch_json_capped(
     httpx: Any,
     method: str,
@@ -243,9 +256,10 @@ async def fetch_json_capped(
         client.stream(method, url, headers=headers, **kwargs) as resp,
     ):
         resp.raise_for_status()
+        refuse_encoded_body(resp.headers)
         chunks: list[bytes] = []
         total = 0
-        async for chunk in resp.aiter_bytes(chunk_size=64 * 1024):
+        async for chunk in resp.aiter_raw(chunk_size=64 * 1024):
             chunks.append(chunk)
             total += len(chunk)
             if total > max_bytes:

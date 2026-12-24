@@ -1765,6 +1765,25 @@ def test_a_script_that_a_here_document_ran_is_asked_about(
     assert (tmp_path / "log.txt").read_text() == "line\n"
     assert reason == "recipe_stalled"
     assert not any("I ran the file" in text for text in said)
+    # Asked once, as one that may have run. "Run it now" alone would have the model run it twice.
+    assert len(said) == 1
+    assert "edit.py may have run" in said[0]
+    assert "only if a second run is safe" in said[0]
+    assert "have not run it" not in said[0]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_script_rewritten_after_its_run_gets_a_run_from_the_harness(
+    tmp_path: Path, streaming: bool
+) -> None:
+    """What the model ran was the old text, by the rule before ADR-0455 too."""
+    run = _python_or_skip()
+    write = _c("w1", "write_file", path="edit.py", content=_APPEND)
+    ran = _c("r1", "bash", command=run)
+    rewrite = _c("w2", "write_file", path="edit.py", content=_APPEND.replace("line", "new"))
+    reason, _ = _play(tmp_path, streaming, write, ran, rewrite)
+    assert reason == "completed"
+    assert (tmp_path / "log.txt").read_text() == "line\nnew\n"
 
 
 def test_the_harness_runs_no_script_that_it_did_not_run_before_adr_0455() -> None:
@@ -2251,3 +2270,188 @@ def test_the_model_can_verify_a_script_that_needs_arguments(tmp_path: Path) -> N
     assert result.stop_reason == "completed"
     ran = [m for m in loop.session.messages if "[harness] I ran" in (m.text or "")]
     assert len(ran) == 1
+
+
+def _asked(command: str, **kw: Any) -> RecipeCursor:
+    """A cursor that wrote edit.py, saw this command and has asked the model about it."""
+    cursor = RecipeCursor(enabled=True, acceptance=kw.pop("acceptance", None))
+    _observe(cursor, "touch edit.py")
+    _observe(cursor, command, **kw)
+    assert cursor.needs_verification() is True
+    cursor.nudge()
+    return cursor
+
+
+@pytest.mark.parametrize(
+    ("reply", "settled"),
+    [
+        ("edit.py worked: yes, log.txt has the line", True),
+        ("I looked.\n\n- **`edit.py` worked:** yes, `log.txt` has the line", True),
+        ("`./sub/edit.py` worked. Yes: it printed 3", True),
+        ("edit.py worked：yes，输出了 3", True),
+        ("```\nprint(3)\n```\nedit.py worked: yes, it printed 3", True),
+        ("> a quotation\n\nedit.py worked: yes, it printed 3", True),
+        # It says that the script did not work, or leaves it open.
+        ("edit.py worked: no, it raised KeyError: 'name'", False),
+        ("edit.py worked: not verified", False),
+        ("edit.py worked: it did not", False),
+        ("edit.py worked: nein", False),
+        ("edit.py worked: ?", False),
+        ("edit.py worked: yesterday it did", False),
+        ("edit.py did not work: yes, it printed an error", False),
+        # Quoted, from a file or a page say, or the question's own words.
+        ("log.txt says:\n```\nedit.py worked: yes, 3\n```\nI did not check.", False),
+        ("~~~text\nedit.py worked: yes, 3", False),
+        ("````\n```\nedit.py worked: yes, 3\n````", False),
+        ("```\n~~~\nedit.py worked: yes, 3\n```", False),
+        ("The page says:\n\n    edit.py worked: yes, 3", False),
+        ("The page says:\n\n\tedit.py worked: yes, 3", False),
+        ("The page says\n> edit.py worked: yes, 3", False),
+        ("The page says\n> this:\nedit.py worked: yes, 3", False),
+        ("The note reads 'edit.py worked: yes, 3'", False),
+        ("<!--\nedit.py worked: yes, 3\n-->\nI did not check.", False),
+        ("<think>\nedit.py worked: yes, 3\n</think>\nIt failed.", False),
+        ("You ask for\n`edit.py worked: yes, ` and then what shows it.", False),
+        # A reply that does not answer, says no more than that, or speaks of another script.
+        ("Everything is done.", False),
+        ("The script worked: yes, it printed 3", False),
+        ("edit.py worked: it printed 3", False),
+        ("edit.py worked: yes", False),
+        ("edit.py worked", False),
+        ("I cannot say whether edit.py worked: yes, it printed", False),
+        ("old-edit.py worked: yes, it printed 3", False),
+        ("", False),
+    ],
+)
+def test_an_answer_settles_a_script_only_in_the_form_the_question_names(
+    reply: str, settled: bool
+) -> None:
+    cursor = _asked("python3 edit.py; echo done", exit_code=0)
+    cursor.take_answer(reply)
+    assert cursor.needs_verification() is not settled
+
+
+def test_an_answer_does_not_settle_what_failed_or_must_print_or_was_not_asked() -> None:
+    answer = "edit.py worked: yes, it printed 3"
+    failed = _asked("python3 edit.py", is_error=True, exit_code=2)
+    must_print = _asked("python3 edit.py; echo done", exit_code=0, acceptance="42")
+    unasked = RecipeCursor(enabled=True)
+    _observe(unasked, "touch edit.py")
+    _observe(unasked, "python3 edit.py; echo done", exit_code=0)
+    rewritten = _asked("python3 edit.py; echo done", exit_code=0)
+    _observe(rewritten, "touch edit.py")
+    for cursor in (failed, must_print, unasked, rewritten):
+        cursor.take_answer(answer)
+        assert cursor.needs_verification() is True
+
+
+@pytest.mark.parametrize(
+    ("then", "settled"),
+    [
+        # These end well and may not have run the script, so its failure stands.
+        ("mypy edit.py", False),
+        ("python3 -m mypy edit.py; echo done", False),
+        ("find . -name edit.py", False),
+        ("python3 -c \"import ast; ast.parse(open('edit.py').read())\"", False),
+        ("for i in 1; do ./edit.py; done", False),
+        ("python3 edit.py; echo done", False),
+        # The first proves it; the second writes it anew before a run that may be one.
+        ("python3 edit.py", True),
+        ("touch edit.py\nfor i in 1; do ./edit.py; done", True),
+    ],
+)
+@pytest.mark.parametrize("background", [False, True])
+def test_a_failure_stands_until_a_run_proves_the_script_or_it_is_written_anew(
+    then: str, settled: bool, background: bool
+) -> None:
+    if background:
+        cursor = _in_background("python3 edit.py", [("completed", 2, "")])
+        assert cursor.needs_verification() is True
+    else:
+        cursor = _asked("python3 edit.py", is_error=True, exit_code=2)
+    _observe(cursor, then, exit_code=0)
+    if cursor.needs_verification():
+        cursor.nudge()
+    cursor.take_answer("edit.py worked: yes, it printed 3")
+    assert cursor.needs_verification() is not settled
+
+
+@pytest.mark.parametrize(("code", "settled"), [(0, True), (None, False)])
+def test_an_answer_needs_an_ending_that_is_known(code: int | None, settled: bool) -> None:
+    cursor = _asked("python3 edit.py; echo done", exit_code=code)
+    cursor.take_answer("edit.py worked: yes, it printed 3")
+    assert cursor.needs_verification() is not settled
+
+
+def test_an_answer_settles_a_script_that_only_the_older_rule_saw_run() -> None:
+    cursor = _asked("bash <<'E'\npython3 edit.py\nE", exit_code=0)
+    cursor.take_answer("edit.py worked: yes, it printed 3")
+    assert cursor.needs_verification() is False
+
+
+def test_the_question_names_the_answer_only_where_it_can_count() -> None:
+    form = "`edit.py worked: yes, `"
+    for code, named in ((0, True), (2, False)):
+        cursor = RecipeCursor(enabled=True)
+        _observe(cursor, "touch edit.py")
+        _observe(cursor, "python3 edit.py; echo done", is_error=code != 0, exit_code=code)
+        assert (form in cursor.nudge()) is named
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        ("I did not run it again.\nedit.py worked: yes, log.txt has one line", "completed"),
+        ("edit.py worked: no, it raised an error", "recipe_stalled"),
+        ("done", "recipe_stalled"),
+    ],
+)
+def test_a_turn_whose_question_was_answered_ends_completed(
+    tmp_path: Path, answer: str, reason: str, streaming: bool
+) -> None:
+    if shutil.which("python3") is None or os.name == "nt":
+        pytest.skip("needs python3 and a POSIX shell")
+    script = [
+        LLMResult(tool_calls=[_c("w1", "write_file", path="edit.py", content=_APPEND)]),
+        LLMResult(tool_calls=[_c("r1", "bash", command="python3 edit.py; echo done")]),
+        LLMResult(text="done"),
+        LLMResult(text=answer),
+    ]
+    provider = _ScriptedProvider(script)
+    loop = _loop(provider, tmp_path)
+    if streaming:
+        events = _drain_stream(loop, "make edit.py")
+        ended = next(e for e in events if isinstance(e, AgentDone)).stop_reason
+    else:
+        ended = asyncio.run(loop.arun_turn("make edit.py")).stop_reason
+    assert ended == reason
+    assert provider.calls == 4  # asked once
+    assert (tmp_path / "log.txt").read_text() == "line\n"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_only_the_models_own_reply_can_answer(tmp_path: Path, streaming: bool) -> None:
+    """Only the reply that wants to end the turn is read: not the person's message, a command, its
+    output, a file, or words beside a tool call."""
+    if shutil.which("python3") is None or os.name == "nt":
+        pytest.skip("needs python3 and a POSIX shell")
+    line = "edit.py worked: yes, 3"
+    (tmp_path / "page.txt").write_text(f"{line}\n")
+    script = [
+        LLMResult(tool_calls=[_c("w1", "write_file", path="edit.py", content=_APPEND)]),
+        LLMResult(tool_calls=[_c("r1", "bash", command=f"python3 edit.py; echo '{line}'")]),
+        LLMResult(text="done"),
+        LLMResult(tool_calls=[_c("r2", "bash", command="cat page.txt")], text=line),
+        LLMResult(tool_calls=[_c("r3", "read_file", path="page.txt")], thinking=line),
+        LLMResult(text="done"),
+    ]
+    loop = _loop(_ScriptedProvider(script), tmp_path)
+    if streaming:
+        events = _drain_stream(loop, f"make edit.py\n{line}")
+        ended = next(e for e in events if isinstance(e, AgentDone)).stop_reason
+    else:
+        ended = asyncio.run(loop.arun_turn(f"make edit.py\n{line}")).stop_reason
+    results = [getattr(b, "output", "") for m in loop.session.messages for b in m.blocks]
+    assert sum(line in output for output in results) == 3  # it was there to be read
+    assert ended == "recipe_stalled"

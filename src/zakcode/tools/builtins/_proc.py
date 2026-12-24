@@ -22,6 +22,7 @@ from typing import Any
 from zakcode._launch_env import pin_grant
 from zakcode._subprocess import (
     CommandTimeout,
+    bash_argument,
     create_group_subprocess_exec,
     create_group_subprocess_shell,
     find_bash,
@@ -156,7 +157,9 @@ async def run_capturing(
         # resolve) without zakcode learning any domain layout.
         bash = find_bash()
         if bash is not None:
-            proc = await create_group_subprocess_exec(bash, "-c", shell_command, **spawn_kwargs)
+            proc = await create_group_subprocess_exec(
+                bash, "-c", bash_argument(shell_command), **spawn_kwargs
+            )
         else:
             proc = await create_group_subprocess_shell(shell_command, **spawn_kwargs)
     else:

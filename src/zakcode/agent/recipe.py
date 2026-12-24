@@ -938,6 +938,49 @@ def resolve_run_command(path: str) -> str | None:
     return None
 
 
+#: How a command stands (``_note_runs``) when nothing in its ending speaks against the script.
+_ENDED_WELL = frozenset({"ended with exit code 0", "ended without an error"})
+
+
+#: What a reply may hold that is not said to the reader: a span of reasoning, a comment.
+_UNSAID_RE = re.compile(r"(?s)<think>.*?(?:</think>|\Z)|<!--.*?(?:-->|\Z)")
+_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+
+
+def _own_lines(text: str) -> list[str]:
+    """The lines of a reply that are the model's own words, not a code block or a quotation."""
+    lines: list[str] = []
+    fence = ""  # the run of marks that opened the code block we are in
+    quoted = False
+    for line in _UNSAID_RE.sub("", text).splitlines():
+        mark = _FENCE_RE.match(line)
+        if fence:
+            if mark and mark[1].startswith(fence) and not mark[2].strip():
+                fence = ""
+            continue
+        if mark:
+            fence = mark[1]
+            continue
+        # A quotation goes on until an empty line, with or without its mark.
+        quoted = line.lstrip().startswith(">") or (quoted and bool(line.strip()))
+        if not quoted and not line.expandtabs(4).startswith("    "):
+            lines.append(line)
+    return lines
+
+
+def _says_it_worked(text: str, base: str) -> bool:
+    """Whether a line of the reply reads ``<script> worked: yes, <what shows it>``.
+
+    Bold and code marks do not matter, and a full stop or a full-width mark will do for the colon:
+    models write them now and then. The question's own words are no answer.
+    """
+    said = (
+        rf"[\s-]*(?:\S*/)?{re.escape(base)}\s+worked\s*[:.：。]\s*yes\b"
+        r"(?!\W*and then what shows it)\W*\w"
+    )
+    return any(re.match(said, re.sub(r"[*`]", "", line), re.I) for line in _own_lines(text))
+
+
 class RecipeCursor:
     """Per-turn 'verify what you wrote before finishing' gate (see the module docstring)."""
 
@@ -969,6 +1012,8 @@ class RecipeCursor:
         #: model is told of the last one: its text and how it stands.
         self._ran: dict[str, tuple[str, str]] = {}
         self._asked: set[str] = set()  # those of them the model has been asked about since
+        #: Those that failed as they now are. Only a run that proves them or a new text ends that.
+        self._failed: set[str] = set()
         #: What the gate counted as run before ADR-0455, kept by that rule alone. It proves nothing
         #: here. It bounds the harness: see :meth:`unrun_target`.
         self._counted_before: set[str] = set()
@@ -1137,6 +1182,8 @@ class RecipeCursor:
                 ran[base] = (shown[-1], stands)
         self._ran |= ran
         self._asked -= set(ran)
+        if result.is_error:
+            self._failed |= set(ran)
         return set(ran)
 
     def _count_as_before(self, command: str, output: str) -> None:
@@ -1160,6 +1207,7 @@ class RecipeCursor:
         self._verified.discard(base)
         self._ran.pop(base, None)
         self._asked.discard(base)
+        self._failed.discard(base)
         for task_id, (_, executed, first) in self._background.items():
             self._background[task_id] = (None, executed - {base}, first - {base})
 
@@ -1188,6 +1236,8 @@ class RecipeCursor:
                     self._ran.pop(base, None)
                 elif base in self._ran and code is not None:
                     self._ran[base] = (self._ran[base][0], f"ended with exit code {code}")
+                    if code != 0:
+                        self._failed.add(base)
             if status != "completed" or code == 0:
                 self._credit(command, executed - never, output)
 
@@ -1333,6 +1383,28 @@ class RecipeCursor:
                 return path
         return None
 
+    def _may_vouch(self, base: str) -> bool:
+        """Whether the model's word can settle ``base``: its last command ended without an error.
+
+        Not once it has failed as it now is: a later command may only have looked at it. And not
+        where the turn demands an exact output, which only a run shows.
+        """
+        return (
+            self.acceptance is None
+            and base not in self._failed
+            and self._ran.get(base, ("", ""))[1] in _ENDED_WELL
+        )
+
+    def take_answer(self, text: str) -> None:
+        """Read the reply that wants to end the turn for the answer that :meth:`nudge` asks for.
+
+        A script the model was asked about counts once the reply says, on a line of its own, that it
+        worked and what shows it (ADR-0455). Any other reply leaves it unverified.
+        """
+        for base in self._asked - self._verified:
+            if self._may_vouch(base) and _says_it_worked(text, base):
+                self._verified.add(base)
+
     def consume_attempt(self) -> None:
         """Count one verification attempt (e.g. a harness-issued run) toward the cap."""
         self.nudges += 1
@@ -1394,6 +1466,11 @@ class RecipeCursor:
                 f"{self._run_hint(target)}, with nothing after it. If a second run would repeat a "
                 "change, do not run it: check its result instead."
             )
+            if self._may_vouch(base):
+                message += (
+                    " If it did work, say so in your answer, on a line of its own: "
+                    f"`{base} worked: yes, ` and then what shows it."
+                )
         else:
             message = (
                 "You created or edited a runnable script but have not run it successfully yet. "
