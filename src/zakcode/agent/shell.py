@@ -31,6 +31,12 @@ class Step(NamedTuple):
     proven: bool
     #: The text of its here-document or here-string.
     reads: str = ""
+    #: The commands that what it prints goes through: ``tail -5`` for ``a | tail -5``.
+    into: tuple[tuple[str, ...], ...] = ()
+    #: The files that this ends in, and as ``$x`` the variables: ``x=$(a)``.
+    writes: tuple[str, ...] = ()
+    #: Whether it may run more than once, or never: in a loop, or in a function.
+    again: bool = False
 
 
 #: What may stand in front of a command, runs it as it is and ends with its exit status, with those
@@ -74,12 +80,18 @@ _ENDS = frozenset(("word", end) for end in ("then", "elif", "else", "do", *_COMP
 
 _REDIRECT = re.compile(r"(?:\d*|\*)(?:<<<|<<-?|<>|<&|<|>>|>&|>\||>)|&>>?")
 #: What the word behind a redirect is. Without one it is a word of the command.
-_GIVES = {"": "word", "<": "input", "<<": "opened", "<<-": "opened", "<<<": "string"}
+_GIVES = {
+    "": "word",
+    **dict.fromkeys(("<<", "<<-"), "opened"),
+    **dict.fromkeys((">", ">>", ">|", "&>", "&>>"), "output"),
+    "<": "input",
+    "<<<": "string",
+}
 _OPERATOR = re.compile(r"&&|\|\||\|&|;+|[|&()\n]")
 _SUBSTITUTIONS = ("$(", "<(", ">(")
 
 _POWERSHELLS = frozenset({"powershell", "pwsh"})
-_SHELLS = _POWERSHELLS | {"bash", "dash", "ksh", "sh", "zsh"}
+SHELLS = _POWERSHELLS | {"bash", "dash", "ksh", "sh", "zsh"}
 #: Other programs that run what they read when they are given no script.
 _READERS = frozenset({"node", "py", "python", "python3", "ruby"})
 #: PowerShell's options whose value is the next word. ``-ep`` and ``-Exec`` are one of them.
@@ -121,10 +133,10 @@ def _bare(word: str) -> str:
 
 
 def _pieces(command: str) -> Iterator[tuple[str, int, int]]:
-    """The words, the operators, the files read by ``<``, the text behind ``<<<`` and the
-    here-documents of ``command``, each with where it starts and ends. Of a here-document that is
-    its ending where it is opened, and later its text and the line that ends it. Other redirects,
-    comments and blanks are left out."""
+    """The words, the operators, the files that ``<`` reads and ``>`` writes, the text behind
+    ``<<<`` and the here-documents of ``command``, each with where it starts and ends. Of a
+    here-document that is its ending where it is opened, and later its text and the line that ends
+    it. Other redirects, comments and blanks are left out."""
     at = 0
     redirect = ""  # whose file, or ending, is the next word
     endings: list[tuple[str, bool]] = []  # of the here-documents opened on this line
@@ -182,7 +194,7 @@ def without_texts(command: str) -> str:
 
 def runs_a_shell(command: str) -> bool:
     """Whether a word of ``command`` is a shell, which may run what a here-document holds."""
-    return any(_name(word) in _SHELLS for step in steps(command) for word in step.words)
+    return any(_name(word) in SHELLS for step in steps(command) for word in step.words)
 
 
 def steps(command: str) -> list[Step]:
@@ -209,6 +221,39 @@ def steps(command: str) -> list[Step]:
             if step.words[0] == "exec":
                 step = Step(behind_the_front(step.words[1:]) or step.words, step.proven)
             return [*found[:i], step, *_unproven(found[i + 1 :])]  # `exit 0; pytest`
+    return found
+
+
+def in_substitutions(command: str) -> list[Step]:
+    """The commands in the ``$(...)``, ``<(...)`` and backticks of a command's words, and of a
+    here-document whose ending is not quoted."""
+    found: list[Step] = []
+    given: list[str] = []
+    is_text: list[bool] = []  # for each here-document, whether nothing in it is filled in
+    try:
+        for kind, start, end in _pieces(command):
+            word = command[start:end]
+            if kind == "opened":
+                is_text.append(not set("'\"\\").isdisjoint(word))
+            elif kind == "text":
+                word = "" if is_text.pop(0) else re.sub("['\"]", " ", word)
+            given.append(word)
+        for word in given:
+            at, quoted = 0, False
+            while at < len(word):
+                start, opening = at, word[at : at + 2] if word[at] in "$<>" else word[at]
+                if opening in (*_SUBSTITUTIONS, "`"):
+                    at = _past(word, at)
+                    inner = word[start + len(opening) : at - 1]
+                    fills = re.match(r"(\w+)=", word)
+                    found += _writing(steps(inner), [f"${fills[1]}"] if fills else [])
+                    found += in_substitutions(inner)
+                elif opening == "\\" or (opening == "'" and not quoted):
+                    at = _past(word, at)
+                else:
+                    at, quoted = at + 1, quoted != (opening == '"')
+    except (IndexError, RecursionError):
+        pass  # what follows cannot be read
     return found
 
 
@@ -241,9 +286,22 @@ def _until(pending: _Pieces, closing: tuple[str, str] | None) -> list[Step]:
         found = _unproven(found) + _list(pending, outermost=closing is None)
         if pending and pending.popleft() == closing:
             break
-    while pending and pending[0][0] in ("input", "script"):  # `{ a; b; } < file`
-        pending.popleft()
+    while pending and pending[0][0] in ("input", "output", "script"):  # `{ a; b; } < file`
+        kind, text = pending.popleft()
+        if kind == "script":
+            found = [step if step.reads else step._replace(reads=text) for step in found]
+        elif kind == "output":
+            found = _writing(found, [_bare(text)])
+        else:  # `while read x; do a; done < file`
+            found = [
+                step._replace(words=[*step.words, _bare(text)]) if step.words[0] == "read" else step
+                for step in found
+            ]
     return found
+
+
+def _writing(found: list[Step], files: list[str]) -> list[Step]:
+    return [step._replace(writes=(*step.writes, *files)) for step in found]
 
 
 def _list(pending: _Pieces, *, outermost: bool) -> list[Step]:
@@ -290,20 +348,30 @@ def _pipe(pending: _Pieces) -> list[Step]:
     turned = bool(pending) and pending[0] == ("word", "!")
     if turned:
         pending.popleft()
-    found = _command(pending)
+    stages = [_command(pending)]
     while _next_is(pending, "|", "|&"):
         pending.popleft()
-        given, found = found, _command(pending)
+        given, found = stages[-1], _command(pending)
         if len(given) == len(found) == 1:
             (program, *files), words = given[0].words, found[0].words
             shell, text = _runs_what_it_reads(words), printed(given[0])
             one_file = _name(program) == "cat" and len(files) == 1 and not text
             if shell and text:  # as in `bash <<E`
-                found += _run_by_a_shell(words, text)
+                found += _writing(_run_by_a_shell(words, text), list(found[0].writes))
+            elif text and _name(words[0]) == "tee":  # `cat <<E | tee x | bash`
+                found = [found[0]._replace(reads=text)]
             elif one_file and (shell or _name(words[0]) in _READERS):  # as in `bash < a.sh`
                 found = [found[0]._replace(words=words + files)]
-        found = _unproven(given) + found
-    return _unproven(found) if turned else found
+        stages.append(found)
+    whole: list[Step] = []
+    into: tuple[tuple[str, ...], ...] = ()
+    writes: list[str] = []
+    for stage in reversed(stages):
+        given = [step._replace(into=step.into + into) for step in stage]
+        whole = _writing(given if stage is stages[-1] else _unproven(given), writes) + whole
+        into = tuple(tuple(step.words) for step in stage) + into
+        writes = [file for step in stage for file in step.writes] + writes
+    return _unproven(whole) if turned else whole
 
 
 def printed(step: Step) -> str:
@@ -322,8 +390,8 @@ def _command(pending: _Pieces) -> list[Step]:
         return _until(pending, ("operator", ")"))
     if pending and pending[0][0] == "word" and pending[0][1] in _COMPOUNDS:
         return _compound(pending)
-    words: list[str] = []
-    inputs: list[str] = []
+    given: dict[str, list[str]] = {"word": [], "input": [], "output": []}
+    words = given["word"]
     script: str | None = None
     while pending and (pending[0][0] != "operator" or (words and _next_is(pending, "("))):
         kind, text = pending.popleft()
@@ -331,22 +399,22 @@ def _command(pending: _Pieces) -> list[Step]:
             script = text
             continue
         if kind != "operator":
-            (words if kind == "word" else inputs).append(_bare(text))
+            given[kind].append(_bare(text))
             continue
         _until(pending, ("operator", ")"))
         if pending and pending[0] == ("word", "{"):  # `f() { ...; }`
-            return _unproven(_compound(pending))
+            return _repeated(_compound(pending))
     words = behind_the_front(words)
     if words[1:] and _name(words[0]) in _POWERSHELLS:
-        return _run_by_powershell(words[1:])
-    if words and _name(words[0]) in _SHELLS:
+        return _writing(_run_by_powershell(words[1:]), given["output"])
+    if words and _name(words[0]) in SHELLS:
         for i, option in enumerate(words[:-1]):
             if re.fullmatch(r"-\w*c", option):  # `bash -lc "a; b"`
-                return _run_by_a_shell(words[: i + 1], words[i + 1])
-    found = [Step(words + inputs, True, script or "")] if words else []
+                return _writing(_run_by_a_shell(words[: i + 1], words[i + 1]), given["output"])
+    found = [Step(words + given["input"], True, script or "")] if words else []
     if script and _runs_what_it_reads(words):
         found += _run_by_a_shell(words, script)
-    return found
+    return _writing(found, given["output"])
 
 
 def _run_by_a_shell(words: list[str], line: str) -> list[Step]:
@@ -369,7 +437,7 @@ def _stops(words: list[str]) -> bool:
 
 def _runs_what_it_reads(words: list[str]) -> bool:
     """Whether ``words`` is a shell that is given no script: ``bash``, ``bash -s arg``."""
-    if not words or _name(words[0]) not in _SHELLS - _POWERSHELLS:
+    if not words or _name(words[0]) not in SHELLS - _POWERSHELLS:
         return False
     at = 1
     while at < len(words) and re.match(r"[-+]\w|--\w", words[at]):
@@ -387,7 +455,13 @@ def _compound(pending: _Pieces) -> list[Step]:
             break
         pending.popleft()  # what it goes through
     found = _until(pending, ("word", _COMPOUNDS[opening]))
-    return found if opening == "{" else _unproven(found)
+    if opening in ("case", "if"):
+        return _unproven(found)
+    return found if opening == "{" else _repeated(found)
+
+
+def _repeated(found: list[Step]) -> list[Step]:
+    return [step._replace(proven=False, again=True) for step in found]
 
 
 def behind_the_front(words: list[str]) -> list[str]:

@@ -29591,6 +29591,9 @@ second time since. Which program a statement runs was still read off its words. 
 - What ran was not seen: `nice python a.py`, `(cd app && ./a.sh)`, `timeout 60 pytest`, `npx jest`. The model
   was asked about a run that had worked, and the turn ended `recipe_stalled`. A suite was run again by its
   file, and `node a.test.js` cannot stand in for `npx jest`.
+- A script that a here-document starts by a detour ran twice. Before ADR-0455 each line of such a text
+  counted as a command. It is only text, as that ADR says, but a shell may still get to run it: by
+  `cat <<E | sed 1d | bash`, by a loop that reads it, or by the script or `Makefile` that it is written to.
 
 Measured with ADR-0455 in place. Of 125 commands around a script or a suite, held against a real shell, 78 ran
 it and 31 of those were not seen, while 37 of the 47 that did not run it counted. In whole turns, 13 of 23
@@ -29610,16 +29613,25 @@ last stage, `a || b` for neither, `a &` for nothing. `a || exit 1` still speaks 
   that tests passed, and must not say that one failed, that the run was stopped or that its tests cover too
   little. It is read by the whole lines that the runners print, so the name of a test is no verdict. Those of
   unittest, `node --test`, `bun test`, ava, rspec, mocha, cargo and Go are read now too.
-- What a command cuts off such a text may be what went wrong. So it matters how much of the text is left:
+- What a command cuts off such a text may be what went wrong. Only what the text goes through can cut it: a
+  pipe, or a file that something shows later. An `ls` on the next line cannot. So it matters how much of the
+  text is left:
   - All of it, as in `npm test; echo done`, or behind a `| tail -20` that shows fewer lines: its summary
     counts.
   - Its end, as in `npx jest | tail -8`: its summary counts if the text begins above it, and for jest and
     vitest only if the line that counts the files is there too. Those of ava, cargo and Go do not count
     then. They speak for a part of the run, or leave what went wrong to a line far above.
   - Anything else, as behind `| head` and `| grep passed`: a summary counts where it did before and nowhere
-    else. That holds for shorter ends too, so `npm test | tail -4` is still enough for a green suite.
+    else. That holds for shorter ends too, so `npm test | tail -4` is still enough for a green suite of
+    pytest, jest or vitest (`3 passed`).
+- A summary speaks for one run. If a command starts several, each has to sum up, and all of the text has to be
+  there. Of a loop nobody knows how many there are. A package's script may start several too, and go on with
+  something else: `npm test` in a workspace, `mocha && tsc`. So there all of the text is needed as well, and
+  behind the last summary nothing may say that something went wrong. What npm, pnpm and yarn say of a script
+  that failed is red wherever it stands.
 - Of an output of more than 30,000 characters the gate gets the start only. That cannot say that nothing was
-  tested: one package of several may have no tests.
+  tested: one package of several may have no tests. A small context window cuts the middle out of a result,
+  and the gate is now told of that cut too.
 - A test file that a hidden suite run names no longer counts by itself. Nor does one whose tests the command
   left out (`jest a.test.js -t name`). One whose tests skip themselves does.
 - A suite in the background is judged once it has ended, by its exit code and by the output it has then.
@@ -29630,16 +29642,26 @@ last stage, `a || b` for neither, `a &` for nothing. `a || exit 1` still speaks 
   (`bash <<'EOF'`, `cat <<'EOF' | bash`), by `echo ./a.sh |` or by `cat a.sh |`, and behind `bash -e` as behind
   `set -e`. So is what PowerShell is given. A script that failed in there has run, so the harness does not run
   it again.
-- Where a script may have run and no word says so, the model is asked, as ADR-0455 has it. That is so behind
-  `xargs` (`ls a.sh | xargs bash`), unless it is given a program that is known to do something else with the
-  script. It is so too if the command writes a file and runs it, and what it writes there runs the script
-  (`echo ./a.sh > go; sh go`).
+- Where a script may have run and no word says so, the model is asked, as ADR-0455 has it. For that, names are
+  followed to where they go. A file or a variable that the command fills stands for the names in what fills
+  it, and a text that goes there for the scripts that it runs. So these ask:
+  - a copy or a link (`cp a.sh tool; ./tool`), a pattern (`bash *.sh`), a loop (`for f in *.sh; do sh $f; done`)
+    and a variable;
+  - a pipe into a shell, into `xargs` or `find -exec`, or into a loop that runs what it reads, and what runs
+    only for its text (`diff <(./a.sh) want`);
+  - a script, a `Makefile`, a git hook or a `package.json` that the command writes and runs, whether by a
+    here-document or by `echo`, and a line of Python, Node or Perl that starts a shell or `./a.sh`.
+  A program that is known to do something else with a script still runs none: `ls *.sh | xargs wc -l`. Nor does
+  a README that names one, next to a script that is run.
 
 With this, each of the 78 runs is seen and none of the 47 others counts. No red suite of the 23 ends
-`completed`, and 10 of the 38 good runs end `recipe_stalled`. With the real runners, the 10 green suites end
-`completed` at once, and none of 16 commands does that ran a red suite, tested nothing or only listed the
-tests. Seen through 36,660 command lines, what the runners print at a red end never counts where it did not
-before. The gate's limits, its attempts and its permissions are as they were.
+`completed`. 13 of the 38 good runs end `recipe_stalled`: they are asked about, and none is run again. With
+the real runners, the 10 green suites end `completed` at once, and none of 16 commands does that ran a red
+suite, tested nothing or only listed the tests. Seen through 36,660 command lines, what the runners print at a
+red end never counts where it did not before. Of 201 more commands that run a script by a detour, through a
+copy, a loop, a pipe or a here-document, 115 had it run twice before this change, and 2 do now. Of 46 that
+only list it, copy it or name it in a text, none is newly asked about. The gate's limits, its attempts and its
+permissions are as they were.
 
 What it costs. Where the exit status is hidden and the text shows no verdict (`pytest > out.txt; echo
 done`), a green suite no longer counts, nor does one that skipped each of its tests. The harness then runs
@@ -29654,9 +29676,12 @@ Not done.
 - A runner whose tests end the process with 0 has passed, as far as its exit status goes. So has a text in
   which the code under test prints a runner's own summary line.
 - A script that hides its own exit status counts where it did before, also when it failed. Where it did not,
-  as in a loop, a condition, a glob, a variable, `eval` or on an earlier line, the model is asked once. Of
-  the 38 good runs, the 3 in which no word names the script (`python *.py`, `ls *.py | xargs python`) still
-  run twice. So does a script that only a `Makefile` or a Python text in a here-document names.
+  as in a loop, a condition, a glob, a variable, `eval` or on an earlier line, the model is asked once.
+- What a file holds that was there before the command is not read. So a script that `make x`, `npm run x` or
+  `while read f; do sh $f; done < list` starts from one still runs twice. So does one that is named by
+  `{a,b}.sh`, or that a Python text starts over several lines.
+- The end of a package's own tests is not enough unless it says `3 passed`: `npm test | tail -5` with mocha,
+  rspec or `node --test` is asked about, as before.
 
 The proof. `tests/test_what_a_command_runs.py`. The reading is held against bash: 120 random lines, each
 with every way its commands can end, and 85 commands around a real script. What the runners print was
