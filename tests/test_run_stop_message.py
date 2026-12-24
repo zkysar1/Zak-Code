@@ -524,7 +524,7 @@ def test_a_completed_ending_leaves_exactly_one_completion_line(
         asyncio.run(scenario())
     assert STOP_LINE in seen, f"the line was never delivered: {seen}"
     done = _lines(caplog, "run ending: completed after")
-    assert len(done) == 1, done
+    assert len(done) == 1 and done[0].endswith("s"), done
     assert len(_lines(caplog, "run ending: taken after")) == 1
     order = [r.getMessage() for r in caplog.records if r.getMessage().startswith("run ending: ")]
     assert [m.split(" after ")[0] for m in order if " after " in m] == [
@@ -564,6 +564,37 @@ def test_abnormal_stop_reason_after_taken_is_not_done(tmp_path: Path, reason: st
     # The grace ran out (the abnormal end was not treated as DONE).
     assert elapsed >= 0.8, f"ended in {elapsed:.2f}s — an abnormal end was treated as DONE"
     assert endings == ["stopped"]
+
+
+def test_a_stalled_script_check_after_taken_is_done(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``recipe_stalled`` ends a turn the model itself had finished: only the check of a script it
+    wrote was not met. No later turn is coming to end ``completed``, so waiting for one would hold
+    the run open for the whole window."""
+    seen: list[str] = []
+    app, endings = _build(
+        tmp_path,
+        reserve=5.0,
+        agent_for=lambda session: _StopReasonAgent(session, ["completed", "recipe_stalled"], seen),
+    )
+    assert write_say(say_path(tmp_path), "hello")
+
+    async def scenario() -> float:
+        loop_task = asyncio.create_task(app.state.consume_say_loop())
+        await _until(lambda: len(seen) >= 1)
+        started = time.monotonic()
+        await _post_stop(app)
+        await asyncio.wait_for(loop_task, timeout=10)
+        return time.monotonic() - started
+
+    with caplog.at_level("INFO", logger="zakcode.server"):
+        elapsed = asyncio.run(scenario())
+    assert seen == ["hello", STOP_LINE]
+    assert elapsed < 4.0, f"the stop took {elapsed:.1f}s on a 5s grace"
+    assert endings == ["stopped"]
+    done = _lines(caplog, "run ending: completed after")
+    assert len(done) == 1 and done[0].endswith("s (its turn ended recipe_stalled)"), done
 
 
 # ── slot contention ────────────────────────────────────────────────────────────
