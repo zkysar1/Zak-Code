@@ -694,14 +694,27 @@ def test_a_suite_in_a_script_counts_as_in_the_command(
     assert seen == [False, True]
 
 
-def test_a_suite_that_a_script_narrows_is_not_the_whole(
-    cursor: RecipeCursor, tmp_path: Path
+@pytest.mark.parametrize("others", [[], ["tests/test_c.py"]])
+def test_a_suite_that_a_script_narrows_is_the_whole_if_there_is_no_other(
+    tmp_path: Path, others: list[str]
 ) -> None:
+    census = ["tests/test_b.py", *others]
+    cursor = RecipeCursor(enabled=True, workspace_root=tmp_path, test_file_census=lambda: census)
     (tmp_path / "ci.sh").write_text("pytest -q tests/test_b.py\n", encoding="utf-8")
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     _observe(cursor, "cat > a.py <<'E'\nx = 1\nE")
     _observe(cursor, "bash ci.sh", "3 passed in 0.10s")
-    assert cursor.verified and cursor.suite_scoped_only
+    assert (cursor.verified, cursor.suite_scoped_only) == (True, others != [])
+
+
+def test_a_suite_that_a_script_shows_in_part_does_not_count(
+    cursor: RecipeCursor, tmp_path: Path
+) -> None:
+    (tmp_path / "ci.sh").write_text("pytest -q | grep -o '[0-9]* passed'\n", encoding="utf-8")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "cat > a.py <<'E'\nx = 1\nE")
+    _observe(cursor, "bash ci.sh", "2 passed")
+    assert not cursor.verified
 
 
 @pytest.mark.parametrize("command", ["uv run viztracer a.py", "uv run python -m viztracer a.py"])
