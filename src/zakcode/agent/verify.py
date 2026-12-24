@@ -161,7 +161,7 @@ _CLOSES = frozenset({"fi", "done", "esac", "}"})
 _BETWEEN = frozenset({"then", "elif", "else", "do", "!", "time"})
 #: Behind these a new statement begins.
 _NEW = (";", "\n", "&", "(")
-#: Ways to change folder that :func:`_is_back_in` does not follow.
+#: Ways to change folder that :func:`_folder_behind` does not follow.
 _OTHER_CD = re.compile(r"pushd|popd|chdir|sl|(?:set|push|pop)-location|eval", re.IGNORECASE)
 #: What can end the shell before it gets to the check, with an exit status that says all is well.
 _OTHER_END = re.compile(r"(?<![\w.-])(?:exec|exit(?!\s+[1-9]))(?![\w-])")
@@ -263,8 +263,21 @@ def _cd(folder: str, to: list[str]) -> str | None:
 
 def _is_back_in(root: str | os.PathLike[str], before: list[_Token]) -> bool:
     """Whether the shell, which starts in ``root``, is there for sure once it gets behind
-    ``before``."""
-    here: str | None = os.path.realpath(root)
+    ``before``.
+
+    ``cd ..`` goes by the name of the folder that the shell knows, not by where a link leads. It
+    takes the one in ``PWD`` if that is right, else the real one. Here both have to lead back.
+    """
+    real, known = os.path.realpath(root), os.environ.get("PWD", "")
+    names = {real, known} if os.path.realpath(known) == real else {real}
+    ends = [_folder_behind(before, name) for name in names]
+    return all(end is not None and os.path.realpath(end) == real for end in ends)
+
+
+def _folder_behind(before: list[_Token], start: str) -> str | None:
+    """Where the shell, which starts in ``start``, is once it gets behind ``before``, if that is
+    sure."""
+    here: str | None = start
     began = here  # where it was as the statement began
     outer: list[tuple[str | None, str | None]] = []  # both, at each `(` that is open
     blocks = 0  # the ifs, loops and groups that are open
@@ -299,7 +312,7 @@ def _is_back_in(root: str | os.PathLike[str], before: list[_Token]) -> bool:
             here = began  # the whole statement ran beside the shell
         if text in _NEW:
             began = here
-    return here is not None and os.path.realpath(here) == os.path.realpath(root)
+    return here
 
 
 def _behind_the_check(

@@ -29802,7 +29802,9 @@ it. What cannot be told counts as not passed, and the harness runs the check its
   before it; redirects, pytest's options for what it prints, and `&&` right behind it. Commands before it
   may not skip it (`cd app || check`) or end the shell first (`exit 0; check`), and must leave the shell in
   the workspace root for certain. A `cd` in an `if`, or behind `&&` in an earlier statement, may not have
-  run, and one into a folder that is not there has not worked.
+  run, and one into a folder that is not there has not worked. Where a link leads to the workspace, `cd ..`
+  may lead to the folder that holds the link, so `cd ../app && check` counts only if it comes back either way
+  (added 2026-12-24).
 - **To its end.** A check in the background is remembered by its task. When the turn wants to end, the
   harness waits for it with `TaskOutput`, for as long as one such call may wait, and starts no second one.
   Both limits stay as they were. An agent that may not call `TaskOutput` checks again instead. The model is
@@ -29831,7 +29833,7 @@ Not done.
 The proof. `tests/test_project_check_evidence.py`: real files and a real shell, on both turn paths. The
 fifteen turns above and those that must not pay; what the user saves meanwhile; the forms a command may and
 may not have; a check that outlasts the time limit or every wait, one that is already out of date when it
-ends, and one during which messages come. Of its 117 tests of whole turns, 85 fail without this change.
+ends, and one during which messages come. Of its 119 tests of whole turns, 87 fail without this change.
 
 ## ADR-0459: the end of a background command is told to the model once
 

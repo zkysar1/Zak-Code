@@ -8,6 +8,7 @@ real files, scripted provider, both turn paths.
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import time
 from collections.abc import Callable
@@ -574,16 +575,55 @@ def test_a_check_in_the_workspace_by_its_full_path(tmp_path: Path) -> None:
     assert _behind_the_check(ran, "pytest -q", tmp_path / "app") is None
 
 
+def _link(link: Path, to: Path) -> None:
+    try:
+        link.symlink_to(to, target_is_directory=True)
+    except OSError:
+        pytest.skip("this user may make no links")
+
+
 def test_a_check_in_the_workspace_by_a_link_to_it(tmp_path: Path) -> None:
     root, link = tmp_path / "app", tmp_path / "link"
     root.mkdir()
-    try:
-        link.symlink_to(root, target_is_directory=True)
-    except OSError:
-        pytest.skip("this user may make no links")
+    _link(link, root)
     for here, there in ((root, link), (link, root)):
         ran = f'cd "{there.as_posix()}" && pytest -q'
         assert _behind_the_check(ran, "pytest -q", here) is not None
+
+
+@pytest.mark.parametrize(
+    ("known_as", "speaks"),
+    [("link", False), ("real/app", True), ("real", True), ("", True), ("nowhere", True)],
+)
+def test_a_way_out_of_the_workspace_and_back_goes_by_the_name_the_shell_knows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_as: str, speaks: bool
+) -> None:
+    """Behind the link, ``../app`` is another folder."""
+    root, link = tmp_path / "real" / "app", tmp_path / "link"
+    (root / "src").mkdir(parents=True)
+    _link(link, root)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("PWD", str(tmp_path / known_as) if known_as else "")
+    for here in (root, link):
+        out = _behind_the_check("cd ../app && pytest -q", "pytest -q", here)
+        assert (out is not None) is speaks
+        assert _behind_the_check("cd src/.. && pytest -q", "pytest -q", here) is not None
+        assert _behind_the_check("cd .. && pytest -q", "pytest -q", here) is None
+
+
+@BOTH
+def test_a_check_beside_a_link_to_the_workspace_is_none_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    root, beside, link = tmp_path / "real" / "app", tmp_path / "app", tmp_path / "link"
+    for folder in (root, beside):
+        folder.mkdir(parents=True)
+        _project(folder)
+    _link(link, root)
+    monkeypatch.setenv("PWD", str(link))
+    provider = _Provider([_write(BAD)], [_bash(f"cd ../app && {CHECK}")])
+    assert _turn(root, streaming, provider) == "verification_failed"
+    assert os.name == "nt" or _checks(beside) == 1  # Git Bash does not take that name
 
 
 @pytest.mark.parametrize("verify", ["a && b", "a; b", "a | tee log", "a || b", "echo 'x"])
