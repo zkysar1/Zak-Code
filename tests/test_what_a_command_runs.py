@@ -101,7 +101,7 @@ posix = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
         ("while a; do b; done", [], ["a", "b"]),
         ("case x in y) a;; esac", [], ["a"]),
         ("f() { a; }", [], ["a"]),
-        ("f() { a; }; f b", [], ["a", "f b", "a"]),
+        ("f() { a; }; f b; f", [], ["a", "f b", "a", "f", "a"]),
         # text
         ("echo 'a; b' \"c && d\"", ["echo a; b c && d"], []),
         ("echo $(a; b) `c | d` <(e)", ["echo $(a; b) `c | d` <(e)"], ["a", "b", "c", "d", "e"]),
@@ -348,11 +348,12 @@ def test_the_exit_status_speaks_for_no_more_than_in_a_real_shell(tmp_path: Path)
         # It may have changed them.
         ("bash -c 'shift; a $1' n x y", ["a", "$1"]),
         ("bash -c 'set -- y; a $1' n x", ["a", "$1"]),
+        ("bash -c 'f() { a $1; }; f y' n x", ["a", "$1"]),
         ("bash -c 'set -e; a $1' n x", ["a", "x"]),
     ],
 )
 def test_a_shell_text_gets_the_words_behind_it(line: str, words: list[str]) -> None:
-    assert [step.words for step in steps(line) if step.words[0] == "a"] == [words]
+    assert {(*step.words,) for step in steps(line) if step.words[0] == "a"} == {(*words,)}
 
 
 @pytest.mark.parametrize(

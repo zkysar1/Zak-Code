@@ -465,11 +465,10 @@ def _pipe(pending: _Pieces) -> list[Step]:
             (program, *files), words = given[0].words, found[0].words
             shell, text = _runs_what_it_reads(words), printed(given[0])
             one_file = _name(program) == "cat" and len(files) == 1 and not text
-            if shell and text:  # as in `bash <<E`
-                read = _ending_in(_run_by_reading(words, text, folder), found[0].ends_in)
-                found = [found[0]._replace(reads=text), *read]
-            elif text and _name(words[0]) == "tee":  # `cat <<E | tee x | bash`
+            if text:  # as in `python <<E`
                 found = [found[0]._replace(reads=text)]
+            if shell and text:
+                found += _ending_in(_run_by_reading(words, text, folder), found[0].ends_in)
             elif one_file and (shell or _name(words[0]) in _READERS):  # as in `bash < a.sh`
                 found = [found[0]._replace(words=_fed(words, files))]
         stages.append(found)

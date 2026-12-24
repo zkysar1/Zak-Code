@@ -886,15 +886,15 @@ def _is_fed(program: str, options: list[str], behind: list[str]) -> bool:
 
 
 def _given_code(words: list[str], reads: str) -> tuple[str, list[str]]:
-    """The code that ``words`` give to an interpreter, or that it ``reads``, and what that code or
-    the script that it runs is given: ``x`` for ``python - x`` and ``./a.py x``."""
+    """The code that ``words`` give to an interpreter, or that it ``reads``, and the words behind
+    it, which it is given: ``x`` for ``python - x``. All of them if there is no such code."""
     program = _program(words[0])
     options, behind = _behind_options(words[1:], program)
     if _is_given_code(program, options):
         return "".join(behind[:1]), behind[1:]
     if program in _LANGUAGES and _is_fed(program, options, behind):
         return reads, behind
-    return "", behind[1:] if program in _LANGUAGES else words[1:]
+    return "", words[1:]
 
 
 def _loads(code: str) -> list[str]:

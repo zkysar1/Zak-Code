@@ -995,6 +995,7 @@ def cursor(tmp_path: Path) -> RecipeCursor:
         ("python3 -c \"import runpy; runpy.run_path('a.py')\"", True),
         (f"python3 - <<E\n{LOADS_IT}E", True),
         (f"cat > b.py <<E\n{LOADS_IT}E\npython3 b.py", True),
+        ("python3 /dev/stdin x <<E\nimport a\nE", True),
         ("python3 - a.py <<E\n" + STARTS.format("sys.executable, sys.argv[1]") + "E", True),
         ("python3 - b.py <<E\n" + STARTS.format("sys.executable, sys.argv[1]") + "E", False),
         ("python3 - <<E\n" + STARTS.format("'ls', '-l'") + "print('a.py')\nE", False),
@@ -1008,6 +1009,11 @@ def cursor(tmp_path: Path) -> RecipeCursor:
         ("f=a.py; python3 - $f <<E\n" + STARTS.format("sys.executable, sys.argv[1]") + "E", True),
         ("python3 - ?.sh <<E\n" + STARTS.format("sys.executable, *sys.argv[1:]") + "E", False),
         ("python3 - ?.py <<E\n" + STARTS.format("'ls', *sys.argv[1:]") + "E", False),
+        (
+            "cat <<E | python3 - ?.py\n" + STARTS.format("sys.executable, *sys.argv[1:]") + "E",
+            True,
+        ),
+        ("cat <<E | python3 - ?.py\n" + STARTS.format("'ls', *sys.argv[1:]") + "E", False),
         (f"python3 -c '{STARTS.format('sys.executable, *sys.argv[1:]')}' ?.py", True),
         ("python3 starts.py --all ?.py", True),
         ("./starts.py ?.py", True),
@@ -1079,6 +1085,7 @@ def test_a_driver_that_starts_what_it_is_given_has_run_itself(
         ("node --enable-source-maps a.js", "a.js"),
         # The program loads it.
         ("python3 - <<E\nfrom a import f\nE", "a.py"),
+        ("echo 'import a' | python3", "a.py"),
         ("python3 -c 'import importlib as i; i.import_module(\"a\")'", "a.py"),
         ("node -e 'const a = require(\"./a\")'", "a.js"),
         ("node --input-type=module - <<E\nimport a from './a.js'\nE", "a.js"),

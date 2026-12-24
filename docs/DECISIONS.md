@@ -29995,7 +29995,7 @@ runs) for ADR-0140's gate, and keeps ADR-0246.
 Context. The gate for written scripts knew a script by its file name, and went by the commands alone. It
 noted what a command wrote behind what it ran, and took every write for a new text. So a run could count
 for a text that never ran, and a text that had run could be run again. Each of these is a whole turn on
-real files with a scripted provider:
+real files with a scripted provider. ADR-0455 bounds the second runs since, and asks instead:
 - A script changed behind its run in the same command, or broken by another script, ended `completed`. So
   did `y/run.py`, which fails, when only `x/run.py` had run.
 - A good script that was run and then moved, copied, touched, written again as it was or searched by a
@@ -30004,6 +30004,7 @@ real files with a scripted provider:
 - A probe that a command wrote, ran and removed held the turn, and so did a script that was never written.
 - `python a.py | tail` and `python a.py || true` counted with a traceback in the output, and `python a.py;
   echo "exit=$?"` did not count with `exit=0` in it.
+- A script counted that was only given to what ran: `python3 - a.py <<E`, `perl -i -pe 's/x/y/' ./a.py`.
 
 Decision. What is known of a run belongs to one text of one script: a file, and what it held.
 - **Order.** `RecipeCursor` goes through the commands of a line, and the calls of an answer, in their order.
@@ -30015,11 +30016,18 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   formatter is trusted to leave what a script does. What a command says it writes counts as far as the
   file bears it out, because the shell may not have got that far: `[ -f a.py ] || cat > a.py`.
 - **In doubt, ask.** Where a script ran and was changed in one answer and nobody knows in which order, the
-  model gets ADR-0455's question instead of a second run. So it does where the script's name stands in a
-  loop, in a variable, or in what `xargs` or `find -exec` is given. Behind a file that the shell sources,
-  "command not found" no longer proves that nothing started: the file can change where a program is found.
-- **No doubt behind a program that is known to run nothing**: a linter, `find`, `tar`, `[ -f a.py ]`. The
-  harness gives the script its run, as before ADR-0455, which names this as a price.
+  model gets ADR-0455's question instead of a second run. So it does where the command does not say what it
+  runs: `bash $x`, `ls | xargs bash`. ADR-0460 follows a script's name through copies, patterns, variables
+  and texts. Here the files tell which script such a name means, and only what ran behind the script's last
+  write counts. Behind a file that the shell sources, "command not found" no longer proves that nothing
+  started: the file can change where a program is found.
+- **No doubt behind what is known to run nothing**: a linter, `find`, `tar`, `[ -f a.py ]`, a Python text that
+  starts no program. The harness gives the script its run, as before ADR-0455, which names this as a price.
+- **What a program is given is not what it runs.** `python - a.py`, `bash -s a.sh` and `perl -i -pe '…' a.py`
+  run a text. A script that the text loads counts as run, as `python -c "import a"` always did. But a text can
+  run what it is given. So a shell text is read with its arguments, `bash go.sh a.py` with `python "$1"` in it,
+  unless it changes them itself. What a text that starts programs gets may be what it starts, `python drive.py
+  *.py`, and what a function runs that the command calls is not proven: the model is asked.
 - **A copy** goes on from the original's run, unless it may do something else in its place: it asks where
   it is, imports from beside it, or is a test and the original is not. In the same way the run of another file
   with the script's text counts for the script. If nobody saw how that run ended, the model is asked.
@@ -30029,40 +30037,49 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   `. ./env`, `bash < go`, `cat go | bash`. What it runs counts as if it stood in the command. That holds for a
   test suite too: `pytest -q || true` in a script hides the suite's exit status, so its text decides
   (ADR-0460). What the turn did not write itself arms nothing new.
-- **A lost exit status.** What the command prints of it counts: `echo "exit=$?"`, `|| echo failed`. An
+- **A lost exit status.** What the command prints of it counts: `echo "exit=$?"`, `|| echo failed`. That tells
+  nothing behind a program that ends well whatever happened: `python -m cProfile`, `find -exec`, `coproc`. An
   uncaught error at the end of the output is a failure. One further up leaves a doubt if something else
-  printed behind it, else the script went on from it. If nothing says how a run ended, it counts where it did
-  before ADR-0460: for a script that the command itself names, `python a.py | tail`. About what a group or
-  another script ran, `(python a.py) | tail` or `bash go || true`, the model is asked.
-- **One question** covers all the scripts that one command ran.
+  printed behind it, else the script went on from it. If nothing says how a run ended, it counts where
+  ADR-0455 counted it: for a script that the command itself names, `python a.py | tail`. A command in front of
+  it, `chmod +x a.sh && ./a.sh || true`, has to be one that says why it fails, and the output must not say it.
+  About a script by a new name, what a group or another script ran, and an output that says that something was
+  not found, the model is asked.
+- **An answer** (ADR-0455) settles the script that it names. One question covers all the scripts that one
+  command ran, and each needs its own line. The folder tells two scripts of one name apart. No answer settles a
+  script whose output shows that it failed. It goes for the text that ran, so for a later copy too.
+- **The bound of ADR-0455** goes by the script as well. The older rule is asked only about what ran behind the
+  script's last write, and each script gets its first run, whatever ran the others.
 
 Measured with a scripted provider and real files. `dev` has ADR-0455.
 
 | | `dev` | with ADR-0460 | with this |
 |---|---|---|---|
 | Of 1,000 random turns: `completed`, though the last text of a script had failed or never run | 106 | 96 | 1 |
-| Of these turns: the harness ran a text that had run | 19 | 11 | 0 |
-| Of these turns: `recipe_stalled`, though all was well | 63 | 61 | 56 |
-| Their model calls | 2,472 | 2,470 | 2,584 |
-| Of 1,050 commands that ran a good script: the run counts | 386 | 537 | 633 |
-| Of these commands: the model is asked | 406 | 441 | 407 |
-| Of these commands: the harness would run the script again | 258 | 72 | 10 |
+| Of these turns: the harness ran a text that had run | 11 | 4 | 0 |
+| Of these turns: `recipe_stalled`, though all was well | 57 | 59 | 57 |
+| Their model calls | 2,490 | 2,475 | 2,592 |
+| Of 1,050 commands that ran a good script: the run counts | 386 | 537 | 634 |
+| Of these commands: the model is asked | 521 | 513 | 416 |
+| Of these commands: the harness would run the script again | 143 | 0 | 0 |
+| Of 393 commands that ran a good script which something was given (`bash go.sh a.py`): the harness would run it again | 77 | 51 | 4 |
+| Of 367 commands of that kind that ran no script, or not to its end: the run counts | 76 | 24 | 0 |
 | Of 315 commands that lose the exit status of a script that fails without a word: `completed` | 91 | 85 | 79 |
-| Of these commands: the harness ran the script again | 81 | 72 | 9 |
+| Of these commands: the harness ran the script again | 73 | 63 | 0 |
 
-The one that is left fails without a word behind a pipe. The additional calls are questions, and the repair of
-scripts whose failure went unseen before.
+The one that is left in the first row fails without a word behind a pipe. The additional calls are questions,
+and the repair of scripts whose failure went unseen before.
 
 What it costs. One read of each written script after each answer. A file over 5 MB is not read. A question
-where a run was in doubt and used to count.
+where a run was in doubt and used to count. Scripts that start scripts are read five deep, and they and the
+functions of a line add up to 2,000 commands each: where each starts the next one twice, there is no end.
 
 Not done.
 - A script that the command names and that fails without a word behind `| tail`, `|| true` or `&`, or with its
   words thrown away, counts, as before (ADR-0455).
-- What a file runs that has neither an extension nor a `#!` line is not seen if it is started as `./go`.
 - `make x` and `npm run x` are not read, so what they run is not seen.
-- A script that a Python program imports or starts is only seen where the program names it, and then the
-  model is asked.
+- A script that a Python program starts is seen where the program names it or is given it. The model is asked
+  then. A module that a script imports is run once more by the harness, as before.
 - Of a folder that nobody can know (`cd "$X"`), the gate goes by the names, as it did everywhere.
 - A change that no command names is not noticed where the same answer writes the script as well. Nor is one
   background command that writes what another one is running.
