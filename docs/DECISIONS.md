@@ -4287,6 +4287,14 @@ passes in turn, lost the stop at 12 and then made up to five more calls. The rel
 with `asyncio.wait`, which raises only what is meant for the turn, and it cancels the reader when the turn is
 stopped. Pinned by `tests/test_a_stop_is_never_lost.py`, which stops a turn at every pass, on both loops.
 
+On Python 3.11, which `.python-version` names, stops were lost in a second way too, the one that ADR-0332 found
+in the model's stream: `asyncio.wait_for` returns a result that is ready and forgets that it was cancelled. Shell
+commands, shell hooks, MCP requests and the end of a killed process were awaited like that, so a stop that came
+just as one of them ended was lost, each time. They now use `asyncio.timeout`, as `wait_for` itself does from
+Python 3.12 on. With quick commands and random stops the turn went on after 7 of 808 stops, now after none of 816.
+The same file stops a turn just as each of its processes ends. `wait_for` stays where no turn goes on after it:
+in the server's own loops and its shutdown, in the egress proxy, and where the CLI draws its status line.
+
 ## ADR-0101: A perpetual loop takes a build update at its skill re-entry
 
 **Context.** ADR-0099 restarts a perpetual loop into a newer build when a Stop hook vetoes
