@@ -1588,14 +1588,15 @@ def _content(step: Step) -> str | None:
 
 def _is_for_a_shell(step: Step, place: str, text: str) -> bool:
     """Whether a shell runs the file at ``place`` that ``step`` starts, and that holds ``text``. It
-    runs one without a ``#!`` line itself if that is started by its own name: ``./go``."""
+    runs one without a ``#!`` line itself if that is started by its own name: ``./go``, and
+    ``./a.py`` too."""
     ext = os.path.splitext(place)[1].lower()
     itself = _basename_any(step.words[0]) == os.path.basename(place) and "\0" not in text
     return (
         ext in (".sh", ".bash")
         or _program(step.words[0]) in _INTERPRETER_BY_EXT[".sh"]
         or not {".", "source"}.isdisjoint(step.fronts)
-        or (not _FOR_ANOTHER.match(text) if text.startswith("#!") else itself and not ext)
+        or (not _FOR_ANOTHER.match(text) if text.startswith("#!") else itself)
     )
 
 
@@ -1773,7 +1774,7 @@ class _Script:
     says: str | None
     born: int
     verified_at: int = 0  # when a run showed that it works, or 0
-    #: Whether nobody saw how that run ended. Then it says nothing of a copy.
+    #: Whether nobody saw how that run ended, and nobody asked. Then it says nothing of a copy.
     unseen: bool = False
     #: The last command that may have run it, as the model is told, and how that one stands,
     ran: tuple[str, str] | None = None
@@ -1795,8 +1796,7 @@ class _Script:
 
 
 def _copy_of(script: _Script, path: str, text: str | None, born: int) -> _Script:
-    """``script`` in another place. Its runs count there too if somebody saw how they ended. If not,
-    a question that the model has answered is open again for the copy."""
+    """``script`` in another place. Its runs count there too if somebody saw how they ended."""
     seen = [step for step in script.runs if not step.lost]
     return replace(
         script,
@@ -1804,7 +1804,6 @@ def _copy_of(script: _Script, path: str, text: str | None, born: int) -> _Script
         text=text,
         born=born,
         verified_at=0 if script.unseen else script.verified_at,
-        asked=script.asked and not script.verified_at,
         runs=seen,
         doubt=script.doubt or len(seen) < len(script.runs),
     )
@@ -2105,16 +2104,17 @@ class RecipeCursor:
         bare = _handed_on(step.words) == step.words
         for name in _run_by(step.words, step.reads)[0]:
             named = self._meant(name, step.folder, sure=True)
-            there = named or self._copied(name, step.folder)
+            copies = [] if named else self._copied(name, step.folder)
+            there = named or copies
             # Where it is not there, only an exit status of its own tells that something ran, and
             # not that it was this script if it was named from the folder that the shell is in.
             meant = there or self._meant(name, step.folder)
-            seen = (named if step.lost else there) or (
+            seen = there or (
                 step.proven and not (bare and name in step.words and not os.path.isabs(name))
             )
             for script in meant:
                 script.ran_at = self._now
-                if len(meant) == 1 and seen:
+                if seen and (copies or len(meant) == 1):
                     script.runs.append(step)
                     script.surely_at = self._now
                 else:
@@ -2707,8 +2707,8 @@ class RecipeCursor:
         """Read the reply that wants to end the turn for the answer that :meth:`nudge` asks for.
 
         A script the model was asked about counts once the reply says, on a line of its own, that it
-        worked and what shows it (ADR-0455). Any other reply leaves it unverified. That speaks for
-        no copy of the script.
+        worked and what shows it (ADR-0455). Any other reply leaves it unverified. That goes for the
+        text that ran, so for a later copy too.
         """
         for script in self._unverified():
             if (
@@ -2716,7 +2716,7 @@ class RecipeCursor:
                 and self._may_vouch(script)
                 and _says_it_worked(text, self._name(script))
             ):
-                script.verified_at, script.unseen = self._now, True
+                script.verified_at, script.unseen = self._now, False
 
     def consume_attempt(self) -> None:
         """Count one verification attempt (e.g. a harness-issued run) toward the cap."""

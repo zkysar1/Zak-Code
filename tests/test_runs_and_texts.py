@@ -270,6 +270,11 @@ def test_the_run_of_a_copy_counts_for_the_script(turn: _Turn, line: str) -> None
     assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
 
 
+def test_the_run_of_a_copy_counts_for_each_script_with_its_text(turn: _Turn) -> None:
+    line = "mkdir -p src && cp a.py src && cp -r src out && python out/a.py"
+    assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
+
+
 def test_a_test_does_not_get_the_run_of_a_script(turn: _Turn) -> None:
     text = f"def test_it():\n    {turn.good('t')}"
     calls = turn.write("a.py", text), turn.sh("python a.py"), turn.sh("cp a.py test_a.py")
@@ -352,14 +357,22 @@ def test_a_script_is_found_by_its_full_path_too(turn: _Turn) -> None:
     assert turn.play(turn.write("a.py", turn.good()), run) == ("completed", "a")
 
 
-def test_a_script_is_found_through_a_link(turn: _Turn) -> None:
+@pytest.mark.parametrize(
+    ("path", "run"),
+    [
+        ("sub/a.py", "python link/a.py"),
+        ("sub/a.py", "python link/a.py | tail -3"),  # counts for the very script, not for a copy
+        ("sub/go.sh", "bash link/go.sh"),  # what a script of the turn writes needs its run too
+    ],
+)
+def test_a_script_is_found_through_a_link(turn: _Turn, path: str, run: str) -> None:
     (turn.root / "sub").mkdir()
     try:
         (turn.root / "link").symlink_to(turn.root / "sub", target_is_directory=True)
     except OSError:
         pytest.skip("this system makes no links")
-    calls = turn.write("sub/a.py", turn.good()), turn.sh("python link/a.py")
-    assert turn.play(*calls) == ("completed", "a")
+    text = turn.good() if path == "sub/a.py" else turn.here("a.py", turn.good())
+    assert turn.play(turn.write(path, text), turn.sh(run)) == ("completed", "a")
 
 
 #: Behind the first nobody can tell from the words where the shell is. The second only it knows.
@@ -517,6 +530,7 @@ def test_what_is_known_of_a_run_that_lost_its_status(
     "command",
     [
         "(python a.py) | tail -3",
+        "( python ./a.py ) | tail -3",
         "{ python a.py; } || true",
         "sh -c 'python a.py' | tail -3",
         "python - <<E | tail -3\nimport a\nE",
@@ -542,9 +556,15 @@ def test_a_failure_that_nobody_saw_is_asked_about(turn: _Turn, command: str) -> 
     assert len(turn.asked) == 1
 
 
-@pytest.mark.parametrize("front", ["mkdir made", "chmod +x gone", "cp gone kept", "ls gone"])
+@pytest.mark.parametrize(
+    "front",
+    [
+        *("mkdir made", "chmod +x gone", "cp gone kept", "ls gone"),
+        *("test -e gone", "ls gone 2> /dev/null"),  # these do not say why
+    ],
+)
 def test_a_script_behind_a_command_that_failed_has_not_run(turn: _Turn, front: str) -> None:
-    """What the command prints is the only sign of it."""
+    """What the command prints is the only sign of it, if there is one."""
     (turn.root / "made").mkdir()
     calls = turn.write("a.py", turn.good()), turn.sh(f"{front} && python a.py || true")
     assert turn.play(*calls) == ("recipe_stalled", "")
@@ -560,6 +580,12 @@ def test_a_script_that_says_it_found_something_missing_is_asked_about(turn: _Tur
 def test_nor_does_the_copy_of_a_later_answer_count(turn: _Turn) -> None:
     calls = turn.write("a.py", turn.quiet()), turn.sh("python a.py | tail -3")
     assert turn.play(*calls, turn.sh("cp a.py b.py")) == ("recipe_stalled", "a")
+    assert "b.py may have run, but" in turn.asked[0]
+
+
+def test_nor_does_the_copy_of_an_earlier_one(turn: _Turn) -> None:
+    writes = turn.write("a.py", turn.quiet()), turn.write("b.py", turn.quiet())
+    assert turn.play(*writes, turn.sh("python a.py | tail -3")) == ("recipe_stalled", "a")
     assert "b.py may have run, but" in turn.asked[0]
 
 
@@ -615,6 +641,7 @@ def test_a_shell_script_shows_what_it_runs(turn: _Turn, driver: str, ends: str) 
         ("go.txt", "sh -e < go.txt"),
         ("go.txt", ". ./go.txt"),
         ("go", "chmod +x go && ./go"),
+        ("go.txt", "chmod +x go.txt && ./go.txt"),
     ],
 )
 def test_so_does_a_file_of_any_name_that_a_shell_runs(turn: _Turn, name: str, run: str) -> None:
@@ -746,6 +773,31 @@ def test_a_failure_is_over_once_the_script_has_worked(turn: _Turn) -> None:
     calls = "python a.py", "touch there; python a.py | cat", "cp a.py b.py; " + LOOP.format("b.py")
     assert turn.play(turn.write("a.py", text), *map(turn.sh, calls)) == ("completed", "aa")
     assert len(turn.asked) == 1 and "b.py may have run" in turn.asked[0]
+
+
+def test_a_question_names_the_last_command_that_may_have_run_the_script(turn: _Turn) -> None:
+    """Also if another script with the same text is known to have run before."""
+    writes = turn.write("a.py", turn.good()), turn.write("b.py", turn.good())
+    calls = "python a.py; ls", LOOP.format("b.py") + "; ls"
+    assert turn.play(*writes, *map(turn.sh, calls)) == ("recipe_stalled", "aa")
+    assert "The last command that names it was `for f in b.py" in turn.asked[0]
+
+
+@pytest.mark.parametrize("says", ["a.py worked: yes, x is 1", "Everything is done."])
+def test_an_answer_goes_for_a_later_copy_too(
+    cursor: RecipeCursor, tmp_path: Path, says: str
+) -> None:
+    """And if it does not answer the question, that is not asked again under another name."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "touch a.py")
+    _observe(cursor, LOOP.format("a.py"))
+    assert cursor.needs_verification()
+    cursor.nudge()
+    cursor.take_answer(says)
+    (tmp_path / "a.py").rename(tmp_path / "b.py")
+    _observe(cursor, "mv a.py b.py")
+    assert cursor.needs_verification() is ("worked" not in says)
+    assert not cursor.can_nudge()
 
 
 # ── in the background ────────────────────────────────────────────────────────────
