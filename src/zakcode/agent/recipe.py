@@ -54,7 +54,7 @@ from zakcode.agent.shell import (
     steps,
     without_texts,
 )
-from zakcode.agent.tasks import Ran, runs_tasks, what_it_ran
+from zakcode.agent.task_runners import Ran, runs_tasks, what_it_ran
 from zakcode.messages import ToolResultBlock
 from zakcode.providers.base import ToolCall
 

@@ -75,6 +75,9 @@ tests:
 	@python3 a.py
 twice:
 	@python3 $(FILE)
+alike:
+	@$(PY) a.py $(ARGS) --all
+	python3 b.py --all
 say:
 	echo silent
 each:
@@ -167,6 +170,7 @@ def _after(
         # It runs these without a word.
         ("make quiet", "fine\n", "ran"),
         ("make twice", "fine\n", "ran"),
+        ("make alike", "fine\npython3 b.py --all\n", "ran"),
         ("make -s loop gen", "fine\nfine\n", "ran"),
         ("make tests > log.txt", "", "ran"),
         ("make silent", "fine\n", "ran"),
@@ -286,9 +290,9 @@ def test_what_is_cut_off_may_hold_the_line(tmp_path: Path) -> None:
 
 
 def test_a_script_that_refused_its_words_says_nothing_of_the_next(tmp_path: Path) -> None:
-    files = {"Makefile": "gen:\n\tpython3 b.py\n\t@python3 a.py\n"}
+    files = {"Makefile": "gen:\n\t@python3 b.py\n\t@python3 a.py\n"}
     usage = "usage: b.py [-h] x\nb.py: error: the following arguments are required: x\n"
-    said = f"python3 b.py\n{usage}make: *** [Makefile:2: gen] Error 2\n"
+    said = f"{usage}make: *** [Makefile:2: gen] Error 2\n"
     assert _verdict(tmp_path, files, "make gen", said, exit_code=2) == "may have"
 
 

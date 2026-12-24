@@ -29736,3 +29736,47 @@ The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with r
 background processes, each rule by itself. Of its 230 whole turns 174 fail on `dev`, and 142 with ADR-0455
 and ADR-0460 alone. `tests/test_what_a_command_runs.py`: the folder of each command is held against bash,
 on 80 random lines with every way their commands can end.
+
+## ADR-0466: what a task runner ran is read from its file and its output
+
+Status: accepted. 2026-12-24. Goes on from ADR-0460 (what a command runs) and ADR-0461 (a shell script is
+read when it runs).
+
+Context. `make gen` and `npm run gen` do not say what they run. So the gate for written scripts (ADR-0140)
+did not see the script that they start: the harness ran it a second time, and the model was called once more
+to hear about it. A script that appends, sends or pays does so twice. And a green `make test` was no run of a
+test suite, so the harness ran each written file again behind it.
+
+Decision. The gate reads the file that names the task, and what the runner printed
+(`agent/task_runners.py`). It starts nothing.
+- **What is printed has run.** A runner prints each command before it runs it. A command of the task that
+  stands in the output, whatever its variables hold, has run. `shell.steps()` reads it like any other, so a
+  suite, a shell script or another task inside it counts as well.
+- **What is not printed** has run too if nothing can have kept it from that: `@python3 a.py`, `make -s gen`,
+  `make gen | tail -3`, a task in the background. `make` leaves out what is up to date. So the task must be
+  `.PHONY`, or no file of its name is there, or its whole output is known and does not say so. What stands
+  between `ifeq` and `endif` may be left out.
+- **In doubt, ask.** The model gets ADR-0455's question, and nothing is run a second time, where a task is
+  only named by a command (`concurrently`, `for t in gen; do $(MAKE) $$t; done`), where no rule of the file has
+  the goal, and where the runner may have gone on behind a failure: `-python3 a.py`, `make -i`, `.IGNORE`, or
+  `make: *** [gen] Error 3` in front of a `| tail` that hides the exit status.
+- **What runs nothing counts for nothing**: `make -n`, `just --list`, `npm install`.
+- `npm test` is the suite, whatever it runs, as before.
+
+`make`, `just`, `npm`, `pnpm`, `yarn`, `bun`, `deno task` and `poe` are known. What differs between them is a
+row in a table: the file, what stands in front of a printed command, the options that run or print nothing.
+
+@@MEASURED@@
+
+What it costs. One or a few more files are read for a command that starts a task. A Makefile of 3,000 rules
+takes about half a second.
+
+Not done.
+- `task` is not known: its file is YAML, for which the project has no reader. Neither is a goal that stands in
+  a Makefile that another one includes (the model is asked), nor a task of another package
+  (`npm run gen -w web`).
+- `npm`, `deno` and a single `poe` task do not say that their command failed. Behind `| tail` or `|| true` such
+  a failure counts, as it does for `python a.py | tail` (ADR-0455).
+
+The proof. `tests/test_what_a_task_runs.py` holds each rule against what the real runners printed, and plays
+whole turns with `poe` and `make` on both turn paths.
