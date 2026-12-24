@@ -29,6 +29,8 @@ class Step(NamedTuple):
     words: list[str]
     #: Whether it has run and ended with 0 when the command line has ended with 0.
     proven: bool
+    #: The text of its here-document or here-string.
+    reads: str = ""
 
 
 #: What may stand in front of a command, runs it as it is and ends with its exit status, with those
@@ -229,7 +231,7 @@ def _skip_line_ends(pending: _Pieces) -> None:
 
 
 def _unproven(found: list[Step]) -> list[Step]:
-    return [Step(step.words, False) for step in found]
+    return [step._replace(proven=False) for step in found]
 
 
 def _until(pending: _Pieces, closing: tuple[str, str] | None) -> list[Step]:
@@ -294,11 +296,22 @@ def _pipe(pending: _Pieces) -> list[Step]:
         given, found = found, _command(pending)
         if len(given) == len(found) == 1:
             (program, *files), words = given[0].words, found[0].words
-            runs = _name(words[0]) in _READERS or _runs_what_it_reads(words)
-            if runs and _name(program) == "cat" and len(files) == 1:  # as in `bash < a.sh`
+            shell, text = _runs_what_it_reads(words), printed(given[0])
+            one_file = _name(program) == "cat" and len(files) == 1 and not text
+            if shell and text:  # as in `bash <<E`
+                found += _run_by_a_shell(words, text)
+            elif one_file and (shell or _name(words[0]) in _READERS):  # as in `bash < a.sh`
                 found = [found[0]._replace(words=words + files)]
         found = _unproven(given) + found
     return _unproven(found) if turned else found
+
+
+def printed(step: Step) -> str:
+    """The text that ``echo a`` or ``cat <<E`` hands on, if it can be told."""
+    program, words = _name(step.words[0]), step.words[1:]
+    if program == "echo":
+        return " ".join(word for word in words if not re.fullmatch("-[neE]+", word))
+    return step.reads if program == "tee" or (program == "cat" and words in ([], ["-"])) else ""
 
 
 def _command(pending: _Pieces) -> list[Step]:
@@ -330,7 +343,7 @@ def _command(pending: _Pieces) -> list[Step]:
         for i, option in enumerate(words[:-1]):
             if re.fullmatch(r"-\w*c", option):  # `bash -lc "a; b"`
                 return _run_by_a_shell(words[: i + 1], words[i + 1])
-    found = [Step(words + inputs, True)] if words else []
+    found = [Step(words + inputs, True, script or "")] if words else []
     if script and _runs_what_it_reads(words):
         found += _run_by_a_shell(words, script)
     return found

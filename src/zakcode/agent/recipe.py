@@ -32,7 +32,14 @@ import shutil
 import sys
 from collections.abc import Callable, Collection, Iterator
 
-from zakcode.agent.shell import Step, behind_the_front, runs_a_shell, steps, without_texts
+from zakcode.agent.shell import (
+    Step,
+    behind_the_front,
+    printed,
+    runs_a_shell,
+    steps,
+    without_texts,
+)
 from zakcode.messages import ToolResultBlock
 from zakcode.providers.base import ToolCall
 
@@ -352,10 +359,8 @@ def _may_run(statement: str, base: str) -> list[list[str]]:
     """The segments of ``statement`` that may run ``base``: in doubt, one does (ADR-0455)."""
     named = re.compile(rf"(?<![\w.-]){re.escape(base)}(?![\w.-])")
     segments = [seg for seg in _segments(statement) if seg]
-    # ``cat x.sh | bash``: the shell that runs it does not name it.
-    piped = "|" in _tokenize(statement) and any(
-        _interpreter_name(seg[0]) in _INTERPRETERS for seg in segments
-    )
+    # ``cat x.sh | bash``, ``ls x.sh | xargs bash``: what runs it does not name it.
+    piped = "|" in _tokenize(statement) and any(map(_may_run_what_it_reads, segments))
     found = []
     for seg in segments:
         text = " ".join(seg)
@@ -368,6 +373,19 @@ def _may_run(statement: str, base: str) -> list[list[str]]:
         if _executed_targets(text, {base}) or (named.search(text) and not only_named):
             found.append(seg)
     return found
+
+
+def _may_run_what_it_reads(seg: list[str]) -> bool:
+    """Whether a stage of a pipe may run a script that a stage before it names: an interpreter does,
+    and ``xargs`` with any program but one that is known to run none."""
+    words = behind_the_front(seg)
+    if words and _program(words[0]) == "xargs":
+        at = 1
+        while at < len(words) and words[at].startswith("-"):
+            at += 2 if words[at] in ("-I", "-L", "-P", "-a", "-d", "-n", "-s") else 1
+        given = behind_the_front(words[at:])  # of `xargs env` nothing: it runs what it reads
+        return at < len(words) and not (given and _tool(given) in _HANDLERS)
+    return bool(words) and _program(words[0]) in _INTERPRETERS
 
 
 def _never_started(statements: list[str], base: str, output: str, exit_code: int | None) -> bool:
@@ -452,7 +470,7 @@ def _executed_targets(
         return set()
     proven: set[str] = set()
     before: set[str] = set()
-    for words, spoken_for in steps(command):
+    for words, spoken_for, _ in steps(command):
         suite = _is_a_suite(words)
         tested = cut or _tested_something(output) or _runs_whole_files(words)
         if suite and over and not (spoken_for and tested):
@@ -1452,8 +1470,13 @@ class RecipeCursor:
             stands = f"ended with exit code {code}"
         ran: dict[str, tuple[str, str]] = {}
         statements = _statements(command)
-        # Also what stands in no statement, but in the here-document that a shell reads.
-        run = [_run_by(step.words, self._targets)[0] for step in steps(command)]
+        # Also what stands in no statement, but in the here-document that a shell reads, or in the
+        # text of a script that the command writes and runs.
+        found = steps(command)
+        new = {_basename_any(path) for line in statements for path in _shell_write_targets(line)}
+        if new and any(names or not sure for names, sure in (_run_by(s.words, new) for s in found)):
+            found += [inner for step in found for inner in steps(printed(step))]
+        run = [_run_by(step.words, self._targets)[0] for step in found]
         for base in self._targets:
             shown = [statement for statement in statements if _may_run(statement, base)]
             if any(base in named for named in run):

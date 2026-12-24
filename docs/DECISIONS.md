@@ -29627,8 +29627,13 @@ last stage, `a || b` for neither, `a &` for nothing. `a || exit 1` still speaks 
   ADR-0455 has it: it may be a server.
 - What a here-document holds writes no script, unless a shell reads it or it goes into a script.
 - The commands that a shell is given are read like the rest: with `-c`, behind `<<<`, in a here-document
-  (`bash <<'EOF'`) or by `cat a.sh |`, and behind `bash -e` as behind `set -e`. So is what PowerShell is given.
-  A script that failed in there has run, so the harness does not run it again.
+  (`bash <<'EOF'`, `cat <<'EOF' | bash`), by `echo ./a.sh |` or by `cat a.sh |`, and behind `bash -e` as behind
+  `set -e`. So is what PowerShell is given. A script that failed in there has run, so the harness does not run
+  it again.
+- Where a script may have run and no word says so, the model is asked, as ADR-0455 has it. That is so behind
+  `xargs` (`ls a.sh | xargs bash`), unless it is given a program that is known to do something else with the
+  script. It is so too if the command writes a file and runs it, and what it writes there runs the script
+  (`echo ./a.sh > go; sh go`).
 
 With this, each of the 78 runs is seen and none of the 47 others counts. No red suite of the 23 ends
 `completed`, and 10 of the 38 good runs end `recipe_stalled`. With the real runners, the 10 green suites end
@@ -29650,9 +29655,10 @@ Not done.
   which the code under test prints a runner's own summary line.
 - A script that hides its own exit status counts where it did before, also when it failed. Where it did not,
   as in a loop, a condition, a glob, a variable, `eval` or on an earlier line, the model is asked once. Of
-  the 38 good runs, the 3 in which no word names the script (`python *.py`, `xargs python`) still run twice.
+  the 38 good runs, the 3 in which no word names the script (`python *.py`, `ls *.py | xargs python`) still
+  run twice. So does a script that only a `Makefile` or a Python text in a here-document names.
 
 The proof. `tests/test_what_a_command_runs.py`. The reading is held against bash: 120 random lines, each
-with every way its commands can end, and 76 commands around a real script. What the runners print was
-captured from them. Whole turns run on both turn paths, with real files. 80 of those 158 turns end
+with every way its commands can end, and 85 commands around a real script. What the runners print was
+captured from them. Whole turns run on both turn paths, with real files. 94 of those 182 turns end
 otherwise on the gate before this change.
