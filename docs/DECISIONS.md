@@ -29626,9 +29626,13 @@ Decision.
   before as a turn starts. A turn that ends without saying how leaves nothing, and nothing is not
   `completed`.
 - The ending is read off the chat whose turn took the line. A say turn that was given the line is the
-  taker. A turn that read it between two of its steps says so: the loop keeps the lines it took from the
-  slot (`taken_says`). The workspace has one slot, so that can be any chat's turn. When no turn says it,
-  because another process on the workspace read the line, the current chat stands in.
+  taker. A turn that reads it between two of its steps says so at once: the loop tells the server each
+  line it takes from the slot (`on_say_taken`). The workspace has one slot, so that can be any chat's
+  turn. When no turn says it, because another process on the workspace read the line, the current chat
+  stands in.
+- A person can send the same words. A copy that a turn took before the server wrote its own line is not
+  that line. Nor is a later one, while the turn that has the line still works. Once that turn has failed,
+  the turn of a later copy does what the run asked for, and may complete the ending.
 - What another chat's turn does says nothing about the ending. A run still waits until nothing is in
   flight, so no chat's reply is cut off, but that reply need not succeed.
 - A later turn of the same chat that completes is DONE, as ADR-0264 has it: the line is in its chat. One
@@ -29636,7 +29640,14 @@ Decision.
 - An empty slot is not read as TAKEN while a permission prompt waits, or while a line it held is on its
   way back, unless a turn has the line.
 - A say leaves the slot once its chat's file can be read. When it can't be, the beat fails and the next one
-  finds the say. It used to be lost: no turn ran, and the turn before it completed the ending.
+  finds the say. It used to be lost: no turn ran, and the turn before it completed the ending. The line
+  that a restart set aside waits the same way.
+- It does not wait for good. While a say or a suggestion waits, a person can send no other, nor open, start
+  or delete a chat. After 30 s it opens a new chat, and pages that show the old one follow. A file that is
+  no UTF-8 is a damaged one, as one that is no JSON has always been, and needs no wait.
+- An inbox that can't be read just now tells nothing about the line, and breaks neither the beats, nor the
+  watcher, nor a chat turn on its way out. Whatever a chat turn's release runs into, its chat is free
+  again after it.
 - A start drops a line that the process before it left. That is no longer taken for the retraction at an
   overrun, behind which an empty slot proves nothing: such a run never saw its own line taken, and waited
   for its window to close.
@@ -29656,8 +29667,11 @@ after a crash.
 The proof. `tests/test_run_ending_own_turn.py`: a turn that crashed on the line, or ran out of steps; a
 chat turn, buffered and streamed, that did the work, crashed, was stopped or ran out of steps; two chats,
 where the other one's turn completes, fails, is still running, or takes the line itself, that also with
-the real loop; a turn that fails behind a completed ending, whether or not a beat saw that one; a refused
-line, the same line refused before the ending opened, and another line refused inside the window; the
-digest turn behind each kind of ending; a line that a permission prompt held, which gets its own turn
-before the run ends, and one that a turn works on while such a prompt waits; a line that the process
-before left; and a chat that can't be read just as the line is taken.
+the real loop; a turn that fails behind a completed ending, whether or not a beat saw that one; a person's
+copy of the line, sent before the run's own or after it; a refused line, the same line refused before the
+ending opened, and another line refused inside the window; the digest turn behind each kind of ending; a
+line that a permission prompt held, which gets its own turn before the run ends, and one that a turn works
+on while such a prompt waits; a line that the process before left; a chat that can't be read just as the
+line is taken; an inbox that can't be read; and a client that leaves while its turn is released.
+`tests/test_what_waits_for_an_unreadable_chat.py`: a say, a suggestion and a restart's line, for a chat
+that can be read again and for one that can't.

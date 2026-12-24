@@ -170,6 +170,9 @@ logger = logging.getLogger("zakcode.server")
 #: NOTICE a graceful stop, which is why the stop grace below is built from it.
 _ACTIVE_BEAT_SECONDS = 0.1
 _IDLE_BEAT_SECONDS = 0.5
+#: How long a message waits for a chat whose file can't be read, before it opens a new one
+#: (ADR-0457).
+_UNREADABLE_CHAT_SECONDS = 30.0
 
 #: How often the deadline watcher re-reads the clock while a turn is in flight. It
 #: bounds only how far PAST `turn_deadline` a capped run may go, so the granularity
@@ -1563,10 +1566,13 @@ def create_app(
         turn the workspace drives itself, a say or a wake-up, keeps the paced re-entry
         (ADR-0181)."""
         agent = resolved_factory(session, model, prompter)
-        skip = getattr(getattr(agent, "loop", None), "skip_session_start", None)
+        loop = getattr(agent, "loop", None)
+        if loop is not None and hasattr(loop, "on_say_taken"):
+            loop.on_say_taken = lambda line: _line_goes_to(session.id, line)
+        skip = getattr(loop, "skip_session_start", None)
         if skip is not None and session.id in started_chats:
             skip()
-        end_on_quota = getattr(getattr(agent, "loop", None), "end_turn_on_quota_refusal", None)
+        end_on_quota = getattr(loop, "end_turn_on_quota_refusal", None)
         if client_waits and end_on_quota is not None:
             end_on_quota()
         return agent
@@ -1577,13 +1583,10 @@ def create_app(
         ended before then (a refused slash command, a Stop while the hooks ran or before their
         words were added) leaves the next one to run them. Counted before the release's await,
         which a client's disconnect can cancel."""
-        nonlocal run_ending_chat
         loop = getattr(agent, "loop", None)
         if getattr(loop, "session_started", False) is True:
             started_chats.add(session_id)
         if run_ending_until is not None:
-            if _took_the_line(agent):
-                run_ending_chat = session_id
             _check_run_ending_seen()
             _check_run_ending_done(_ending_stop_reason())
         await _release_agent(agent)
@@ -1710,8 +1713,10 @@ def create_app(
             resolved_store.save(agent.session)
             return ChatResponse.from_turn(agent.session.id, result)
         finally:
-            await _release_turn_agent(agent, session.id)
-            _release_session(session.id, stop)
+            try:
+                await _release_turn_agent(agent, session.id)
+            finally:
+                _release_session(session.id, stop)
 
     @app.post("/chat/stream")
     async def chat_stream(request: ChatRequest) -> EventSourceResponse:
@@ -1812,8 +1817,10 @@ def create_app(
                 try:
                     resolved_store.save(agent.session)
                 finally:
-                    await _release_turn_agent(agent, session.id)  # the egress proxy stops too
-                    _release_session(session.id, stop)
+                    try:
+                        await _release_turn_agent(agent, session.id)  # the egress proxy stops too
+                    finally:
+                        _release_session(session.id, stop)
 
         return EventSourceResponse(event_source())
 
@@ -3107,6 +3114,8 @@ def create_app(
     restart_carry: tuple[str, str] | None = None
     #: The line the process this one replaced set aside; the consumer runs it before any say.
     pending_resume = resume_turn
+    #: Since when a message waits for a chat that can't be read (monotonic); None while none does.
+    unreadable_since: float | None = None
 
     async def _run_turn_for_say(
         text: str,
@@ -3116,19 +3125,11 @@ def create_app(
         harness_line: bool = False,
         session: Session | None = None,
     ) -> None:
-        nonlocal restart_carry, run_ending_chat
+        nonlocal restart_carry
         if session is None:
             session = _load_current_session()
         if session is None:
-            session = Session(
-                cwd=str(resolved_settings.workspace_root),
-                model=resolved_settings.default_model,
-            )
-            resolved_store.save(session)
-            with contextlib.suppress(OSError):
-                (_workspace_root / ".current-session").write_text(
-                    session.id + "\n", encoding="utf-8"
-                )
+            session = _opened_chat()
         bus = event_bus_registry.get_or_create(session.id)
         # The transcript's user row comes from the bus — the one source of truth,
         # so a remote `zakcode say` renders on the web page exactly like a typed one.
@@ -3138,8 +3139,7 @@ def create_app(
             )
         inflight.add(session.id)
         turn_ends[session.id] = None
-        if run_ending_until is not None and text.strip() == _own_line():
-            run_ending_chat = session.id
+        _line_goes_to(session.id, text)
         # The turn's own Stop, which `POST /interrupt` naming this chat sets, as it sets a
         # `POST /chat` turn's (ADR-0336). The `.interrupt` file stays the workspace's unaddressed
         # signal, the one `zakcode interrupt` and a cockpit's Esc write.
@@ -3280,6 +3280,38 @@ def create_app(
         except (SessionNotFound, SessionCorruptError, SessionVersionError):
             return None
 
+    def _opened_chat() -> Session:
+        """A new chat for a message that has none. Pages showing the one it replaces follow."""
+        session = Session(
+            cwd=str(resolved_settings.workspace_root),
+            model=resolved_settings.default_model,
+        )
+        resolved_store.save(session)
+        with contextlib.suppress(OSError):
+            _make_current(session, "the chat before it can't be read")
+        return session
+
+    def _chat_of_what_waits() -> Session | None:
+        """The current chat, for what waits to be said in it; None when it is gone or damaged.
+
+        Read before that is taken: when the file can't be read just now this beat fails, and the
+        next one still finds it (ADR-0457). Not for good, because while a message waits a person can
+        send no other, nor open, start or delete a chat. Then it opens a new one, as a message to a
+        damaged chat does at once.
+        """
+        nonlocal unreadable_since
+        try:
+            session = _load_current_session()
+        except Exception:
+            now = time.monotonic()
+            unreadable_since = now if unreadable_since is None else unreadable_since
+            if now - unreadable_since < _UNREADABLE_CHAT_SECONDS:
+                raise
+            logger.exception("say consumer: the chat stays unreadable, so a new one is opened")
+            session = _opened_chat()
+        unreadable_since = None
+        return session
+
     def _take_due_wakeup() -> str | None:
         """The current session's held wake-up prompt once it is due — the slot is consumed
         — else ``None`` (ADR-0189).
@@ -3361,20 +3393,22 @@ def create_app(
         real say — so the nudge never becomes the turn's message, and never becomes the
         ``user_message`` watch marker viewers see.
         """
-        nonlocal pending_resume
+        nonlocal pending_resume, unreadable_since
         if inflight or busy_elsewhere(busy_path(resolved_settings.workspace_root)):
             return False
+        inbox = say_path(resolved_settings.workspace_root)
+        session: Session | None = None
+        if pending_resume is not None or say_pending(inbox) or _nudge_pending():
+            session = _chat_of_what_waits()
+        else:
+            unreadable_since = None
         if pending_resume is not None:
             # ADR-0333: what the process this one replaced set aside when the loop ended its
             # last turn for the restart — the skill call it did not make, or a Stop hook's
             # continuation. It runs first, as the terminal REPL runs it after its own restart.
             line, pending_resume = pending_resume, None
-            await _run_turn_for_say(line, verbatim=True)
+            await _run_turn_for_say(line, verbatim=True, session=session)
             return True
-        inbox = say_path(resolved_settings.workspace_root)
-        # The chat first. If its file can't be read just now this beat fails, and the next one
-        # still finds the say (ADR-0457).
-        session = _load_current_session() if say_pending(inbox) else None
         text = read_say(inbox)
         harness_line = False
         if text is None:
@@ -3743,25 +3777,22 @@ def create_app(
             return
         if run_ending_until is None or not run_ending_written:
             return
-        told = run_ending_chat is not None or any(map(_took_the_line, turn_agents.values()))
-        if (approvals_waiting or _REQUEUE_TASKS) and not told:
+        if (approvals_waiting or _REQUEUE_TASKS) and run_ending_chat is None:
             return
-        inbox = say_path(resolved_settings.workspace_root)
-        if say_pending(inbox):
-            # The slot holds something — check whether it is still ours.
-            try:
-                text = inbox.read_text(encoding="utf-8").strip()
-            except OSError:
-                return
-            if text == _own_line():
-                return
-            # Someone else wrote a say; ours was taken.
+        if _own_line_waits() is not False:
+            return
+        # The slot is empty, or someone else wrote a say; ours was taken.
         run_ending_taken = True
         logger.info("run ending: taken after %.1fs", _run_ending_age())
 
-    def _took_the_line(agent: AgentLike | None) -> bool:
-        """Whether the turn that ``agent`` runs read our line between two of its steps."""
-        return _own_line() in getattr(getattr(agent, "loop", None), "taken_says", ())
+    def _line_goes_to(session_id: str, text: str) -> None:
+        """Note the chat whose turn has just been given ``text``, if that is our line.
+
+        Until we have written it, and while the turn that has it still runs, the same words are a
+        person's own message, whose turn says nothing about our line (ADR-0457)."""
+        nonlocal run_ending_chat
+        if run_ending_written and run_ending_chat not in inflight and text.strip() == _own_line():
+            run_ending_chat = session_id
 
     def _ending_stop_reason() -> str | None:
         """How the newest turn of the chat that took the line ended (ADR-0457)."""
@@ -3805,6 +3836,19 @@ def create_app(
             run_ending_refused = True
             logger.warning("run ending: the configured line was refused (%s)", why)
 
+    def _own_line_waits() -> bool | None:
+        """Whether the inbox holds our line; None while that can't be told, as its file can't be
+        read. Asked from the beat loop, its watcher and a turn on its way out, none of which may
+        break on it."""
+        inbox = say_path(resolved_settings.workspace_root)
+        try:
+            if not say_pending(inbox):
+                return False
+            # What is no UTF-8 is not ours.
+            return inbox.read_text(encoding="utf-8", errors="replace").strip() == _own_line()
+        except OSError:
+            return None
+
     def _retract_own_line() -> bool:
         """Delete the pending say only when it holds exactly our line; True when it did.
 
@@ -3812,17 +3856,10 @@ def create_app(
         different one back would open a window in which the operator's say is lost.
         NEVER deletes a different pending say.
         """
-        inbox = say_path(resolved_settings.workspace_root)
-        if not say_pending(inbox):
-            return False
-        try:
-            text = inbox.read_text(encoding="utf-8").strip()
-        except OSError:
-            return False
-        if text != _own_line():
+        if not _own_line_waits():
             return False
         with contextlib.suppress(OSError):
-            inbox.unlink()
+            say_path(resolved_settings.workspace_root).unlink()
         return True
 
     def _abandon_run_ending() -> None:

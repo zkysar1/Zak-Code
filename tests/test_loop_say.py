@@ -110,6 +110,8 @@ async def test_say_written_mid_turn_reaches_the_next_provider_call(tmp_path: Pat
     loop, session = _loop(
         provider, tmp_path, tools=[_SayWhileRunning(inbox, "also check the logs")]
     )
+    taken: list[str] = []
+    loop.on_say_taken = taken.append  # as a server listens, for its run's ending (ADR-0457)
     result = await loop.arun_turn("do the thing")
 
     assert result.stop_reason == "completed"
@@ -121,7 +123,7 @@ async def test_say_written_mid_turn_reaches_the_next_provider_call(tmp_path: Pat
     assert "arrived mid-task" in framed[0].text
     # …and the provider call AFTER the tool iteration actually saw it.
     assert any("also check the logs" in m.text for m in provider.seen[1] if m.role == "user")
-    assert loop.taken_says == ["also check the logs"]  # for the server's run ending (ADR-0457)
+    assert taken == ["also check the logs"]
 
 
 @pytest.mark.asyncio
@@ -158,6 +160,8 @@ async def test_a_typed_line_reaches_this_loop_in_process(tmp_path: Path) -> None
     provider = _Recording([_tool_call("type"), _DONE])
     loop, session = _loop(provider, tmp_path, tools=[typer_tool])
     typer_tool.loop = loop
+    taken: list[str] = []
+    loop.on_say_taken = taken.append
     result = await loop.arun_turn("do the thing")
 
     assert result.stop_reason == "completed"
@@ -165,7 +169,7 @@ async def test_a_typed_line_reaches_this_loop_in_process(tmp_path: Path) -> None
     framed = [m for m in session.messages if m.role == "user" and "also check the logs" in m.text]
     assert len(framed) == 1
     assert any("also check the logs" in m.text for m in provider.seen[1] if m.role == "user")
-    assert loop.taken_says == []
+    assert taken == []
 
 
 @pytest.mark.asyncio
@@ -601,11 +605,13 @@ async def test_a_typed_skill_say_runs_the_skill_mid_turn(tmp_path: Path) -> None
     loop, session = _skill_loop(
         provider, tmp_path, calls, [_SayWhileRunning(inbox, "/probe coach")]
     )
+    taken: list[str] = []
+    loop.on_say_taken = taken.append
     events = [e async for e in loop.astream_turn("do the thing")]
 
     assert calls == [("probe", "coach")]  # the REPL's own composition, same arguments
     assert not say_pending(inbox)
-    assert loop.taken_says == ["/probe coach"]
+    assert taken == ["/probe coach"]
     # The composed turn text lands as-is: the command frame leads (invocation provenance),
     # with no mid-task prose wrapped around it.
     composed = [
