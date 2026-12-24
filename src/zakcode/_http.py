@@ -222,16 +222,14 @@ def resolve_pinned_url(url: str) -> tuple[str, dict[str, str], dict[str, Any]]:
 
 
 def refuse_encoded_body(headers: Any) -> None:
-    """Raise :class:`BlockedUrlError` when a response says that its body is encoded.
+    """Raise ``ValueError`` when a response says that its body is encoded.
 
     The readers ask for ``Accept-Encoding: identity`` and read the body as it was sent
     (``aiter_raw``). A server may encode it all the same; those bytes are not the document.
     """
     encoding = str(headers.get("content-encoding") or "")
     if any(part.strip().lower() not in ("", "identity") for part in encoding.split(",")):
-        raise BlockedUrlError(
-            "the server sent an encoded body although an unencoded one was asked for"
-        )
+        raise ValueError("the server sent an encoded body although an unencoded one was asked for")
 
 
 async def fetch_json_capped(

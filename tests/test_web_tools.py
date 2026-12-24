@@ -663,6 +663,7 @@ async def test_web_fetch_refuses_an_encoded_body(
     )
     res = await WebFetchTool().execute({"url": "http://93.184.216.34/"}, _ctx(tmp_path))
     assert res.is_error and "encoded body" in res.output
+    assert res.fix is None  # the host is fine, so no advice about hosts
 
 
 @pytest.mark.parametrize("encoding", ["identity", "Identity"])
@@ -712,7 +713,7 @@ async def test_web_fetch_and_json_reader_take_the_body_as_it_was_sent(
     assert refused.is_error and "encoded body" in refused.output
 
     assert await _http.fetch_json_capped(real, "GET", "http://e/plain", timeout=5) == {"a": 1}
-    with pytest.raises(_http.BlockedUrlError, match="encoded body"):
+    with pytest.raises(ValueError, match="encoded body"):
         await _http.fetch_json_capped(real, "GET", "http://e/packed", timeout=5)
 
 

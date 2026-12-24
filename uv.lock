@@ -3758,6 +3758,8 @@ dependencies = [
 
 [package.optional-dependencies]
 all = [
+    { name = "brotli", marker = "platform_python_implementation == 'CPython'" },
+    { name = "brotlicffi", marker = "platform_python_implementation != 'CPython'" },
     { name = "ddgs" },
     { name = "fastapi" },
     { name = "httpx" },
@@ -3796,6 +3798,8 @@ server = [
     { name = "websockets" },
 ]
 web = [
+    { name = "brotli", marker = "platform_python_implementation == 'CPython'" },
+    { name = "brotlicffi", marker = "platform_python_implementation != 'CPython'" },
     { name = "ddgs" },
     { name = "httpx" },
 ]
@@ -3813,6 +3817,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "brotli", marker = "platform_python_implementation == 'CPython' and extra == 'web'", specifier = ">=1.2.1" },
+    { name = "brotlicffi", marker = "platform_python_implementation != 'CPython' and extra == 'web'", specifier = ">=1.2.1.0" },
     { name = "ddgs", marker = "extra == 'web'", specifier = ">=9.0" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.111" },
     { name = "httpx", marker = "extra == 'web'", specifier = ">=0.27" },
