@@ -1531,6 +1531,10 @@ def create_app(
                 status_code=409,
                 detail=f"a turn is already running for session {session.id!r}",
             )
+        if say_turn is None and not busy_elsewhere(busy_path(resolved_settings.workspace_root)):
+            # An interrupt that found no turn to stop. It is older than this one, whose first
+            # permission prompt would take it as a "no" (ADR-0462).
+            take_interrupt(interrupt_path(resolved_settings.workspace_root))
         inflight.add(session.id)
         stop = turn_stops[session.id] = asyncio.Event()
         return stop
@@ -3666,8 +3670,8 @@ def create_app(
         layout is assumed.  Idempotent: the window is opened once and every later caller
         is a no-op.
 
-        The slot may be full (the operator's say goes first).  A refused write is
-        retried on each beat inside the window, and on each watcher tick while a turn is
+        The slot may be full (the operator's say goes first), or the disk.  A refused write
+        is retried on each beat inside the window, and on each watcher tick while a turn is
         in flight — see ``_retry_run_ending_write``.
         """
         nonlocal run_ending_until, run_ending_written, run_ending_opened_at
@@ -3675,15 +3679,16 @@ def create_app(
             return
         run_ending_opened_at = time.monotonic()
         run_ending_until = run_ending_opened_at + _ending_grace()
-        inbox = say_path(resolved_settings.workspace_root)
-        if write_say(inbox, _own_line()):
+        if _write_own_line():
             run_ending_written = True
             logger.info("run ending: queued the configured line into the say inbox")
-        else:
+        elif say_pending(say_path(resolved_settings.workspace_root)):
             logger.info(
                 "run ending: say inbox occupied — will retry on the next beat "
                 "(the operator's message goes first)"
             )
+        else:
+            logger.warning("run ending: could not write the configured line — will retry")
 
     def _own_line() -> str:
         """The configured ending line as the inbox stores it (``read_say`` strips).
@@ -3694,8 +3699,18 @@ def create_app(
         """
         return (resolved_settings.run_stop_message or "").strip()
 
+    def _write_own_line() -> bool:
+        """Put our line into the inbox. False when the slot holds a say, and also when the disk
+        takes no file: the window is open either way, and the run ends when it closes. The caller
+        is the watcher or a ``/run/stop``, and an error would end the one and not the run
+        (ADR-0462)."""
+        try:
+            return write_say(say_path(resolved_settings.workspace_root), _own_line())
+        except OSError:
+            return False
+
     def _retry_run_ending_write() -> None:
-        """Best-effort retry of the say write when the slot was full on the first attempt.
+        """Best-effort retry of the say write when the first attempt did not get the line in.
 
         Called on each beat while the window is open, and on each watcher tick while a turn
         is in flight (ADR-0347): the beat loop is parked awaiting that turn, and the turn is
@@ -3710,10 +3725,9 @@ def create_app(
             return
         if run_ending_until is None or time.monotonic() >= run_ending_until:
             return
-        inbox = say_path(resolved_settings.workspace_root)
-        if say_pending(inbox):
+        if say_pending(say_path(resolved_settings.workspace_root)):
             return  # the operator's say is still there — do not clobber it
-        if write_say(inbox, _own_line()):
+        if _write_own_line():
             run_ending_written = True
             logger.info("run ending: queued the configured line (retry)")
 
