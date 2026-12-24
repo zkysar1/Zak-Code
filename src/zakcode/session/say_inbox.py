@@ -295,11 +295,17 @@ def release_busy(path: Path) -> None:
             path.unlink()
 
 
+#: Which lease of this process claimed each marker last.
+_CLAIMED_BY: dict[Path, BusyLease] = {}
+
+
 class BusyLease:
     """Holds the busy marker for exactly one turn: claim, refresh on a timer, release.
 
     ``acquire`` claims the marker (or records that another process holds it) and starts
-    the refresh task only when held; ``release`` cancels the task and drops the marker.
+    the refresh task only when held; ``release`` cancels the task and drops the marker,
+    unless a later lease of this process has it: a stream that nobody closed lets go of
+    its lease when Python collects it, and the next turn may run by then.
     Both are idempotent and never raise.
     """
 
@@ -316,6 +322,7 @@ class BusyLease:
     async def acquire(self) -> None:
         self.held = claim_busy(self.path, self.session_id, take_over=self.take_over, url=self.url)
         if self.held:
+            _CLAIMED_BY[self.path] = self
             self._task = asyncio.create_task(self._keep_fresh())
 
     async def _keep_fresh(self) -> None:
@@ -330,7 +337,9 @@ class BusyLease:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         if self.held:
-            release_busy(self.path)
+            if _CLAIMED_BY.get(self.path) is self:
+                del _CLAIMED_BY[self.path]
+                release_busy(self.path)
             self.held = False
 
 
