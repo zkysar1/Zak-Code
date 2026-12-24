@@ -43,6 +43,7 @@ from zakcode.agent.loop import (
 from zakcode.messages import Message, TextBlock, ToolUseBlock
 from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
 from zakcode.session.store import Session
+from zakcode.tasks import Task
 from zakcode.tools import default_registry
 from zakcode.usage import Usage
 
@@ -256,6 +257,49 @@ async def test_a_turn_cut_off_mid_answer_leaves_nothing_armed_for_the_next_one(
     assert await _run(loop, "a fresh question", streamed=streamed) == "completed"
     # The trace is per-turn, so index 0 here is the FIRST call of the second turn.
     assert "already_answered" not in _rails(loop)[0], _rails(loop)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+async def test_the_line_is_not_lost_behind_a_finished_plan_that_is_resting(
+    tmp_path: Path, streamed: bool
+) -> None:
+    """A model whose cache reuses only a whole previous prompt rests the tail on every other call
+    (ADR-0193), and this line is owed to exactly one call: the one that hands the print back. A
+    finished plan that has had its "answer now" line rests too, so that call must not."""
+    plan_done = ToolCall(
+        id="p1", name="update_plan", arguments={"tasks": [{"title": "S0", "status": "done"}]}
+    )
+    provider = _Scripted(
+        [
+            _said("", plan_done),  # call 1: the open checklist rides; closes the plan
+            _said(ANSWER, _echo("c1")),  # call 2: the finished plan's line; answers and prints
+            _said("done"),  # call 3: owed this line, so it goes out after a tailed call too
+            LLMResult(text='{"approved": true, "issues": ""}', usage=Usage(total_tokens=1)),
+        ]
+    )
+    loop = _loop(provider, tmp_path)
+    loop.session.tail_sparse_models.append(MODEL)
+    loop.session.task_network.replace_from_author([Task(title="S0", status="in_progress")])
+
+    assert await _run(loop, "one step", streamed=streamed) == "completed"
+
+    assert _rails(loop) == [["plan"], ["plan_complete"], ["already_answered", "plan_complete"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+async def test_the_line_is_not_lost_on_a_resting_open_plan(tmp_path: Path, streamed: bool) -> None:
+    """The same holds while the plan is still open: a measured model's next call would rest,
+    and this one is owed the line."""
+    provider = _Scripted([_said(ANSWER, _echo("c1")), _said("done")])
+    loop = _loop(provider, tmp_path)
+    loop.session.tail_sparse_models.append(MODEL)
+    loop.session.task_network.replace_from_author([Task(title="S0", status="in_progress")])
+
+    await _run(loop, "one step", streamed=streamed)
+
+    assert _rails(loop)[:2] == [["plan"], ["already_answered", "plan"]]
 
 
 def test_an_answer_alone_is_not_an_answer_followed_by_a_tool() -> None:

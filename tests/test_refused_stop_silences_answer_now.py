@@ -231,16 +231,19 @@ async def test_a_plan_that_moved_on_during_a_resting_call_is_still_seen_to_move(
     builds no reminder. The refused plan is reopened by the response to a request that carried
     a tail and closed again by the response to the RESTING one, so no reminder is ever built
     while it is open. It still finishes as a new plan."""
+    (tmp_path / "a.txt").write_text("a", encoding="utf-8")
+    read = ToolCall(id="r", name="read_file", arguments={"path": "a.txt"})
     script = [
         _plan("in_progress"),  # 0
         _judge_ok(),  # 1  side
         _plan("done"),  # 2
         _say("done: the answer"),  # 3  review (4), then the refused stop
         _review_ok(),  # 4  side
-        _plan("in_progress"),  # 5  plan finished: never rests; silent. Response reopens it
-        _plan("done"),  # 6  RESTS (call 5 carried the hook context). Response closes it
-        _say("done again: the answer"),  # 7  finished: never rests; the line is owed
-        _review_ok(),  # 8  side
+        LLMResult(tool_calls=[read], usage=Usage(total_tokens=1)),  # 5  RESTS: answered at 3
+        _plan("in_progress"),  # 6  carries a tail; silent. Response reopens the plan
+        _plan("done"),  # 7  RESTS (call 6 carried the hook context). Response closes it
+        _say("done again: the answer"),  # 8  a new finished plan: its line is owed
+        _review_ok(),  # 9  side
     ]
     provider, hook = _Scripted(script), _Hook([PLAIN_REASON])
     loop = _loop(provider, tmp_path, hook)
@@ -248,8 +251,8 @@ async def test_a_plan_that_moved_on_during_a_resting_call_is_still_seen_to_move(
     loop.hook_manager.register_context(lambda payload: "recalled context")  # a tail without a plan
     await loop.arun_turn("one step")
     usage = loop._trace.of_kind("usage")
-    assert [e.data["rails_rested"] for e in usage][-2:] == [True, False]  # call 6 rested
-    assert provider.ended_with[7] == "plan_complete"
+    assert [e.data["rails_rested"] for e in usage][-3:] == [False, True, False]  # call 7 rested
+    assert provider.ended_with[8] == "plan_complete"
 
 
 @pytest.mark.asyncio

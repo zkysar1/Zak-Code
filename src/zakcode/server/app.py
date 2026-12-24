@@ -638,6 +638,11 @@ class SayInboxPrompter:
     ask-mode deployment degrades to exactly the old behavior, just ``timeout``
     later.
 
+    ``interrupted`` is called when a prompt takes the interrupt file, which asks the say
+    turn to end, and not only this one call. That turn's own watcher looks for the file too,
+    and whoever comes first takes it, so ``interrupted`` ends the turn, and says whether the
+    prompt is part of it: then the prompt waits to be cancelled with it (ADR-0462).
+
     ``waiting`` is told ``True`` as a prompt starts and ``False`` once it ends,
     however it ends: the server's chat list marks the chat meanwhile, so a page
     showing another chat can say that this one waits (ADR-0362).
@@ -649,6 +654,7 @@ class SayInboxPrompter:
         *,
         publish: Callable[[Any], Any] | None = None,
         waiting: Callable[[bool], None] | None = None,
+        interrupted: Callable[[], bool] | None = None,
         timeout: float = APPROVAL_TIMEOUT_SECONDS,
         poll: float = 0.3,
     ) -> None:
@@ -658,6 +664,7 @@ class SayInboxPrompter:
         self._interrupt = interrupt_path(workspace_root)
         self._publish = publish
         self._waiting = waiting
+        self._interrupted = interrupted
         self._timeout = timeout
         self._poll = poll
 
@@ -676,6 +683,8 @@ class SayInboxPrompter:
             deadline = loop.time() + self._timeout
             while loop.time() < deadline:
                 if take_interrupt(self._interrupt):
+                    if self._interrupted is not None and self._interrupted():
+                        await asyncio.sleep(deadline - loop.time())  # the turn is cancelled here
                     return PermissionOutcome.DENY_ONCE
                 text = read_say(self._inbox)
                 if text is not None:
@@ -960,6 +969,8 @@ def create_app(
     # naming the session sets it (ADR-0327). The say consumer's turns watch the workspace's
     # `.interrupt` file instead, as they always have.
     turn_stops: dict[str, asyncio.Event] = {}
+    # The session whose turn the say consumer runs now, if it runs one.
+    say_turn: str | None = None
     # The agent each streamed turn runs on, by session: the say consumer's and POST /chat/stream's,
     # whose every event reaches the watch bus as it is made. The transcript asks it what the turn
     # holds in memory once the bus has dropped where the turn began (ADR-0363).
@@ -1531,6 +1542,10 @@ def create_app(
                 status_code=409,
                 detail=f"a turn is already running for session {session.id!r}",
             )
+        if say_turn is None and not busy_elsewhere(busy_path(resolved_settings.workspace_root)):
+            # An interrupt that found no turn to stop. It is older than this one, whose first
+            # permission prompt would take it as a "no" (ADR-0462).
+            take_interrupt(interrupt_path(resolved_settings.workspace_root))
         inflight.add(session.id)
         turn_ends[session.id] = None
         stop = turn_stops[session.id] = asyncio.Event()
@@ -1591,6 +1606,12 @@ def create_app(
             _check_run_ending_done(_ending_stop_reason())
         await _release_agent(agent)
 
+    def _stop_say_turn() -> str | None:
+        """Set the Stop of the turn that the say consumer runs, and return its session."""
+        if say_turn is not None:
+            turn_stops[say_turn].set()
+        return say_turn
+
     def _inbox_prompter(session_id: str) -> SayInboxPrompter:
         # Every server-run turn can have its escalations answered through the ONE
         # contract (the workspace say inbox) — previously these turns had no
@@ -1600,6 +1621,7 @@ def create_app(
             resolved_settings.workspace_root,
             publish=event_bus_registry.get_or_create(session_id).publish,
             waiting=lambda waiting: _approval_waits(session_id, waiting),
+            interrupted=lambda: _stop_say_turn() == session_id,
         )
 
     @app.post("/chat")
@@ -3125,7 +3147,7 @@ def create_app(
         harness_line: bool = False,
         session: Session | None = None,
     ) -> None:
-        nonlocal restart_carry
+        nonlocal restart_carry, say_turn
         if session is None:
             session = _load_current_session()
         if session is None:
@@ -3144,6 +3166,7 @@ def create_app(
         # `POST /chat` turn's (ADR-0336). The `.interrupt` file stays the workspace's unaddressed
         # signal, the one `zakcode interrupt` and a cockpit's Esc write.
         stop = turn_stops[session.id] = asyncio.Event()
+        say_turn = session.id
         agent: AgentLike | None = None
         interrupt_fp = interrupt_path(resolved_settings.workspace_root)
         take_interrupt(interrupt_fp)  # a signal predating this turn has nothing to stop
@@ -3212,6 +3235,9 @@ def create_app(
                 )
                 if watcher in done and not turn.done():
                     await _cancel_and_wait(turn)
+                    # Asked for again while it ended: no turn of this kind is left to stop, and the
+                    # next prompt of a chat turn would take it as a "no" (ADR-0462).
+                    take_interrupt(interrupt_fp)
                     # A Stop that lands after the turn's done frame (as the turn saves) stops
                     # nothing: the done frame already ended it, and an "interrupted" after it was
                     # drawn on the page as a second end, a footer of nothing.
@@ -3247,6 +3273,7 @@ def create_app(
                 agent.session.keep_turn_end("provider_error", error=error, degraded=True)
         finally:
             # First, before anything awaited: the turn is over, and a Stop has nothing to reach.
+            say_turn = None
             if turn_stops.get(session.id) is stop:
                 del turn_stops[session.id]
             try:
@@ -3692,6 +3719,14 @@ def create_app(
         """True while the ending has an open window."""
         return run_ending_until is not None
 
+    def _ending_window_closed() -> bool:
+        """True once the ending's time is up. A window of no length bounds nothing by itself."""
+        return (
+            run_ending_until is not None
+            and _ending_grace() > 0
+            and time.monotonic() >= run_ending_until
+        )
+
     def _begin_run_ending() -> None:
         """Queue the configured line through the say inbox and open the ending window.
 
@@ -3699,8 +3734,8 @@ def create_app(
         layout is assumed.  Idempotent: the window is opened once and every later caller
         is a no-op.
 
-        The slot may be full (the operator's say goes first).  A refused write is
-        retried on each beat inside the window, and on each watcher tick while a turn is
+        The slot may be full (the operator's say goes first), or the disk.  A refused write
+        is retried on each beat inside the window, and on each watcher tick while a turn is
         in flight — see ``_retry_run_ending_write``.
         """
         nonlocal run_ending_until, run_ending_written, run_ending_opened_at
@@ -3708,15 +3743,16 @@ def create_app(
             return
         run_ending_opened_at = time.monotonic()
         run_ending_until = run_ending_opened_at + _ending_grace()
-        inbox = say_path(resolved_settings.workspace_root)
-        if write_say(inbox, _own_line()):
+        if _write_own_line():
             run_ending_written = True
             logger.info("run ending: queued the configured line into the say inbox")
-        else:
+        elif say_pending(say_path(resolved_settings.workspace_root)):
             logger.info(
                 "run ending: say inbox occupied — will retry on the next beat "
                 "(the operator's message goes first)"
             )
+        else:
+            logger.warning("run ending: could not write the configured line — will retry")
 
     def _own_line() -> str:
         """The configured ending line as the inbox stores it (``read_say`` strips).
@@ -3727,8 +3763,18 @@ def create_app(
         """
         return (resolved_settings.run_stop_message or "").strip()
 
+    def _write_own_line() -> bool:
+        """Put our line into the inbox. False when the slot holds a say, and also when the disk
+        takes no file: the window is open either way, and the run ends when it closes. The caller
+        is the watcher or a ``/run/stop``, and an error would end the one and not the run
+        (ADR-0462)."""
+        try:
+            return write_say(say_path(resolved_settings.workspace_root), _own_line())
+        except OSError:
+            return False
+
     def _retry_run_ending_write() -> None:
-        """Best-effort retry of the say write when the slot was full on the first attempt.
+        """Best-effort retry of the say write when the first attempt did not get the line in.
 
         Called on each beat while the window is open, and on each watcher tick while a turn
         is in flight (ADR-0347): the beat loop is parked awaiting that turn, and the turn is
@@ -3743,10 +3789,9 @@ def create_app(
             return
         if run_ending_until is None or time.monotonic() >= run_ending_until:
             return
-        inbox = say_path(resolved_settings.workspace_root)
-        if say_pending(inbox):
+        if say_pending(say_path(resolved_settings.workspace_root)):
             return  # the operator's say is still there — do not clobber it
-        if write_say(inbox, _own_line()):
+        if _write_own_line():
             run_ending_written = True
             logger.info("run ending: queued the configured line (retry)")
 
@@ -3896,7 +3941,8 @@ def create_app(
 
         A chat turn waits on its own Stop in place of the `.interrupt` file, and only a
         `POST /interrupt` naming its chat sets it (ADR-0327), so a signal raised through the file
-        alone never reached it. The cap ends a turn through here as well (ADR-0446).
+        alone never reached it. The cap ends a turn through here as well (ADR-0446), and so does
+        an ending whose window has closed (ADR-0462).
         """
         for stop in list(turn_stops.values()):
             stop.set()
@@ -3942,11 +3988,9 @@ def create_app(
         vessel down with no run end ever reported. A ``/run/stop`` window on a capless
         run had no watcher at all.
 
-        That interrupt reaches a ``POST /chat`` or ``POST /chat/stream`` turn only where the
-        cap lands: the end of this function, and the end of the loop below. The two overrun
-        branches below write the file alone, which such a turn never reads, so one still
-        running when a ``/run/stop`` window closes (the spend gate's soft trip opens the same
-        window) is not interrupted by them.
+        A ``POST /chat`` or ``POST /chat/stream`` turn never reads the file, so each place that
+        writes it here sets the Stop of every turn in flight too, and so does the end of the loop
+        below, which can notice first (ADR-0446, ADR-0462).
 
         The window is SHARED, never restarted: a cap landing inside a ``/run/stop``
         window cannot buy the turn a second grace. A ZERO-length window bounds nothing
@@ -3970,11 +4014,7 @@ def create_app(
             if turn_deadline is not None and time.monotonic() >= turn_deadline:
                 break
             # The ending: check overrun.
-            if (
-                run_ending_until is not None
-                and _ending_grace() > 0
-                and time.monotonic() >= run_ending_until
-            ):
+            if _ending_window_closed():
                 taken = "taken" if run_ending_taken else "never taken"
                 logger.warning(
                     "run ending ran past its %.0fs window (%s) — interrupting the running turn",
@@ -3982,6 +4022,7 @@ def create_app(
                     taken,
                 )
                 _abandon_run_ending()
+                _set_every_turn_stop()  # first: writing the file may fail
                 request_interrupt(interrupt_path(resolved_settings.workspace_root))
                 return
         if run_stop_reason is None:
@@ -4009,8 +4050,8 @@ def create_app(
             _abandon_run_ending()
         else:
             logger.info("run cap reached mid-turn: interrupting")
+        _set_every_turn_stop()  # first: writing the file may fail
         request_interrupt(interrupt_path(resolved_settings.workspace_root))
-        _set_every_turn_stop()
 
     async def _consume_say_loop() -> None:
         nonlocal run_stop_reason, last_say_at
@@ -4118,11 +4159,16 @@ def create_app(
             # A human ending the run is a DIFFERENT story from the clock running out,
             # and the digest is written from this.
             run_stop_reason = "stopped"
-        if run_stop_reason == "duration_cap":
+        if run_stop_reason == "duration_cap" or _ending_window_closed():
             # A `POST /chat` turn does not park the beat loop as a say turn does, so the loop can
-            # notice the cap before the watcher's tick, leave, and cancel the watcher above with
-            # that turn still running. It is ended here (ADR-0446).
+            # notice the cap, or that the ending's window closed, before the watcher's tick, leave,
+            # and cancel the watcher above with that turn still running. It is ended here
+            # (ADR-0446, ADR-0462).
             _set_every_turn_stop()
+        # An interrupt still on disk has no turn left to stop: no say turn runs once the loop has
+        # left, and a chat turn never reads the file. The first permission prompt of the next run
+        # would take it as a "no" (ADR-0462).
+        take_interrupt(interrupt_path(resolved_settings.workspace_root))
         await _end_run()
 
     consumer_tasks: list[asyncio.Task[None]] = []
@@ -4313,12 +4359,19 @@ def create_app(
         return await _request_run_stop(reason)
 
     async def _request_run_stop(reason: str) -> dict[str, Any]:
-        """The ending ``POST /run/stop`` asks for, also started by the spend gate's soft trip."""
+        """The ending ``POST /run/stop`` asks for, also started by the spend gate's soft trip.
+
+        The first reason wins (ADR-0047), also when the first was the clock's. A stop that lands
+        while a run wraps up after its cap must not rename that ending: only a ``duration_cap``
+        is kept across a restart on the same boot (ADR-0256), so under another name the
+        restarted process would open the run again (ADR-0462).
+        """
         nonlocal run_stop_reason
         if run_ended.is_set():
             return {"stopping": False, "ended": True, "reason": run_stop_reason}
         if not run_stopping.is_set():
-            run_stop_reason = reason
+            if run_stop_reason is None:
+                run_stop_reason = reason
             # A human ending the run IS the host's stop. Begin it before the loop
             # winds down so the mind consolidates and hands off, rather than being
             # cancelled mid-thought; `_graceful_stop_budget` holds the door for it.
