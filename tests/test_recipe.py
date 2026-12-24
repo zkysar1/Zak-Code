@@ -2280,6 +2280,22 @@ def _asked(command: str, **kw: Any) -> RecipeCursor:
         ("edit.py worked: ?", False),
         ("edit.py worked: yesterday it did", False),
         ("edit.py did not work: yes, it printed an error", False),
+        # It says yes, and then opens by naming an error.
+        ("edit.py worked: yes, it raised KeyError", False),
+        ("edit.py worked: yes, but it ended with an error", False),
+        ("edit.py worked: yes, Traceback (most recent call last)", False),
+        ("edit.py worked: yes, exit code 1", False),
+        ("edit.py worked: yes. It crashed after the first row", False),
+        ("edit.py worked: yes, the script ran but failed with exit status 2", False),
+        # It says yes, and names no error where its words open.
+        ("edit.py worked: yes, no error", True),
+        ("edit.py worked: yes, it printed 3 and handles a KeyError", True),
+        ("edit.py worked: yes, exit code 0", True),
+        ("edit.py worked: yes, errors.log is empty", True),
+        ("edit.py worked: yes, 0 failed", True),
+        ("edit.py worked: yes, it raised no errors", True),
+        ("edit.py worked: yes, it raised the price to 10", True),
+        ("edit.py worked: yes, it exited successfully", True),
         # Quoted, from a file or a page say, or the question's own words.
         ("log.txt says:\n```\nedit.py worked: yes, 3\n```\nI did not check.", False),
         ("~~~text\nedit.py worked: yes, 3", False),
@@ -2385,6 +2401,7 @@ def test_the_question_names_the_answer_only_where_it_can_count() -> None:
     [
         ("I did not run it again.\nedit.py worked: yes, log.txt has one line", "completed"),
         ("edit.py worked: no, it raised an error", "recipe_stalled"),
+        ("edit.py worked: yes, it raised KeyError", "recipe_stalled"),
         ("done", "recipe_stalled"),
     ],
 )

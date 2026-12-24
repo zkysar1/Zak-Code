@@ -29590,7 +29590,10 @@ model was asked about it since its last run, its text as it now is has not faile
 that may have run it ended without an error, and the turn demands no exact output. Only the reply that
 wants to end the turn is read, never a tool's output, a file or a person's message; in it a code
 block, a quotation, a comment or a `<think>` span does not count, and neither does a line without the
-`yes`: `worked: no, ...` is a report of a failure. A failure stands until a run proves the script or
+`yes`: `worked: no, ...` is a report of a failure. Nor does a `yes` whose words open by naming an
+error (`yes, it raised KeyError`, `yes, exit code 1`): after a command that hides a failure, such a
+line would otherwise settle the script. Only the opening is read, because later words often name an
+error that the script handles. A failure stands until a run proves the script or
 it is written again: a later command that ends well may only have looked at it, as a linter or a
 `find` does. Any other reply leaves the script unverified and the turn ends `recipe_stalled` as
 before, so a model that ignores the question gains nothing. A tool call alone is no answer: it does
