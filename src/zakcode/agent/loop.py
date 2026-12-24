@@ -3558,6 +3558,10 @@ class AgentLoop:
         #: ``(model, rested_prompt_tokens, flat_cache_read_tokens)`` waits for the call after.
         self._call_has_tail = False
         self._prev_call_had_tail = False
+        #: ADR-0193 (amended): the finished plan whose "answer now" line a completion the
+        #: transcript keeps has answered, named by the plan log's last event number
+        #: (:meth:`_plan_mark`). Written by :meth:`_mark_closing_line`.
+        self._closing_line_carried: int | None = None
         #: ADR-0204: WHICH rails ride the call being assembled beyond the stored history (by
         #: kind, in the order they ride), and whether the tail was withheld for it (ADR-0193).
         #: Set where the tail is built (:meth:`_messages_for_call`) and written onto that
@@ -5226,6 +5230,10 @@ class AgentLoop:
             # holds a full prompt the NEXT call extends. Nothing is gathered for a tail that
             # is not sent.
             self._call_rails_rested = True
+            if self._answer_now_is_silent():
+                # ADR-0205 / ADR-0208: a finished plan kept silent is said to be on a resting
+                # call too, so a reader of the trace still sees why it has no line.
+                self._call_rails_silenced.append("plan_complete")
             return history
         tail: list[Message] = []
         if self.hook_manager.has_context_hooks():
@@ -5274,19 +5282,43 @@ class AgentLoop:
         self._call_has_tail = True
         return [*history, *tail]
 
+    def _plan_mark(self) -> int:
+        """The plan log's last event number. A finished plan keeps it, and the plan going on (a
+        step opened or closed, a new plan authored) logs an event that moves it. Two steps that
+        share a title can change with no event, so the line then stays carried."""
+        log = self.session.task_network.log
+        return log[-1].seq if log else 0
+
+    def _mark_closing_line(self, kept: bool) -> None:
+        """Record that a completion the transcript keeps has answered the finished plan's
+        "answer now" line (ADR-0193, amended). One the harness discards, or an empty one it
+        asks again for, leaves the line owed."""
+        if kept and "plan_complete" in self._call_rails:
+            self._closing_line_carried = self._plan_mark()
+
     def _tail_rests_this_call(self) -> bool:
         """Whether this call goes out WITHOUT its ephemeral tail (ADR-0193).
 
         On a model this session measured (``tail_sparse_models``): whenever the previous main
         call carried a tail — never two tail-less calls in a row, so the reminder still rides
         every other call, and a turn's first call always carries it. Otherwise only for the
-        single probe call a flat cache read has bought. The finished plan's "answer now" line
-        (ADR-0108) always rides: it is one line, it is what makes the closing call produce
-        the answer, and a turn that is ending has no later call to save. A pure read of
-        state — a retried call decides the same way; :meth:`_observe_prompt_cache` moves it.
+        single probe call a flat cache read has bought. Two lines are owed to one call and are
+        not held back by a rest: ADR-0217's "already answered", recomputed by every completion,
+        and the finished plan's "answer now" line (ADR-0108) until a completion the transcript
+        keeps has answered it. A model that goes on working past that has not ended its turn,
+        and from then on the line rests like any reminder. A line kept silent (ADR-0205,
+        ADR-0208) is owed to no call. A pure read of state — a retried call decides the same
+        way; :meth:`_observe_prompt_cache` and :meth:`_mark_closing_line` move it.
         """
+        if self._answer_already_given:
+            return False
         network = self.session.task_network
-        if network.tasks and network.is_complete():
+        finished = bool(network.tasks) and network.is_complete()
+        if (
+            finished
+            and not self._answer_now_is_silent()
+            and self._closing_line_carried != self._plan_mark()
+        ):
             return False
         if self.provider.model_id() in self.session.tail_sparse_models:
             return self._prev_call_had_tail
@@ -10610,6 +10642,7 @@ class AgentLoop:
             self.session.add_message(assistant_msg)
             turn_assistant.append(assistant_msg)
             self._answer_already_given = _answered_then_called_a_tool(assistant_msg)  # ADR-0217
+            self._mark_closing_line(bool(result.text or result.has_tool_calls))  # ADR-0193
             turn_saw_text = turn_saw_text or bool(result.text)
             if result.text or result.has_tool_calls:
                 empty_retries = 0  # visible output: the silence, if any, is over
@@ -12836,6 +12869,7 @@ class AgentLoop:
                 self._reply_parts = None  # the reply is the session's now (ADR-0363)
                 turn_assistant.append(assistant_msg)
                 self._answer_already_given = _answered_then_called_a_tool(assistant_msg)  # ADR-0217
+                self._mark_closing_line(bool(assistant_text or tool_calls))  # ADR-0193
                 self._persist()
 
                 # Cost/token budget stop (parity #4), streaming twin. Usage was folded into
