@@ -17,6 +17,7 @@ import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -69,7 +70,7 @@ class _Finishes(_Agent):
     """A chat's turn that takes ``needs`` seconds to stop, and has something to add by then. The
     digest's turn says what it reads in the chat."""
 
-    needs = 0.2
+    needs = 0.1
 
     async def _turn(self, text: str) -> None:
         if text == DIGEST:
@@ -89,6 +90,7 @@ def _app(
     finish: asyncio.Event,
     *,
     exits: bool = True,
+    leaves: bool = True,
     agent: type[_Agent] = _Agent,
     **settings: Any,
 ) -> tuple[Any, list[str]]:
@@ -96,6 +98,8 @@ def _app(
 
     async def ended(reason: str) -> None:
         ends.append(reason)
+        if not leaves:
+            raise RuntimeError("the service manager does not answer")
 
     app = create_app(
         settings=Settings(
@@ -153,9 +157,11 @@ async def test_a_chat_posted_during_the_digest_is_refused(
         if "stop" in bound:
             await client.post("/run/stop")
         await _until(lambda: DIGEST in log)
+        chats = [*(tmp_path / "sessions").iterdir()]
         answer = await _soon(client.post(path, json={"message": "work"}))
         assert answer.status_code == 503
         assert "the run has ended" in answer.json()["detail"]
+        assert [*(tmp_path / "sessions").iterdir()] == chats  # it left no empty chat behind
         finish.set()
         await _soon(asyncio.shield(run))
 
@@ -209,9 +215,9 @@ async def test_the_digest_reads_what_the_stopped_chat_turn_had_finished(
     finish.set()
     store, chat = _current_chat(tmp_path)
     bounds: dict[str, Any] = (
-        {"run_max_duration": 1.0, "run_consolidation_reserve": 0.5}
+        {"run_max_duration": 1.5, "run_consolidation_reserve": 1.0}
         if bound == "cap"
-        else {"run_stop_message": LINE, "run_consolidation_reserve": 0.5}
+        else {"run_stop_message": LINE, "run_consolidation_reserve": 1.0}
     )
     app, ends = _app(tmp_path, log, finish, agent=_Finishes, **bounds)
 
@@ -252,6 +258,60 @@ async def test_the_digest_does_not_wait_long_for_a_turn_that_does_not_let_go(
         await _soon(waits)
 
 
+@pytest.mark.parametrize("reserve", [0.0, 0.4])
+async def test_the_wait_for_a_stopped_turn_is_part_of_the_digests_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reserve: float,
+) -> None:
+    """The cap is the most that a run takes. Without a reserve there is no digest to wait for."""
+    monkeypatch.setattr("zakcode.server.app._STOPPED_TURN_SECONDS", 3600.0)
+    monkeypatch.setattr(_Finishes, "needs", 3600.0)
+    log: list[str] = []
+    finish = asyncio.Event()
+    _, chat = _current_chat(tmp_path)
+    bounds = {"run_max_duration": 0.8, "run_consolidation_reserve": reserve}
+    app, ends = _app(tmp_path, log, finish, agent=_Finishes, **bounds)
+
+    async with _running(app) as (client, run):
+        body = {"message": "work", "session_id": chat.id}
+        waits = asyncio.create_task(client.post("/chat", json=body))
+        await _until(lambda: "work: cancelled" in log)
+        monkeypatch.setattr(_Finishes, "needs", 0.0)  # for the digest's own turn
+        await _soon(asyncio.shield(run))
+        waits.cancel()
+
+    assert log == [
+        "work",
+        "work: cancelled",
+        *([DIGEST, f"{DIGEST}: cancelled"] if reserve else []),
+    ]
+    assert ends == ["duration_cap"]
+    left = [record.args[0] for record in caplog.records if "exceeded its" in record.msg]
+    assert left == ([pytest.approx(reserve / 2, abs=0.1)] if reserve else [])
+
+
+async def test_the_digest_waits_for_no_turn_that_was_stopped_in_another_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_Finishes, "needs", 1.0)
+    log: list[str] = []
+    finish = asyncio.Event()
+    finish.set()
+    _current_chat(tmp_path)
+    bounds = {"run_max_duration": 4.3, "run_consolidation_reserve": 4.0}
+    app, ends = _app(tmp_path, log, finish, agent=_Finishes, **bounds)
+
+    async with _running(app) as (client, run):
+        waits = asyncio.create_task(client.post("/chat", json={"message": "work"}))
+        await _soon(asyncio.shield(run))
+        assert DIGEST in log
+        assert ends == ["duration_cap"]
+        assert not waits.done()  # it takes a second to let go
+        await _soon(waits)
+
+
 async def test_a_chat_that_was_at_work_when_the_run_was_stopped_may_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -278,12 +338,13 @@ async def test_a_chat_that_was_at_work_when_the_run_was_stopped_may_finish(
     assert ends == ["stopped"]
 
 
-async def test_a_server_that_goes_on_after_its_run_still_answers(tmp_path: Path) -> None:
-    """Nothing takes a server down that was given no ``on_run_end``."""
+@pytest.mark.parametrize("how", ["exits", "leaves"])
+async def test_a_server_that_goes_on_after_its_run_still_answers(tmp_path: Path, how: str) -> None:
+    """Nothing takes a server down that was given no ``on_run_end``, or whose own one failed."""
     log: list[str] = []
     finish = asyncio.Event()
     finish.set()
-    app, _ = _app(tmp_path, log, finish, exits=False)
+    app, _ = _app(tmp_path, log, finish, **{how: False})
 
     async with _running(app) as (client, run):
         await client.post("/run/stop")
@@ -292,3 +353,28 @@ async def test_a_server_that_goes_on_after_its_run_still_answers(tmp_path: Path)
         assert answer.status_code == 200
 
     assert log == [DIGEST, LINE]
+
+
+@pytest.mark.parametrize("why", ["an open quote", "no way to start it"])
+async def test_a_receipt_that_fails_does_not_keep_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, why: str
+) -> None:
+    """Without the call to ``on_run_end`` the server stays up, and refuses each chat."""
+    log: list[str] = []
+    finish = asyncio.Event()
+    finish.set()
+    if why == "an open quote":
+        command, says = "/home/o'neil/receipt.sh", "run_end_command failed to start: No closing"
+    else:  # as an event loop that knows no child processes answers
+        command, says = "receipt.sh", "the run ends without its receipt"
+        cannot = AsyncMock(side_effect=NotImplementedError)
+        monkeypatch.setattr("zakcode.server.app.create_group_subprocess_exec", cannot)
+    app, ends = _app(tmp_path, log, finish, run_end_command=command)
+
+    async with _running(app) as (client, run):
+        await client.post("/run/stop")
+        await _soon(asyncio.shield(run))
+
+    assert log == [DIGEST]
+    assert ends == ["stopped"]
+    assert says in caplog.text

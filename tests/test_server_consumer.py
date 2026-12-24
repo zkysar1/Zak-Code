@@ -1107,6 +1107,8 @@ def test_an_answer_from_before_the_digest_is_no_digest(
             return save(store, session)
         if how == "silent":
             del session.messages[-1]
+            # As late as the answer to a chat that ends while the digest's turn is being set up.
+            session.messages[-2].created_at = session.messages[-1].created_at
         elif how == "its prompt summarised away":
             session.messages[:] = session.messages[-1:]
         elif how.endswith("in two steps"):
@@ -1134,6 +1136,69 @@ def test_an_answer_from_before_the_digest_is_no_digest(
     assert seen[-1][0].endswith("wrap up")
     assert json.loads(out.read_text(encoding="utf-8"))["digest"] == digest
     assert endings == ["stopped"]
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        "well",
+        "its chat can't be saved",
+        "its chat can't be saved in time",
+        "its agent can't be made",
+        "its chat can't be read just then",
+        "its time is up before it has asked",
+    ],
+)
+def test_the_answer_to_something_else_is_no_digest_where_an_older_digest_is_in_the_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """A workspace that keeps its chat from run to run holds the digest's line from the run before.
+    The last answer behind that one is not the digest of this run."""
+    command, out = _sink_command(tmp_path)
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    chat = Session(cwd=str(tmp_path), model="scripted/test")
+    for user, answer in (("wrap up", "the older digest"), ("hello", "good morning")):
+        chat.add_message(Message.user(user))
+        chat.add_message(Message.assistant_text(answer))
+    for message in chat.messages:
+        message.created_at = "2026-01-01T00:00:00+00:00"
+    store.save(chat)
+    (tmp_path / ".current-session").write_text(chat.id, encoding="utf-8")
+
+    def once(real: Any, error: Exception) -> Any:
+        failed: list[bool] = []
+
+        def call(*args: Any) -> Any:
+            if failed:
+                return real(*args)
+            failed.append(True)
+            raise error
+
+        return call
+
+    async def takes_too_long(self: Any, text: str, **_: Any) -> AsyncIterator[AgentEvent]:
+        await asyncio.sleep(60)
+        yield AgentTextDelta(text="never")
+
+    if how.startswith("its chat can't be saved"):
+        error = TimeoutError() if how.endswith("in time") else OSError("no space left on device")
+        monkeypatch.setattr(SessionStore, "save", once(SessionStore.save, error))
+    elif how == "its chat can't be read just then":
+        held = PermissionError("another program holds the file")
+        monkeypatch.setattr(SessionStore, "load", once(SessionStore.load, held))
+    elif how == "its agent can't be made":
+        monkeypatch.setattr(_TimingAgent, "__init__", once(None, RuntimeError("no such model")))
+    elif how == "its time is up before it has asked":
+        monkeypatch.setattr(_TimingAgent, "astream_turn", takes_too_long)
+    # All of the run's time is the digest's, so its turn is the first to read the chat.
+    lasts = 0.3 if how.startswith("its time") else 10.0
+    app, _, endings, _t0 = _build_bounded(
+        tmp_path, max_duration=lasts, reserve=lasts, message="wrap up", run_end_command=command
+    )
+    asyncio.run(app.state.consume_say_loop())
+
+    assert json.loads(out.read_text(encoding="utf-8"))["digest"] == ("ok" if how == "well" else "")
+    assert endings == ["duration_cap"]
 
 
 # ── POST /run/stop: a bound outside the process ends the run WITH its receipt (ADR-0047) ──

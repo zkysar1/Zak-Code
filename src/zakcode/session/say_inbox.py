@@ -68,7 +68,17 @@ def write_say(path: Path, text: str) -> bool:
 
 
 def read_say(path: Path) -> str | None:
-    """Consume the pending say, if any: read then DELETE (exactly-once). Fail-open.
+    """Consume the pending say, if any: read then DELETE (exactly-once). Fail-open."""
+    text = peek_say(path)
+    if text is not None:
+        with contextlib.suppress(OSError):
+            path.unlink()
+    return text or None
+
+
+def peek_say(path: Path) -> str | None:
+    """The text of the pending say, which stays in the slot. None if there is none, "" if it is
+    blank.
 
     Any file is read, whatever wrote it: one that raised here would never leave the slot, and
     nobody could send another message. A Windows shell's ``>`` can write UTF-16, which its first
@@ -80,9 +90,7 @@ def read_say(path: Path) -> str | None:
         return None
     wide = raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
     text = raw.decode("utf-16" if wide else "utf-8-sig", errors="replace")
-    with contextlib.suppress(OSError):
-        path.unlink()
-    return text.replace("\r\n", "\n").replace("\r", "\n").strip() or None
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 def requeue_say(path: Path, text: str) -> None:

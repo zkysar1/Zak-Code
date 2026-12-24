@@ -29717,15 +29717,17 @@ Decision.
   or delete a chat. After 30 s it opens a new chat, and pages that show the old one follow. Only the time
   in which the beats look counts, and none looks while another chat's turn runs. A file that is
   no UTF-8 is a damaged one, as one that is no JSON has always been, and needs no wait.
-- A say is read whatever its bytes are. One that was no UTF-8 stayed in the slot for good and closed it.
+- A say is read whatever its bytes are. One that was no UTF-8 stayed in the slot for good and closed it,
+  and ended a turn that looked at it while a plan step was in progress.
   UTF-16 with its mark, as a Windows shell's `>` can write it, is read as that.
 - A wake-up that is due, and the report of a background command that ended, are taken out of the chat's
   file. Their turn gets that chat, and does not read it once more: when that failed they were lost.
 - An inbox that can't be read just now tells nothing about the line, and breaks neither the beats, nor the
   watcher, nor a chat turn on its way out, also while a person's message fills it. Whatever a chat turn's
   release runs into, its chat is free again after it.
-- A chat that can't be read back when the run ends has no digest, and the run ends without one. Nor is
-  there a digest when its turn could not be saved: `run_end_command` got the answer to an earlier message.
+- A chat that can't be read back when the run ends has no digest, and the run ends without one. Only an
+  answer from after the digest's turn began is a digest. When that turn could not be saved, had no agent or
+  ran out of time before it had asked, `run_end_command` got the answer to an earlier message.
 - A start drops a line that the process before it left. That is no longer taken for the retraction at an
   overrun, behind which an empty slot proves nothing: such a run never saw its own line taken, and waited
   for its window to close.
@@ -29754,7 +29756,9 @@ line is taken; an inbox that can't be read; and a client that leaves while its t
 `tests/test_what_waits_for_an_unreadable_chat.py`: a say, a suggestion and a restart's line, for a chat
 that can be read again and for one that can't; a say whose new chat can't be saved; a wake-up and an ended
 command, with one failed read behind them. `tests/test_say_inbox.py`: the encodings.
-`tests/test_server_consumer.py`: the digest of a turn that was lost, that was silent, and that can't be read.
+`tests/test_loop_say.py`: a message that is no UTF-8, between two steps. `tests/test_server_consumer.py`: the
+digest of a turn that was lost, that was silent, that never began, and that can't be read, also where the
+chat still holds the digest of an earlier run.
 
 ## ADR-0458: a project check speaks for the code it has seen, once it has ended
 
@@ -29880,8 +29884,8 @@ Decision.
    work too, which the file is for. A second request that comes while the first one still ends the say turn
    goes with it: left on disk, it was the "no" of the next chat turn's first prompt, which nobody gave. One
    that comes later still finds no turn to stop. A chat turn that starts then removes the file, as a say
-   turn always did, unless another turn is at work, whose stop it can be. (Amended 2026-12-24: it removed
-   the file while another chat waited at a prompt, which looks for it every 0.3 s.)
+   turn always did, unless a say turn or another process's turn is at work, whose stop it is, or another
+   chat waits at a prompt. (Amended 2026-12-24: that prompt looks for the file every 0.3 s, and lost it.)
 2. An ending whose window closed sets the Stop of every turn in flight, from both places that can notice it,
    as the cap does since ADR-0446. A window of no length still bounds nothing: `/run/stop` with no ending
    configured, or with a zero reserve, lets the turn in flight finish.
@@ -29948,20 +29952,23 @@ the loop waits for, it was there in 40 of 40.
 Decision.
 
 1. Once the consumer has left its loop and `on_run_end` is going to end the process, `POST /chat` and
-   `POST /chat/stream` answer 503 and start no turn. Nothing is awaited between the loop's last look at what is
-   in flight and that, so a turn is either seen by the loop or refused. A server that was given no `on_run_end`
-   goes on after its run, and refuses nothing.
+   `POST /chat/stream` answer 503 and start no turn, nor a new chat. Nothing is awaited between the loop's last
+   look at what is in flight and that, so a turn is either seen by the loop or refused. A server that was given
+   no `on_run_end` goes on after its run, and refuses nothing. Nor does one whose `on_run_end` fails, from then
+   on. Whatever goes wrong with the digest or `run_end_command` before it, a quote in the command that isn't
+   closed say, `on_run_end` is called.
 2. While an ending's window is open, the loop goes on for as long as any turn is in flight. A turn that starts
    in the beat behind the ending's own turn holds the run as one that was already at work does, and the window
    ends it when it closes (ADR-0462).
 3. The digest waits until a chat turn that was stopped on the current chat has let go of it, which a turn does
    once it has saved what it finished. It waits for at most 5 s: a client that does not read its stream holds
-   its turn, and must not hold the run's end. The result above is now there in 40 of 40 runs, and the runs end
-   when they ended before, to 0.02 s.
+   its turn, and must not hold the run's end. It waits for at most half of the digest's time, and as a part of
+   it, so the cap is still the most that a run takes. The result above is now there in 40 of 40 runs, and the
+   runs end when they ended before, to 0.02 s.
 
 What it costs. A client that posts to `/chat` in the last seconds of a run gets an error where it used to get an
 answer from a server that should have been gone. The request can be sent again to the next one. A stopped turn
-that does not let go moves the digest by those 5 s.
+that does not let go moves the digest by those 5 s, and the digest has that much less time.
 
 Not covered. A `POST /say` in those seconds is still accepted. It stays in the workspace's inbox, where the next
 run finds it. A run that a stop ends with no ending configured lets the chat turn in flight finish, as before.
@@ -29972,4 +29979,5 @@ side by side (ADR-0456).
 The proof. `tests/test_a_run_that_is_over_starts_no_turn.py`, through both doors: a chat posted during the digest
 of a run that the cap, the idle bound or a stop ended, with and without an ending; one posted right behind the
 ending; one that was at work; what the digest reads and what is kept of a turn that the cap or the window
-stopped, and of one that does not let go; and a server that goes on after its run.
+stopped, of one that does not let go, and of one in another chat; how long the digest waits; a server that goes
+on after its run, because nothing ends it or because that failed; and a receipt that fails.

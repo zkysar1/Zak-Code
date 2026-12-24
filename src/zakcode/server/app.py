@@ -886,7 +886,9 @@ def create_app(
     (``"duration_cap"`` / ``"stopped"``) after the run's final digest turn. The app owns
     WHEN a run ends; the caller owns what that means — ``zakcode webapp`` uses it to bring
     the server down so the vessel stops billing. Omitted, the run is unbounded and this is
-    inert, which is the in-process/embedded default.
+    inert, which is the in-process/embedded default. The app takes it that the process ends then:
+    from the digest on, ``POST /chat`` answers 503 (ADR-0465). If it raises, the server goes on and
+    so do its chats.
 
     ``new_session`` opens the run on a new conversation, as the web page's New chat does
     (``zakcode webapp --new-session``, ADR-0319). Without it the run continues the
@@ -1020,7 +1022,14 @@ def create_app(
     # ── helpers ────────────────────────────────────────────────────────────────
 
     def _get_or_create_session(session_id: str | None, model: str | None) -> Session:
-        """Load an existing session by id (404 if unknown), or create a new one."""
+        """The session for a turn: the one with this id (404 if unknown), or a new one. 503 once the
+        run has ended and the server is about to exit: it would wait for the turn, and nothing
+        would end that (ADR-0465)."""
+        if run_exits:
+            raise HTTPException(
+                status_code=503,
+                detail="the run has ended and this server is shutting down: no new turn starts",
+            )
         if session_id is not None:
             try:
                 return resolved_store.load(session_id)
@@ -1542,23 +1551,20 @@ def create_app(
 
     def _claim_session(session: Session) -> asyncio.Event:
         """Reserve a session for a turn, or 409 if one is already in flight. Hands back the
-        turn's Stop, which ``POST /interrupt`` naming the session sets (ADR-0327). 503 once the
-        run has ended and the server is about to exit: it would wait for the turn, and nothing
-        would end that (ADR-0465)."""
-        if run_exits:
-            raise HTTPException(
-                status_code=503,
-                detail="the run has ended and this server is shutting down: no new turn starts",
-            )
+        turn's Stop, which ``POST /interrupt`` naming the session sets (ADR-0327)."""
         if session.id in inflight:
             raise HTTPException(
                 status_code=409,
                 detail=f"a turn is already running for session {session.id!r}",
             )
-        if not inflight and not busy_elsewhere(busy_path(resolved_settings.workspace_root)):
-            # An interrupt that found no turn to stop. It is older than this one, whose first
-            # permission prompt would take it as a "no". With another turn at work it may be for
-            # that one (ADR-0462).
+        if (
+            say_turn is None
+            and not approvals_waiting
+            and not busy_elsewhere(busy_path(resolved_settings.workspace_root))
+        ):
+            # An interrupt that found no turn to stop, nor a prompt to answer. It is older than this
+            # turn, whose first permission prompt would take it as a "no" (ADR-0462). Another chat's
+            # turn never looks at the file.
             take_interrupt(interrupt_path(resolved_settings.workspace_root))
         inflight.add(session.id)
         turn_ends[session.id] = None
@@ -3549,15 +3555,17 @@ def create_app(
         effective_reserve = min(resolved_settings.run_consolidation_reserve, cap)
         turn_deadline = started + (cap - effective_reserve)
 
-    async def _stopped_turn_lets_go() -> None:
+    async def _stopped_turn_lets_go(budget: float | None) -> None:
         """Wait until a chat turn that was stopped on the current chat has saved it (ADR-0465).
 
         The digest runs on that chat, and each of the two saves its own copy. Started beside the
         turn, the digest read the chat without what the turn had finished last, and its save took
         that out again. The loop itself waits for a say turn. Not for long: a client that does not
-        read its stream holds its turn, and must not hold the run's end.
+        read its stream holds its turn, and must not hold the run's end. The wait is part of the
+        digest's own ``budget``, and leaves it at least half.
         """
-        chat, until = _current_session_id(), time.monotonic() + _STOPPED_TURN_SECONDS
+        most = _STOPPED_TURN_SECONDS if budget is None else min(_STOPPED_TURN_SECONDS, budget / 2)
+        chat, until = _current_session_id(), time.monotonic() + most
         while chat is not None and time.monotonic() < until:
             stop = turn_stops.get(chat)
             if stop is None or not stop.is_set():
@@ -3590,7 +3598,7 @@ def create_app(
         message = resolved_settings.run_consolidation_message
         if not message:
             return ""
-        await _stopped_turn_lets_go()
+        started = time.monotonic()
         reserve = effective_reserve
         budget: float | None
         if run_deadline is None:
@@ -3602,16 +3610,19 @@ def create_app(
         else:
             # Whatever is actually left of the cap. An early stop means the reserve was
             # never the binding constraint, so the full remaining run budget is free.
-            budget = max(max(0.0, run_deadline - time.monotonic()), reserve)
+            budget = max(max(0.0, run_deadline - started), reserve)
             if budget <= 0:
                 logger.warning("consolidation skipped: no budget left (reason=%s)", run_stop_reason)
                 return ""
+        await _stopped_turn_lets_go(budget)
+        if budget is not None:
+            budget -= time.monotonic() - started
         logger.info(
             "consolidating within %s (reason=%s)",
             "unbounded" if budget is None else f"{budget:.0f}s",
             run_stop_reason,
         )
-        saved = True
+        began = datetime.now(UTC).isoformat()  # as each message says when it was made
         try:
             # The digest prompt is the server's own line, not one a person sent (ADR-0432).
             await asyncio.wait_for(_run_turn_for_say(message, harness_line=True), timeout=budget)
@@ -3619,31 +3630,29 @@ def create_app(
             logger.warning("consolidation turn exceeded its %.0fs reserve", budget)
         except Exception as exc:  # noqa: BLE001 — fail-open; see the docstring
             logger.warning("consolidation turn failed (%s: %s)", type(exc).__name__, exc)
-            saved = False
-        return _digest_text(message, saved=saved)
+        return _digest_text(message, began)
 
-    def _digest_text(prompt: str, *, saved: bool) -> str:
+    def _digest_text(prompt: str, began: str) -> str:
         """The assistant's answer to the digest prompt, read back from the session store.
 
         Scans the current session from the end: the first assistant message with text
         is the digest; reaching the digest PROMPT (the user message that started that
         turn) without one means the turn produced nothing, and an earlier answer must
-        not be passed off as the receipt. ``saved`` is false when the turn could not be
-        written down, as on a full disk: then only an answer behind the prompt counts, for
-        the file can be the one from before the turn. A chat that can't be read has no digest.
+        not be passed off as the receipt. Nor must one from before the turn ``began``: that is
+        where the scan gets to when the turn never got its prompt into the chat, or could not be
+        saved, as on a full disk. A chat that can't be read has no digest.
         """
         try:
             session = _load_current_session()
         except Exception:  # noqa: BLE001 — fail-open; see _consolidate_run
             logger.exception("the digest can't be read back")
             return ""
-        answer = ""
         for message in reversed(session.messages if session is not None else []):
-            if message.role == "user" and message.text.endswith(prompt):  # behind a nudge, too
-                return answer
-            answer = answer or (message.text.strip() if message.role == "assistant" else "")
-            if answer and saved:
-                return answer
+            its_prompt = message.role == "user" and message.text.endswith(prompt)  # behind a nudge
+            if its_prompt or message.created_at < began:
+                break
+            if message.role == "assistant" and message.text.strip():
+                return message.text.strip()
         return ""
 
     async def _run_run_end_command(reason: str, digest: str) -> None:
@@ -3668,9 +3677,6 @@ def create_app(
         if why:
             logger.warning("run_end_command refused (%s): %r", why, command)
             return
-        argv = _split_command(command)
-        if not argv:
-            return
         cwd = str(resolved_settings.workspace_root)
         scrub = (
             [] if resolved_settings.subprocess_inherit_provider_keys else provider_key_env_names()
@@ -3685,6 +3691,9 @@ def create_app(
             }
         ).encode("utf-8")
         try:
+            argv = _split_command(command)  # a ValueError when a quote isn't closed
+            if not argv:
+                return
             proc = await create_group_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE,
@@ -3716,12 +3725,21 @@ def create_app(
             logger.warning("run_end_command exited %s: %s", proc.returncode, tail)
 
     async def _end_run() -> None:
-        """Digest, hand the ending to the operator's command, then to the caller. Idempotent."""
+        """Digest, hand the ending to the operator's command, then to the caller. Idempotent.
+
+        No chat turn starts from here on, for the caller ends the process (ADR-0465). If the caller
+        fails to, the server goes on, and so do its chats.
+        """
+        nonlocal run_exits
         if run_ended.is_set():
             return
         run_ended.set()
-        digest = await _consolidate_run()
-        await _run_run_end_command(run_stop_reason or "stopped", digest)
+        run_exits = on_run_end is not None
+        try:
+            digest = await _consolidate_run()
+            await _run_run_end_command(run_stop_reason or "stopped", digest)
+        except Exception:  # noqa: BLE001 — a receipt that fails must not strand the vessel
+            logger.exception("the run ends without its receipt")
         # AFTER the receipt, never before: this marker is what tells the env-server it
         # may end the environment, and a terminate landing mid-digest would cost the
         # receipt — the one part of the bounded run that already works.
@@ -3731,6 +3749,7 @@ def create_app(
                 await on_run_end(run_stop_reason or "stopped")
             # A caller's shutdown hook must not take the run down with it.
             except Exception as exc:  # noqa: BLE001
+                run_exits = False
                 logger.warning("on_run_end failed (%s: %s)", type(exc).__name__, exc)
 
     def _ending_grace() -> float:
@@ -4096,7 +4115,7 @@ def create_app(
         request_interrupt(interrupt_path(resolved_settings.workspace_root))
 
     async def _consume_say_loop() -> None:
-        nonlocal run_stop_reason, last_say_at, run_exits
+        nonlocal run_stop_reason, last_say_at
         _arm_run_deadlines()
         deadline_watcher = asyncio.create_task(_watch_turn_deadline())
         # Exposed so a test can assert the cancellation ORDERING directly — that the
@@ -4212,8 +4231,7 @@ def create_app(
         # would take it as a "no" (ADR-0462).
         take_interrupt(interrupt_path(resolved_settings.workspace_root))
         # With no await since the loop's last look at what is in flight: a chat turn is either seen
-        # there, or is refused from here on.
-        run_exits = on_run_end is not None
+        # there, or refused, which this begins with.
         await _end_run()
 
     consumer_tasks: list[asyncio.Task[None]] = []

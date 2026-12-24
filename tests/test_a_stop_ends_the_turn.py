@@ -348,6 +348,30 @@ async def test_a_chat_that_starts_leaves_the_answer_to_another_chats_question(
         works.cancel()
 
 
+async def test_an_interrupt_that_nobody_looks_for_answers_no_later_question(
+    tmp_path: Path,
+) -> None:
+    """A chat's turn never looks for the file. The next chat's first question is not its answer."""
+    logs: list[list[str]] = []
+
+    def agent_for(session: Session, prompter: Any) -> _Works:
+        logs.append([])
+        return _Works(session, prompter, logs[-1], asks=len(logs) == 2)
+
+    app, _ = _app(tmp_path, agent_for)
+
+    async with _running(app) as (client, _run):
+        works = asyncio.create_task(client.post("/chat", json={"message": "work"}))
+        await _until(lambda: logs == [["started"]])
+        request_interrupt(interrupt_path(tmp_path))
+        asks = asyncio.create_task(client.post("/chat", json={"message": "work"}))
+        await _until(lambda: logs == [["started"], ["started"]])
+        await asyncio.sleep(0.2)
+        assert logs == [["started"], ["started"]]  # the question is still open
+        works.cancel()
+        asks.cancel()
+
+
 async def test_an_interrupt_that_a_chats_prompt_takes_still_ends_the_say_turn(
     tmp_path: Path,
 ) -> None:

@@ -12,6 +12,7 @@ Hermetic: scripted providers (no network), a tiny tool registry, tmp_path worksp
 
 from __future__ import annotations
 
+import codecs
 from pathlib import Path
 from typing import Any
 
@@ -430,6 +431,55 @@ async def test_operator_only_say_bypasses_hold_mid_step(tmp_path: Path) -> None:
     # after the poke), unlike a regular say which would wait for the step seam or the
     # patience cap.
     assert any("/stop probe" in m.text for m in provider.seen[3] if m.role == "user")
+
+
+class _FileWhileRunning(_SayWhileRunning):
+    """Here a script of the operator writes the file itself."""
+
+    def __init__(self, inbox: Path, raw: bytes) -> None:
+        super().__init__(inbox, "")
+        self._raw = raw
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        self._inbox.write_bytes(self._raw)
+        return ToolResult.ok(output="poked")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streams", [False, True])
+@pytest.mark.parametrize(
+    ("raw", "waits"),
+    [(b"caf\xe9 or tea", True), (codecs.BOM_UTF16_LE + "/stop now\r\n".encode("utf-16-le"), False)],
+    ids=["latin-1", "utf-16"],
+)
+async def test_a_message_that_is_no_utf8_does_not_end_the_turn(
+    tmp_path: Path, raw: bytes, waits: bool, streams: bool
+) -> None:
+    """While a step is in progress the loop looks at the message to see whether it may wait. The
+    turn ended there, and the next one read it, for it was still in the inbox."""
+    inbox = say_path(tmp_path)
+    provider = _Recording(
+        [
+            _plan_call([{"title": "A", "status": "in_progress", "note": "x"}]),
+            _JUDGE_OK,
+            _tool_call("poke"),
+            _step_call(1),
+            _plan_call([{"title": "A", "status": "done", "note": "x"}]),
+            _DONE,
+        ]
+    )
+    loop, _session = _loop(provider, tmp_path, tools=[_FileWhileRunning(inbox, raw), _EchoArg()])
+    loop._user_only_skills = lambda: {"stop"}  # type: ignore[assignment]
+    if streams:
+        done = [event async for event in loop.astream_turn("one step")][-1]
+        assert getattr(done, "stop_reason", None) == "completed"
+    else:
+        assert (await loop.arun_turn("one step")).stop_reason == "completed"
+
+    assert not say_pending(inbox)
+    said = "or tea" if waits else "/stop now"
+    heard = [any(said in m.text for m in seen if m.role == "user") for seen in provider.seen]
+    assert heard.index(True) == (5 if waits else 3)
 
 
 @pytest.mark.asyncio
