@@ -4545,22 +4545,25 @@ class AgentLoop:
         """
         queue: asyncio.Queue[str] = asyncio.Queue()
         self._status_sink = queue.put_nowait
+        getter: asyncio.Future[str] | None = None
         try:
             while not task.done():
-                getter: asyncio.Future[str] = asyncio.ensure_future(queue.get())
+                getter = asyncio.ensure_future(queue.get())
                 done, _ = await asyncio.wait({task, getter}, return_when=asyncio.FIRST_COMPLETED)
                 if getter in done:
                     yield AgentStatus(message=getter.result())
                     continue
                 getter.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await getter
+                # Not `await getter`: its cancellation would have to be suppressed, and that of the
+                # turn, which may come just now, is the same exception. A stop would be lost.
+                await asyncio.wait({getter})
             while not queue.empty():
                 yield AgentStatus(message=queue.get_nowait())
         finally:
             self._status_sink = None
-            if not task.done():
-                task.cancel()
+            for pending in (getter, task):
+                if pending is not None and not pending.done():
+                    pending.cancel()
 
     async def _maybe_compact(self) -> str | None:
         """Auto-compact the session if a compactor is set and the threshold is exceeded.
