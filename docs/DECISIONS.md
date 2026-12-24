@@ -29933,7 +29933,8 @@ last stage, `a || b` for neither, `a &` for nothing. `a || exit 1` still speaks 
   - a pipe into a shell, into `xargs` or `find -exec`, or into a loop that runs what it reads, and what runs
     only for its text (`diff <(./a.sh) want`);
   - a script, a `Makefile`, a git hook or a `package.json` that the command writes and runs, whether by a
-    here-document or by `echo`, and a line of Python, Node or Perl that starts a shell or `./a.sh`.
+    here-document or by `echo`, and a text in Python, Node or Perl that starts programs and names a shell
+    or `./a.sh`. The script's name may stand lines away from the start: `s = "a.sh"`, then `run(["bash", s])`.
   A program that is known to do something else with a script still runs none: `ls *.sh | xargs wc -l`. Nor does
   a README that names one, next to a script that is run.
 - The rule from before ADR-0455 still bounds the harness, as that record was amended: what it took for run the
@@ -29961,7 +29962,9 @@ and its permissions are as they were.
 What it costs. Where the exit status is hidden and the text shows no verdict (`pytest > out.txt; echo
 done`), a green suite no longer counts, nor does one that skipped each of its tests. If the turn wrote no
 Python test file that the harness can run then, or the runner is jest or vitest, the model is asked, and the
-turn ends `recipe_stalled` if it has nothing to add. `make setup || pytest` did count, and one line of a test
+turn ends `recipe_stalled` if it has nothing to add. Where it is asked about a script, the answer that
+ADR-0455 names settles that script (`a.sh worked: yes, <what shows it>`). A text that starts some program and
+also reads a script asks too, though the script has not run. `make setup || pytest` did count, and one line of a test
 said so. It does not any more: where `make setup` succeeds, no test has run.
 
 Not done.
@@ -29974,8 +29977,7 @@ Not done.
   as in a loop, a condition, a glob, a variable, `eval` or on an earlier line, the model is asked once.
 - What a file holds that was there before the command is not read. So a script that `make x`, `npm run x` or
   `while read f; do sh $f; done < list` starts from one still runs twice. So does one that is named by
-  `{a,b}.sh`, that a loop of PowerShell starts by its `FullName`, or that a Python text starts over several
-  lines and without a `./`.
+  `{a,b}.sh`, or that a loop of PowerShell starts by its `FullName`.
 - The end of a package's own tests is not enough unless it says `3 passed`: `npm test | tail -5` with mocha,
   rspec or `node --test` is asked about, as before.
 

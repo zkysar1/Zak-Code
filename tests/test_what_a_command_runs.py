@@ -658,6 +658,18 @@ def test_a_script_counts_if_the_shell_ran_it(command: str, ran: str, tmp_path: P
         ("cat > README.md <<E\nbash a.sh\nE\necho b.sh", False),
         ("echo bash a.sh; node --x b", False),
         ("echo bash a.sh > b; node --x b", True),
+        # What starts a script and what names it may be lines apart.
+        ("python3 - <<E\nfrom subprocess import run\nrun(['bash', 'a.sh'])\nE", True),
+        ("python3 - <<E\nfrom subprocess import run\nprint(run(['bash', 'a.sh']))\nE", True),
+        ("python3 - <<E\nimport subprocess as sp\nassert sp.call(['bash', 'a.sh']) == 0\nE", True),
+        ("python3 - <<E\nimport subprocess\ns = 'a.sh'\nsubprocess.run(['bash', s])\nE", True),
+        ("python3 - <<E\nimport subprocess\nsubprocess.run(\n    ['bash', 'a.sh'],\n)\nE", True),
+        ("cat > b.py <<E\nsubprocess.run(\n    ['bash', 'a.sh'],\n)\nE\npython3 b.py", True),
+        ("cat > b.py <<E\nsubprocess.run(\n    ['bash', 'a.sh'],\n)\nE\nblack b.py", False),
+        ("node - <<E\nconst s = './a.sh';\nrequire('child_process').spawnSync(s);\nE", True),
+        ("perl - <<E\nmy $s = './a.sh';\nsystem($s);\nE", True),
+        ("bash <<'E'\ns=./a.sh\nx=$($s)\nE", True),
+        ("cat > b <<'E'\nf() { x=$(bash \"$1\"); }\nf a.sh\nE\nbash b", True),
     ],
 )
 def test_a_script_may_have_run_where_no_word_says_so(command: str, may: bool) -> None:

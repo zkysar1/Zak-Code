@@ -434,17 +434,23 @@ def _names(words: Iterable[str]) -> set[str]:
 
 
 #: What a text in Python, Node or Perl holds that starts programs.
-_STARTS = re.compile(r"subprocess|\bsystem\b|popen|exec|spawn", re.IGNORECASE)
+_STARTS = re.compile(
+    r"subprocess|\bsystem\b|popen|exec|spawn|\b(?:call|check_\w+|run)\(", re.IGNORECASE
+)
+#: A line in such a text that only prints.
+_PRINTS = re.compile(r"\s*(?:console\.\w+|print|puts|say)\b")
 
 
 def _started_in(text: str) -> set[str]:
-    """The names in the lines of a text in another language than the shell's that start a script:
-    they say how to start a program, and name an interpreter or ``./x``."""
-    found: set[str] = set()
-    for line in filter(_STARTS.search, text.splitlines()):
-        names = _names([line])
-        found |= names if "./" in line or not _INTERPRETERS.isdisjoint(names) else set()
-    return found
+    """The names in a text in another language than the shell's that starts programs: it says how to
+    start one, and names an interpreter or ``./x``. The script's name may stand lines away from the
+    start: ``s = "a.sh"``, then ``run(["bash", s])``. A line that only prints names none."""
+    if not _STARTS.search(text):
+        return set()
+    lines = [line for line in text.splitlines() if _STARTS.search(line) or not _PRINTS.match(line)]
+    names = _names(lines)
+    starts = any("./" in line for line in lines) or not _INTERPRETERS.isdisjoint(names)
+    return names if starts else set()
 
 
 def _in_full(names: set[str]) -> set[str]:
@@ -525,8 +531,10 @@ def _may_have_run(command: str, targets: set[str]) -> set[str]:
     a text runs that goes there: ``cp a.sh b; ./b``, ``for f in *.sh; do sh $f; done``,
     ``echo ./a.sh > go; sh go``. What goes through a pipe does too: ``ls *.sh | xargs -n 1 sh``.
     """
+    found = steps(command) + in_substitutions(command)
     held: dict[str, set[str]] = {}
-    for line in _statements(command):
+    texts = dict.fromkeys([command, *(printed(step) or step.reads for step in found)])
+    for line in (line for text in texts for line in _statements(text)):
         for match in _FILLS.finditer(line):
             held.setdefault(f"${match[1] or match[3]}", set()).update(
                 _names([match[2] or match[4]])
@@ -534,10 +542,10 @@ def _may_have_run(command: str, targets: set[str]) -> set[str]:
 
     @cache  # each command of a loop reads the same text
     def run_by(read: Callable[[str], list[Step]], text: str) -> set[str]:
-        return {base for step in read(text) for base in _run_by(step.words, targets)[0]}
+        return {name for step in read(text) for name in _may_run_of(step.words, targets)}
 
     ran: set[str] = set()
-    for step in steps(command) + in_substitutions(command):
+    for step in found:
         ran |= _may_run_of(step.words, targets)
         text = printed(step) or step.reads
         names = _names(step.words) | run_by(steps, text) | run_by(in_substitutions, step.reads)
