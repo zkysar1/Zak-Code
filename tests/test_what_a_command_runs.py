@@ -181,7 +181,7 @@ posix = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
         # the file it reads
         ("< in.txt a b > out && c d < 'e f'", ["a b in.txt", "c d e f"], []),
         ("{ a; b; } < in.txt", ["b"], ["a"]),
-        ("while read x; do a; done < in.txt && b", ["b"], ["read x", "a"]),
+        ("while read x; do a; done < in.txt && b", ["b"], ["read x in.txt", "a"]),
         # no shell takes these: nothing is proven
         ("a && echo 'b", [], ["a", "echo 'b"]),
         ("(" * 5000 + "a", [], ["a"]),
@@ -195,6 +195,57 @@ def test_a_line_is_read_as_its_shell_does(
     found = [(" ".join(step.words), step.proven) for step in steps(line)]
     assert [words for words, by_status in found if by_status] == proven
     assert [words for words, by_status in found if not by_status] == unproven
+
+
+@pytest.mark.parametrize(
+    ("line", "into", "writes"),
+    [
+        ("a", [], []),
+        ("a | b -c | tee x > y", ["b -c", "tee x"], ["y"]),
+        ("a > x | b >> y", ["b"], ["x", "y"]),
+        ("a 1>> x 2> y", [], ["x", "y"]),  # jest prints what it found as errors
+        ("a &> x", [], ["x"]),
+        ("a &>> x 2>&1", [], ["x"]),
+        ("a >| x < y", [], ["x"]),
+        ("a <<E > x | b\ntext\nE", ["b"], ["x"]),
+        ("(a > x; b) > y | c", ["c"], ["x", "y"]),
+        ("{ a | b; } > x | c | d", ["b", "c", "d"], ["x"]),
+        ("if a; then b; fi > x", [], ["x"]),
+        ("bash -c 'a > x' > y | b", ["b"], ["x", "y"]),
+        ("bash > x <<E | b\na\nE", ["b"], ["x"]),
+        ("cat <<E | bash > x\na\nE", [], ["x"]),
+        ("cat <<E | tee x | bash > y | b\na\nE", ["b"], ["y"]),
+        ("pwsh -Command 'a' > x", [], ["x"]),
+        ("b > x; a", [], []),
+        ("b | a; c > x", [], []),
+    ],
+)
+def test_where_the_text_of_a_command_goes(line: str, into: list[str], writes: list[str]) -> None:
+    (step,) = (step for step in steps(line) if step.words[0] == "a")
+    assert ([" ".join(words) for words in step.into], [*step.ends_in]) == (into, writes)
+    assert not step.again
+
+
+@pytest.mark.parametrize(
+    ("line", "again"),
+    [
+        *(("for i in 1 2; do a; done", True), ("select i in x; do b | a; done", True)),
+        *(("while b; do a; done", True), ("until a; do b; done | c", True)),
+        *(
+            ("f() { a; }; f", True),
+            ("(b; a) && { a; }", False),
+            ("for i in 1; do b; done; a", False),
+        ),
+        *(("if b; then a; elif a; then a; fi", False), ("case x in y) a;; z) a;; esac", False)),
+    ],
+)
+def test_what_a_loop_runs_may_run_again(line: str, again: bool) -> None:
+    assert {step.again for step in steps(line) if step.words == ["a"]} == {again}
+
+
+def test_a_group_reads_what_nobody_in_it_reads() -> None:
+    found = steps("{ cat <<A; sort; } <<B\nfor cat\nA\nfor the group\nB")
+    assert [step.reads for step in found] == ["for cat\n", "for the group\n"]
 
 
 class _Lines:
@@ -414,6 +465,7 @@ RUNS = [
     "cat <<'A' | sh -e - <<-'B' && echo ok\n./gone.sh\nA\n\tpython3 a.py\n\techo done\n\tB",
     "bash -s x <<< './a.sh'",
     "cat <<'E' | bash\n./a.sh\nE",
+    "cat <<'E' | tee x.txt | bash\n./a.sh\nE",
     "cat - <<'E' | timeout 60 sh -e\npython3 a.py\necho done\nE",
     "tee x.txt <<'E' | env X=1 bash -s x\n./a.sh\nE",
     "echo './a.sh > out.txt' | bash",
@@ -458,6 +510,7 @@ RUNS_NOTHING = [
     "cat <<'E' | bash\ncat ./a.sh\nE",
     "cat <<'E' | bash -n\n./a.sh\nE",
     "cat <<'E' | sort\n./a.sh\nE",
+    "cat <<'E' | sed 1,9d | bash\n./a.sh\nE",
     "echo './a.sh' | bash -n",
     "echo ./a.sh a.py | xargs wc -l",
     "if false; then ./a.sh; fi",
@@ -537,27 +590,173 @@ def test_a_script_counts_if_the_shell_ran_it(command: str, ran: str, tmp_path: P
         ("echo a.sh; ls | xargs bash", True),
         ("xargs env <<E\n./a.sh\nE", True),
         ("echo ./a.sh | pwsh", True),
-        ("mkdir s && cd s && echo ./a.sh | bash", True),
         ("cat <<E | bash\nfor f in ./a.sh; do $f; done\nE", True),
-        ("cat > b <<E\nfor f in ./a.sh; do $f; done\nE\nbash b", True),
-        ("cat > b <<E\nX=./a.sh\n$X\nE\nbash b", True),
         ("X=a.sh; bash -eo pipefail $X", True),
         ("cat > b <<E\nX=./a.sh\ncat $X\nE\nbash b", False),
         ("cat > b <<E\nfor f in ./a.sh; do $f; done\nE\nls | xargs env", False),
         ('cat > b <<E\n#!/usr/bin/env python3\n"""\n./a.sh\n"""\nE\nchmod +x b && ./b', False),
+        # The shell fills in its name.
+        ("bash *.sh", True),
+        ("chmod +x ./a.sh && ./?.sh", True),
+        ("bash -n *.sh; ruff check *", False),
+        ("bash [b-z].sh; bash *.shx; ls a.sh", False),
+        ("for f in ./?.sh; do bash $f; done", True),
+        ("for f in *; do ./$f; done", True),
+        ("for f in *.sh; do bash -n $f; sh b.sh $f; done", False),
+        ("for f in b.sh; do bash $f; done; cat a.sh", False),
+        ('ls a.sh | while read -r f; do bash "${f}"; done', True),
+        ("x=b.sh; ls a.sh | while read f; do wc -l $f; bash $x; done", False),
+        ("ls a.sh | while read f; do wc -l $f; bash $x; done", True),
+        ("ls *.sh | xargs -n 1 bash", True),
+        ("ls *.sh | xargs -n 1 bash -n", False),
+        ("ls *.sh | xargs -n 1 env X=1 bash", True),
+        ("ls *.sh | xargs -I{} sh -c 'bash {}'", True),
+        ("ls *.sh > l; xargs -a l -n1 bash", True),
+        ("ls *.sh > l; xargs rm < l", False),
+        ("ls *.sh | xargs", False),
+        ("ls *.sh | bash b.sh; ls *.sh | python3 b.py", False),
+        ("python3 b.py $(ls *.sh); vulture *.sh $(ls *.sh)", False),
+        ("bash $(ls ./x/*.sh)", True),
+        ("bash -x *.sh", True),
+        ("while read f; do bash $f; done < <(ls *.sh)", True),
+        ("ls *.sh > l; while read f; do bash $f; done < l", True),
+        ("ls *.sh > l; while read f; do wc -l $f; done < l", False),
+        ('mapfile -t all < <(ls *.sh); bash "${all[0]}"', True),
+        ('ls *.sh | { readarray -t all; bash "${all[0]}"; }', True),
+        ("ls ./a.sh | mapfile -t all; ls ./a.sh | readarray -t all", False),
+        ("diff b.sh ./a.sh | patch b.sh", False),
+        ('for f in ./*.sh; do bash "${f##*/}"; done', True),
+        ('for f in *.sh; do echo "${f}"; done | xargs -n 1 bash', True),
+        ("select f in *.sh; do bash $f; done", True),
+        ('S="b.sh a?sh"; for f in $S; do bash $f; done', True),
+        ("S=$(ls *.sh); sh b.sh $S", False),
+        ('S=$(ls *.sh); eval "bash $S"', True),
+        # It runs to hand on its text.
+        ("cat <( ./a.sh )", True),
+        ("diff <(cd x; bash a.sh | sort) want.txt", True),
+        ("x=$(echo $(bash *.sh))", True),
+        ('echo "it\'s $(bash *.sh)"', True),
+        ("echo 'it is $(bash *.sh)' \\$(ls)", False),
+        ("cat <<E\nIt's $(./a.sh)\nE", True),
+        ("cat > b.md <<E\n\\$(./a.sh)\nE", False),
+        ("cat > b.md <<'E'\n$(./a.sh)\nE", False),
+        ("cat > b.md <<\\E\n$(./a.sh)\nE", False),
+        ("cat <<'A' > b.md; cat <<B\n$(./a.sh)\nA\n$(ls)\nB", False),
+        ("diff <(cat a.sh) <(sort a.sh)", False),
+        # It runs under another name.
+        ("cp ./a.sh tool && ./tool", True),
+        ("ln -s a.sh b; bash b", True),
+        ("tr -d x < ./a.sh > b; sh b", True),
+        ("cp b.sh a && ls a.sh && bash a", False),
+        ("cp ./a.sh tool && cat tool; sed 1d a.sh > b; bash -n b", False),
+        ("cp ./a.sh tool && setsid -w ./tool", True),
+        ("echo ./a.sh | xargs -I{} cp {} b && ./b", True),
+        ("echo ./a.sh | xargs -I{} cp {} b && ls b", False),
+        ("find . -name '*.sh' -exec bash {} +", True),
+        ("find . -name '*.sh' -execdir bash {} \\;", True),
+        ("yes | find . -name '*.sh' -ok bash {} \\;", True),
+        ("find . -name '*.sh' -print0 | xargs -0 -n 1 bash", True),
+        ("find . -name '*.sh'; find . -name '*.sh' -exec chmod +x {} +", False),
+        ("ls *.sh | " + "env xargs " * 40 + "bash", True),
+        ("ls *.sh | " + "uv run xargs " * 40 + "ls", False),
+        # A text in another language starts it.
+        ("python3 -c \"import glob, os; [os.system('sh '+f) for f in glob.glob('*.sh')]\"", True),
+        ("python3 -c \"import glob; print('sh', glob.glob('*.sh'))\"", False),
+        ("python3 -c \"import os; os.system('ls *.sh')\"", False),
+        ("perl -e 'system(\"bash *.sh\")'", True),
+        ("git commit -m 'subprocess: run bash *.sh'", False),
+        ("python3 - <<E\nimport subprocess\nsubprocess.run(['bash', 'a.sh'])\nE", True),
+        ("python3 - <<E\nimport subprocess\nsubprocess.run(['git', 'add', 'a.sh'])\nE", True),
+        ("python3 - <<E\nwith open('a.sh') as f: print(f.read())\nE", False),
+        ("python3 - <<E\nimport os\nfor f in glob('*.sh'):\n  os.system('sh ' + f)\nE", True),
+        ("perl <<E\nsystem('./a.sh');\nE", True),
+        ("python3 - <<E\nimport os; os.popen('sh a.sh')\nE", True),
+        ("node <<E\nrequire('child_process').execSync('bash a.sh')\nE", True),
+        ("node <<E\nspawnSync('bash', ['a.sh'])\nE", True),
+        ("python3 b.py <<E\nos.system('./a.sh')\nE", True),
+        ("cat > b.py <<E\nimport os\nos.system('./a.sh')\nE\npython3 b.py", True),
+        ("cat > b.py <<E\nimport os\nos.system('./a.sh')\nE\nwc -l b.py", False),
+        ("cp ./a.sh b; mv b c; f=c; sh $f", True),
+        ("cp a.sh dist; npm run dist; make dist", False),
+        ("cp a.sh dist; bash dist/b.sh", False),
+        ("cp a.sh dist; strace dist/b.sh", False),
+        ("cp b.sh a.sh x; bash b.sh", False),
+        ("cp a.sh b -v; ./b", True),
+        ("cp x/a.sh .; strace ls .", False),
+        ("cp a.sh dist/b.sh; bash dist/b.sh", True),
+        ("/bin/cp a.sh b; ./b", True),
+        ("Copy-Item a.sh b.sh; ./b.sh", True),
+        # A here-document may run it, or be a README.
+        ("cat <<E | tee x | bash -n\n./a.sh\nE", False),
+        ("cat > go <<'E'\nx=$(cat a.sh)\nE\nbash go", False),
+        ("cat <<'E' | bash\n[ \"$(bash a.sh)\" = 1 ] && ls\nE", True),
+        ("ls *.sh" + " | cat" * 15 + " | xargs bash", True),
+        ("ls *.sh" + " | cat" * 15 + " | xargs env", True),
+        ("ls *.sh" + " | cat" * 30 + " | xargs env", False),  # no name is followed that far
+        ("git submodule foreach ./a.sh", True),
+        ("git add a.sh && git commit -m x", False),
+        ("rg --pre .\\a.sh x", True),
+        ("cat <<E | sed 1d | bash\nls\n./a.sh\nE", True),
+        ("sed 1d <<E | sed 1d > b; sh b\n./a.sh\nE", True),
+        ("cat <<E | sed 1d > b; sort b\n./a.sh\nE", False),
+        ("{ cd x; bash; } <<E\n./a.sh\nE", True),
+        ("{ cd x; bash -n; sort; } <<E\n./a.sh\nE", False),
+        ("bash /dev/fd/3 3<<E\n./a.sh\nE", True),
+        ("source /dev/stdin <<E\n./a.sh\nE", True),
+        ("xargs -n 1 bash <<E\n./a.sh\nE", True),
+        ("while read l; do $l; done <<E\n./a.sh\nE", True),
+        ("while read l; do echo $l; done <<E\n./a.sh\nE", False),
+        ('cat <<E | while read -r l; do eval "$l"; done\n./a.sh\nE', True),
+        ('cat <<E | while read -r l; do echo "$l"; done\n./a.sh\nE', False),
+        ("cat > b <<E\n./a.sh\nE\nwhile read l; do $l; done < b", True),
+        ("read x <<E\n./a.sh\nE\n$x", True),
+        ('x=$(cat <<E\n./a.sh\nE\n); bash -c "$x"', True),
+        ('x=$(cat <<E\n./a.sh\nE\n); git commit -m "$x"', False),
+        ("cat > b <<E\n./a.sh\nE\nbash <(cat b)", True),
+        ("cat > b <<E\n./a.sh\nE\ncat b | sed 1d | sh", True),
+        ("cat > Makefile <<E\nx:\n\t./a.sh\nE\nmake x", True),
+        ("cat > Makefile <<E\nx:\n\t./a.sh\nE\nnpm run x", False),
+        ("cat > makefile <<E\nx:\n\t./a.sh\nE\nmake", True),
+        ("cat > GNUmakefile <<E\nx:\n\t./a.sh\nE\nmake -s", True),
+        ("cat > justfile <<E\nx:\n    ./a.sh\nE\njust x", True),
+        ('cat > package.json <<E\n{"scripts": {"x": "./a.sh"}}\nE\nnpm run x', True),
+        ('cat > package.json <<E\n{"scripts": {"x:y": "bash a.sh"}}\nE\nyarn -s x:y', True),
+        ('echo \'{"scripts":{"x":"./a.sh"}}\' > package.json; npm run x', True),
+        ("cat > b.toml <<E\nx = './a.sh'\nE\nmytool b.toml", True),
+        ("printf 'ls\\n./a.sh\\n' > b; bash b", True),
+        ('cat > package.json <<E\n{"scripts": {"x": "./a.sh"}}\nE\nnpm install', False),
+        ('cat > package.json <<E\n{"scripts": {"x": "./a.sh"}}\nE\nnpm run y', False),
+        ('cat > package.json <<E\n{"scripts": {"x": "./a.sh"}}\nE\npnpm x', True),
+        ('cat > package.json <<E\n{"scripts": {"x": "./a.sh"}}\nE\nbun run x', True),
+        ('cat > package.json <<E\n{"scripts": {"x": "./a.sh"}}\nE\nmytool x', False),
+        ("cat > pyproject.toml <<E\n[tool.poe.tasks]\nx = './a.sh'\nE\nls pyproject.toml", False),
+        ("cat > .git/hooks/pre-commit <<E\n./a.sh\nE\ngit commit -m x", True),
+        ("cat > x.yml <<E\nrun: ./a.sh\nE\nansible-playbook x.yml", True),
+        ("cat > x.yml <<E\nrun: ./a.sh\nE\nyamllint y.yml", False),
+        ("cat > b.md <<E\n./a.sh\nE\necho 1 > b.py; python3 b.py b.md", False),
+        ("cat > b.md <<E\n./a.sh\nE\nPY=python3; $PY b.py; n=$(wc -l < b.md); echo $n", False),
+        ("cat > b.md <<E\n./a.sh\nE\nbash <<F\nls\nF", False),
         ("cat > b.sh <<E\nbash a.sh\nE\nchmod +x b.sh", False),
         ("cat > b.sh <<E\nbash a.sh\nE\nbash -n b.sh", False),
         ("cat > b.sh <<E\nbash a.sh\nE\nbash c.sh", False),
         ("cat > b.sh <<E\ncat ./a.sh\nE\nbash b.sh", False),
         ("cat > README.md <<E\nbash a.sh\nE\necho b.sh", False),
         ("echo bash a.sh; node --x b", False),
+        ("echo bash a.sh > b; node --x b", True),
     ],
 )
 def test_a_script_may_have_run_where_no_word_says_so(
     command: str, may: bool, tmp_path: Path
 ) -> None:
-    cursor = _after(command, tmp_path)
-    assert (cursor.already_ran("a.sh"), cursor.verified) == (may, False)
+    """If the command failed, the harness runs the script where it cannot have run yet. If not, it
+    also leaves it to the model where the gate before ADR-0455 took it for run."""
+    for root in (None, tmp_path):
+        failed = _after(command, root=root, is_error=True, data={"exit_code": 1})
+        assert failed.already_ran("a.sh") is may
+        assert (failed.unrun_target() is None) is may
+        ended = _after(command, root=root)
+        assert ended.verified is False
+        assert ended.already_ran("a.sh") or not may
 
 
 @pytest.mark.parametrize(
@@ -572,20 +771,216 @@ def test_a_script_may_have_run_where_no_word_says_so(
         "mkdir s; cd s; echo ../a.sh | bash",
         "tee b.sh <<E; sh b.sh\n./a.sh\nE",
         "cat > b.sh <<E\nset -e\nbash a.sh\nE\nchmod +x b.sh && ./b.sh",
+        "cat > b <<'E'\nx=$(./a.sh)\nE\nsh b",
+        "{ echo ls; cat <<E; } > b; sh b\n./a.sh\nE",
     ],
 )
 def test_what_a_command_writes_and_runs_shows_the_run(command: str, tmp_path: Path) -> None:
-    assert _after(command, tmp_path).verified
+    assert _after(command, root=tmp_path).verified
+    failed = _after(command, is_error=True, data={"exit_code": 1})  # no file tells
+    assert failed.already_ran("a.sh")
 
 
-def _after(command: str, root: Path) -> RecipeCursor:
-    """The gate when ``a.sh`` was written and then this command run."""
-    cursor = RecipeCursor(enabled=True, workspace_root=root)
-    written = ToolCall(id="w", name="write_file", arguments={"path": "a.sh"})
-    cursor.observe([written], [ToolResultBlock(tool_use_id="w", output="Wrote a.sh")])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "mkdir s && cd s && echo ./a.sh | bash",
+        "x=$(cd x; bash <<E\n./a.sh\nE\n)",
+        "x=`cd x; bash <<E\n./a.sh\nE\n`",
+        "cat > b <<E\nfor f in ./a.sh; do $f; done\nE\nbash b",
+        "cat > b <<E\nX=./a.sh\n$X\nE\nbash b",
+    ],
+)
+def test_where_the_files_leave_a_doubt_the_model_is_asked(command: str, tmp_path: Path) -> None:
+    for result in ({}, {"is_error": True, "data": {"exit_code": 1}}):
+        cursor = _after(command, root=tmp_path, **result)
+        assert (cursor.already_ran("a.sh"), cursor.verified) == (True, False)
+
+
+def _after(
+    command: str,
+    output: str = "",
+    *,
+    wrote: str = "a.sh",
+    must_say: str | None = None,
+    root: Path | None = None,
+    **result: Any,
+) -> RecipeCursor:
+    """The gate once the scripts in ``wrote`` were written and ``command`` ended."""
+    cursor = RecipeCursor(enabled=True, acceptance=must_say, workspace_root=root)
+    for path in wrote.split():
+        if root is not None:
+            (root / path).write_text("ls\n", encoding="utf-8")
+        write = ToolCall(id="w", name="write_file", arguments={"path": path})
+        cursor.observe([write], [ToolResultBlock(tool_use_id="w", output=f"Wrote {path}")])
     ran = ToolCall(id="b", name="bash", arguments={"command": command})
-    cursor.observe([ran], [ToolResultBlock(tool_use_id="b", output="")])
+    cursor.observe([ran], [ToolResultBlock(tool_use_id="b", output=output, **result)])
     return cursor
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git rebase --exec ./a.sh HEAD~1",
+        "git submodule foreach ./a.sh",
+        "rg --pre ./a.sh x",
+        "sort --compress-program ./a.sh big.txt",
+        "cat ./a.sh && mytool",
+        "cat ./a.sh && bash other.sh",
+        "cat ./a.sh && echo $(mytool)",
+        "echo ./a.sh | sed e",
+        "echo ./a.sh | sed 's/^/sh /ge'",
+        "echo ./a.sh | sed -f go.sed",
+        "sed '$!{p;1e' <<< ./a.sh",
+        "echo ./a.sh | awk '{system($0)}'",
+        "echo ./a.sh | awk '{print | \"sh\"}'",
+        "echo ./a.sh | awk -f go.awk",
+    ],
+)
+def test_what_may_have_started_a_script_leaves_it_to_the_model(command: str) -> None:
+    """No list names every program that starts another one. The gate before ADR-0455 took any
+    command with ``./a.sh`` in it for a run, and the harness repeats no run that it did not repeat
+    then (ADR-0455). It proves nothing."""
+    cursor = _after(command)
+    assert cursor.needs_verification() is True
+    assert cursor.unrun_target() is None
+    assert "a.sh may have run, but nothing shows that it worked" in cursor.nudge()
+    write = ToolCall(id="w", name="write_file", arguments={"path": "a.sh"})
+    cursor.observe([write], [ToolResultBlock(tool_use_id="w", output="Wrote a.sh")])
+    assert cursor.unrun_target() == "a.sh"  # a new text has not run
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bat --pager ./go x",
+        "gh alias set x --shell ./go && gh x",
+        "git submodule foreach ./go",
+        "install --strip --strip-program ./go x y",
+        "less '+!%' ./go",
+        "mapfile -c 1 -C ./go < x",
+        "more '+!%' ./go",
+        "nano --speller ./go x",
+        "readarray -c 1 -C ./go < x",
+        "rg --pre ./go x",
+        "rsync -a -e ./go x host:x",
+        "scp -S ./go x host:x",
+        "sort --compress-program ./go x",
+        "tar -c -I ./go -f x.tar x",
+        "vi -c '!%' ./go",
+        "vim -c '!%' -c q ./go",
+        "zip -T -TT ./go x.zip x",
+        "sed '1e ./go' x",
+        "awk 'BEGIN{system(\"./go\")}'",
+    ],
+)
+def test_a_program_that_starts_another_one_may_start_a_script_by_it(command: str) -> None:
+    """Each of them only handles files as a rule."""
+    written = "cat > go <<'E'\n./a.sh\nE\n"
+    for result in ({}, {"is_error": True, "data": {"exit_code": 1}}):
+        assert _after(written + command, **result).unrun_target() is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "chmod +x ./a.sh && ls -l ./a.sh",
+        "# ./a.sh",
+        "git add a.sh && vim ./a.sh",
+        "ls a.sh | xargs; awk '/system/ || /x/' ./a.sh",
+        "sed -n 1,20p ./a.sh",
+        "sed -e 's/one/two/' ./a.sh",
+        "sed -ne '/start/,/end/p' ./a.sh",
+        "echo ./a.sh | awk '{print $1}'",
+        "echo ./a.sh > README.md; Get-Content README.md",
+        "cat > README.md <<'E'\n./a.sh\nE\nls *.md | xargs wc -l",
+        "cat > README.md <<'E'\n./a.sh\nE\nbash -n other.sh",
+        "cat > README.md <<'E'\n./a.sh\nE\necho \"$(cat README.md)\"",
+        "cat > README.md <<'E'\npip install x\npytest\nE",
+        "cat > README.md <<'E'\nsetup && pytest\nE",
+        "cat > README.md <<'E'\ncd app && X=1 sh a.sh\nE\nmytool",  # as before ADR-0455
+    ],
+)
+def test_a_script_that_was_only_named_gets_its_first_run(command: str) -> None:
+    for result in ({}, {"is_error": True, "data": {"exit_code": 1}}):
+        assert _after(command, **result).unrun_target() == "a.sh"
+
+
+@pytest.mark.parametrize("command", ["ls | xargs tool > ./a.sh", "sed '1e ./a.sh' x > ./a.sh"])
+def test_a_script_that_a_program_prints_has_not_run_yet(command: str) -> None:
+    assert _after(command).unrun_target() == "./a.sh"
+
+
+def test_an_older_script_gets_its_run_once_the_newer_one_counts() -> None:
+    """The gate before ADR-0455 saw no run in ``timeout 20 python3 main.py``. This one does."""
+    cursor = _after("timeout 20 python3 main.py", wrote="lib.py main.py")
+    assert cursor.verified is False
+    assert cursor.unrun_target() == "lib.py"
+    behind: dict[str, Any] = {"data": {"background": True, "task_id": "t"}}
+    for path in ("lib.py", "main.py"):
+        write = ToolCall(id="w", name="write_file", arguments={"path": path})
+        cursor.observe([write], [ToolResultBlock(tool_use_id="w", output=f"Wrote {path}")])
+    start = ToolCall(id="b", name="bash", arguments={"command": "nohup python3 main.py"})
+    cursor.background_run = lambda _: ("running", None, "")
+    cursor.observe([start], [ToolResultBlock(tool_use_id="b", output="started", **behind)])
+    assert cursor.needs_verification() is True
+    assert cursor.unrun_target() == "lib.py"  # a server that goes on is no failure
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "runs"),
+    [
+        ("pytest -q > log.txt; ls", "log.txt", "test_core.py"),
+        ("pytest -q", "1 skipped in 0.01s", "test_core.py"),
+        ("pytest -q; echo done", "1 failed, 2 passed in 0.01s\ndone", None),
+        ("jest --ci; echo done", "FAIL src/a.test.js\nTests: 1 passed, 1 total", None),
+        ("jest --ci | tail -2", "3 passed\nnpm error Lifecycle script `test` failed", None),
+    ],
+)
+def test_where_a_suite_shows_nothing_the_harness_runs_its_test_file(
+    command: str, output: str, runs: str | None
+) -> None:
+    """The gate before ADR-0460 had a green suite there, which may have run each script. The harness
+    runs none of them again. A test file is made for that, unless it is known to have failed."""
+    cursor = _after(command, output, wrote="test_core.py core.py core.test.js")
+    assert cursor.needs_verification() is True
+    assert cursor.unrun_target() == runs
+    write = ToolCall(id="w", name="write_file", arguments={"path": "b.py"})
+    cursor.observe([write], [ToolResultBlock(tool_use_id="w", output="Wrote b.py")])
+    assert cursor.unrun_target() == "b.py"
+    ran = ToolCall(id="b", name="bash", arguments={"command": "python3 b.py"})
+    cursor.observe([ran], [ToolResultBlock(tool_use_id="b", output="")])
+    assert cursor.unrun_target() == "core.test.js"  # as before: each write opens the others too
+
+
+def test_what_the_gate_before_adr_0455_did_not_count_is_the_harness_s_to_run() -> None:
+    """It took no command for a run that failed or that did not print what was asked for, unless
+    the script refused its arguments."""
+    command = "cat ./a.sh && mytool"
+    failed: dict[str, Any] = {"is_error": True, "data": {"exit_code": 2}}
+    assert _after(command, "no", **failed).unrun_target() == "a.sh"
+    assert _after(command, "usage: a.sh FILE", **failed).unrun_target() is None
+    assert _after(command, "well done", must_say="done").unrun_target() is None
+    assert _after(command, "well", must_say="done").unrun_target() == "a.sh"
+    assert _after("pytest -q; echo done", "done").unrun_target() is None
+    assert _after("pytest -q; echo done", "done", must_say="done").unrun_target() == "a.sh"
+    for command, output in (
+        ("npm test | tail -3", "1 failed, 3 passed"),
+        ("npm test | tail -3", "Suites: 1 of 1 completed"),
+        ("mytool report | tail -3", "3 passed"),
+    ):
+        assert _after(command, output).unrun_target() == "a.sh"
+
+
+def test_of_several_suites_the_last_one_tells_what_the_harness_may_run() -> None:
+    cursor = _after("pytest -q; echo done", "1 failed\ndone", wrote="test_core.py core.py")
+    assert cursor.unrun_target() is None
+    again = ToolCall(id="b", name="bash", arguments={"command": "pytest -q > log.txt; ls"})
+    cursor.observe([again], [ToolResultBlock(tool_use_id="b", output="log.txt")])
+    assert cursor.unrun_target() == "test_core.py"  # the shell may have mended something since
+    behind: dict[str, Any] = {"data": {"background": True, "task_id": "t"}}
+    cursor.observe([again], [ToolResultBlock(tool_use_id="b", output="", **behind)])
+    assert cursor.unrun_target() is None  # it may still run
 
 
 @pytest.mark.parametrize(
@@ -1012,6 +1407,132 @@ NOTHING = {
 }
 
 
+@pytest.mark.parametrize("behind", ["; ls", "\ngit status --short", " 2>&1; cd ..", " | tee x; ls"])
+@pytest.mark.parametrize("runner", VERDICTS)
+def test_a_command_behind_a_suite_takes_nothing_from_its_text(runner: str, behind: str) -> None:
+    green, red = VERDICTS[runner]
+    for command in (f"npx jest{behind}", f"cd x && timeout 60 npm test{behind}"):
+        assert _suite_run_is_green(command, f"...\n{green}\n M a.js")
+        assert not _suite_run_is_green(command, f"...\n{red}\n M a.js")
+    for lost in (f"npx jest > x{behind}", f"npx jest | sed 1d{behind}"):
+        assert not _suite_run_is_green(lost, f"...\n{VERDICTS['mocha'][0]}\n M a.js")
+
+
+MOCHA = "  ✔ takes\n\n\n  2 passing (3ms)\n\n"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "{}; {}",
+        "for t in a b; do {} $t; done",
+        "while read t; do {} $t; done < names",
+        "check() { {} $1; }; check a; check b",
+    ],
+)
+def test_of_several_runs_each_has_to_sum_up(command: str) -> None:
+    several = command.replace("{}", "npx mocha")
+    assert _suite_run_is_green("npx mocha a 2>&1 | tail -5", MOCHA)
+    for text in (MOCHA, f"Error: Cannot find module 'x'\n{MOCHA}"):
+        assert not _suite_run_is_green(f"({several}) 2>&1 | tail -5", text)
+        assert not _suite_run_is_green(f"({several}) 2>&1 | cat", text)
+        assert not _suite_run_is_green(command.replace("{}", "npx mocha | tail -5"), text)
+    both = _suite_run_is_green(f"({several}) 2>&1 | cat", MOCHA + MOCHA)
+    assert both is (command == "{}; {}")  # of a loop nobody knows how many there are
+
+
+@pytest.mark.parametrize("runner", ["npm test", "pnpm test", "yarn test", "npm run test -ws"])
+def test_a_script_of_a_package_may_run_several_suites(runner: str) -> None:
+    """npm goes on when a package has failed, and what it says of that stands above the end."""
+    said = "npm error Lifecycle script `test` failed with error:\nnpm error code 1\n"
+    for wrapped in (runner, f"timeout 60 {runner}", f"uv run {runner}"):
+        assert not _suite_run_is_green(f"{wrapped} 2>&1 | tail -5", MOCHA)
+        assert _suite_run_is_green(f"{wrapped} 2>&1 | tail -20", MOCHA)  # that is all of it
+        assert not _suite_run_is_green(f"{wrapped} 2>&1 | tail -20", said + MOCHA)
+    for as_before in (f"{runner} 2>&1 | tail -5", f"{runner}\nls | wc -l"):
+        assert _suite_run_is_green(as_before, f"x\n{GREEN}\n5")
+    assert _suite_run_is_green("yarn mocha 2>&1 | tail -5", MOCHA)
+
+
+@pytest.mark.parametrize(
+    ("said", "green"),
+    [
+        ("", True),
+        ("done", True),
+        ("exit: 0", True),
+        ("Snapshots:   0 total\n0 errors, no failures", True),
+        ("\nError: Cannot find module './b.test.js'", False),
+        ("src/a.ts(3,7): error TS2322: Type 'string' is not assignable", False),
+        ("exit code: 2", False),
+        ("exit=1", False),
+        ("error Command failed with exit code 1.", False),
+        (" ELIFECYCLE  Test failed. See above for more details.", False),
+        ("npm ERR! Test failed.  See above for more details.", False),
+        ("sh: 1: tsc: not found", False),
+    ],
+)
+def test_what_a_script_does_behind_its_tests_may_fail(said: str, green: bool) -> None:
+    """``mocha && tsc``: the tests pass, and the script fails."""
+    text = f"{MOCHA}{said}\n[exit code: 0]"
+    assert _suite_run_is_green("timeout 60 npm test; echo done", text) is green
+    assert _suite_run_is_green("timeout 60 npm test 2>&1 | tail -30", text) is green
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "npm error Lifecycle script `test` failed with error:",
+        "npm ERR! Lifecycle script `test` failed with error:",
+        "npm ERR! Test failed.  See above for more details.",
+        " ELIFECYCLE  Test failed. See above for more details.",
+        "error Command failed with exit code 1.",
+    ],
+)
+def test_a_script_that_failed_says_so_anywhere(said: str) -> None:
+    """Even where only a part of the text is left, or the package behind it is well."""
+    for command, text in (("npm test\nls", MOCHA), ("npm test 2>&1 | tail -3", f"{GREEN}\n")):
+        assert _suite_run_is_green(command, f"{text}\n{text}")
+        assert not _suite_run_is_green(command, f"{text}{said}\n{text}")
+
+
+def test_what_another_command_prints_is_no_trouble() -> None:
+    """Only a script may go on behind its tests, and not where that counted before ADR-0460."""
+    listed = f"{MOCHA}{MOCHA}error.log\n"
+    assert _suite_run_is_green("npx mocha a; npx mocha b; ls", listed)
+    assert _suite_run_is_green("npm test\nls", listed)
+    assert not _suite_run_is_green("npm test; ls", listed)
+    assert _suite_run_is_green("npm test; ls", f"{MOCHA}Error: as it should\n{MOCHA}a.js")
+
+
+UNITTEST = "..\n------\nRan 2 tests in 0.000s\n\nOK\n"
+
+
+@pytest.mark.parametrize(
+    ("command", "text", "green"),
+    [
+        # Its errors don't go through the pipe, and unittest prints nothing else.
+        ("python3 -m unittest | tail -2", UNITTEST, True),
+        ("cd x && python3 -m unittest | tail -2", UNITTEST, True),
+        ("export X=1; set -e; python3 -m unittest | tail -2", UNITTEST, True),
+        ("ls; python3 -m unittest | tail -2", UNITTEST, False),
+        ("python3 -m unittest > /dev/null; ls", f"{UNITTEST}a.py", True),
+        ("python3 -m unittest > log; ls", f"{UNITTEST}a.py", False),
+        # Ten lines, unless it says how many.
+        ("npm test 2>&1 | tail", MOCHA, True),
+        ("npm test 2>&1 | tail", "x\n" * 5 + MOCHA, False),
+        ("npm test 2>&1 | tail -q", MOCHA, False),
+        # What a shell runs ends where the shell's text does.
+        ("bash > log 2>&1 <<E\nnpx mocha\nE\ntail -5 log", MOCHA, True),
+        ("bash > log 2>&1 <<E\nnpx mocha\nE\ntail -3 log", MOCHA[-20:], False),
+        ("ls; npx mocha | Select-Object -Last 5; cd ..", f"a.js\n{MOCHA}", True),
+        ("ls; npx mocha | select-object -last 5; cd ..", f"a.js\n{MOCHA}", True),
+        ("ls; npx mocha | select-object -last 2; cd ..", f"a.js\n{MOCHA}", False),
+    ],
+)
+def test_how_much_of_a_text_is_shown(command: str, text: str, green: bool) -> None:
+    assert _suite_run_is_green(command, text) is green
+
+
 @pytest.mark.parametrize("runner", VERDICTS)
 def test_a_runners_own_summary_is_read(runner: str) -> None:
     green, red = VERDICTS[runner]
@@ -1030,6 +1551,8 @@ TALK = [
     *("fail a.py", "pass 0 times", "1 test skipped it", "it stops with KeyboardInterrupt"),
     *("then RSpec is shutting down", f"it prints {' stop ':!^80}", "the sign ✘ marks a stop"),
     *("0 passing cars", "see (to show a full traceback on KeyboardInterrupt use it)"),
+    *("says npm error Lifecycle script `x` failed", "says ELIFECYCLE  Test failed", "!" * 70 + "?"),
+    *("an error Command failed with exit code 3", f"{' stop ':!^80} and goes on"),
 ]
 
 
@@ -1145,6 +1668,9 @@ def test_no_cut_makes_a_red_suite_green(runner: str) -> None:
         text = "\n".join([*left, "[exit code: 0]"])
         assert not _suite_run_is_green(f"npx x-test 2>&1; npx jest 2>&1 | {filtered}", text)
         assert not _suite_run_is_green(f"timeout 60 npm test 2>&1 | {filtered}", text), filtered
+        # What stands above the summary here is no line of the suite.
+        for cut in (filtered, "tail -c 99", "tail -n +9") if left != lines else (filtered,):
+            assert not _suite_run_is_green(f"ls; npx jest 2>&1 | {cut}", f"src\n{text}"), cut
 
 
 AVA = "\n  ✔ b › takes\n  ✔ a › adds\n  ─\n\n  2 tests passed\n[exit code: 0]"
@@ -1187,7 +1713,7 @@ def test_the_end_of_a_text_is_enough_if_it_begins_above_the_summary() -> None:
     """Right above it stands that pytest was stopped, or that the tests cover too little."""
     code = "[exit code: 0]"
     for text in ("# pass 1\n# fail 0\n# cancelled 0", GREEN, "  2 passing (2ms)\n", BUN):
-        for new in ("timeout 60 npm test 2>&1 |", "npx jest |"):
+        for new in ("timeout 60 node --test 2>&1 |", "npx jest |"):
             for some, enough in (("tail -1", True), ("tail -c 99", True), ("tail -n +2", True)):
                 assert _suite_run_is_green(f"{new} {some}", f"x\n{text}\n{code}") is enough
                 assert not _suite_run_is_green(f"{new} {some}", f"\n{text}\n{code}")
@@ -1268,7 +1794,7 @@ def test_a_long_script_is_searched_once(tmp_path: Path, monkeypatch: pytest.Monk
         return _names_in(text, base)
 
     monkeypatch.setattr(recipe, "_names_in", search)
-    assert _after("bash go.sh", tmp_path).already_ran("a.sh")
+    assert _after("bash go.sh", root=tmp_path).already_ran("a.sh")
     assert sum(size > 3000 for size in searched) == 1
 
 
@@ -1341,10 +1867,13 @@ def test_one_part_of_a_run_with_no_test_does_not_undo_the_rest(text: str) -> Non
         " 2 pass\n 0 fail\n\n 1 pass\n 1 fail",
         "  2 tests passed\n\n  1 test passed\n  1 test failed",
         "2 examples, 0 failures\n\n4 examples, 1 failure",
+        "4 examples, 1 failure\n\n2 examples, 0 failures",
         "Ran 2 tests in 0.000s\n\nOK\n\nFAILED (unexpected successes=1)",
+        "Ran 2 tests in 0.000s\n\nFAILED (failures=1)\n\nRan 2 tests in 0.000s\n\nOK",
         "FAILED tests/test_a.py::test_b - assert 0\n3 passed",
         "3 passed, 1 error in 0.10s",
         "3 passed in 0.10s\nErrors during collection",
+        "Errors during collection\n3 passed in 0.10s",
         "3 passed in 0.10s\n\nno tests ran in 0.01s",
         f"{' _pytest.outcomes.Exit: enough ':!^80}\n2 passed in 3.68s",
         "(to show a full traceback on KeyboardInterrupt use --full-trace)\n1 passed in 3.68s",
@@ -1468,7 +1997,9 @@ def test_a_green_suite_is_enough(command: str, streaming: bool, tmp_path: Path) 
 
 
 @BOTH
-@pytest.mark.parametrize("command", ["bin/mocha", "bin/mocha || echo failed", "bin/mocha; echo ok"])
+@pytest.mark.parametrize(
+    "command", ["bin/mocha", "bin/mocha || echo failed", "bin/mocha; echo ok", "bin/mocha\nls ."]
+)
 def test_mochas_summary_is_read_as_the_shell_tool_returns_it(
     command: str, streaming: bool, tmp_path: Path
 ) -> None:
@@ -1478,8 +2009,8 @@ def test_mochas_summary_is_read_as_the_shell_tool_returns_it(
         root.mkdir()
         write = _project(root, good=good, says=says, runner="mocha")
         stop, _ = _turn(root, streaming, write, _bash(command))
-        assert stop == ("completed" if good else "recipe_stalled")
-        assert (_marks(root, "suite"), _marks(root, "core") > 0) == (1, not good)
+        assert (stop, _marks(root, "suite")) == ("completed" if good else "recipe_stalled", 1)
+        assert not good or _marks(root, "core") == 0
 
 
 @BOTH
@@ -1494,6 +2025,29 @@ def test_a_suite_that_tested_nothing_does_not_pass(
     suite.write_text(f"#!/bin/sh\necho '{NOTHING[runner]}'\n", encoding="utf-8", newline="\n")
     end = _turn(tmp_path, streaming, write, _bash(f"bin/jest{names}"))[0]
     assert end == "recipe_stalled"
+
+
+@BOTH
+@pytest.mark.parametrize("good", [True, False], ids=["green", "red"])
+@pytest.mark.parametrize("command", ["{} > out.txt 2>&1; echo done", "{} > out.txt 2>&1\nls"])
+def test_a_suite_whose_text_nobody_sees_is_settled_by_its_test_file(
+    command: str, good: bool, streaming: bool, tmp_path: Path
+) -> None:
+    """The harness runs the file by name, which speaks for the scripts as well. They run no more."""
+    tested = f"import core\n\n\ndef test_core():\n    assert core.two() == {2 if good else 3}\n"
+    scripts = {
+        "test_core.py": tested,
+        "core.py": "open('core.log', 'a').write('x\\n')\n\n\ndef two():\n    return 2\n",
+    }
+    writes = [
+        ToolCall(id=name, name="Write", arguments={"file_path": name, "content": text})
+        for name, text in scripts.items()
+    ]
+    run = _bash(command.replace("{}", f'"{sys.executable}" -m pytest -q'))
+    end, answers = _turn(tmp_path, streaming, *writes, run)
+    assert end == ("completed" if good else "recipe_stalled")
+    assert not good or answers == 5  # no question
+    assert _marks(tmp_path, "core") == 2  # for the two test runs
 
 
 @BOTH
@@ -1554,6 +2108,20 @@ def test_a_suite_with_a_long_text_ends_as_its_status_says(
     stop, answers = _turn(tmp_path, streaming, write, _bash("bin/npm test"))
     assert (stop, answers == 3) == ("completed" if good else "recipe_stalled", good)
     assert (_marks(tmp_path, "suite"), _marks(tmp_path, "core") > 0) == (1, not good)
+
+
+@BOTH
+def test_a_red_suite_whose_text_a_small_window_cuts_does_not_pass(
+    streaming: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The middle of the text is left out there, which is what says that a package failed."""
+    monkeypatch.setattr(AgentLoop, "_window", lambda _: 8_192)
+    many = "  ✔ a test with a name that is long enough to fill a small window\n" * 80
+    says = f"{many}\n  1 passing (4ms)\n  1 failing\n\n{many}\n  80 passing (9ms)\n"
+    write = _project(tmp_path, good=False, says=says, runner="mocha")
+    ran = _bash("bin/mocha 2>&1 | tee x.txt")
+    assert _turn(tmp_path, streaming, write, ran)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "suite") == 1
 
 
 @BOTH
@@ -1703,6 +2271,7 @@ def test_what_ran_in_the_background_is_not_run_again(
         "echo go; env X=1 {python} core.py",
         "bash <<'E'\n{python} core.py\nE",
         "cat <<'E' | bash\n{python} core.py\nE",
+        "cat <<'E' | tee c.txt | bash\n{python} core.py\nE",
         "echo '{python} core.py' | env X=1 bash -s x",
         "echo '{python} core.py' > cmds; bash < cmds",
         "echo '{python} core.py' > cmds.txt && . ./cmds.txt",
@@ -1722,6 +2291,13 @@ def test_a_script_that_has_run_is_not_run_again(run: str, streaming: bool, tmp_p
     [
         "echo core.py | xargs {python}",
         "ls core.py | xargs -n 1 env X=1 {python}",
+        "cat <<'E' | sed 's/x/x/' | bash\n{python} core.py\nE",
+        "while read -r l; do eval \"$l\"; done <<'E'\n{python} core.py\nE",
+        "cat > cmds <<'E'\n{python} core.py\nE\nbash <(cat cmds)",
+        "cat <( {python} ./core.py )",
+        "chmod +x ./core.py && {python} *.py",
+        'for f in ./*.py; do {python} "$f"; done',
+        "echo ./core.py | while read f; do {python} $f; done",
     ],
 )
 def test_the_model_is_asked_about_a_run_that_no_word_shows(
@@ -1739,10 +2315,16 @@ def test_the_model_is_asked_about_a_run_that_no_word_shows(
     [
         "chmod +x ./core.py",
         "cat ./core.py",
+        "echo ./core.py && ls | xargs cat",
         "echo ./core.py",
         "echo core.py | xargs",
         "ls core.py | xargs -n 1 cat",
         "echo core.py | xargs -r env wc -l",
+        "cp ./core.py tool && cat tool",
+        "cat <(sort core.py)",
+        "cat > README.md <<'E'\npython core.py\nE\necho 'print(1)' > x.py; {python} x.py README.md",
+        "{python} -m py_compile *.py; wc -l *.py",
+        "ls *.py | while read f; do wc -l $f; done",
         "echo 'python core.py' > cmds.txt; cat cmds.txt",
         "cat > cmds.txt <<'E'\npython core.py\nE\nbash -c 'cat cmds.txt'",
     ],
@@ -1751,6 +2333,7 @@ def test_a_script_that_was_only_looked_at_is_run(
     command: str, streaming: bool, tmp_path: Path
 ) -> None:
     write = _project(tmp_path, good=True)
+    command = command.replace("{python}", f'"{sys.executable}"')
     assert _turn(tmp_path, streaming, write, _bash(command))[0] == "completed"
     assert _marks(tmp_path, "core") == 1
 

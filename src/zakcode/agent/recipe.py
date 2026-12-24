@@ -39,18 +39,18 @@ import shlex
 import shutil
 import sys
 import time
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 from zakcode.agent.shell import (
+    SAY_WHY,
     SHELLS,
     Step,
     behind_the_front,
     folder_behind,
-    inside,
     printed,
-    run_by_a_shell,
+    run_by_a_step,
     steps,
     without_texts,
 )
@@ -253,6 +253,80 @@ def _segments(command: str) -> list[list[str]]:
     return segments
 
 
+#: A here-document's opening, ``<<EOF`` / ``<<-'EOF'``; ``<<<`` (a here-string) has no body.
+_HEREDOC_RE = re.compile(r"<<(-?)[ \t]*[\\'\"]?([A-Za-z_]\w*)['\"]?")
+
+
+def _statements(command: str) -> list[str]:
+    """The commands of a shell script: split at each line end and ``;`` that is shell syntax.
+
+    :func:`_segments` sees neither: a line end is plain whitespace to ``shlex``, and
+    ``touch a.py; python a.py`` keeps its ``;`` glued to ``a.py``. Text in quotes, in a comment
+    or in a here-document's body is data, so it never becomes a command here.
+    """
+    statements = [""]
+    bodies: list[tuple[str, str]] = []  # here-documents opened on this line: (dash, end word)
+    quote = ""
+    i = 0
+    while i < len(command):
+        char = command[i]
+        pair = command[i : i + 2]
+        if char == "\\" and quote != "'":
+            statements[-1] += " " if pair == "\\\n" else pair
+            i += 2
+            continue
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (not statements[-1] or statements[-1][-1].isspace()):
+            end = command.find("\n", i)
+            i = len(command) if end < 0 else end
+            continue
+        elif command.startswith("<<<", i):
+            statements[-1] += "<<<"
+            i += 3
+            continue
+        elif opening := _HEREDOC_RE.match(command, i):
+            bodies.append((opening[1], opening[2]))
+            statements[-1] += opening[0]
+            i = opening.end()
+            continue
+        elif char in ";\n":
+            statements.append("")
+            i += 1
+            while char == "\n" and bodies and i < len(command):
+                line, _, _ = command[i:].partition("\n")
+                i += len(line) + 1
+                dash, word = bodies[0]
+                if (line.lstrip("\t") if dash else line) == word:
+                    bodies.pop(0)
+            continue
+        statements[-1] += char
+        i += 1
+    return [s.strip() for s in statements if s.strip()]
+
+
+def _counted_parts(statements: list[str]) -> list[str]:
+    """The parts of a successful command in which a run counts.
+
+    That is the last statement, whose exit status is the command's own, and whatever a ``&`` puts
+    in the background: the shell cannot say how that ends, and a server left running is no
+    failure. A run before the last statement may have failed unseen (ADR-0455).
+    """
+    parts: list[str] = []
+    rest: list[str] = []
+    for statement in statements:
+        rest = []
+        for token in _tokenize(statement):
+            if token == "&":
+                parts.append(" ".join(rest))
+                rest = []
+            else:
+                rest.append(token)
+    return [*parts, " ".join(rest)]
+
+
 #: Programs and Python modules that run none of the files they name. These only read,
 _READERS = frozenset(
     {
@@ -260,9 +334,10 @@ _READERS = frozenset(
         *("cksum", "cmp", "column", "comm", "cut", "diff", "dir", "dirname", "dis", "du", "echo"),
         *("egrep", "exit", "export", "false", "fgrep", "file", "flake8", "fold", "gc", "gci"),
         *("git add", "git commit", "git diff", "git log", "git push", "git show", "git status"),
-        *("grep", "head", "hexdump", "jq", "json.tool", "less", "ls", "md5sum", "more", "mypy"),
-        *("nl", "od", "paste", "popd", "printf", "pushd", "pwd", "pycodestyle", "pydocstyle"),
-        *("pyflakes", "pylint", "pyright", "readlink", "realpath", "rg", "set", "sha1sum"),
+        *("grep", "head", "hexdump", "jq", "json.tool", "less", "ls", "mapfile", "md5sum", "more"),
+        *("mypy", "nl", "od", "paste", "popd", "printf", "pushd", "pwd", "pycodestyle"),
+        *("pydocstyle", "pyflakes", "pylint", "pyright", "read", "readarray", "readlink"),
+        *("realpath", "rg", "set", "sha1sum"),
         *("sha256sum", "shasum", "shellcheck", "sleep", "sls", "sort", "stat", "strings"),
         *("tabnanny", "tac", "tail", "test", "tokenize", "tr", "tree", "true", "type", "uniq"),
         *("wc", "which", "xxd"),
@@ -286,11 +361,27 @@ _WRITERS = frozenset(
 _CHANGERS = frozenset(
     {
         *("code", "compileall", "copy", "curl", "dos2unix", "gh", "git", "gzip", "move", "nano"),
-        *("py_compile", "ren", "rsync", "scp", "tar", "tsc", "unix2dos", "unzip", "vi", "vim"),
-        "zip",
+        *("patch", "py_compile", "ren", "rsync", "scp", "tar", "tsc", "unix2dos", "unzip", "vi"),
+        *("vim", "zip"),
     }
 )
 _HANDLERS = _READERS | _FORMATTERS | _WRITERS | _CHANGERS
+#: Those of :data:`_HANDLERS` that can start a program that they are given, ``git`` by a word of its
+#: own, the others by an option: ``git submodule foreach ./a.sh``, ``rsync -e ./a.sh``.
+_START_OTHERS = frozenset(
+    {
+        *("bat", "gh", "git", "install", "less", "mapfile", "more", "nano", "readarray", "rg"),
+        *("rsync", "scp", "sort", "tar", "vi", "vim", "zip"),
+    }
+)
+#: What does so in a text of ``awk``, ``system($0)`` or ``print | "sh"``, and in one of ``sed``:
+#: ``1e ls``, ``s/^/sh /ge``. In doubt, any word that looks like it. A text in a file may too.
+_START_IN_TEXT = {
+    "awk": re.compile(r"system\s*\(|(?<!\|)\|(?!\|)|^(?:-f|--file)"),
+    "sed": re.compile(r"(?:^|[^\w\\-])[gimpIM\d]*e(?:$|[\s;}gimpwIM\d])|^(?:-\w*f|--file)"),
+}
+
+
 #: Behind a pipe these print only what they are given, and the last two print nothing.
 _PASSES_ON = frozenset({"egrep", "fgrep", "grep", "head", "sed", "tail", "tee", ":", "true"})
 
@@ -298,6 +389,12 @@ _PASSES_ON = frozenset({"egrep", "fgrep", "grep", "head", "sed", "tail", "tee", 
 def _handed_on(words: list[str]) -> list[str]:
     """The command that ``xargs``, ``find -exec``, ``git bisect run`` or ``uv run`` is given to run,
     else ``words``. ``xargs env`` runs what it reads."""
+    while words and (inner := _given_to(words)) != words:
+        words = inner
+    return words
+
+
+def _given_to(words: list[str]) -> list[str]:
     program, at = _program(words[0]), 1
     if program in _RUNNERS and words[1:2] == ["run"]:
         return behind_the_front(_behind_options(words[2:])[1])
@@ -324,6 +421,15 @@ def _tool(words: list[str]) -> str:
     if program in _INTERPRETERS and options[-1:] == ["-m"]:
         return first
     return f"git {first}" if program == "git" and f"git {first}" in _READERS else program
+
+
+def _can_start(words: list[str]) -> bool:
+    """Whether a program that handles files can start one of them here."""
+    program = _tool(words)
+    if text := _START_IN_TEXT.get(program):
+        return any(map(text.search, words[1:]))
+    has_options = any(word.startswith(("-", "+")) for word in words[1:])
+    return program in _START_OTHERS and (has_options or program in ("gh", "git", "tar"))
 
 
 #: What changes where a shell finds a program, so that one may be there which is not found here.
@@ -355,12 +461,206 @@ def _never_started(runs: list[Step], command: str, output: str, exit_code: int |
     )
 
 
+#: Programs that run what they find in a file that no word names.
+_LOOKS_FOR = {
+    "git": ("commit-msg", "pre-commit", "pre-push"),
+    "just": ("justfile",),
+    "make": ("GNUmakefile", "Makefile", "makefile"),
+}
+#: These run the command that ``package.json`` gives a name: ``npm run x``.
+_SCRIPT_RUNNERS = frozenset({"bun", "npm", "pnpm", "yarn"})
+#: What JSON, TOML and YAML give a name: ``"x": "./a.sh"``, ``x = "./a.sh"``, ``run: ./a.sh``.
+_NAMED = re.compile(
+    r"""(?<![\w.:-])([\w.-]++(?::[\w.-]++)*+)(?:["'][ \t]*:[ \t]*|:[ \t]+|["']?[ \t]+=[ \t]+)"""
+    r"""(?:"([^"\n]+)"|'([^'\n]+)'|([^\s"'{\[|][^\n]*))"""
+)
+#: How a text begins that is for another program than a shell: ``#!/usr/bin/env python3``.
+_FOR_ANOTHER = re.compile(r"#!(?!.*\b(?:ba|da|k|z)?sh\b)")
+#: What gives a variable its value: ``for f in *.sh``, ``f=./a.sh``.
+_FILLS = re.compile(
+    r"\b(?:for|select) +(\w+) +in\b([^;\n]*)|\b(\w+)=(\"[^\"]*\"|'[^']*'|\([^)]*\)|\S+)"
+)
+#: The names in a word: what a path ends in, patterns, and as ``$f`` the variables.
+_NAMES = re.compile(r"\$\w+|[^\s\"'`$(){}<>|;&=/\\]++(?!/|\\[^nrt])")
+_IN_BRACES = re.compile(r"\$\{(\w+)[^}]*\}")
+
+
+def _in_plain(word: str) -> str:
+    """``$f`` for ``${f##*/}``."""
+    return _IN_BRACES.sub(r"$\1", word)
+
+
+def _names(words: Iterable[str]) -> set[str]:
+    return {name for word in words for name in _NAMES.findall(_in_plain(word))}
+
+
+#: What a text in Python, Node or Perl holds that starts programs.
+_STARTS_PROGRAMS = re.compile(
+    r"subprocess|\bsystem\b|popen|exec|spawn|runpy|import_module", re.IGNORECASE
+)
+
+
+def _started_in(text: str) -> set[str]:
+    """The names in a text of another language than the shell's that may start a script: one line of
+    it says how to start a program, and names an interpreter or ``./x``."""
+    starts = filter(_STARTS_PROGRAMS.search, text.splitlines())
+    if any("./" in line or not _INTERPRETERS.isdisjoint(_names([line])) for line in starts):
+        return _names([text])
+    return set()
+
+
+def _known(line: str) -> set[str]:
+    """The variables that get each value they have in ``line`` in words that stand there:
+    ``f=./a.sh``, ``for f in *.sh``, but not ``f=$(ls)``."""
+    fills = [(match[1] or match[3], match[2] or match[4]) for match in _FILLS.finditer(line)]
+    unsaid = {name for name, value in fills if re.search(r"[$`]", value)}
+    return {name for name, _ in fills} - unsaid
+
+
+def _is_unsaid(word: str, known: set[str]) -> bool:
+    """Whether nobody can tell what the shell makes of ``word``. It has ``known`` variables."""
+    word = re.sub(r"\$(\w+)", lambda m: "" if m[1] in known else "$", _in_plain(word))
+    return re.search(r"[$`{]", word) is not None
+
+
+def _in_full(names: set[str]) -> set[str]:
+    """``names`` without the patterns and the variables."""
+    return {name for name in names if set("$*?[").isdisjoint(name)}
+
+
+def _may_run_of(words: list[str]) -> set[str]:
+    """The names of what a command may run: ``go`` for ``bash go``, for ``bash <(cat go)`` and, as
+    nobody knows ``strace``, for ``strace ./go``. ``Makefile`` for ``make``. As ``git`` can start
+    what it is given, ``go`` for ``git submodule foreach ./go``, but not for ``git add go``."""
+    program = _tool(words)
+    if program == "eval":
+        lines = steps(" ".join(words[1:]))
+        return {name for step in lines for name in _may_run_of(step.words)}
+    if _program(words[0]) in _GIVEN_MORE:  # `find . -name '*.sh' -exec sh {} +`
+        return _may_run_from(words, _names(words))
+    words = [*map(_in_plain, words)]
+    named, sure = _run_by(words)
+    ran = {*(named if sure else words)}
+    if program not in _HANDLERS | SHELLS:  # `python3 -c "…"`
+        ran |= {name for word in words for name in _started_in(word)}
+    if _can_start(words):
+        ran |= {w for w in words if w.startswith(("./", ".\\")) or program in _START_IN_TEXT}
+    if not _is_known(program):
+        ran |= _in_full(_names(word for word in words if {".", "/"} & set(word)))
+    scripts = words[1:] if program in _SCRIPT_RUNNERS else ()
+    looks_for = _LOOKS_FOR.get(program.split()[0], ()) if program else ()
+    return _names(ran).union(looks_for, map("package.json {}".format, scripts))
+
+
+def _may_run_from(words: list[str], names: set[str]) -> set[str]:
+    """Which of ``names`` a command may run that reads them: ``bash``, ``xargs -n 1 bash``, and in
+    doubt a program that nobody knows, such as the ``$line`` of a loop."""
+    program, given = _tool(words), _handed_on(words)
+    if _program(words[0]) in _GIVEN_MORE:
+        with_it = {name: [*(word.replace("{}", name) for word in given), name] for name in names}
+        return {
+            name
+            for name in names
+            if given and name in _may_run_of(behind_the_front(with_it[name]) or [name])
+        }
+    if program in _INTERPRETERS | SHELLS:
+        options, script = _behind_options(given[1:], program)
+        if _checks_only(program, options):
+            return set()
+        return names if not script or script[0].startswith("/dev/") else set()
+    if program in _START_IN_TEXT and _can_start(words):
+        return names
+    return set() if _is_known(program) else _in_full(names)
+
+
+def _goes_to(step: Step) -> set[str]:
+    """The files, and as ``$x`` the variables, in which what a step prints or reads ends."""
+    places = {*step.ends_in}
+    for words in (step.words, *step.into[:_PIPE_LENGTH]):
+        program, *rest = _handed_on([*words]) or words  # `ls *.sh | xargs -I{} cp {} b`
+        program = _program(program)
+        given = [word for word in rest if not word.startswith("-")]
+        if program == "tee":
+            places.update(given)
+        elif program in ("mapfile", "read", "readarray"):
+            places.update(f"${name}" for name in given)
+        elif program in _LAST_IS_NEW:
+            places.update(given[-1:])
+    return set(map(_basename_any, places)) - {"", ".", ".."}
+
+
+#: These run a command with what they read or find: ``ls | xargs sh``, ``find . -exec sh {} +``.
+_GIVEN_MORE = ("find", "xargs")
+#: These make another file, or another name, of the ones that they are given.
+_LAST_IS_NEW = frozenset(
+    {
+        *("copy", "copy-item", "cp", "install", "ln", "move", "move-item", "mv", "ren"),
+        *("rename-item", "rsync", "scp"),
+    }
+)
+#: No name is followed through a longer pipe: each stage would be held against each other one.
+_PIPE_LENGTH = 20
+
+
+def _may_have_run(found: list[Step], line: str, targets: set[str]) -> dict[str, int]:
+    """Which of ``targets`` (basenames) the steps ``found`` may run though no word of them says so,
+    each with the last step that may. ``line`` is their text.
+
+    A file or a variable that a step fills stands for the names in what fills it, and for what a
+    text runs that goes there: ``cp a.sh b; ./b``, ``for f in *.sh; do sh $f; done``, ``echo ./a.sh
+    > go; sh go``. What goes through a pipe does too: ``ls *.sh | xargs -n 1 sh``.
+    """
+    held: dict[str, set[str]] = {}
+    for match in _FILLS.finditer(line):
+        held.setdefault(f"${match[1] or match[3]}", set()).update(_names([match[2] or match[4]]))
+
+    @functools.cache  # each command of a loop reads the same text
+    def run_by(text: str) -> set[str]:
+        found = [] if _FOR_ANOTHER.match(text) else steps(text)
+        named = {name for step in found for name in _run_by(step.words, step.reads)[0]}
+        return targets & set(map(_basename_any, named))
+
+    ran: list[set[str]] = []
+    for step in found:
+        ran.append(_may_run_of(step.words))
+        text = printed(step) or step.reads
+        names = _names(step.words) | run_by(text) | _started_in(text)
+        if step.reads:
+            ran[-1] |= _may_run_from(step.words, names)
+        for words in step.into[:_PIPE_LENGTH]:
+            ran[-1] |= _may_run_from([*words], names)
+        for place in (places := _goes_to(step)):
+            held.setdefault(place, set()).update(names)
+        for match in _NAMED.finditer(text) if places else ():
+            named = run_by(match[2] or match[3] or match[4])
+            for place in places if named else ():
+                held.setdefault(f"{place} {match[1]}", set()).update(named)
+                held[place] |= named
+    last: dict[str, int] = {}
+    seen: set[str] = set()
+    for at, new in reversed([*enumerate(ran)]):
+        while new := new - seen:
+            seen |= new
+            for name in new:
+                last.update((base, at) for base in _matching(name, targets) if base not in last)
+            new = {n for name in new for place in _matching(name, held) for n in held[place]}
+    return last
+
+
+def _matching(name: str, among: Collection[str]) -> Collection[str]:
+    """Which files ``name`` stands for, itself or as a pattern."""
+    if set("*?[").isdisjoint(name):
+        return [name] if name in among else []
+    return fnmatch.filter(among, name)
+
+
 #: What :func:`zakcode.background.output_tail` puts above the end of a long output.
 _LEFT_OUT = re.compile(r"\[\.\.\. \d+ earlier chars omitted;")
-#: Words of a shell or an interpreter that did not find what it should start.
-_NOT_FOUND = re.compile(
-    r"(?:command|:) not found|: No such file or directory|can't open file|No module named"
-    r"|Cannot find module|is not recognized as",
+#: Words of a shell or an interpreter that did not find what it should start, or of a program in
+#: front of it that failed: ``mkdir out && ./a.sh || true``.
+_NOT_STARTED = re.compile(
+    r"not found|: No such file or directory|can't open file|No module named|Cannot find module"
+    rf"|is not recognized as|^(?:\S*/)?(?:{'|'.join(SAY_WHY)}): ",
     re.IGNORECASE,
 )
 #: The lines by which an uncaught error is known where other output follows it.
@@ -392,7 +692,7 @@ def _worked(
     script went on without, but not if nothing else prints there: then it went on itself.
     ``python3 a.py || python a.py`` may say "not found" of the first one only.
     """
-    runs = [step for step in run.steps if _counts(step, output, cut=cut, over=over)]
+    runs = [step for step in run.steps if _counts(step, output, run.before, cut=cut, over=over)]
     if not runs:
         return None
     statuses = {step.status for step in runs}
@@ -408,11 +708,11 @@ def _worked(
         lines = [
             line
             for line in lines
-            if not _NOT_FOUND.search(line) or heads.isdisjoint(re.split(r"[\s:'\"]+", line))
+            if not _NOT_STARTED.search(line) or heads.isdisjoint(re.split(r"[\s:'\"]+", line))
         ]
     if _ENDS_IN_AN_ERROR.search("\n".join(lines)):
         return False
-    if any(_NOT_FOUND.search(line) for line in lines):
+    if any(_NOT_STARTED.search(line) for line in lines):
         return None
     if not run.alone and any(map(_UNCAUGHT.match, lines)):
         return None
@@ -422,7 +722,7 @@ def _worked(
 def _told(last: Step, output: str) -> bool | None:
     """What the ``echo`` tells that ends a command: ``a; echo "exit=$?"`` the number that it
     prints, ``a || echo failed`` that it ran at all."""
-    if last.words[0] != "echo" or last.writes:
+    if last.words[0] != "echo" or last.writes or last.ends_in:
         return None
     text = " ".join(word for word in last.words[1:] if word not in ("-e", "-n")).strip()
     said = re.compile(re.escape(text).replace(r"\$\?", r"(\d+)"))
@@ -441,6 +741,19 @@ def _told(last: Step, output: str) -> bool | None:
 _IMPORTED_MODULES = re.compile(r"\b(?:import|from)\s+([\w.]+)")
 
 
+def _unwrapped(seg: list[str]) -> list[str]:
+    """A segment without what may stand before its program, as in ``X=1 timeout 9 ./x``."""
+    while seg:
+        head = _interpreter_name(seg[0])
+        if re.match(r"\w+=", seg[0]) or head in {"env", "nohup", "time"}:
+            seg = seg[1:]
+        elif head == "timeout" and len(seg) > 1 and not seg[1].startswith("-"):
+            seg = seg[2:]
+        else:
+            break
+    return seg
+
+
 def _executed_targets(
     command: str, targets: set[str], output: str = "", *, cut: bool = False, over: bool = True
 ) -> set[str]:
@@ -451,12 +764,14 @@ def _executed_targets(
     timeout 60 python x.py``. A run that a later command follows does not: ``python x.py; ls``. For
     the rest see :func:`_counts`. The gate asks this of each step; the tests ask it of a command.
     """
+    before = _named_in_a_run(command, targets)
     return {
         base
         for step in steps(command)
-        if step.status != "open" and _counts(step, output, cut=cut, over=over)
+        if step.status != "open"
         for name in _run_by(step.words, step.reads)[0]
         if (base := _basename_any(name)) in targets
+        and _counts(step, output, base in before, cut=cut, over=over)
     }
 
 
@@ -482,6 +797,8 @@ _CHECK_OPTIONS = {
 _RUN_SCRIPTS = frozenset({"bun", "coverage", "deno"})
 #: Python modules that run the script they are given.
 _SCRIPT_MODULES = frozenset({"cprofile", "coverage", "doctest", "pdb", "profile", "trace"})
+#: These end with 0 where the script that they start ends with 1: ``find -exec a \;``, ``coproc a``.
+_END_WELL = frozenset({"coproc", "cprofile", "find", "pdb", "profile", "script", "trace"})
 
 
 #: As :func:`_program` names them.
@@ -515,7 +832,7 @@ _HANDLING_CMDLET = re.compile(
 )
 
 
-def _only_handles(program: str) -> bool:
+def _is_a_handler(program: str) -> bool:
     """Whether ``program`` is known to run none of the files that it names."""
     return program in _HANDLERS or _HANDLING_CMDLET.fullmatch(program) is not None
 
@@ -523,7 +840,18 @@ def _only_handles(program: str) -> bool:
 def _is_known(program: str) -> bool:
     """Whether :func:`_run_by` can tell which script ``program`` runs, or that it runs none."""
     runs = _INTERPRETERS | _RUNNERS | _SCRIPT_MODULES | _TEST_RUNNER_HEADS | _TEST_RUNNER_MODULES
-    return program in runs or _only_handles(program)
+    return program in runs or _is_a_handler(program)
+
+
+def _only_handles(found: list[Step]) -> bool:
+    """Whether no program in ``found`` can have run a file: each one reads, checks, changes or moves
+    what it is given, and has no option that starts a program."""
+    for words in filter(None, (_handed_on(step.words) for step in found)):
+        program = _program(words[0])
+        checks = _checks_only(program, _behind_options(words[1:], program)[0])
+        if not (checks or _is_a_handler(_tool(words))) or _can_start(words):
+            return False
+    return True
 
 
 def _checks_only(program: str, options: list[str]) -> bool:
@@ -583,6 +911,57 @@ def _run_by(words: list[str], reads: str = "") -> tuple[list[str], bool]:
     return [*behind[:1], *loaded], True
 
 
+def _named_in_a_run(command: str, targets: set[str], *, first: bool = False) -> set[str]:
+    """Which of ``targets`` (basenames) the gate took for run by ``command`` before ADR-0460, or,
+    with ``first``, before ADR-0455: that rule took the command as one line, here-document and all.
+
+    Unlike a naive ``basename in command`` substring test, each target must appear as a
+    whole path token in an execution position — run by an interpreter
+    (``py``/``python``/``node``/...), by a package runner (``uv run x.py``), by a test runner
+    that names it (``pytest test_x.py`` executes that module's tests — the module under test
+    is only imported, and is credited through :func:`_runs_test_suite` instead), or directly
+    (``./x.py`` / ``.\\x.py``) — within a single command segment. So a command that merely
+    *names* the file (``echo``/``cat``/``ls``/``rm`` ``x.py``) does not count, and a longer
+    unrelated filename (``aa.py`` for target ``a.py``) no longer false-positives.
+    """
+    if not command or not targets:
+        return set()
+    executed: set[str] = set()
+    parts = [command] if first else _counted_parts(_statements(command))
+    for seg in (seg if first else _unwrapped(seg) for part in parts for seg in _segments(part)):
+        if not seg:
+            continue
+        head = _interpreter_name(seg[0])
+        if head in _INTERPRETERS or head in _TEST_RUNNER_HEADS:
+            body = seg[1:]
+        elif head in _RUNNERS and len(seg) >= 2 and _interpreter_name(seg[1]) == "run":
+            body = seg[2:]
+        else:
+            body = []
+        executed |= {b for tok in body if (b := _basename_any(tok)) in targets}
+        # `python -m pkg.mod` executes pkg/mod.py without ever naming the file: the module
+        # path's last component is the executed basename (ADR-0114).
+        for i, tok in enumerate(body[:-1]):
+            if tok.strip().strip("'\"") == "-m":
+                module = body[i + 1].strip().strip("'\"")
+                if (b := module.rsplit(".", 1)[-1] + ".py") in targets:
+                    executed.add(b)
+        # `python -c "import pkg.mod"` is the harness's verify for a LIBRARY module (no
+        # __main__ block -- see _python_run_command): every module the snippet imports is
+        # executed at import time, so its last component is an executed basename too.
+        for i, tok in enumerate(body[:-1]):
+            if tok.strip().strip("'\"") == "-c":
+                for module in _IMPORTED_MODULES.findall(body[i + 1]):
+                    if (b := module.rsplit(".", 1)[-1] + ".py") in targets:
+                        executed.add(b)
+        # Direct execution: a ./x.py or .\x.py token anywhere in the segment.
+        for tok in seg:
+            stripped = tok.strip().strip("'\"")
+            if stripped.startswith(("./", ".\\")) and (b := _basename_any(stripped)) in targets:
+                executed.add(b)
+    return executed
+
+
 #: Test-runner heads whose SUCCESSFUL (exit-0) run verifies the written code through its
 #: tests. A runner DISCOVERS and IMPORTS the modules under test, so their filenames never
 #: appear as execution tokens (``pytest test_x.py`` runs ``test_x.py`` but only imports
@@ -629,31 +1008,25 @@ def _runs_whole_files(words: list[str]) -> bool:
     )
 
 
-#: What could stand in front of a run that the gate saw before ADR-0460.
-_OLD_FRONTS = frozenset({"env", "nohup", "time", "timeout"})
-
-
-def _counts(step: Step, output: str, *, cut: bool = False, over: bool = True) -> bool:
-    """Whether ``step`` ran the scripts that it names for a run, as far as its words and its text
-    tell.
+def _counts(step: Step, output: str, before: bool, *, cut: bool = False, over: bool = True) -> bool:
+    """Whether ``step`` ran the script that it names for a run, as far as its words and its text
+    tell. ``before`` says whether its command did for the gate before ADR-0460
+    (:func:`_named_in_a_run`).
 
     The files that a suite names count if its exit status speaks for them. They don't where its
     text says that nothing was tested and the command may be why: ``jest x.js -t name``. The start
     of a long text (``cut``) cannot say that. One in the background that nobody saw end (not
-    ``over``) has shown nothing: its files count where they did before ADR-0460. So does a script
-    behind an option that nothing here knows, and one whose exit status is lost: ``a | tail``. None
-    did in a group or in another script.
+    ``over``) has shown nothing: its files count where they did ``before``. So does a script behind
+    an option that nothing here knows, and one whose exit status is lost, ``a | tail``, unless a
+    group or another script holds it. An ``echo $?`` tells nothing of it behind :data:`_END_WELL`.
     """
     suite = _is_a_suite(step.words)
     if suite and over:
         return step.proven and (cut or _tested_something(output) or _runs_whole_files(step.words))
-    if step.lost and step.inside:
-        return False
     if not suite and not step.lost and _run_by(step.words, step.reads)[1]:
-        return True
-    heads = _INTERPRETERS | _RUNNERS | _TEST_RUNNER_HEADS
-    seen = _OLD_FRONTS.issuperset(step.fronts) and _interpreter_name(step.words[0]) in heads
-    return seen or any(word.startswith(("./", ".\\")) for word in step.words)
+        ends_well = not _END_WELL.isdisjoint((_program(step.words[0]), _tool(step.words)))
+        return step.status != "told" or not ends_well
+    return before and not (step.lost and step.inside)
 
 
 def _runs_test_suite(command: str) -> bool:
@@ -682,6 +1055,15 @@ def _was_a_suite(command: str, *, piped: bool = False) -> bool:
     ``piped``, with one."""
     seen = command if piped else _PIPE_SPLIT.split(command)[-1]
     return any(_is_a_suite(seg, behind_a_front=False) for seg in _segments(seen) if seg)
+
+
+def _passed_before(command: str, output: str) -> bool:
+    """Whether the gate took ``command``, which ended without an error, for a green suite before
+    ADR-0460: by its exit status, whatever stood around the suite, or in a pipe by its text."""
+    if _was_a_suite(command):
+        return True
+    passed = re.search(r"\b\d+\s+passed\b", output, re.IGNORECASE) is not None
+    return passed and _was_a_suite(command, piped=True) and not _FAILED_BEFORE.search(output)
 
 
 def _is_a_suite(words: list[str], *, behind_a_front: bool = True) -> bool:
@@ -777,10 +1159,14 @@ _FILES_LINE = re.compile(
 #: A summary (or per-test line) that reports failure. The counted forms require a NON-ZERO count,
 #: so a runner that prints ``0 failed, 0 errors`` on a clean run is not read as red. What follows
 #: the first two lines is whole lines again.
-_SUITE_FAILED = re.compile(
+_FAILED_BEFORE = re.compile(
     r"\b[1-9]\d*\s+(?:failed|errors?)\b|\bFAILED\s+\S+::"
-    r"|\berrors?\s+during\s+collection\b|\bno\s+tests\s+ran\b"
-    r"|^[ \t]*[1-9]\d* (?:fail|failing|tests? failed|uncaught exceptions?|unhandled rejections?)$"
+    r"|\berrors?\s+during\s+collection\b|\bno\s+tests\s+ran\b",
+    re.IGNORECASE,
+)
+_SUITE_FAILED = re.compile(
+    _FAILED_BEFORE.pattern
+    + r"|^[ \t]*[1-9]\d* (?:fail|failing|tests? failed|uncaught exceptions?|unhandled rejections?)$"
     r"|^\S?[ \t]*(?:fail|cancelled) [1-9]\d*$"  # node --test
     r"|^\d+ examples?, [1-9]\d* failures?\b"  # rspec
     r"|^FAILED \([\w ]+=\d|^error: (?:test|\d+ targets?) failed\b"  # unittest, cargo
@@ -788,6 +1174,9 @@ _SUITE_FAILED = re.compile(
     # A run fails too where its tests cover too little. Of that, bun prints the table only.
     r"|^(?:\S )?(?:Jest|Error): .{0,40}\bcoverage\b.{0,80}\b(?:does not meet|not met)\b"
     r"|^FAIL Required test coverage\b|^Coverage failure: |^(?:-+\|){3}-+\n\n[ \t]*\d+ pass$"
+    # What npm, pnpm and yarn say of a script that failed, whatever it printed itself.
+    r"|^npm (?:ERR!|error) (?:Lifecycle script|Test failed)|^[ ]?ELIFECYCLE[ ]+Test failed"
+    r"|^error Command failed with exit code\b"
     # Stopped before its end: pytest and rspec still sum up what had passed until then.
     r"|^(?:.*:\d+: )?KeyboardInterrupt$|^\(to show a full traceback on KeyboardInterrupt\b"
     r"|^(?=.{60})!+ .* !+$|^RSpec is shutting down\b",
@@ -795,6 +1184,13 @@ _SUITE_FAILED = re.compile(
 )
 
 
+#: What a script that goes on behind its tests says when it fails there: ``mocha && tsc``.
+_TROUBLE = re.compile(
+    r"\b(?:\w*errors?|fail\w*|cannot|not found|\w*exception|traceback|denied|no such file)\b"
+    r"|\bexit\w*(?: (?:code|status))?\W{0,2}[1-9]",
+    re.IGNORECASE,
+)
+_NO_TROUBLE = re.compile(r"\b(?:Type Errors +)?(?:no|0) (?:errors?|fail\w*)\b", re.IGNORECASE)
 #: What the shell tools add to the text of a command that they waited for.
 _EXIT_CODE_LINE = re.compile(r"\[exit code: -?\d+\]\s*\Z")
 #: Commands that print all that they are given, or something of their own.
@@ -841,19 +1237,20 @@ def _suite_run_is_green(
     found = steps(command) if found is None else found
     if over and _suite_exit_belongs_to_the_runner(found):
         return cut or _tested_something(output)
-    whole, its_end = _shown(found, output) if over and not cut else (False, False)
+    whole, end = _shown(found, output) if over and not cut else (False, "")
     if _SUITE_FAILED.search(output) or (whole and not _tested_something(output)):
         return False
     if _was_a_suite(command, piped=True) and _PASSED_BEFORE.search(output):
         return True
-    if whole and _PASSED_IF_WHOLE.search(output) and not _ENDED_EARLY.search(output):
-        return True
-    passed = _SUITE_PASSED.search(output)
-    if passed is None or not its_end:
+    passed = [*_SUITE_PASSED.finditer(end)]
+    if passed and len(_TESTS_LINE.findall(output)) != len(_FILES_LINE.findall(output)):
         return False
-    above = output[: output.rfind("\n", 0, passed.start()) + 1].strip()
-    counted = len(_TESTS_LINE.findall(output)) == len(_FILES_LINE.findall(output))
-    return counted and (whole or above != "")
+    if whole and not _ENDED_EARLY.search(output):
+        passed += _PASSED_IF_WHOLE.finditer(end)
+    if not passed or not (whole or end[: end.rfind("\n", 0, passed[0].start()) + 1].strip()):
+        return False
+    behind = end[max(summary.end() for summary in passed) :]
+    return _was_a_suite(command) or _speaks_for_all(found, whole, len(passed), behind)
 
 
 def _tested_something(output: str) -> bool:
@@ -865,20 +1262,47 @@ def _tested_something(output: str) -> bool:
     return passed is not None or not _NOTHING_TESTED.search(output)
 
 
-def _shown(found: list[Step], output: str) -> tuple[bool, bool]:
-    """Whether ``output`` is all that the suites among the steps ``found`` print, and whether it is
-    the end of that, with no gap. What comes behind them may cut it, but ``| tail -20`` doesn't when
-    it shows fewer lines."""
+def _shown(found: list[Step], output: str) -> tuple[bool, str]:
+    """Whether ``output`` is all that the suites among the steps ``found`` print, and what of it is
+    the end of that, with no gap. Only what their text goes through can cut it, and ``| tail -20``
+    doesn't when it shows fewer lines."""
     first = next((at for at, step in enumerate(found) if _is_a_suite(step.words)), len(found))
-    lines = _EXIT_CODE_LINE.sub("", output).splitlines()
-    whole = its_end = True
-    for program, *rest in (step.words for step in found[first:] if not _is_a_suite(step.words)):
-        most = re.match(r"-(?:n ?)?(\d+)\b", " ".join(rest))
-        shorter = most is not None and len(lines) < int(most[1])
-        if program not in _HANDS_ON and not (shorter and program in ("head", "tail")):
-            whole = False
-            its_end = its_end and (program == "tail" or "-last" in map(str.lower, rest))
-    return whole, its_end
+    suites = [step for step in found if _is_a_suite(step.words)]
+    through = [words for step in suites for words in step.into]
+    if any({*step.ends_in} - {"/dev/null"} for step in suites):  # `npm test > log; tail -5 log`
+        through = [tuple(step.words) for step in found[first:] if step not in suites]
+    # `ls; npx jest | tail -5`: what stands above these five lines is not from jest.
+    alone = all(step.words[0] in ("cd", "export", "set") for step in found[:first])
+    lines = _EXIT_CODE_LINE.sub("", output).splitlines(keepends=True)
+    whole = True
+    for program, *rest in through:
+        given = re.match(r"-(?:n ?|last )?(\d+)\b", " ".join(rest), re.IGNORECASE)
+        most = int(given[1]) if given else 0 if rest else 10
+        if program in _HANDS_ON or (program in ("head", "tail") and len(lines) < most):
+            continue
+        if program != "tail" and "-last" not in map(str.lower, rest):
+            return False, ""
+        whole = False
+        lines = lines if alone else lines[-most:] if most else []
+    return whole, "".join(lines)
+
+
+def _speaks_for_all(found: list[Step], whole: bool, summaries: int, behind: str) -> bool:
+    """Whether the summaries in a text speak for all that ``found`` tests. Of several runs, one
+    may have ended without any, or its own may be cut off. A package's script may start several,
+    and go on with something else: ``npm test`` in a workspace, ``mocha && tsc``."""
+    runs = _suite_runs(found)
+    if any(step.again for step in runs):
+        return False
+    scripts = [
+        words
+        for words in (step.words for step in runs)
+        if _tool(words) in ("npm", "pnpm", "yarn") and not _is_a_suite(words[1:])
+    ]
+    if len(runs) == 1 and not scripts:
+        return True
+    trouble = scripts and _TROUBLE.search(_NO_TROUBLE.sub("", behind))
+    return whole and summaries >= len(runs) and not trouble
 
 
 #: Options that NARROW a test run to a subset. ``-m`` is deliberately absent: as a pytest
@@ -1043,12 +1467,8 @@ def _shell_write_targets(command: str) -> list[str]:
     return [path for step in steps(command) for path, _ in _writes(step)]
 
 
-#: What stands in quotes in a script, and the words of one that starts programs.
+#: What stands in quotes in a script.
 _QUOTED = re.compile(r"""["']([^"'\n]+)["']""")
-_STARTS_PROGRAMS = re.compile(
-    r"subprocess|\bsystem\b|popen|exec|spawn|runpy|import_module", re.IGNORECASE
-)
-_AWK_RUNS = re.compile(r"awk\b.*\bsystem\(", re.DOTALL)
 #: With these an interpreter runs nothing.
 _ASK_ABOUT_IT = frozenset({"-V", "-h", "-v", "--help", "--version"})
 
@@ -1110,13 +1530,19 @@ def _may_be(name: str, path: str) -> bool:
     return known[-len(parts) :] == parts[-len(known) :]
 
 
+_PATTERN = frozenset("*?[")
+
+
 def _names_in(text: str, base: str) -> tuple[set[str], bool]:
     """The names in ``text`` that end in the file name ``base``, and whether it fits a pattern
-    there. ``text`` may be long, and so may a word in it: a picture in base64."""
+    there. ``text`` may be long, and so may a word in it: a picture in base64. In what ``printf`` is
+    given a name may stand behind a written ``\\n``."""
     name = re.compile(rf".*{re.escape(base)}(?![\w.-])")
-    words = [word for word in re.split(r"[\s'\"=,;()<>|&]+", text) if base in word]
-    named = {m[0] for m in map(name.match, words) if m and _basename_any(m[0]) == base}
-    patterns = {_basename_any(word) for word in text.split() if "*" in word}
+    words = re.split(r"[\s'\"=,;()<>|&]+", text)
+    found = [m[0] for m in map(name.match, (word for word in words if base in word)) if m]
+    found += [word.rpartition("\\n")[2] for word in found]
+    named = {word for word in found if _basename_any(word) == base}
+    patterns = {_basename_any(word) for word in words if not _PATTERN.isdisjoint(word)}
     return named, any(fnmatch.fnmatch(base, pattern) for pattern in patterns)
 
 
@@ -1142,12 +1568,15 @@ def _content(step: Step) -> str | None:
 
 
 def _is_for_a_shell(step: Step, place: str, text: str) -> bool:
-    """Whether a shell runs the file at ``place`` that ``step`` starts, and that holds ``text``."""
+    """Whether a shell runs the file at ``place`` that ``step`` starts, and that holds ``text``. It
+    runs one without a ``#!`` line itself if that is started by its own name: ``./go``."""
+    ext = os.path.splitext(place)[1].lower()
+    itself = _basename_any(step.words[0]) == os.path.basename(place) and "\0" not in text
     return (
-        os.path.splitext(place)[1].lower() in (".sh", ".bash")
+        ext in (".sh", ".bash")
         or _program(step.words[0]) in _INTERPRETER_BY_EXT[".sh"]
         or not {".", "source"}.isdisjoint(step.fronts)
-        or re.match(r"#!.*\b(?:ba|da|k|z)?sh\b", text) is not None
+        or (not _FOR_ANOTHER.match(text) if text.startswith("#!") else itself and not ext)
     )
 
 
@@ -1340,6 +1769,8 @@ class _Script:
     doubt: bool = False
     #: What was there before a command in the background that may not have written it after all.
     was: _Script | None = None
+    #: Whether it has its name from another script, which a command copied or moved.
+    renamed: bool = False
 
 
 def _copy_of(script: _Script, path: str, text: str | None, born: int) -> _Script:
@@ -1364,6 +1795,8 @@ class _Run(NamedTuple):
     #: Whether nothing had run it before, and whether nothing behind them prints words of its own.
     first: bool
     alone: bool
+    #: Whether the command ran it for the gate before ADR-0460, which knew no script by a new name.
+    before: bool
 
 
 class _Sent(NamedTuple):
@@ -1427,6 +1860,10 @@ class RecipeCursor:
         #: that may change files without naming them.
         self._started_at = self._tested_at = self._stirred_at = 0
         self._formatted_at = 0  # ...and one that only lays them out anew
+        #: When a suite last ran that was green before ADR-0455, and whether the harness leaves its
+        #: Python test files alone too: see :meth:`_count_as_before`.
+        self._spared_at = 0
+        self._spares_tests = False
 
     @property
     def wrote_runnable(self) -> bool:
@@ -1527,6 +1964,12 @@ class RecipeCursor:
         folders = {folder for step, _ in found for folder in (step.folder, folder_behind(step))}
         before = self._now
         in_line = functools.cache(functools.partial(_names_in, line))  # once for all its steps
+        known = _known(line)
+
+        def named(base: str) -> set[str] | None:
+            (names, fits), (others, fit) = in_line(base), _names_in(command, base)
+            return None if fits or fit else (names | others) or None
+
         for step, ours in found:
             self._now += 1
             for path, source in _writes(step):
@@ -1534,7 +1977,9 @@ class RecipeCursor:
                 if folder is None and over:
                     folder = self._written_in(folders, path, text)
                 self._write(path, folder, source, text, sure=sure, ours=ours, over=over)
-            self._note_a_run(step, in_line)
+            self._note_a_run(step, in_line, known)
+        ran = [step for step, _ in found]
+        self._follow(ran, line, before, named)
         self._now += 1  # when it was over, or left to itself
         if not over:
             stands = "is in the background"
@@ -1543,12 +1988,14 @@ class RecipeCursor:
         else:
             stands = f"ended with exit code {code}"
         scripts = [*self._replaced, *self._scripts]
+        by_name = _named_in_a_run(command, {_basename_any(script.path) for script in scripts})
         runs = [
             _Run(
                 script,
                 script.runs,
                 first=not script.ran and not script.doubt,
                 alone=all(_tool(w) in _PASSES_ON for w in words[script.surely_at - before :]),
+                before=_basename_any(script.path) in by_name and not script.renamed,
             )
             for script in scripts
             if script.runs
@@ -1562,7 +2009,10 @@ class RecipeCursor:
                     script.verified_at = self._now
         tested_at = self._tested_at if self._tested_at > before else 0
         written = [script for script in self._scripts if script.born > before]
-        sent = _Sent(command, before, [step for step, _ in found], tested_at, runs, written)
+        sent = _Sent(command, before, ran, tested_at, runs, written)
+        if not result.is_error or refusal:
+            passed = not result.is_error
+            self._count_as_before(sent, output, stands, named, over=over, passed=passed)
         if not over:
             # Answered before the command ended: judged when the turn wants to (ADR-0455).
             self._background[str(data.get("task_id"))] = sent
@@ -1572,9 +2022,12 @@ class RecipeCursor:
         for script in self._replaced:
             self._share(script)
 
-    def _note_a_run(self, step: Step, in_line: Callable[[str], tuple[set[str], bool]]) -> None:
+    def _note_a_run(
+        self, step: Step, in_line: Callable[[str], tuple[set[str], bool]], known: set[str]
+    ) -> None:
         """Mark the scripts that ``step`` runs or may run. ``in_line`` asks :func:`_names_in` of its
-        command, with the text of the scripts that it runs."""
+        command, with the text of the scripts that it runs, and ``known`` are the variables whose
+        value stands there."""
         tool = _tool(step.words)
         if _is_a_suite(step.words):
             self._tested_at = self._now
@@ -1600,8 +2053,75 @@ class RecipeCursor:
                 else:
                     script.doubt = True
         for script in self._scripts:
-            if script.ran_at != self._now and self._may_run(step, script, in_line):
+            # What a step prints into a file is there once the step is over: it has not run that.
+            earlier = max(script.born, script.ran_at) < self._now
+            if earlier and self._may_run(step, script, in_line, known):
                 script.ran_at, script.doubt = self._now, True
+
+    def _follow(
+        self, found: list[Step], line: str, before: int, named: Callable[[str], set[str] | None]
+    ) -> None:
+        """Mark the scripts that the steps ``found`` may run by another name, or out of a variable,
+        a pipe or a file that the command writes (:func:`_may_have_run`). The first step ran at
+        ``before`` + 1. ``named`` has the names by which the command may mean a script, or None."""
+        last = _may_have_run(found, line, {_basename_any(script.path) for script in self._scripts})
+        for script in self._scripts:
+            at = before + 1 + last.get(_basename_any(script.path), -before - 1)
+            if at > max(script.born, script.ran_at) and self._is_named(script, named, found):
+                script.ran_at, script.doubt = at, True
+
+    def _is_named(
+        self, script: _Script, named: Callable[[str], set[str] | None], found: list[Step]
+    ) -> bool:
+        """Whether the steps ``found`` may mean ``script``: by a pattern, say (``named`` has no name
+        then), or by a name that is no other file where the step runs that has it."""
+        base = _basename_any(script.path)
+        if (names := named(base)) is None:
+            return True
+        by_step = [
+            (step, _names_in(" ".join([*step.words, step.reads]), base)[0]) for step in found
+        ]
+        if not any(own for _, own in by_step):
+            by_step = [(step, names) for step in found]
+        return any(
+            script in self._meant(name, step.folder) for step, own in by_step for name in own
+        )
+
+    def _count_as_before(
+        self,
+        sent: _Sent,
+        output: str,
+        stands: str,
+        named: Callable[[str], set[str] | None],
+        *,
+        over: bool,
+        passed: bool,
+    ) -> None:
+        """Note what the gate took for run before ADR-0455 in a command that ended without an error,
+        or (not ``over``) that was sent to the background.
+
+        That proves nothing here. But whatever way a command has of starting a script, the harness
+        repeats no run that it did not repeat then: the model is asked about each script that this
+        rule alone has seen. A suite that ``passed`` for that rule may have run them all. If it now
+        shows no verdict, its Python test files are left to the harness: they are made to be run
+        again, and they tell how the suite stands.
+        """
+        if self.acceptance is None or self.acceptance in output:
+            names = {_basename_any(script.path) for script in self._scripts}
+            seen = _named_in_a_run(sent.command, names, first=True)
+            for script in self._scripts:
+                behind = sent.steps[max(script.born - sent.began_at, 0) :]
+                if (
+                    script.ran is None
+                    and _basename_any(script.path) in seen
+                    and not _only_handles(behind)
+                    and self._is_named(script, named, behind)
+                ):
+                    script.ran = (without_texts(sent.command).strip(), stands)
+        passed = passed and self.acceptance is None and not _only_handles(sent.steps)
+        if passed and _passed_before(sent.command, output):
+            self._spared_at = sent.tested_at or self._now
+            self._spares_tests = not over or _SUITE_FAILED.search(output) is not None
 
     def _steps(
         self, command: str, rest: list[Step], *, over: bool = True
@@ -1643,8 +2163,7 @@ class RecipeCursor:
                 if _is_for_a_shell(step, place, text):
                     known = any(_same_file(script.path, place) for script in self._scripts)
                     lines.append(text)
-                    ran = inside(run_by_a_shell(step.words, text, step.folder, step.status))
-                    inner += [(one, known) for one in ran]
+                    inner += [(one, known) for one in run_by_a_step(step, text)]
                 elif _STARTS_PROGRAMS.search(text):
                     step = step._replace(reads=" ".join([step.reads, *_QUOTED.findall(text)]))
             found.append((step, ours))
@@ -1752,6 +2271,7 @@ class RecipeCursor:
                 new = _copy_of(origin[0], new.path, now, self._now)
             if not os.path.exists(origin[0].path):  # `mv`
                 before = [*before, *origin]
+        new.renamed = bool(origin)
         self._take(new, before)
 
     def _works_alike(self, old: str, new: str) -> bool:
@@ -1812,7 +2332,7 @@ class RecipeCursor:
             if script.text in (None, text) or formatted:
                 script.text = text
                 continue
-            new = _Script(script.path, text, None, changed_at)
+            new = _Script(script.path, text, None, changed_at, renamed=script.renamed)
             if script.ran_at > since:  # it ran as well: before the change or after it
                 new.ran, new.ran_at, new.failed = script.ran, script.ran_at, script.failed
                 if script.verified_at >= script.surely_at >= self._stirred_at > since:
@@ -1841,11 +2361,13 @@ class RecipeCursor:
             ]
 
     def _share(self, script: _Script) -> None:
-        """Let what is known of the run of ``script`` count for its copies, which never ran."""
+        """Let what is known of the run of ``script`` count for its copies, of which nobody knows
+        that they ran: ``cp a.sh b.sh; ./b.sh`` may have run either, and ran the text of both."""
         for copy in self._scripts:
+            unknown = not (copy.surely_at or copy.verified_at) and script.surely_at >= copy.ran_at
             if (
                 script.ran is not None
-                and copy.ran is None
+                and (copy.ran is None or unknown)
                 and copy.text == (script.text or script.says) is not None
                 and self._works_alike(script.path, copy.path)
             ):
@@ -1876,37 +2398,44 @@ class RecipeCursor:
         return now is not None and says not in (None, now) and not self._is_new(path)
 
     def _may_run(
-        self, step: Step, script: _Script, in_line: Callable[[str], tuple[set[str], bool]]
+        self,
+        step: Step,
+        script: _Script,
+        in_line: Callable[[str], tuple[set[str], bool]],
+        known: set[str],
     ) -> bool:
         """Whether ``step`` may run ``script`` although it does not say so: in doubt, it does
         (ADR-0455).
 
         Any program that names it may, unless it is known to run nothing that it names. So may one
         that is named by a variable, and one that is given what it runs by a variable, a pipe or
-        ``xargs``: then the name may stand anywhere in the command (:meth:`_note_a_run`).
+        ``xargs``: then the name may stand anywhere in the command (:meth:`_note_a_run`), unless the
+        command says what the variable holds. That, and a pattern, is followed (:meth:`_follow`).
         """
         words = _handed_on(step.words)
         text = " ".join([*step.words, step.reads])
-        if not words or (_only_handles(_tool(words)) and not _AWK_RUNS.match(text)):
+        if not words or _is_a_handler(_tool(words)):
             return False
         program = _program(words[0])
-        anywhere = _program(step.words[0]) == "xargs" or re.search(r"[$`{]", program) is not None
+        anywhere = _program(step.words[0]) == "xargs" or _is_unsaid(program, known)
         if program in _INTERPRETERS:
             options, behind = _behind_options(words[1:], program)
-            named = "".join(behind[:1])
+            given = "".join(behind[:1])
             if _checks_only(program, options) or not _ASK_ABOUT_IT.isdisjoint(options):
                 return False
-            if options[-1:] not in (["-c"], ["-m"]) and (
-                re.search(r"[$`{]", named) or not (named or step.reads)
+            is_text = options[-1:] == ["-c"] or (step.reads and not behind)
+            if program in _PYTHONS and is_text and not given.startswith("$"):
+                if not _STARTS_PROGRAMS.search(text):
+                    return False
+            elif options[-1:] not in (["-c"], ["-m"]) and (
+                _is_unsaid(given, known) or not (given or step.reads)
             ):
                 anywhere = True
                 if program in _INTERPRETER_BY_EXT[os.path.splitext(script.path)[1].lower()]:
                     return True
         base = _basename_any(script.path)
-        for names, fits in [_names_in(text, base), *([in_line(base)] if anywhere else [])]:
-            if fits or any(script in self._meant(name, step.folder, sure=True) for name in names):
-                return True
-        return False
+        names = _names_in(text, base)[0] | (in_line(base)[0] if anywhere else set())
+        return any(script in self._meant(name, step.folder, sure=True) for name in names)
 
     def _judge_background(self) -> list[_Sent]:
         """Ask how each command sent to the background stands, and return those that have ended.
@@ -1925,11 +2454,11 @@ class RecipeCursor:
             if status == "running":
                 if self.acceptance is None or self.acceptance in output:
                     self._alive |= {
-                        script
-                        for script, ran, *_ in sent.runs
+                        run.script
+                        for run in sent.runs
                         if any(
-                            step.status != "open" and _counts(step, output, over=False)
-                            for step in ran
+                            step.status != "open" and _counts(step, output, run.before, over=False)
+                            for step in run.steps
                         )
                     }
                 self._suite_alive |= self._was_seen(sent.tested_at) and self._suite_is_green(
@@ -1937,7 +2466,7 @@ class RecipeCursor:
                 )
                 continue
             ended.append(self._background.pop(task_id))
-            for script, ran, first, _ in sent.runs:
+            for script, ran, first, *_ in sent.runs:
                 if _never_started(ran, sent.command, output, code):
                     script.ran = None if first else script.ran
                 elif script.ran is not None and code is not None:
@@ -2060,8 +2589,11 @@ class RecipeCursor:
 
     def unrun_target(self) -> str | None:
         """The newest written script that is neither verified nor run yet: the harness's to run."""
+        spared = self._was_seen(self._spared_at)
         for script in self._unverified():
             place = script.path
+            if spared and (self._spares_tests or not _is_a_test(place)):
+                continue
             if script.ran is None and (self._root is None or self._digest(place) is not None):
                 return place
         return None

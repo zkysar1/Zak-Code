@@ -18,7 +18,7 @@ import os
 import posixpath
 import re
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import Literal, NamedTuple
 
 #: What an exit status of 0 for the whole line says of one of its commands.
@@ -46,6 +46,12 @@ class Step(NamedTuple):
     writes: tuple[str, ...] = ()
     #: The text of its here-document or here-string.
     reads: str = ""
+    #: The commands that what it prints goes through: ``tail -5`` for ``a | tail -5``.
+    into: tuple[tuple[str, ...], ...] = ()
+    #: The files that this ends in, and as ``$x`` the variables: ``x=$(a)``.
+    ends_in: tuple[str, ...] = ()
+    #: Whether it may run more than once, or never: in a loop, or in a function.
+    again: bool = False
     #: What stands in front of it, by name: ``env`` and ``timeout`` for ``env X=1 timeout 60 a``.
     fronts: tuple[str, ...] = ()
     #: Whether another command holds it, and not the line itself: ``(a)``, ``$(a)``, ``bash <<E``.
@@ -123,8 +129,10 @@ _POWERSHELL_VALUES = re.compile(r"-(?:config|cus|e|if|inp|o|psc|set|w)\w*|-versi
 _EXITS = ("exec", "exit", "return")
 #: These change the folder.
 _CDS = ("cd", "popd", "pushd", "set-location")
-#: These print why they fail, if they do.
-_SAY_WHY = (*_CDS, ":", "echo", "export", "mkdir", "set", "true")
+#: These programs print why they fail, if they do, behind their own name. So does the shell for its
+#: own commands.
+SAY_WHY = ("cat", "chmod", "cp", "ln", "ls", "mkdir", "mv", "rm", "touch")
+_SAY_WHY = frozenset({*SAY_WHY, *_CDS, ":", "echo", "export", "set", "true"})
 
 
 def _past(text: str, at: int) -> int:
@@ -228,13 +236,18 @@ def steps(command: str, folder: str | None = "") -> list[Step]:
     try:
         pieces = [(kind, command[start:end]) for kind, start, end in _pieces(command)]
         texts = iter([text for kind, text in pieces if kind == "text"])  # as they were opened
-        given = {"opened": lambda _: next(texts, ""), "string": _bare}
-        pending = _Pieces(
-            ("script", given[kind](text)) if kind in given else (kind, text)
-            for kind, text in pieces
-            if kind not in ("text", "end")
-        )
+        pending = _Pieces()
         pending.folder = folder
+        for kind, text in pieces:
+            if kind == "opened":
+                given = next(texts, "")
+                if set("'\"\\").isdisjoint(text):  # else nothing in it is filled in
+                    pending.append(("filled", re.sub("['\"]", " ", given)))
+                pending.append(("script", given))
+            elif kind == "string":
+                pending += [("filled", text), ("script", _bare(text))]
+            elif kind not in ("text", "end"):
+                pending.append((kind, text))
         found = _until(pending, None)
     except (IndexError, RecursionError):
         parts = [[_bare(word) for word in part.split()] for part in _OPERATOR.split(command)]
@@ -257,6 +270,11 @@ class _Pieces(deque[tuple[str, str]]):
 def _fails(step: Step) -> bool:
     """Whether ``step`` cannot end with 0: ``exit 1``."""
     return bool(re.fullmatch(r"(?:exit|return) [1-9]\d*|false", " ".join(step.words)))
+
+
+def _says_why(step: Step) -> bool:
+    """Whether it can be seen that ``step`` has failed."""
+    return _name(step.words[0]) in _SAY_WHY and "/dev/null" not in step.writes
 
 
 def _cannot_work(found: list[Step]) -> bool:
@@ -287,14 +305,14 @@ def _now(found: list[Step], status: Status) -> list[Step]:
     """``found``, where what was proven has only this ``status``.
 
     Of ``{ a && b; } | tail`` only ``a`` is sure to have run: ``b`` needs an ``a`` that worked. A
-    ``cd`` says why it fails.
+    ``cd`` or a ``chmod`` says why it fails.
     """
     seen: list[Step] = []
     sure = True
     for step in found:
         if step.proven:
             step = step._replace(status=status if sure or status != "hidden" else "open")
-            sure = sure and _name(step.words[0]) in _SAY_WHY
+            sure = sure and _says_why(step)
         seen.append(step)
     return seen
 
@@ -302,6 +320,10 @@ def _now(found: list[Step], status: Status) -> list[Step]:
 def inside(found: list[Step]) -> list[Step]:
     """``found``, which another command holds."""
     return [step._replace(inside=True) for step in found]
+
+
+def _repeated(found: list[Step]) -> list[Step]:
+    return [step._replace(again=True) for step in _open(found)]
 
 
 def _untold(found: list[Step]) -> list[Step]:
@@ -317,18 +339,32 @@ def _until(pending: _Pieces, closing: tuple[str, str] | None) -> list[Step]:
         found = _open(found) + _list(pending, outermost=closing is None)
         if pending and pending.popleft() == closing:
             break
-    while pending and pending[0][0] in ("input", "output", "script"):  # `{ a; b; } > file`
+    while pending and pending[0][0] not in ("operator", "word"):  # `{ a; b; } > file`
         kind, text = pending.popleft()
-        if kind == "output":
-            found = _writing(found, (_bare(text),))
+        if kind == "filled":
+            found = _open(_filled_in(text, pending.folder)) + found
+        elif kind == "script":
+            found = [step if step.reads else step._replace(reads=text) for step in found]
+        elif kind == "output":
+            found = _writing(found, [_bare(text)])
+        else:  # `while read x; do a; done < file`
+            found = [
+                step._replace(words=[*step.words, _bare(text)]) if step.words[0] == "read" else step
+                for step in found
+            ]
     return found if closing is None else inside(found)
 
 
-def _writing(found: list[Step], files: tuple[str, ...]) -> list[Step]:
+def _writing(found: list[Step], files: list[str]) -> list[Step]:
     """``found``, whose output goes to ``files``: it is there when the last of them has ended."""
     if not found:
         return found
-    return [*found[:-1], found[-1]._replace(writes=(*found[-1].writes, *files))]
+    *before, last = _ending_in(found, files)
+    return [*before, last._replace(writes=(*last.writes, *files))]
+
+
+def _ending_in(found: list[Step], places: Sequence[str]) -> list[Step]:
+    return [step._replace(ends_in=(*step.ends_in, *places)) for step in found]
 
 
 def _list(pending: _Pieces, *, outermost: bool) -> list[Step]:
@@ -380,7 +416,7 @@ def _and_or(pending: _Pieces) -> tuple[bool, list[Step]]:
         one = False
         found = _untold(found)
         either = pending.popleft()[1] == "||"
-        sure, left = all(_name(step.words[0]) in _SAY_WHY for step in found), pending.folder
+        sure, left = all(map(_says_why, found)), pending.folder
         if lost or (left != start and len(last) > 1):
             start = None
         start = pending.folder = start if either else left  # `cd a || b`: it is not in `a`
@@ -406,22 +442,32 @@ def _pipe(pending: _Pieces) -> list[Step]:
     if turned:
         pending.popleft()
     folder = pending.folder
-    found = _command(pending)
+    stages = [_command(pending)]
     while _next_is(pending, "|", "|&"):
         pending.popleft()
         pending.folder = folder  # each stage is a shell of its own
-        given, found = found, _command(pending)
+        given, found = stages[-1], _command(pending)
         if len(given) == len(found) == 1:
             (program, *files), words = given[0].words, found[0].words
             shell, text = _runs_what_it_reads(words), printed(given[0])
             one_file = _name(program) == "cat" and len(files) == 1 and not text
             if shell and text:  # as in `bash <<E`
-                found += _run_by_reading(words, text, folder)
+                found += _ending_in(_run_by_reading(words, text, folder), found[0].ends_in)
+            elif text and _name(words[0]) == "tee":  # `cat <<E | tee x | bash`
+                found = [found[0]._replace(reads=text)]
             elif one_file and (shell or _name(words[0]) in _READERS):  # as in `bash < a.sh`
                 found = [found[0]._replace(words=words + files)]
-        found = _now(given, "hidden") + found
+        stages.append(found)
         pending.folder = folder
-    return _open(found) if turned else found
+    whole = stages[-1]
+    into: tuple[tuple[str, ...], ...] = ()
+    places: list[str] = []
+    for given, then in zip(stages[-2::-1], stages[:0:-1], strict=True):
+        into = tuple(tuple(step.words) for step in then) + into
+        places = [place for step in then for place in step.ends_in] + places
+        sent = [step._replace(into=step.into + into) for step in _now(given, "hidden")]
+        whole = _ending_in(sent, places) + whole
+    return _open(whole) if turned else whole
 
 
 def printed(step: Step) -> str:
@@ -453,19 +499,20 @@ def _command(pending: _Pieces) -> list[Step]:
             given[kind].append(text)
             continue
         if kind != "operator":
-            given[kind].append(_bare(text))
-            for line in _substituted(text):
-                inner = _open(inner) + inside(steps(line, pending.folder))
+            if kind != "filled":
+                given[kind].append(_bare(text))
+            inner = _open(inner) + _filled_in(text, pending.folder)
             continue
         _until(pending, ("operator", ")"))
         if pending and pending[0] == ("word", "{"):  # `f() { ...; }`
             folder = pending.folder
-            found = _open(_compound(pending))
+            found = _repeated(_compound(pending))
             pending.folder = folder
             return found
-    (fronts, words), writes = _front(given["word"]), tuple(given["output"])
+    (fronts, words), writes = _front(given["word"]), given["output"]
     if not words:  # an assignment ends as what it is assigned did, and `> file` empties the file
-        return [*_open(inner), Step([":"], "proven", pending.folder, writes)] if writes else inner
+        emptied = Step([":"], "proven", pending.folder)
+        return _open(inner) + _writing([emptied], writes) if writes else inner
     script = "".join(given["script"][-1:])
     if words[1:] and _name(words[0]) in _POWERSHELLS:
         found = _writing(_run_by_powershell(words[1:], pending.folder), writes)
@@ -475,10 +522,11 @@ def _command(pending: _Pieces) -> list[Step]:
             if re.fullmatch(r"-\w*c", option):  # `bash -lc "a; b"`
                 found = run_by_a_shell(words[: i + 1], words[i + 1], pending.folder)
                 return _open(inner) + _writing(found, writes)
-    step = Step(words + given["input"], "proven", pending.folder, writes, script, tuple(fronts))
-    found = [*_open(inner), step]
+    step = Step(words + given["input"], "proven", pending.folder, (), script, fronts=tuple(fronts))
+    found = [step]
     if script and _runs_what_it_reads(words):
         found += _run_by_reading(words, script, pending.folder)
+    found = _open(inner) + _writing(found, writes)
     if _name(words[0]) in _CDS:
         pending.folder = _behind_a_cd(pending.folder, words[1:])
     return found
@@ -490,8 +538,17 @@ def _run_by_reading(words: list[str], text: str, folder: str | None) -> list[Ste
     return inside(run_by_a_shell(words, text, folder, status))
 
 
+def _filled_in(word: str, folder: str | None) -> list[Step]:
+    """The commands whose output stands in ``word``. ``x=$(a)`` gives it a name."""
+    name = re.match(r"(\w+)=", word)
+    found: list[Step] = []
+    for line in _substituted(word):
+        found = _open(found) + inside(steps(line, folder))
+    return _ending_in(found, [f"${name[1]}"]) if name else found
+
+
 def _substituted(word: str) -> Iterator[str]:
-    """The commands whose output stands in ``word``: ``$(a)``, ``<(a)`` and the one in backticks."""
+    """What stands in the ``$(...)``, ``<(...)`` and backticks of ``word``."""
     at = 0
     quoted = False  # in double quotes, where they are run too
     while at < len(word):
@@ -536,6 +593,20 @@ def run_by_a_shell(
     return _open(found) if status == "open" else _now(found, status)
 
 
+def run_by_a_step(step: Step, text: str) -> list[Step]:
+    """The commands of the script ``text``, which ``step`` gives to a shell. What becomes of the
+    one's output becomes of theirs."""
+    found = inside(run_by_a_shell(step.words, text, step.folder, step.status))
+    return [
+        one._replace(
+            into=one.into + step.into,
+            ends_in=one.ends_in + step.ends_in,
+            again=one.again or step.again,
+        )
+        for one in found
+    ]
+
+
 def _run_by_powershell(words: list[str], folder: str | None) -> list[Step]:
     """All that follows the options is one line, with or without ``-Command`` or ``-File``."""
     at = 0
@@ -565,19 +636,21 @@ def _compound(pending: _Pieces) -> list[Step]:
     """``{ a; b; }`` is a list. Which commands of a loop or a condition ran, nobody knows, nor
     where those of a loop did that is in another folder each time."""
     opening = pending.popleft()[1]
+    folder = pending.folder
+    through: list[Step] = []
     while opening in ("case", "for", "select") and pending and pending[0][0] == "word":
         if pending[0] in _ENDS:
             break
-        pending.popleft()  # what it goes through
-    folder = pending.folder
+        through += _open(_filled_in(pending.popleft()[1], folder))
     found = _until(pending, ("word", _COMPOUNDS[opening]))
     if opening == "{":
         return found
+    loop = opening not in ("case", "if")
     if folder != pending.folder:
         pending.folder = None
-        if opening in ("for", "select", "until", "while"):
+        if loop:
             found = [step._replace(folder=None) for step in found]
-    return _open(found)
+    return through + (_repeated(found) if loop else _open(found))
 
 
 def behind_the_front(words: list[str]) -> list[str]:

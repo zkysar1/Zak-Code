@@ -1733,7 +1733,7 @@ def test_the_harness_runs_an_older_script_that_never_ran(tmp_path: Path, streami
     run_b = run.replace("edit.py", "b.py")
     script = [
         LLMResult(tool_calls=writes),
-        LLMResult(tool_calls=[_c("r1", "bash", command=f"true\n{run_b}\necho done")]),
+        LLMResult(tool_calls=[_c("r1", "bash", command=f"{run_b}\necho done")]),
         LLMResult(text="done"),
     ]
     loop = _loop(_ScriptedProvider(script), tmp_path)
@@ -1743,6 +1743,52 @@ def test_the_harness_runs_an_older_script_that_never_ran(tmp_path: Path, streami
         asyncio.run(loop.arun_turn("make both"))
     assert (tmp_path / "a.txt").read_text() == "line\n"
     assert (tmp_path / "b.txt").read_text() == "line\n"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash <<'E'\n{run}\nE",
+        "sh -s <<-E\n\t{run}\n\tE",
+        "cat <<'E' | bash\n{run}\nE",
+        "cat <<'E' | tee c.txt | bash\n{run}\nE",
+        "bash /dev/stdin <<'E'\n{run}\nE",
+    ],
+)
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_script_that_a_here_document_ran_is_not_run_again(
+    tmp_path: Path, streaming: bool, command: str
+) -> None:
+    run = _python_or_skip()
+    write = _c("w1", "write_file", path="edit.py", content=_APPEND)
+    ran = _c("r1", "bash", command=command.format(run=run))
+    reason, said = _play(tmp_path, streaming, write, ran)
+    assert (tmp_path / "log.txt").read_text() == "line\n"
+    assert reason == "completed"  # its exit status is the command's (ADR-0460)
+    assert not any("I ran the file" in text for text in said)
+
+
+def test_the_harness_runs_only_a_script_that_has_had_no_run() -> None:
+    """Each script by itself: that one may have run says nothing of another."""
+    cursor = RecipeCursor(enabled=True)
+    _observe(cursor, "touch a.py")
+    _observe(cursor, "touch b.py")
+    assert cursor.unrun_target() == "b.py"
+    _observe(cursor, "true\npython3 b.py\necho done")  # that rule saw no run here
+    assert cursor.already_ran("b.py")
+    assert cursor.unrun_target() == "a.py"
+    _observe(cursor, "python3 a.py")
+    assert cursor.unrun_target() is None
+    assert "b.py may have run" in cursor.nudge()
+
+
+@pytest.mark.parametrize("command", ["uv run pytest", "npm test"])
+def test_a_suite_in_the_background_leaves_the_harness_no_run(command: str) -> None:
+    cursor = _in_background(command, [("completed", 1, "1 failed")])
+    assert cursor.needs_verification() is True  # it is red
+    assert cursor.unrun_target() is None  # but it may have run the script
+    _observe(cursor, "touch edit.py")
+    assert cursor.unrun_target() == "edit.py"  # a new text has not run
 
 
 def _play(tmp_path: Path, streaming: bool, *calls: Any) -> tuple[str | None, list[str]]:

@@ -876,9 +876,7 @@ class HookManager:
             return TurnEndResult()
 
         try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(stdin_bytes), timeout=spec.timeout
-            )
+            stdout, stderr = await _output_of(proc, stdin_bytes, spec.timeout)
         except (TimeoutError, asyncio.CancelledError) as exc:
             await terminate_process_tree(proc)
             if isinstance(exc, asyncio.CancelledError):
@@ -1029,9 +1027,7 @@ class HookManager:
             return None
 
         try:
-            stdout, _stderr = await asyncio.wait_for(
-                proc.communicate(stdin_bytes), timeout=spec.timeout
-            )
+            stdout, _stderr = await _output_of(proc, stdin_bytes, spec.timeout)
         except (TimeoutError, asyncio.CancelledError) as exc:
             # Kill the whole child tree (not just the parent) on timeout, AND on a turn
             # cancellation — CancelledError is a BaseException that the bare `except Exception`
@@ -1171,7 +1167,7 @@ class HookManager:
             logger.warning("lifecycle hook %r failed to start: %s", spec.command, exc)
             return None
         try:
-            await asyncio.wait_for(proc.communicate(stdin_bytes), timeout=spec.timeout)
+            await _output_of(proc, stdin_bytes, spec.timeout)
         except (TimeoutError, asyncio.CancelledError) as exc:
             await terminate_process_tree(proc)  # tree, not parent-only (audit4 #2)
             if isinstance(exc, asyncio.CancelledError):
@@ -1231,9 +1227,7 @@ class HookManager:
             return HookResult(decision=HookDecision.WARN, messages=[f"hook failed to start: {exc}"])
 
         try:
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(stdin_bytes), timeout=spec.timeout
-            )
+            stdout, stderr = await _output_of(proc, stdin_bytes, spec.timeout)
         except (TimeoutError, asyncio.CancelledError) as exc:
             await terminate_process_tree(proc)  # tree, not parent-only (audit4 #2)
             if isinstance(exc, asyncio.CancelledError):
@@ -1363,6 +1357,17 @@ class SubAgentHookManager(HookManager):
     async def run(self, payload: HookPayload) -> HookResult:
         """Run the parent's tool hooks for a sub-agent's call, under the parent's identity."""
         return await super().run(payload.model_copy(update=self._identity))
+
+
+async def _output_of(
+    process: asyncio.subprocess.Process, stdin: bytes, timeout: float
+) -> tuple[bytes, bytes]:
+    """What a hook prints, or ``TimeoutError``.
+
+    Not ``asyncio.wait_for``: on Python 3.11 it loses a stop of the turn that comes as the hook
+    ends (ADR-0100)."""
+    async with asyncio.timeout(timeout):
+        return await process.communicate(stdin)
 
 
 def _valid_cwd(cwd: str) -> str | None:
