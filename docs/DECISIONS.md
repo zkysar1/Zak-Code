@@ -29471,11 +29471,12 @@ Decision.
   a later command's success would hide its failure. That holds for a run on the first line too, which
   used to count. Inside the statement, `&&`, `||` and `|` are read as the gate already read them.
 - The harness runs a script only if it has not run since it was last written, by the model or the
-  harness, whether or not it failed (`unrun_target`). An older script that never ran still gets its
-  run. After that the remaining attempts are nudges. The model knows whether a second run is safe and
-  which arguments the script needs; the harness does not. So the nudge for a script that ran says so,
-  and asks for another run only if that is safe. It is given once, until the script is written or run
-  again: a model that checked the result instead has nothing new to say to a second one.
+  harness, whether or not it failed (`unrun_target`), and only where the gate would have run it before
+  this record (see the amendment below). After that the remaining attempts are nudges. The model knows
+  whether a second run is safe and which arguments the script needs; the harness does not. So the
+  nudge for a script that ran says so, and asks for another run only if that is safe. It is given
+  once, until the script is written or run again: a model that checked the result instead has nothing
+  new to say to a second one.
 - A script that may have run is never run again by the harness (`_may_run`). Any command that names
   it may have run it, except one that only reads, moves or writes files (`cat`, `chmod`, `cp`). The
   harness gives a script its run after an attempt only when that provably started nothing: a call the
@@ -29509,16 +29510,29 @@ instead, and if it does nothing the turn ends `recipe_stalled`. The same holds f
 looks at a script with a tool outside the list, a linter for example (`ruff check a.py`): it counts as
 one that may have run it, so the harness no longer gives that script its run.
 
+Amended 2026-12-24: the harness repeats no run that it did not repeat before. The rule above reads
+fewer commands as a run than the older one, which took a command as one line, here-document and all.
+So a script that worked in `bash <<'E'` or `cat <<'E' | bash` was run a second time, where the older
+gate had counted it. More patterns do not settle that: a shell has more ways to start a script than a
+list holds. So the older rule stays beside the new one, word for word (`_count_as_before`). It proves
+nothing any more and only bounds the harness: `unrun_target` is the newest script that the older rule
+did not count, and only if it has not run as far as the new rule can tell. Every run of the harness is
+therefore one that the older gate made at the same point too. A script that only the older rule counts
+is one that may have run, and the model is asked about it. That costs a question, and a model that does
+nothing with it ends `recipe_stalled` where the turn used to end `completed`. An older script is run
+only once the older rule counts each newer one; else the model is asked to run it.
+
 Not done. A script run through another script that does not name it (`tool.sh` that calls `tool.py`,
-when only `tool.sh` stands in the command) or in a here-document fed to a shell is still not seen as
-run. The harness may then run it, once instead of three times.
+when only `tool.sh` stands in the command) is still not seen as run. The harness may then run it, once
+instead of three times.
 
 The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last
 line and on the first; the nudge for a script that ran; attempts that provably never started and
 attempts that may have run, on both loops, with children of the script that print the shell's words;
 background runs, with real processes on both loops: a server left running, one moved at its timeout,
-one that ended with 0 and one with 2; an older script that never ran gets its one run; an append
-script the model ran leaves one line; an append script that fails is run once by the harness, on both
+one that ended with 0 and one with 2; an older script that never ran gets its one run
+once the newer one counts; an append script the model ran leaves one line, also when a here-document
+ran it; an append script that fails is run once by the harness, on both
 loops; a script that needs arguments is verified by the model's own run.
 `tests/test_run_stop_message.py`: a taken line whose turn ends `recipe_stalled` ends the run at once,
 and `provider_error` and `veto_stall` still wait.
