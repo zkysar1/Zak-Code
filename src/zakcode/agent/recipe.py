@@ -49,6 +49,7 @@ from zakcode.agent.shell import (
     Step,
     behind_the_front,
     folder_behind,
+    inside,
     printed,
     run_by_a_shell,
     steps,
@@ -391,7 +392,7 @@ def _worked(
     What an exit status is not known of counts if it has run, unless the output says otherwise
     (ADR-0455): an uncaught error at its end. One further up may be that of a script that another
     script went on without, but not if nothing else prints there: then it went on itself.
-    ``python9 a.py || python3 a.py`` says "not found" of the first one only.
+    ``python3 a.py || python a.py`` may say "not found" of the first one only.
     """
     runs = [step for step in run.steps if _counts(step, output, cut=cut, over=over)]
     if not runs:
@@ -417,7 +418,7 @@ def _worked(
         return None
     if not run.alone and any(map(_UNCAUGHT.match, lines)):
         return None
-    return True if statuses & {"apart", "hidden"} else None
+    return True if any(step.lost for step in runs) else None
 
 
 def _told(last: Step, output: str) -> bool | None:
@@ -642,12 +643,15 @@ def _counts(step: Step, output: str, *, cut: bool = False, over: bool = True) ->
     text says that nothing was tested and the command may be why: ``jest x.js -t name``. The start
     of a long text (``cut``) cannot say that. One in the background that nobody saw end (not
     ``over``) has shown nothing: its files count where they did before ADR-0460. So does a script
-    behind an option that nothing here knows.
+    behind an option that nothing here knows, and one whose exit status is lost: ``a | tail``. None
+    did in a group or in another script.
     """
     suite = _is_a_suite(step.words)
     if suite and over:
         return step.proven and (cut or _tested_something(output) or _runs_whole_files(step.words))
-    if not suite and _run_by(step.words, step.reads)[1]:
+    if step.lost and step.inside:
+        return False
+    if not suite and not step.lost and _run_by(step.words, step.reads)[1]:
         return True
     heads = _INTERPRETERS | _RUNNERS | _TEST_RUNNER_HEADS
     seen = _OLD_FRONTS.issuperset(step.fronts) and _interpreter_name(step.words[0]) in heads
@@ -1336,6 +1340,8 @@ class _Script:
     says: str | None
     born: int
     verified_at: int = 0  # when a run showed that it works, or 0
+    #: Whether nobody saw how that run ended. Then it says nothing of a copy.
+    unseen: bool = False
     #: The last command that may have run it, as the model is told, and how that one stands,
     ran: tuple[str, str] | None = None
     #: when it may have, and when one did for certain, whether that is known to have failed, and
@@ -1349,6 +1355,20 @@ class _Script:
     doubt: bool = False
     #: What was there before a command in the background that may not have written it after all.
     was: _Script | None = None
+
+
+def _copy_of(script: _Script, path: str, text: str | None, born: int) -> _Script:
+    """``script`` in another place. Its runs count there too if somebody saw how they ended."""
+    seen = [step for step in script.runs if not step.lost]
+    return replace(
+        script,
+        path=path,
+        text=text,
+        born=born,
+        verified_at=0 if script.unseen else script.verified_at,
+        runs=seen,
+        doubt=script.doubt or len(seen) < len(script.runs),
+    )
 
 
 class _Run(NamedTuple):
@@ -1591,11 +1611,12 @@ class RecipeCursor:
             self._stirred_at = self._now
         bare = _handed_on(step.words) == step.words
         for name in _run_by(step.words, step.reads)[0]:
-            there = self._meant(name, step.folder, sure=True) or self._copied(name, step.folder)
+            named = self._meant(name, step.folder, sure=True)
+            there = named or self._copied(name, step.folder)
             # Where it is not there, only an exit status of its own tells that something ran, and
             # not that it was this script if it was named from the folder that the shell is in.
             meant = there or self._meant(name, step.folder)
-            seen = there or (
+            seen = (named if step.lost else there) or (
                 step.proven and not (bare and name in step.words and not os.path.isabs(name))
             )
             for script in meant:
@@ -1654,7 +1675,7 @@ class RecipeCursor:
                 if _is_for_a_shell(step, place, text):
                     known = any(_same_file(script.path, place) for script in self._scripts)
                     lines.append(text)
-                    ran = run_by_a_shell(step.words, text, step.folder, step.status)
+                    ran = inside(run_by_a_shell(step.words, text, step.folder, step.status))
                     inner += [(one, known) for one in ran]
                 elif _STARTS_PROGRAMS.search(text):
                     step = step._replace(reads=" ".join([step.reads, *_QUOTED.findall(text)]))
@@ -1664,8 +1685,9 @@ class RecipeCursor:
                 tasks.append(task)
                 for text, surely in task.commands:
                     lines.append(text)
-                    status = step.status if surely else "open"
-                    ran = run_by_a_shell(["sh"], text, task.folder, status)
+                    # It is only sure of a lost exit status if the runner tells that all went well.
+                    status = ("proven" if step.lost else step.status) if surely else "open"
+                    ran = inside(run_by_a_shell(["sh"], text, task.folder, status))
                     inner += [(one, False) for one in ran]
             found.append((step, ours))
             for one, known in inner:
@@ -1791,7 +1813,7 @@ class RecipeCursor:
             if now in (origin[0].text or now, origin[0].says) and self._works_alike(
                 origin[0].path, new.path
             ):
-                new = replace(origin[0], path=new.path, text=now, born=self._now)
+                new = _copy_of(origin[0], new.path, now, self._now)
             if not os.path.exists(origin[0].path):  # `mv`
                 before = [*before, *origin]
         self._take(new, before)
@@ -1892,7 +1914,7 @@ class RecipeCursor:
                 and self._works_alike(script.path, copy.path)
             ):
                 copy.ran, copy.ran_at, copy.failed = script.ran, script.ran_at, script.failed
-                copy.verified_at = script.verified_at
+                copy.verified_at = 0 if script.unseen else script.verified_at
 
     def _digest(self, path: str | None) -> str | None:
         """A digest of what a file holds, or None if it is not there."""
@@ -1998,6 +2020,7 @@ class RecipeCursor:
                 worked = _worked(run, sent.steps[-1], output, cut=cut, over=over)
                 if worked:
                     run.script.verified_at = self._now
+                    run.script.unseen = all(step.lost for step in run.steps)
                 run.script.failed = worked is False
         # A green run of a recognized test runner (this is the success path — is_error
         # is False here) verifies the written modules through their tests even though

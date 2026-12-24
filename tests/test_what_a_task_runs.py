@@ -201,11 +201,15 @@ def _after(
         ("make -s gen", "fine\n", "ran"),
         ("make --silent var", "fine\n", "ran"),
         ("make --quiet lint", "linted a.py\n", "did not"),
-        ("make gen | tail -1", "fine\n", "ran"),
-        ("make gen | tail -1 | cat", "fine\n", "ran"),
-        ("make gen &", "", "ran"),
-        ("make var | tail -1", "fine\n", "ran"),
         ("make lint | tail -1", "linted a.py\n", "did not"),
+        # Nobody knows how it ended, unless `make` would have said that it failed.
+        ("make gen | tail -5", _RAN, "ran"),
+        ("make gen | tail -5 | cat", _RAN, "ran"),
+        ("make quiet | cat", "fine\n", "ran"),
+        ("make gen | tail -1", "fine\n", "may have"),
+        ("make gen | tail -5", _BAD, "may have"),
+        ("make gen > log.txt || true", "", "may have"),
+        ("make gen &", "", "may have"),
         ("make soft", "echo soft\nsoft\n", "ran"),
         ("make older", "echo older\nolder\n", "may have"),
         # These run nothing, or only say so.
@@ -356,18 +360,14 @@ _NPM = "\n> p@1.0.0 gen\n> python3 a.py\n\nfine\n"
         ("npm.cmd run gen", _NPM, "ran"),
         ("npm run -s lint gen", "linted a.py gen\n", "did not"),
         ("npm run -s gen", "fine\n", "ran"),
-        ("npm run gen | tail -1", "fine\n", "ran"),
+        ("npm run gen | tail -1", "fine\n", "may have"),
         ("npm run gen > log.txt 2>&1", "", "ran"),
-        ("npm run gen &", "", "ran"),
+        ("npm run gen || true", _NPM, "may have"),  # it does not say that its command failed
+        ("npm run gen &", "", "may have"),
         ("npm run all", "\n> p@1.0.0 all\n> npm run gen && npm run lint\n\n" + _NPM, "ran"),
-        ("npm run all | tail -1", "linted a.py\n", "ran"),
+        ("npm run all | tail -1", "linted a.py\n", "may have"),
         ("npm run all; ls", "\n> p all\n> npm run gen && npm run lint\n\n" + _NPM, "may have"),
-        ("npm run soft", "\n> p@1.0.0 soft\n> npm run gen || true\n\n" + _NPM, "ran"),
-        (
-            "npm run soft",
-            "\n> p soft\n> npm run gen || true\n\n" + _NPM + " ELIFECYCLE",
-            "may have",
-        ),
+        ("npm run soft", "\n> p@1.0.0 soft\n> npm run gen || true\n\n" + _NPM, "may have"),
         ("npm run two", _NPM.replace("gen", "pretwo") + "\n> p two\n> echo two\n\ntwo\n", "ran"),
         ("npm run two", "\n> p@1.0.0 two\n> echo two\n\ntwo\n", "did not"),
         ("npm run -s two", "two\n", "may have"),
@@ -383,15 +383,30 @@ _NPM = "\n> p@1.0.0 gen\n> python3 a.py\n\nfine\n"
         ("npm run other", "npm error Missing script\n", "did not"),
         ("pnpm gen", _NPM.replace("gen", "gen /w"), "ran"),
         ("pnpm --filter other gen", _NPM, "did not"),
+        ("pnpm gen 2>&1 | cat", _NPM, "ran"),
         ("pnpm gen 2>&1 | cat", _NPM.replace("fine", " ELIFECYCLE  Command failed"), "may have"),
+        ("pnpm -s gen 2>&1 | cat", "fine\n", "may have"),
         ("yarn gen", "yarn run v1.22.22\n$ python3 a.py\nfine\nDone in 0.05s.\n", "ran"),
+        ("yarn gen || true", "yarn run v1.22.22\n$ python3 a.py\nfine\nDone in 0.05s.\n", "ran"),
+        (
+            "yarn gen || true",
+            "yarn run v1.22.22\n$ python3 a.py\nerror Command failed with exit code 3.\n",
+            "may have",
+        ),
         ("yarn run gen", "fine\n", "ran"),  # a newer one, which says nothing
+        ("yarn run gen || true", "fine\n", "may have"),
         ("yarn check", "yarn check v1.22.22\nsuccess Folder in sync.\n", "did not"),  # its own
         ("bun build", "Bundled 1 module\n", "did not"),
         ("yarn", "Done in 0.05s.\n", "did not"),
         ("yarn workspace other gen", "$ python3 a.py\n", "did not"),
         ("bun run gen", "$ python3 a.py\nfine\n", "ran"),
         ("bun --cwd . run gen", "$ python3 a.py\nfine\n", "ran"),
+        ("bun run gen || true", "$ python3 a.py\nfine\n", "ran"),
+        (
+            "bun run gen || true",
+            '$ python3 a.py\nerror: script "gen" exited with code 3\n',
+            "may have",
+        ),
     ],
 )
 def test_npm_and_its_like_run_what_their_file_says(
@@ -460,6 +475,12 @@ steps = { sequence = [{ cmd = "echo x" }, { ref = "gen" }, { shell = "python3 b.
         ("cd sub/deep && just gen", "python3 a.py x\nfine\n", "ran"),
         ("cd sub && just -f ../justfile gen", "python3 a.py x\nfine\n", "ran"),
         ("just --justfile=justfile gen", "python3 a.py x\nfine\n", "ran"),
+        ("just gen || true", "python3 a.py x\nfine\n", "ran"),
+        (
+            "just gen || true",
+            "python3 a.py x\nerror: recipe `gen` failed on line 4 with exit code 3\n",
+            "may have",
+        ),
         ("just -n gen", "python3 a.py x\n", "did not"),
         ("just -s gen", "gen:\n    python3 a.py\n", "did not"),
         ("just --list", "Available recipes:\n    gen\n", "did not"),
@@ -467,7 +488,8 @@ steps = { sequence = [{ cmd = "echo x" }, { ref = "gen" }, { shell = "python3 b.
         ("uv run poe gen", "Poe => python3 a.py\nfine\n", "ran"),
         ("poe -q gen", "fine\n", "ran"),
         ("poe both", "Poe => echo linted a.py\nlinted a.py\nPoe => python3 a.py\n", "ran"),
-        ("poe both | tail -1", "fine\n", "ran"),
+        ("poe both | tail -1", "fine\n", "may have"),
+        ("poe gen || true", "Poe => python3 a.py\nfine\n", "may have"),
         ("poe long", "Poe => python3 a.py --x\nfine\n", "ran"),
         ("poe lint", "Poe => echo linted a.py\nlinted a.py\n", "did not"),
         ("poe told", "Poe => echo x\nx\n", "did not"),
@@ -478,6 +500,7 @@ steps = { sequence = [{ cmd = "echo x" }, { ref = "gen" }, { shell = "python3 b.
         ("cd sub/deep && poe gen", "Poe => python3 a.py\nfine\n", "ran"),
         ("poe -d gen", "Poe => python3 a.py\n", "did not"),
         ("deno task gen", "Task gen python3 a.py\nfine\n", "ran"),
+        ("deno task gen || true", "Task gen python3 a.py\nfine\n", "may have"),
         ("deno task lint", "Task lint echo linted a.py\nlinted a.py\n", "did not"),
     ],
 )
@@ -615,7 +638,7 @@ def turn(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.Mon
     return turn
 
 
-@pytest.mark.parametrize("line", ["{} gen", "cd . && {} gen", "{} gen 2>&1 | tail -1", "{} -s gen"])
+@pytest.mark.parametrize("line", ["{} gen", "cd . && {} gen", "{} -s gen"])
 def test_a_script_that_a_task_ran_is_not_run_again(turn: _Turn, runner: str, line: str) -> None:
     line = line.format(runner).replace("poe -s", "poe -q")
     assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
@@ -626,10 +649,13 @@ def test_nor_is_one_that_a_task_ran_in_the_background(turn: _Turn, runner: str) 
     assert turn.play(turn.write("a.py", turn.good()), call) == ("completed", "a")
 
 
-@pytest.mark.parametrize("line", ["{} gen", "{} gen || true"])
+def test_of_a_lost_exit_status_the_runner_may_tell(turn: _Turn, runner: str) -> None:
+    calls = turn.write("a.py", turn.good()), turn.sh(f"{runner} gen 2>&1 | tail -5")
+    assert turn.play(*calls) == ("completed" if runner == "make" else "recipe_stalled", "a")
+
+
+@pytest.mark.parametrize("line", ["{} gen", "{} gen || true", "{} gen | tail -1", "{} gen & wait"])
 def test_one_that_failed_in_a_task_holds_the_turn(turn: _Turn, runner: str, line: str) -> None:
-    if (runner, line) == ("poe", "{} gen || true"):
-        pytest.skip("`poe` does not say that a command failed")
     call = turn.sh(line.format(runner))
     assert turn.play(turn.write("a.py", turn.quiet()), call) == ("recipe_stalled", "a")
     assert "a.py" in turn.asked[0]

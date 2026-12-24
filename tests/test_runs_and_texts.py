@@ -484,6 +484,43 @@ def test_what_is_known_of_a_run_that_lost_its_status(
     assert len(turn.asked) == (ends != "completed")
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "(python a.py) | tail -3",
+        "{ python a.py; } || true",
+        "x=$(python a.py) || true",
+        "(cd . && python a.py) & wait",
+        "bash go | tail -3",
+        ". ./go || true",
+        "bash < go & wait",
+        "cp a.py b.py; python b.py | tail -3",
+        "python a.py | tail -3; cp a.py b.py",
+        "python a.py | tail -3; mv a.py b.py",
+    ],
+)
+def test_a_failure_that_nobody_saw_is_asked_about(turn: _Turn, command: str) -> None:
+    """A lost exit status counts for the script that the command names (ADR-0460), and for what it
+    runs in a group or another script, or for a copy, it does not."""
+    turn.old("go", "python a.py\n")
+    calls = turn.write("a.py", turn.quiet()), turn.sh(command)
+    assert turn.play(*calls) == ("recipe_stalled", "a")
+    assert len(turn.asked) == 1
+
+
+def test_nor_does_the_copy_of_a_later_answer_count(turn: _Turn) -> None:
+    calls = turn.write("a.py", turn.quiet()), turn.sh("python a.py | tail -3")
+    assert turn.play(*calls, turn.sh("cp a.py b.py")) == ("recipe_stalled", "a")
+    assert "b.py may have run, but" in turn.asked[0]
+
+
+def test_nor_does_an_old_file_with_the_same_text(turn: _Turn) -> None:
+    turn.old("old.py", turn.quiet())
+    calls = turn.write("a.py", turn.quiet()), turn.sh("python old.py || true")
+    assert turn.play(*calls) == ("recipe_stalled", "a")
+    assert "a.py may have run, but" in turn.asked[0]
+
+
 def test_an_attempt_that_found_no_interpreter_is_no_run(turn: _Turn) -> None:
     calls = turn.write("a.py", turn.good()), turn.sh("nosuchpython a.py || ls")
     assert turn.play(*calls) == ("recipe_stalled", "")

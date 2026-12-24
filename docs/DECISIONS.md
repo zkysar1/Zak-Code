@@ -29698,7 +29698,7 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   harness gives the script its run, as before ADR-0455, which names this as a price.
 - **A copy** goes on from the original's run, unless it may do something else in its place: it asks where
   it is, imports from beside it, or is a test and the original is not. In the same way the run of another file
-  with the script's text counts for the script.
+  with the script's text counts for the script. If nobody saw how that run ended, the model is asked.
 - **A script that is not there** holds no turn, unless its last run is known to have failed.
 - **A green suite** covers what was written before it ran and is still there as it was then.
 - **A shell script** is read when it runs, whatever it is called and however a shell gets it: `bash go`,
@@ -29707,7 +29707,9 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   (ADR-0460). What the turn did not write itself arms nothing new.
 - **A lost exit status.** What the command prints of it counts: `echo "exit=$?"`, `|| echo failed`. An
   uncaught error at the end of the output is a failure. One further up leaves a doubt if something else
-  printed behind it, else the script went on from it.
+  printed behind it, else the script went on from it. If nothing says how a run ended, it counts where it did
+  before ADR-0460: for a script that the command itself names, `python a.py | tail`. About what a group or
+  another script ran, `(python a.py) | tail` or `bash go || true`, the model is asked.
 - **One question** covers all the scripts that one command ran.
 
 Measured with a scripted provider and real files. `dev` has ADR-0455.
@@ -29718,9 +29720,11 @@ Measured with a scripted provider and real files. `dev` has ADR-0455.
 | Of these turns: the harness ran a text that had run | 19 | 11 | 0 |
 | Of these turns: `recipe_stalled`, though all was well | 63 | 61 | 56 |
 | Their model calls | 2,472 | 2,470 | 2,584 |
-| Of 1,050 commands that ran a good script: the run counts | 386 | 537 | 640 |
-| Of these commands: the model is asked | 406 | 441 | 400 |
+| Of 1,050 commands that ran a good script: the run counts | 386 | 537 | 633 |
+| Of these commands: the model is asked | 406 | 441 | 407 |
 | Of these commands: the harness would run the script again | 258 | 72 | 10 |
+| Of 315 commands that lose the exit status of a script that fails without a word: `completed` | 91 | 85 | 79 |
+| Of these commands: the harness ran the script again | 81 | 72 | 9 |
 
 The one that is left fails without a word behind a pipe. The additional calls are questions, and the repair of
 scripts whose failure went unseen before.
@@ -29729,8 +29733,9 @@ What it costs. One read of each written script after each answer. A file over 5 
 where a run was in doubt and used to count.
 
 Not done.
-- A script that fails without a word behind `| tail`, `|| true` or `&`, or with its words thrown away, counts,
-  as before (ADR-0455).
+- A script that the command names and that fails without a word behind `| tail`, `|| true` or `&`, or with its
+  words thrown away, counts, as before (ADR-0455).
+- What a file runs that has neither an extension nor a `#!` line is not seen if it is started as `./go`.
 - `make x` and `npm run x` are not read, so what they run is not seen. (Since ADR-0466 they are.)
 - A script that a Python program imports or starts is only seen where the program names it, and then the
   model is asked.
@@ -29759,13 +29764,15 @@ Decision. The gate reads the file that names the task, and what the runner print
   stands in the output, whatever its variables hold, has run. `shell.steps()` reads it like any other, so a
   suite, a shell script or another task inside it counts as well.
 - **What is not printed** has run too if nothing can have kept it from that: `@python3 a.py`, `make -s gen`,
-  `make gen | tail -3`, a task in the background. `make` leaves out what is up to date. So the task must be
-  `.PHONY`, or no file of its name is there, or its whole output is known and does not say so. What stands
-  between `ifeq` and `endif` may be left out.
+  `make gen > log`. `make` leaves out what is up to date. So the task must be `.PHONY`, or no file of its name
+  is there, or its whole output is known and does not say so. What stands between `ifeq` and `endif` may be
+  left out.
+- **If the exit status of the runner is lost**, `make gen | tail -5` or `npm run gen || true`, its commands count
+  only if it would have said that one failed, all that it printed is there, and that says nothing of it. `make`,
+  `just`, `pnpm`, `bun` and yarn 1 say so, `npm`, `deno` and `poe` do not. Else the model is asked.
 - **In doubt, ask.** The model gets ADR-0455's question, and nothing is run a second time, where a task is
   only named by a command (`concurrently`, `for t in gen; do $(MAKE) $$t; done`), where no rule of the file has
-  the goal, and where the runner may have gone on behind a failure: `-python3 a.py`, `make -i`, `.IGNORE`, or
-  `make: *** [gen] Error 3` in front of a `| tail` that hides the exit status.
+  the goal, and where the runner may have gone on behind a failure: `-python3 a.py`, `make -i`, `.IGNORE`.
 - **What runs nothing counts for nothing**: `make -n`, `just --list`, `npm install`.
 - `npm test` is the suite, whatever it runs, as before.
 
@@ -29781,8 +29788,6 @@ Not done.
 - `task` is not known: its file is YAML, for which the project has no reader. Neither is a goal that stands in
   a Makefile that another one includes (the model is asked), nor a task of another package
   (`npm run gen -w web`).
-- `npm`, `deno` and a single `poe` task do not say that their command failed. Behind `| tail` or `|| true` such
-  a failure counts, as it does for `python a.py | tail` (ADR-0455).
 
 The proof. `tests/test_what_a_task_runs.py` holds each rule against what the real runners printed, and plays
 whole turns with `poe` and `make` on both turn paths.

@@ -38,21 +38,23 @@ class _Runner(NamedTuple):
     quiet: str = "s"
     #: What a version of it that prints its commands prints first. Newer ones print neither.
     header: str = ""
+    #: Whether it says that a command failed, unless it is to print nothing.
+    tells: bool = False
     #: Whether it runs a task each time that it is told to, and finds its file from a folder below:
     #: `make` leaves out what is up to date, and looks nowhere else.
     always: bool = True
 
 
-_MAKE = _Runner(("GNUmakefile", "makefile", "Makefile"), dry="hnqtv", always=False)
+_MAKE = _Runner(("GNUmakefile", "makefile", "Makefile"), dry="hnqtv", tells=True, always=False)
 _NPM = _Runner(("package.json",), "scripts", r"(?:\[[^\]]*\] )?> ")
-_BUN = _NPM._replace(prompt=r"(?:\[[^\]]*\] )?\$ ")
+_BUN = _NPM._replace(prompt=r"(?:\[[^\]]*\] )?\$ ", tells=True)
 _RUNNERS = {
     "make": _MAKE,
     "gmake": _MAKE,
     "mingw32-make": _MAKE,
-    "just": _Runner(("justfile", ".justfile", "Justfile"), dry="hlns", quiet="q"),
+    "just": _Runner(("justfile", ".justfile", "Justfile"), dry="hlns", quiet="q", tells=True),
     "npm": _NPM,
-    "pnpm": _NPM,
+    "pnpm": _NPM._replace(tells=True),
     "yarn": _BUN._replace(header=r"^yarn .*v1\."),
     "bun": _BUN,
     "deno": _Runner(("deno.json",), "tasks", r"Task \S+ ", quiet="q"),
@@ -83,11 +85,10 @@ _PRINTS_NONE = re.compile(
 #: folder, for the next task of a justfile.
 _CONDITION = re.compile(r"\s*(?:if(?:n?def|n?eq)|(endif))\b")
 _ATTRIBUTE = re.compile(r"\[(?:linux|macos|no-cd|unix|windows|working-directory)\b")
-#: What a runner says if it has nothing to do, or if it failed.
+#: What a runner says if it has nothing to do, or if a command of it failed.
 _IDLE = re.compile(r"is up to date|Nothing to be done")
 _FAILED = re.compile(
-    r"^g?make(?:\[\d+\])?: \*\*\* |ELIFECYCLE|^npm (?:ERR!|error) |^error Command failed"
-    r"|^error: (?:script|[Rr]ecipe) |^Error: Sequence aborted",
+    r"^\S*make\S*: \*\*\* |^ ?ELIFECYCLE|^error Command failed|^error: (?:script|[Rr]ecipe) ",
     re.MULTILINE,
 )
 #: A line that goes on in the next one.
@@ -167,7 +168,7 @@ def what_it_ran(
     ``read`` gives the text of a file, seen from the folder that the runner was started in, and None
     if nothing is there. What the runner printed is ``shown`` if all of it is in ``output``. It went
     ``well`` if the command that it belongs to did not end with an error, which says how the runner
-    ended if that is ``known``."""
+    ended if that is ``known``. If it is not, nothing is sure of a runner that would not tell."""
     runner = _RUNNERS[words[0]]
     call = _call(runner, words[1:])
     folder, text = _file(runner, call, read) if call else ("", None)
@@ -186,9 +187,11 @@ def what_it_ran(
     if runner.always:  # what else `just` is given are the values for a task
         goals = [goal for goal in goals if goal in tasks] or goals
     idle = _IDLE.search(output) is not None
-    stops = call.stops and not _ITS_OWN_WAY.search(text) and (known or not _FAILED.search(output))
     quiet = call.quiet or not shown or _PRINTS_NONE.search(text) is not None
     mute = runner.header != "" and not re.search(runner.header, output, re.MULTILINE)
+    would_tell = runner.tells and shown and not call.quiet and not mute
+    ended = known or (would_tell and not _FAILED.search(output))
+    stops = call.stops and ended and not _ITS_OWN_WAY.search(text)
     lines = _printed(runner, output)
     commands: list[tuple[int, str, bool]] = []
     place = -1  # of the command before

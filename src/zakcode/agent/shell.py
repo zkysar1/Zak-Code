@@ -50,10 +50,17 @@ class Step(NamedTuple):
     fronts: tuple[str, ...] = ()
     #: The commands behind it that what it prints goes through: ``tail -5`` for ``a | tail -5``.
     into: tuple[tuple[str, ...], ...] = ()
+    #: Whether another command holds it, and not the line itself: ``(a)``, ``$(a)``, ``bash <<E``.
+    inside: bool = False
 
     @property
     def proven(self) -> bool:
         return self.status == "proven"
+
+    @property
+    def lost(self) -> bool:
+        """Whether nobody can tell how it ended, though it has run or still runs."""
+        return self.status in ("apart", "hidden")
 
 
 #: What may stand in front of a command, runs it as it is and ends with its exit status, with those
@@ -294,6 +301,11 @@ def _now(found: list[Step], status: Status) -> list[Step]:
     return seen
 
 
+def inside(found: list[Step]) -> list[Step]:
+    """``found``, which another command holds."""
+    return [step._replace(inside=True) for step in found]
+
+
 def _untold(found: list[Step]) -> list[Step]:
     """``found`` with more behind it: an ``echo`` that tells how a command ended does so only at the
     end of the line."""
@@ -311,7 +323,7 @@ def _until(pending: _Pieces, closing: tuple[str, str] | None) -> list[Step]:
         kind, text = pending.popleft()
         if kind == "output":
             found = _writing(found, (_bare(text),))
-    return found
+    return found if closing is None else inside(found)
 
 
 def _writing(found: list[Step], files: tuple[str, ...]) -> list[Step]:
@@ -447,7 +459,7 @@ def _command(pending: _Pieces) -> list[Step]:
         if kind != "operator":
             given[kind].append(_bare(text))
             for line in _substituted(text):
-                inner = _open(inner) + steps(line, pending.folder)
+                inner = _open(inner) + inside(steps(line, pending.folder))
             continue
         _until(pending, ("operator", ")"))
         if pending and pending[0] == ("word", "{"):  # `f() { ...; }`
@@ -479,7 +491,7 @@ def _command(pending: _Pieces) -> list[Step]:
 def _run_by_reading(words: list[str], text: str, folder: str | None) -> list[Step]:
     """The commands of ``text``, which the shell ``words`` reads. PowerShell may do so or not."""
     status: Status = "open" if _name(words[0]) in _POWERSHELLS else "proven"
-    return run_by_a_shell(words, text, folder, status)
+    return inside(run_by_a_shell(words, text, folder, status))
 
 
 def _substituted(word: str) -> Iterator[str]:

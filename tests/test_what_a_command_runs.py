@@ -737,11 +737,9 @@ def test_what_only_reads_a_script_does_not_count(command: str) -> None:
         "python3 a.py 2>&1 | tee log",
         "./a.sh || true",
         "python3 a.py & sleep 1",
-        "nice python3 a.py | tail",
-        "(python3 a.py) || true",
     ],
 )
-def test_a_run_that_hides_its_own_status_counts(command: str) -> None:
+def test_a_run_that_hides_its_own_status_counts_as_before(command: str) -> None:
     """Whether it worked is for ADR-0455's question to the model, not for a second run."""
     assert _counted(command)
 
@@ -751,12 +749,17 @@ def test_a_run_that_hides_its_own_status_counts(command: str) -> None:
     [
         "python3 a.py; echo done",
         "python3 a.py\necho done",
+        "nice python3 a.py | tail",
+        "(python3 a.py) || true",
+        "{ python3 a.py; } &",
+        "x=$(python3 a.py) || true",
+        "bash <<E &\npython3 a.py\nE",
         "cd sub\npython3 a.py\necho done",
         "nice python3 --x y a.py",
         "cat a.sh b.sh | bash",
     ],
 )
-def test_a_run_that_a_later_command_follows_does_not_count(command: str) -> None:
+def test_no_run_that_hides_its_own_status_is_new(command: str) -> None:
     assert not _counted(command)
 
 
