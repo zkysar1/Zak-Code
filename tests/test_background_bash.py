@@ -134,6 +134,36 @@ async def test_a_command_of_several_lines_without_a_space_runs_whole(
     assert sorted(path.name for path in work.iterdir()) == ["one", "two"]
 
 
+#: Git Bash takes an argument that a Windows program gives it for a pattern of file names.
+TEXTS = {
+    "two backslashes": "print('a\\\\nb', r'\\\\server\\share', '\\\\\\')\n",
+    "backslashes and quotes": 'x = "\\\\" + "\\"" + "\\\\\\""\n',
+    "a line that goes on": "a \\\nb \\\\\nc\n",
+    "patterns": "*.py ?? [a-z] {a,b} ~ $x `x` 'q' \"q\" @x\n",
+    "other letters": "ä \\\\ 你好 \\n 🙂\n",
+    "a long text": "".join(f"line {n}\n" for n in range(2_000)),
+}
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("text", TEXTS.values(), ids=TEXTS)
+async def test_a_text_in_a_command_arrives_as_it_was_written(
+    text: str, background: bool, tmp_path: Path
+) -> None:
+    session, tasks = _tasks(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    command = f"cat > a.txt <<'E'\n{text}E\nprintf x > end"
+    res = await BashTool().execute(
+        {"command": command, "run_in_background": background}, _ctx(work, tasks)
+    )
+    assert not res.is_error, res.output
+    for task in session.background_tasks if background else ():
+        await _settle(tasks, task)
+    assert (work / "a.txt").read_bytes().decode("utf-8") == text
+    assert (work / "end").exists()  # and what stands behind the text ran too
+
+
 async def test_the_record_round_trips_through_the_session_store(tmp_path: Path) -> None:
     session, tasks = _tasks(tmp_path)
     task = await tasks.start("echo persisted", cwd=str(tmp_path))

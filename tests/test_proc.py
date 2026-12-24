@@ -215,6 +215,17 @@ async def test_a_command_without_a_space_runs_whole(command: str, tmp_path: Path
     assert sorted(path.name for path in tmp_path.iterdir()) == ["one", "two"]
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["a\\\\b", "a\\b\\\\\\c\\\\", 'a\\\\"b\\"', "C:\\\\x", "*.py {a,b} ~ ä🙂", "ab " * 7_000],
+)
+async def test_a_text_in_a_command_is_not_changed(text: str, tmp_path: Path) -> None:
+    out, code = await run_capturing(
+        shell_command=f"printf %s '{text}'; exit 3", cwd=str(tmp_path), timeout=10.0
+    )
+    assert (out, code) == (text, 3)
+
+
 @pytest.mark.parametrize("command", [*WITHOUT_A_SPACE, "ls", "ls -l", "", "a\tb"])
 def test_a_command_is_one_argument_on_windows(
     command: str, monkeypatch: pytest.MonkeyPatch
