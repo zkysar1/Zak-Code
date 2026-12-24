@@ -4278,6 +4278,15 @@ from any OpenAI-compatible server is honoured through litellm. Pinned by
 (`test_a_streaming_turn_says_the_summarizer_is_waiting_on_a_rate_limit`,
 `test_statuses_until_cancels_a_compaction_the_turn_abandoned`), each mutation-proved.
 
+**Amended 2026-12-24:** the relay lost stops. When the compaction check ended, `_statuses_until` cancelled
+its own reader of the notices and awaited it with `CancelledError` suppressed. Ctrl-C, an interrupt and the
+end of a run stop a turn by cancelling its task, which raises the same exception. One that came during those
+two passes of the event loop was suppressed as well, and the turn went on as if nobody had stopped it. The
+check runs before each model call of a streamed turn. A turn with five of them, stopped at each of its 36
+passes in turn, lost the stop at 12 and then made up to five more calls. The relay now waits for its reader
+with `asyncio.wait`, which raises only what is meant for the turn, and it cancels the reader when the turn is
+stopped. Pinned by `tests/test_a_stop_is_never_lost.py`, which stops a turn at every pass, on both loops.
+
 ## ADR-0101: A perpetual loop takes a build update at its skill re-entry
 
 **Context.** ADR-0099 restarts a perpetual loop into a newer build when a Stop hook vetoes
