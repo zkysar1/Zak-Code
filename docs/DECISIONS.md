@@ -30000,7 +30000,8 @@ real files with a scripted provider. ADR-0455 bounds the second runs since, and 
   did `y/run.py`, which fails, when only `x/run.py` had run.
 - A good script that was run and then moved, copied, touched, written again as it was or searched by a
   `sed` that changed nothing was run again. So was one that a shell script runs, by its name, in a loop or
-  through a variable.
+  through a variable, and each script whose name a command puts together: `for i in 1 2; do python step$i.py;
+  done`.
 - A probe that a command wrote, ran and removed held the turn, and so did a script that was never written.
 - `python a.py | tail` and `python a.py || true` counted with a traceback in the output, and `python a.py;
   echo "exit=$?"` did not count with `exit=0` in it.
@@ -30021,6 +30022,11 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   and texts. Here the files tell which script such a name means, and only what ran behind the script's last
   write counts. Behind a file that the shell sources, "command not found" no longer proves that nothing
   started: the file can change where a program is found.
+- **A name that is put together** may be a script's too: `python step$i.py`, `xargs -I{} sh step{}.sh`,
+  `f"step{i}.py"` in a text that starts programs. Where the command says what its variables hold, it means these
+  scripts and no other: `step1.py` and `step2.py` for `for i in 1 2`. Where it does not (`step$(cat n).py`, `i++`,
+  more than 50 names), it may be each that the rest of the name fits. The model is asked. Such a run is no
+  proof, for nobody saw how each of them ended.
 - **No doubt behind what is known to run nothing**: a linter, `find`, `tar`, `[ -f a.py ]`, a Python text that
   starts no program. The harness gives the script its run, as before ADR-0455, which names this as a price.
 - **What a program is given is not what it runs.** `python - a.py`, `bash -s a.sh` and `perl -i -pe '…' a.py`
@@ -30065,6 +30071,8 @@ Measured with a scripted provider and real files. `dev` has ADR-0455.
 | Of these commands: the harness would run the script again | 143 | 0 | 0 |
 | Of 393 commands that ran a good script which something was given (`bash go.sh a.py`): the harness would run it again | 77 | 51 | 4 |
 | Of 367 commands of that kind that ran no script, or not to its end: the run counts | 76 | 24 | 0 |
+| Of 290 runs of a script whose name the command puts together: the harness would run it again | 266 | 272 | 0 |
+| Of 106 scripts next to such a command that it did not run: the harness gives them their first run | 106 | 102 | 86 |
 | Of 315 commands that lose the exit status of a script that fails without a word: `completed` | 91 | 85 | 79 |
 | Of these commands: the harness ran the script again | 73 | 63 | 0 |
 
@@ -30082,12 +30090,14 @@ Not done.
 - `make x` and `npm run x` are not read, so what they run is not seen.
 - A script that a Python program starts is seen where the program names it or is given it. The model is asked
   then. A module that a script imports is run once more by the harness, as before.
+- What a script runs that is started by a pattern or a pipe itself, `ls *.sh | xargs bash`, is run once more,
+  as before. So is a test file that a command hands to a test runner in a loop: it is made to be run again.
 - Of a folder that nobody can know (`cd "$X"`), the gate goes by the names, as it did everywhere.
 - A change that no command names is not noticed where the same answer writes the script as well. Nor is one
   background command that writes what another one is running.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
-background processes, each rule by itself. Of its 394 whole turns 230 fail on `dev`, and 226 with ADR-0460
+background processes, each rule by itself. Of its 430 whole turns 266 fail on `dev`, and 262 with ADR-0460
 alone. `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random
 lines with every way their commands can end.
 
