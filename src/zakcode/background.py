@@ -527,7 +527,9 @@ class BackgroundTasks:
         )
         try:
             # shield: the timeout ends the WAIT, never the watcher that reaps the child.
-            await asyncio.wait_for(asyncio.shield(watcher), max(0.0, timeout_seconds))
+            # Not wait_for: on Python 3.11 it loses a stop that comes as the command ends (ADR-0100)
+            async with asyncio.timeout(max(0.0, timeout_seconds)):
+                await asyncio.shield(watcher)
         except TimeoutError:
             self._record(task)
             return task

@@ -165,9 +165,10 @@ async def run_capturing(
 
     input_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
     try:
-        out_bytes, _ = await asyncio.wait_for(proc.communicate(input=input_bytes), timeout=timeout)
+        async with asyncio.timeout(timeout):  # not wait_for, which can lose a stop (ADR-0100)
+            out_bytes, _ = await proc.communicate(input=input_bytes)
     except (TimeoutError, asyncio.CancelledError) as exc:
-        # wait_for cancelled communicate() but the child is still running — kill the tree.
+        # communicate() was cancelled but the child is still running — kill the tree.
         await terminate_process_tree(proc)
         if isinstance(exc, asyncio.CancelledError):
             raise  # a turn cancel: propagate after teardown
