@@ -35,7 +35,6 @@ import hashlib
 import importlib.util
 import os
 import re
-import shlex
 import shutil
 import sys
 import time
@@ -225,17 +224,19 @@ def _interpreter_name(token: str) -> str:
     return name
 
 
+#: A token, or a quote that nothing closes.
+_TOKEN = re.compile(r"""\"[^"]*"|'[^']*'|[^ \t\r\n'"][^ \t\r\n]*|['"]""")
+
+
 def _tokenize(command: str) -> list[str]:
     """Split a shell command into tokens, tolerant of quotes and Windows backslashes.
 
-    Uses ``shlex`` in non-POSIX mode so quoted paths with spaces stay one token and
-    backslashes are not treated as escapes; falls back to a plain whitespace split if
-    the command has unbalanced quotes (``shlex`` would raise).
+    A quoted path with spaces stays one token, and backslashes are no escapes. That is what
+    ``shlex`` does outside its POSIX mode, but ``shlex`` takes seconds for a long word, such as a
+    picture's (ADR-0461). Falls back to a plain whitespace split if the quotes are unbalanced.
     """
-    try:
-        return shlex.split(command, posix=False)
-    except ValueError:
-        return command.split()
+    tokens: list[str] = _TOKEN.findall(command)
+    return tokens if {"'", '"'}.isdisjoint(tokens) else command.split()
 
 
 def _segments(command: str) -> list[list[str]]:
@@ -255,45 +256,55 @@ def _segments(command: str) -> list[list[str]]:
 
 #: A here-document's opening, ``<<EOF`` / ``<<-'EOF'``; ``<<<`` (a here-string) has no body.
 _HEREDOC_RE = re.compile(r"<<(-?)[ \t]*[\\'\"]?([A-Za-z_]\w*)['\"]?")
+#: What means nothing to :func:`_statements`, in quotes and outside of them.
+_PLAIN = {
+    "": re.compile(r"[^\\'\"#<;\n]+"),
+    "'": re.compile(r"[^']+"),
+    '"': re.compile(r"[^\\\"]+"),
+}
 
 
 def _statements(command: str) -> list[str]:
     """The commands of a shell script: split at each line end and ``;`` that is shell syntax.
 
-    :func:`_segments` sees neither: a line end is plain whitespace to ``shlex``, and
+    :func:`_segments` sees neither: a line end is plain whitespace to it, and
     ``touch a.py; python a.py`` keeps its ``;`` glued to ``a.py``. Text in quotes, in a comment
     or in a here-document's body is data, so it never becomes a command here.
     """
-    statements = [""]
+    statements: list[list[str]] = [[]]  # of each its parts
     bodies: list[tuple[str, str]] = []  # here-documents opened on this line: (dash, end word)
     quote = ""
     i = 0
     while i < len(command):
+        if plain := _PLAIN[quote].match(command, i):
+            statements[-1].append(plain[0])
+            i = plain.end()
+            continue
         char = command[i]
         pair = command[i : i + 2]
         if char == "\\" and quote != "'":
-            statements[-1] += " " if pair == "\\\n" else pair
+            statements[-1].append(" " if pair == "\\\n" else pair)
             i += 2
             continue
         if quote:
             quote = "" if char == quote else quote
         elif char in "'\"":
             quote = char
-        elif char == "#" and (not statements[-1] or statements[-1][-1].isspace()):
+        elif char == "#" and (not statements[-1] or statements[-1][-1][-1].isspace()):
             end = command.find("\n", i)
             i = len(command) if end < 0 else end
             continue
         elif command.startswith("<<<", i):
-            statements[-1] += "<<<"
+            statements[-1].append("<<<")
             i += 3
             continue
         elif opening := _HEREDOC_RE.match(command, i):
             bodies.append((opening[1], opening[2]))
-            statements[-1] += opening[0]
+            statements[-1].append(opening[0])
             i = opening.end()
             continue
         elif char in ";\n":
-            statements.append("")
+            statements.append([])
             i += 1
             while char == "\n" and bodies and i < len(command):
                 line, _, _ = command[i:].partition("\n")
@@ -302,9 +313,10 @@ def _statements(command: str) -> list[str]:
                 if (line.lstrip("\t") if dash else line) == word:
                     bodies.pop(0)
             continue
-        statements[-1] += char
+        statements[-1].append(char)
         i += 1
-    return [s.strip() for s in statements if s.strip()]
+    texts = ("".join(parts).strip() for parts in statements)
+    return [text for text in texts if text]
 
 
 def _counted_parts(statements: list[str]) -> list[str]:

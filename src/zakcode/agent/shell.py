@@ -135,6 +135,10 @@ SAY_WHY = ("cat", "chmod", "cp", "ln", "ls", "mkdir", "mv", "rm", "touch")
 _SAY_WHY = frozenset({*SAY_WHY, *_CDS, ":", "echo", "export", "set", "true"})
 
 
+#: What means nothing to :func:`_past`: most of a long word, such as a picture's.
+_PLAIN = re.compile(r"[^ \t\r\n;|&<>()'\"`$\\]+")
+
+
 def _past(text: str, at: int) -> int:
     """Where the character, the quote or the substitution that starts at ``at`` ends.
 
@@ -152,7 +156,8 @@ def _past(text: str, at: int) -> int:
     while text[at] != closing:
         # In single quotes nothing has a meaning; in double ones, quotes and parentheses have none.
         literal = char == "'" or (char == '"' and text[at] in "'(")
-        at = at + 1 if literal else _past(text, at)
+        plain = _PLAIN.match(text, at)
+        at = plain.end() if plain else at + 1 if literal else _past(text, at)
     return at + 1
 
 
@@ -204,7 +209,8 @@ def _pieces(command: str) -> Iterator[tuple[str, int, int]]:
             while at < len(command) and (
                 command.startswith(_SUBSTITUTIONS, at) or command[at] not in " \t\r\n;|&<>()"
             ):
-                at = _past(command, at)
+                plain = _PLAIN.match(command, at)
+                at = plain.end() if plain else _past(command, at)
             given = _GIVES.get(redirect.lstrip("0123456789"))
             if given == "opened":
                 ending = _bare(command[start:at]).replace("\\", "")
