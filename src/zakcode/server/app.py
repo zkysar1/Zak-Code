@@ -3772,8 +3772,10 @@ def create_app(
 
         DONE needs three conditions simultaneously:
         1. The line was TAKEN by some turn.
-        2. The last turn's ``stop_reason`` is ``completed``, or was: a later turn of the chat that
-           took the line takes nothing back while another chat's reply holds the run open.
+        2. The model ended the last turn itself: its ``stop_reason`` is ``completed``, or
+           ``recipe_stalled``, where only the check of a script it wrote was not met (ADR-0455).
+           Or it was: a later turn of the chat that took the line takes nothing back while another
+           chat's reply holds the run open.
         3. Nothing is in flight.
 
         Not once the wait is over: the digest turn that comes then is no part of the ending.
@@ -3782,7 +3784,7 @@ def create_app(
         if run_ending_done or not run_ending_taken or run_ended.is_set():
             return
         finish = run_ending_finish or last_stop_reason
-        if finish != "completed":
+        if finish not in ("completed", "recipe_stalled"):
             return
         # Kept only of the chat that took the line, not of the one that stands in for it.
         run_ending_finish = finish if run_ending_chat is not None else None
@@ -3791,7 +3793,9 @@ def create_app(
         run_ending_done = True
         # The only trace a completed ending leaves. Without it a count of completed endings was
         # the endings that began minus the overruns, which a restart or a torn-down host corrupts.
-        logger.info("run ending: completed after %.1fs", _run_ending_age())
+        # A turn that ended otherwise says so, or an unmet script check would read as a clean end.
+        why = "" if finish == "completed" else f" (its turn ended {finish})"
+        logger.info("run ending: completed after %.1fs%s", _run_ending_age(), why)
 
     def _refuse_run_ending(why: str) -> None:
         """End the wait for an ending whose line was refused: there is nothing to wait for, and

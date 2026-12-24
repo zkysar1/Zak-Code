@@ -16228,6 +16228,8 @@ Both paths coexist in the same release. The legacy path is unchanged and works a
 **Amended by ADR-0347 (2026-11-01):** point 3's retry also runs on each watcher tick while a turn is
 in flight, and only inside the window; after the grace nothing retries.
 
+**Amended by ADR-0455 (2026-12-23):** in point 2, a turn that ended `recipe_stalled` counts as DONE too.
+
 **Amended by ADR-0374 (2026-11-07):** point 5 and the closing paragraph are done: `run_stop_agent` is removed and `run_stop_message` is the only ending. A stale `ZAKCODE_RUN_STOP_AGENT` is ignored, with a warning at start when no message is set.
 
 **Amended by ADR-0457 (2026-12-23):** point 2 is read off the turn that took the line, whichever door
@@ -29450,6 +29452,80 @@ the exactly-once read-then-delete. The streaming twin delivers and announces it 
 ``tests/test_server_consumer.py``: a blank slot, a byte-order mark alone, a
 directory and a UTF-16 file start no turn on any beat.
 
+## ADR-0455: the harness never runs a script a second time, and a stalled script check does not hold a run open
+
+Status: accepted. 2026-12-23.
+
+Context. The finish gate (`RecipeCursor`) holds a turn until each script it wrote has run without
+an error, because a weak model writes a file, says it works and never runs it. When the model has
+not run it, the harness does. Two things went wrong in served runs.
+- A model wrote a one-time edit script with a here-document and ran it on the next line of the same
+  command. It worked. The gate split commands with `shlex`, to which a line end is a space, so it saw
+  no run, and the harness ran the script three more times. That script refused a second edit. One
+  that appends would have changed its file again.
+- The turn then ended `recipe_stalled`. The configured ending (ADR-0264) had been taken and
+  carried out, but it was DONE only on a turn that ended `completed`. No later turn was coming, so
+  the run stayed open until its window closed: about six minutes with nothing to do.
+
+Decision.
+- Only the last statement of a command can prove a run (`_statements`, `_counted_parts`): the exit
+  status is its own. Statements end at a line end or a `;` that is shell syntax. Text in quotes, in
+  a comment or in a here-document's body is data. A run on an earlier line is not credited, because
+  a later command's success would hide its failure. That holds for a run on the first line too, which
+  used to count. Inside the statement, `&&`, `||` and `|` are read as the gate already read them.
+- The harness runs a script only if it has not run since it was last written, by the model or the
+  harness, whether or not it failed (`unrun_target`). An older script that never ran still gets its
+  run. After that the remaining attempts are nudges. The model knows whether a second run is safe and
+  which arguments the script needs; the harness does not. So the nudge for a script that ran says so,
+  and asks for another run only if that is safe. It is given once, until the script is written or run
+  again: a model that checked the result instead has nothing new to say to a second one.
+- A script that may have run is never run again by the harness (`_may_run`). Any command that names
+  it may have run it, except one that only reads, moves or writes files (`cat`, `chmod`, `cp`). The
+  harness gives a script its run after an attempt only when that provably started nothing: a call the
+  tool refused, which has no exit code, or a program that is not there (`_never_started`): exit code
+  127 that can only be the attempt's own, the shell's words that it did not find the program, and the
+  program not found by the harness either. Words alone prove nothing, because a script's own children
+  print the same ones.
+- In every other case the model decides. The nudge shows it the command and how that stands, and says
+  that the script failed, did not start, or that the exit code is another command's. That includes a
+  pipe or `|| true` with exit code 0 whose output says that something was not found.
+- A run in the background is no failure while it goes on: starting a server and leaving it running is
+  ordinary work. For a command the shell tool runs in the background, or moves there at its timeout,
+  the task table is asked when the turn wants to end (`_judge_background`). Still running: it holds
+  nothing back. Ended with exit code 0: proven. Ended with another code: not proven, and the model is
+  asked once. Stopped by the model, or not known to the table: that cannot be told, so it counts, as
+  before this record. A run the shell itself put in the background with `&` cannot be told either, on
+  no line of a command, so it counts too.
+- A run's ending is DONE when the turn that took it ended `completed` or `recipe_stalled`. In both, the
+  model ended the turn itself and the turn-end hook let it stand, so an ending that is not finished
+  is still held by that hook. `provider_error`, `veto_stall` and the rest keep the window open. The log
+  line `run ending: completed after <s>` then ends in `(its turn ended recipe_stalled)`.
+
+What it costs. A model that ran a script the wrong way (a package module by its path) used to get
+one correct run from the harness. It now gets the nudge, which names that command. A model that runs
+two scripts on two lines, or prints something after a run, has proven only the last command: it gets
+the nudge for the rest. A run put in the background with `&` counts although it may have failed, and
+one in the shell tool's background counts if it fails only after the turn ended. After an attempt that
+did not start for another reason than a missing program (`cd` into the wrong folder, a file that is
+not there), the harness used to run the script and the turn ended `completed`. The model is now asked
+instead, and if it does nothing the turn ends `recipe_stalled`. The same holds for a command that only
+looks at a script with a tool outside the list, a linter for example (`ruff check a.py`): it counts as
+one that may have run it, so the harness no longer gives that script its run.
+
+Not done. A script run through another script that does not name it (`tool.sh` that calls `tool.py`,
+when only `tool.sh` stands in the command) or in a here-document fed to a shell is still not seen as
+run. The harness may then run it, once instead of three times.
+
+The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last
+line and on the first; the nudge for a script that ran; attempts that provably never started and
+attempts that may have run, on both loops, with children of the script that print the shell's words;
+background runs, with real processes on both loops: a server left running, one moved at its timeout,
+one that ended with 0 and one with 2; an older script that never ran gets its one run; an append
+script the model ran leaves one line; an append script that fails is run once by the harness, on both
+loops; a script that needs arguments is verified by the model's own run.
+`tests/test_run_stop_message.py`: a taken line whose turn ends `recipe_stalled` ends the run at once,
+and `provider_error` and `veto_stall` still wait.
+
 ## ADR-0456: a turn cut off in a batch of tool calls keeps what is known about each call
 
 Status: accepted. 2026-12-23. Adds to ADR-0187's amendment of 2026-12-04, whose answer in the request
@@ -29482,6 +29558,28 @@ Decision.
   comes next. At most one call is then in doubt, the first without a result, and the next turn answers
   the batch before it does anything else.
 - No result is ever made up, and no call without one reads as done.
+
+Amended 2026-12-23 (after this ADR's two reviews), for three cases they found.
+- A stream whose reader walked off without closing it. Python closes it when it collects it, which can
+  be long after, and the old turn then wrote into a session that another turn had. It answered the
+  running batch of the next turn on its loop, so those calls had two results and the model was sent
+  the wrong one. And it saved its older copy over a turn that another loop had completed. Now a turn
+  that unwinds after a later turn of its loop began writes nothing, and a closed stream leaves the
+  stored session alone when that is gone, or holds other messages than its loop does. A chat that was
+  only renamed is still the turn's own. This is asked before the stream's end saves anything. The
+  session is read back only when its file is not the one the loop saved last, told by the file's
+  inode, time and size, so each save also reads those once. The old turn also took the workspace's
+  busy marker (ADR-0060) away from the turn that runs now: a lease now drops the marker only when no
+  later lease of its process has claimed it.
+- A compaction somebody asks for between turns (`compact_now`, for `/compact` and a resume) answers an
+  open batch first, as a turn does at its start. When a SessionStart hook spoke after the compaction,
+  its words closed the batch, and what a killed process had finished was lost.
+- A delegation that had ended keeps its result when the stream stops on one of its last steps, which
+  are relayed after its end. It read as interrupted.
+The tests are with the others below, that of the marker in `tests/test_busy_marker.py`, and one more
+pins that a turn's start answers the batch before a compaction of its own. Left as it was: a stream
+that ends that late still marks its process's live status file (ADR-0266) as interrupted, also when
+another loop of the process runs a turn on the same session by then.
 
 What it costs. One more save of the session at each of those points: none for a batch of one or for
 calls that only read, N-1 for N calls that write. On the machine it was measured on, a save took 1 ms
