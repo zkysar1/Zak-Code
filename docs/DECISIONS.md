@@ -29675,7 +29675,8 @@ real files with a scripted provider:
 - A script changed behind its run in the same command, or broken by another script, ended `completed`. So
   did `y/run.py`, which fails, when only `x/run.py` had run.
 - A good script that was run and then moved, copied, touched, written again as it was or searched by a
-  `sed` that changed nothing was run again. So was one that a shell script runs.
+  `sed` that changed nothing was run again. So was one that a shell script runs, by its name, in a loop or
+  through a variable.
 - A probe that a command wrote, ran and removed held the turn, and so did a script that was never written.
 - `python a.py | tail` and `python a.py || true` counted with a traceback in the output, and `python a.py;
   echo "exit=$?"` did not count with `exit=0` in it.
@@ -29690,34 +29691,39 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   formatter is trusted to leave what a script does. What a command says it writes counts as far as the
   file bears it out, because the shell may not have got that far: `[ -f a.py ] || cat > a.py`.
 - **In doubt, ask.** Where a script ran and was changed in one answer and nobody knows in which order, the
-  model gets ADR-0455's question instead of a second run. Behind a file that the shell sources, "command not
-  found" no longer proves that nothing started: the file can change where a program is found.
+  model gets ADR-0455's question instead of a second run. So it does where the script's name stands in a
+  loop, in a variable, or in what `xargs` or `find -exec` is given. Behind a file that the shell sources,
+  "command not found" no longer proves that nothing started: the file can change where a program is found.
 - **No doubt behind a program that is known to run nothing**: a linter, `find`, `tar`, `[ -f a.py ]`. The
   harness gives the script its run, as before ADR-0455, which names this as a price.
 - **A copy** goes on from the original's run, unless it may do something else in its place: it asks where
-  it is, imports from beside it, or is a test and the original is not.
+  it is, imports from beside it, or is a test and the original is not. In the same way the run of another file
+  with the script's text counts for the script.
 - **A script that is not there** holds no turn, unless its last run is known to have failed.
 - **A green suite** covers what was written before it ran and is still there as it was then.
-- **A shell script** is read when it runs, so that what it runs counts too. What the turn did not write
-  itself arms nothing new.
+- **A shell script** is read when it runs, whatever it is called and however a shell gets it: `bash go`,
+  `. ./env`, `bash < go`, `cat go | bash`. What it runs counts as if it stood in the command. That holds for a
+  test suite too: `pytest -q || true` in a script hides the suite's exit status, so its text decides
+  (ADR-0460). What the turn did not write itself arms nothing new.
 - **A lost exit status.** What the command prints of it counts: `echo "exit=$?"`, `|| echo failed`. An
   uncaught error at the end of the output is a failure. One further up leaves a doubt if something else
   printed behind it, else the script went on from it.
 - **One question** covers all the scripts that one command ran.
 
-Measured. Of 67 whole turns around one or two scripts, 18 end as they should on `dev`, 20 with ADR-0455 and
-ADR-0460, and all 67 with this. Of 1,000 random turns (scripted answers, real commands, real files), which
-the scripts themselves judge by what they log:
+Measured with a scripted provider and real files. `dev` has ADR-0455.
 
-| | `dev` | with ADR-0455 and ADR-0460 | with this |
+| | `dev` | with ADR-0460 | with this |
 |---|---|---|---|
-| ended `completed` on a script whose last text never ended well | 127 | 97 | 1 |
-| had a text run again that the model had run | 320 | 19 | 0 |
-| ended `recipe_stalled` on scripts that were all well | 19 | 61 | 56 |
+| Of 1,000 random turns: `completed`, though the last text of a script had failed or never run | 106 | 96 | 1 |
+| Of these turns: the harness ran a text that had run | 19 | 11 | 0 |
+| Of these turns: `recipe_stalled`, though all was well | 63 | 61 | 56 |
+| Their model calls | 2,472 | 2,470 | 2,584 |
+| Of 1,050 commands that ran a good script: the run counts | 386 | 537 | 640 |
+| Of these commands: the model is asked | 406 | 441 | 400 |
+| Of these commands: the harness would run the script again | 258 | 72 | 10 |
 
-The one that is left failed without a word behind a pipe. The 56 are asked about: a run was in doubt. That
-is what the two other rows cost, and a model that acts on the question, and does not only say "done" once
-more, ends its turn `completed`. The number of model calls hardly changes: 2,611 on `dev`, 2,587 with this.
+The one that is left fails without a word behind a pipe. The additional calls are questions, and the repair of
+scripts whose failure went unseen before.
 
 What it costs. One read of each written script after each answer. A file over 5 MB is not read. A question
 where a run was in doubt and used to count.
@@ -29725,7 +29731,7 @@ where a run was in doubt and used to count.
 Not done.
 - A script that fails without a word behind `| tail`, `|| true` or `&`, or with its words thrown away, counts,
   as before (ADR-0455).
-- `make x` and `npm run x` are not read, so what they run is not seen.
+- `make x` and `npm run x` are not read, so what they run is not seen. (Since ADR-0466 they are.)
 - A script that a Python program imports or starts is only seen where the program names it, and then the
   model is asked.
 - Of a folder that nobody can know (`cd "$X"`), the gate goes by the names, as it did everywhere.
@@ -29733,9 +29739,9 @@ Not done.
   background command that writes what another one is running.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
-background processes, each rule by itself. Of its 230 whole turns 174 fail on `dev`, and 142 with ADR-0455
-and ADR-0460 alone. `tests/test_what_a_command_runs.py`: the folder of each command is held against bash,
-on 80 random lines with every way their commands can end.
+background processes, each rule by itself. Of its 250 whole turns 158 fail on `dev`, and 156 with ADR-0460
+alone. `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random
+lines with every way their commands can end.
 
 ## ADR-0466: what a task runner ran is read from its file and its output
 
