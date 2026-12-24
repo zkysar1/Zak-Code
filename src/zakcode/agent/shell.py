@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import shlex
 from collections import deque
 from collections.abc import Iterator, Sequence
 from typing import Literal, NamedTuple
@@ -243,7 +244,7 @@ def steps(command: str, folder: str | None = "") -> list[Step]:
         pieces = [(kind, command[start:end]) for kind, start, end in _pieces(command)]
         texts = iter([text for kind, text in pieces if kind == "text"])  # as they were opened
         pending = _Pieces()
-        pending.folder = folder
+        pending.folder, pending.functions = folder, {}
         for kind, text in pieces:
             if kind == "opened":
                 given = next(texts, "")
@@ -266,11 +267,18 @@ def steps(command: str, folder: str | None = "") -> list[Step]:
     return found
 
 
+#: How many commands the functions that a line calls may add to its own, and the scripts that it
+#: starts: if each starts the next one twice, there is no end to them.
+MOST_ADDED = 2_000
+
+
 class _Pieces(deque[tuple[str, str]]):
     """What is left to read of a line, the kind and the text of each piece, and where its shell
-    is by then."""
+    is by then, with the functions that it has."""
 
     folder: str | None = ""
+    functions: dict[str, list[Step]]
+    room = MOST_ADDED
 
 
 def _fails(step: Step) -> bool:
@@ -458,11 +466,12 @@ def _pipe(pending: _Pieces) -> list[Step]:
             shell, text = _runs_what_it_reads(words), printed(given[0])
             one_file = _name(program) == "cat" and len(files) == 1 and not text
             if shell and text:  # as in `bash <<E`
-                found += _ending_in(_run_by_reading(words, text, folder), found[0].ends_in)
+                read = _ending_in(_run_by_reading(words, text, folder), found[0].ends_in)
+                found = [found[0]._replace(reads=text), *read]
             elif text and _name(words[0]) == "tee":  # `cat <<E | tee x | bash`
                 found = [found[0]._replace(reads=text)]
             elif one_file and (shell or _name(words[0]) in _READERS):  # as in `bash < a.sh`
-                found = [found[0]._replace(words=words + files)]
+                found = [found[0]._replace(words=_fed(words, files))]
         stages.append(found)
         pending.folder = folder
     whole = stages[-1]
@@ -514,11 +523,17 @@ def _command(pending: _Pieces) -> list[Step]:
             folder = pending.folder
             found = _repeated(_compound(pending))
             pending.folder = folder
+            pending.functions.update(dict.fromkeys(given["word"], found))
             return found
     (fronts, words), writes = _front(given["word"]), given["output"]
     if not words:  # an assignment ends as what it is assigned did, and `> file` empties the file
         emptied = Step([":"], "proven", pending.folder)
         return _open(inner) + _writing([emptied], writes) if writes else inner
+    if words[0] in pending.functions:  # it runs its own commands, with what it is given or not
+        own = pending.functions[words[0]]
+        pending.room -= len(own)
+        call = [Step(words, "open", pending.folder), *(own if pending.room > 0 else [])]
+        return _open(inner) + _writing(call, writes)
     script = "".join(given["script"][-1:])
     if words[1:] and _name(words[0]) in _POWERSHELLS:
         found = _writing(_run_by_powershell(words[1:], pending.folder), writes)
@@ -526,10 +541,11 @@ def _command(pending: _Pieces) -> list[Step]:
     if _name(words[0]) in SHELLS:
         for i, option in enumerate(words[:-1]):
             if re.fullmatch(r"-\w*c", option):  # `bash -lc "a; b"`
-                found = run_by_a_shell(words[: i + 1], words[i + 1], pending.folder)
+                line = _with_arguments(words[i + 1], words[i + 3 :])  # `bash -c 'a $1' name b`
+                found = run_by_a_shell(words[: i + 1], line, pending.folder)
                 return _open(inner) + _writing(found, writes)
-    step = Step(words + given["input"], "proven", pending.folder, (), script, fronts=tuple(fronts))
-    found = [step]
+    words = _fed(words, given["input"])
+    found = [Step(words, "proven", pending.folder, (), script, fronts=tuple(fronts))]
     if script and _runs_what_it_reads(words):
         found += _run_by_reading(words, script, pending.folder)
     found = _open(inner) + _writing(found, writes)
@@ -538,9 +554,24 @@ def _command(pending: _Pieces) -> list[Step]:
     return found
 
 
+def _fed(words: list[str], files: list[str]) -> list[str]:
+    """``words`` with the ``files`` on their standard input. ``python -`` and ``bash -s`` run such a
+    file, which stands where they would name it: ``python a.py x`` for ``python - x < a.py``."""
+    if files and _name(words[0]) not in SHELLS and "-" in words[1:]:
+        at = words.index("-", 1)
+        return [*words[:at], *files, *words[at + 1 :]]
+    if files and _runs_what_it_reads(words):
+        at = _behind_its_options(words)
+        options = [re.sub(r"^(-\w*)s", r"\1", option) for option in words[1:at]]
+        options = [option for option in options if option != "-"]
+        return [words[0], *options, *files, *_arguments(words)]
+    return words + files
+
+
 def _run_by_reading(words: list[str], text: str, folder: str | None) -> list[Step]:
     """The commands of ``text``, which the shell ``words`` reads. PowerShell may do so or not."""
     status: Status = "open" if _name(words[0]) in _POWERSHELLS else "proven"
+    text = _with_arguments(text, _arguments(words))
     return inside(run_by_a_shell(words, text, folder, status))
 
 
@@ -602,6 +633,7 @@ def run_by_a_shell(
 def run_by_a_step(step: Step, text: str) -> list[Step]:
     """The commands of the script ``text``, which ``step`` gives to a shell. What becomes of the
     one's output becomes of theirs."""
+    text = _with_arguments(text, _arguments(step.words))
     found = inside(run_by_a_shell(step.words, text, step.folder, step.status))
     return [
         one._replace(
@@ -611,6 +643,39 @@ def run_by_a_step(step: Step, text: str) -> list[Step]:
         )
         for one in found
     ]
+
+
+#: Where a shell text stands for what it is given, and where it makes that anew: ``shift``.
+_ARGUMENTS = re.compile(r'(")?\$(?:([@*1-9])|\{([@*1-9])\})(?(1)")')
+_OTHER_ARGUMENTS = re.compile(r"\b(?:shift|function)\b|\bset\s+(?:--|\w)|\(\s*\)")
+
+
+def _arguments(words: list[str]) -> list[str]:
+    """What the script gets that ``words`` run: ``b`` for ``./a.sh b``, ``bash -e a.sh b`` and
+    ``bash -s b``."""
+    if _name(words[0]) not in SHELLS:
+        return words[1:]
+    at = _behind_its_options(words)
+    reads = any(re.fullmatch(r"-\w*s\w*", word) for word in words[1:at])
+    return words[at + (not reads or words[at : at + 1] == ["--"]) :]
+
+
+def _with_arguments(text: str, given: list[str]) -> str:
+    """The shell ``text`` with the words that it is ``given`` in the place of ``$1`` and ``"$@"``,
+    unless it has others. ``"--at=$1"`` gets only a word that needs no quotes."""
+    if _OTHER_ARGUMENTS.search(text):
+        return text
+
+    def words(match: re.Match[str]) -> str:
+        which = match[2] or match[3]
+        meant = given if which in "@*" else given[int(which) - 1 :][:1]
+        if match[1]:
+            meant = [*map(shlex.quote, [" ".join(meant)] if which == "*" else meant)]
+        elif any(shlex.quote(word) != word for word in meant):
+            return match[0]
+        return " ".join(meant) or match[0]
+
+    return _ARGUMENTS.sub(words, text)
 
 
 def _run_by_powershell(words: list[str], folder: str | None) -> list[Step]:
@@ -626,16 +691,23 @@ def _stops(words: list[str]) -> bool:
     return bool(re.search(r" -\w*e| -o errexit", " ".join(words)))
 
 
+def _behind_its_options(words: list[str]) -> int:
+    """Where the script stands in ``words`` for a shell, or what follows ``-s``."""
+    at = 1
+    while at < len(words) and re.match(r"[-+]\w|--\w", words[at]):
+        at += 2 if re.fullmatch(r"[-+]\w*[oO]", words[at]) else 1  # `-eo pipefail`
+    return at
+
+
 def _runs_what_it_reads(words: list[str]) -> bool:
     """Whether ``words`` is a shell that is given no script: ``bash``, ``bash -s arg``."""
     if not words or _name(words[0]) not in SHELLS:
         return False
-    at = 1
-    while at < len(words) and re.match(r"[-+]\w|--\w", words[at]):
-        if checks := re.fullmatch(r"-\w*[ns]\w*", words[at]):  # `bash -n` runs nothing
-            return "n" not in checks[0]
-        at += 2 if re.fullmatch(r"[-+]\w*[oO]", words[at]) else 1  # `-eo pipefail`
-    return words[at:] in ([], ["-"], ["/dev/stdin"])
+    at = _behind_its_options(words)
+    options = "".join(re.findall(r"(?m)^-(\w+)$", "\n".join(words[1:at])))
+    if "n" in options:  # `bash -n` runs nothing
+        return False
+    return "s" in options or words[at:] in ([], ["-"], ["/dev/stdin"])
 
 
 def _compound(pending: _Pieces) -> list[Step]:

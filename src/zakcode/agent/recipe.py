@@ -43,6 +43,7 @@ from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 from zakcode.agent.shell import (
+    MOST_ADDED,
     SAY_WHY,
     SHELLS,
     Step,
@@ -515,10 +516,10 @@ _STARTS = re.compile(
 #: and what stands there for an interpreter: ``[sys.executable, "a.py"]``.
 _ITS_OWN = re.compile(
     r"sys\.executable|\bexecPath\b|\brunpy\b|(?<!\.)\bexec(?:file)?\((?![\s\"'`)])"
-    r"|\b(?:fork|Worker)\((?!\))"
+    r"|\b(?:fork|Worker)\((?!\))|\bexec_module\("
 )
-#: A line in such a text that only prints.
-_PRINTS = re.compile(r"\s*(?:console\.\w+|print|puts|say)\b")
+#: A line in such a text that only prints, or that says what runs the text itself.
+_PRINTS = re.compile(r"\s*(?:console\.\w+|print|puts|say)\b|#!")
 
 
 def _starting(text: str) -> list[str]:
@@ -586,7 +587,7 @@ def _may_run_from(words: list[str], names: set[str]) -> set[str]:
             for name in names
             if given and name in _may_run_of(behind_the_front(with_it[name]) or [name])
         }
-    if program in _INTERPRETERS | SHELLS:
+    if program in _LANGUAGES | SHELLS:
         options, script = _behind_options(given[1:], program)
         if _checks_only(program, options):
             return set()
@@ -762,6 +763,11 @@ def _told(last: Step, output: str) -> bool | None:
 
 #: ``import a.b`` / ``from a.b import c`` inside a ``-c`` snippet: the dotted module names.
 _IMPORTED_MODULES = re.compile(r"\b(?:import|from)\s+([\w.]+)")
+#: What else loads a script there, a module by its name or a file: ``require("./a")``.
+_LOADED = re.compile(
+    r"""\b(?:import_module|__import__)\(\s*["']([\w.]+)"""
+    r"""|\b(?:from|import|load|require)[\s(]*["'](\.\.?/[^"'\n]+)"""
+)
 
 
 def _unwrapped(seg: list[str]) -> list[str]:
@@ -840,6 +846,8 @@ def _behind_options(words: list[str], program: str = "") -> tuple[list[str], lis
     while at < len(words) and words[at].startswith(("-", "+")):
         option, value = words[at], "".join(words[at + 1 : at + 2])
         at += 1
+        if _is_given_code(program, [option]):
+            break
         if (
             option in _PRELOAD_OPTIONS
             or (option in _VALUE_OPTIONS and not _is_runnable_target(value))
@@ -847,6 +855,54 @@ def _behind_options(words: list[str], program: str = "") -> tuple[list[str], lis
         ):
             at += 1
     return words[:at], words[at:]
+
+
+#: Options that give an interpreter its code as the next word: ``python -uc``, ``ruby -pi -e``.
+_GIVE_CODE = {
+    **dict.fromkeys(_PYTHONS, re.compile(r"-[bBdEiIOPqsSuvx]*c")),
+    **dict.fromkeys(("bun", "node", "ts-node", "tsx"), re.compile(r"-p|-p?e|--eval|--print")),
+    "perl": re.compile(r"-\w*[eE]"),
+    "php": re.compile(r"-r|--run"),
+    "ruby": re.compile(r"-(?![CEFIKTWirx])\w*e"),
+}
+#: What runs the script that it is given, also in languages whose scripts the gate does not hold.
+_LANGUAGES = frozenset({*_INTERPRETERS, "perl", "php"})
+
+
+def _is_given_code(program: str, options: list[str]) -> bool:
+    """Whether what stands behind ``options`` is no script but the code to run."""
+    gives = _GIVE_CODE.get(program)
+    return gives is not None and gives.fullmatch("".join(options[-1:])) is not None
+
+
+def _is_fed(program: str, options: list[str], behind: list[str]) -> bool:
+    """Whether what an interpreter runs is on its standard input. What stands ``behind`` is an
+    argument then: ``python - a.py``, ``bash -s a.sh``."""
+    if not behind or behind[0].startswith("/dev/"):
+        return True
+    if program in SHELLS:
+        return any(re.fullmatch(r"-\w*s\w*", option) for option in options)
+    return "-" in options
+
+
+def _given_code(words: list[str], reads: str) -> tuple[str, list[str]]:
+    """The code that ``words`` give to an interpreter, or that it ``reads``, and what that code or
+    the script that it runs is given: ``x`` for ``python - x`` and ``./a.py x``."""
+    program = _program(words[0])
+    options, behind = _behind_options(words[1:], program)
+    if _is_given_code(program, options):
+        return "".join(behind[:1]), behind[1:]
+    if program in _LANGUAGES and _is_fed(program, options, behind):
+        return reads, behind
+    return "", behind[1:] if program in _LANGUAGES else words[1:]
+
+
+def _loads(code: str) -> list[str]:
+    """The scripts that ``code`` runs by loading them. JavaScript may leave the ending away."""
+    named = _LOADED.findall(code)
+    modules = [*_IMPORTED_MODULES.findall(code), *(module for module, _ in named if module)]
+    paths = [path + end for _, path in named if path for end in ("", ".js", ".ts", ".rb")]
+    return [*(module.replace(".", "/") + ".py" for module in modules), *paths]
 
 
 #: PowerShell's commands that do no more: ``Get-Content``, ``Test-Path``.
@@ -862,7 +918,7 @@ def _is_a_handler(program: str) -> bool:
 
 def _is_known(program: str) -> bool:
     """Whether :func:`_run_by` can tell which script ``program`` runs, or that it runs none."""
-    runs = _INTERPRETERS | _RUNNERS | _SCRIPT_MODULES | _TEST_RUNNER_HEADS | _TEST_RUNNER_MODULES
+    runs = _LANGUAGES | _RUNNERS | _SCRIPT_MODULES | _TEST_RUNNER_HEADS | _TEST_RUNNER_MODULES
     return program in runs or _is_a_handler(program)
 
 
@@ -903,7 +959,7 @@ def _run_by(words: list[str], reads: str = "") -> tuple[list[str], bool]:
         rest = rest[1:]
     if program in _TEST_RUNNER_HEADS:
         return [] if _runs_no_test(words) else rest, True
-    if program not in _INTERPRETERS and program not in _SCRIPT_MODULES:
+    if program not in _LANGUAGES and program not in _SCRIPT_MODULES:
         inner = _handed_on(words)
         if inner != words:  # `xargs python ./x.py`
             rest = _run_by(inner)[0] if inner else []
@@ -924,9 +980,10 @@ def _run_by(words: list[str], reads: str = "") -> tuple[list[str], bool]:
         module = named.replace(".", "/")
         given = [] if _is_known(named.lower()) else behind[1:]
         return [f"{module}.py", f"{module}/__main__.py", *given], True
-    if (last == "-c" and program in _PYTHONS) or (not behind and program not in SHELLS):
-        modules = _IMPORTED_MODULES.findall(named or reads)
-        return [module.replace(".", "/") + ".py" for module in modules], True
+    if _is_given_code(program, options):
+        return [*_loads(named), *loaded], True
+    if _is_fed(program, options, behind):
+        return [*([] if program in SHELLS else _loads(reads)), *loaded], True
     # Of a shell's other options only long ones may take a value: `bash -e x`, `bash --rcfile y x`.
     valued = "--[^=]+" if program in SHELLS else "[-+][^=]+"
     if re.fullmatch(valued, last) and not _is_runnable_target(named):
@@ -2202,6 +2259,7 @@ class RecipeCursor:
         starts programs it reads what stands in quotes, which may be the name of one. ``rest`` came
         after ``command``."""
         found: list[tuple[Step, bool]] = []
+        room = MOST_ADDED
         lines = [without_texts(command)]
         given = [*steps(command, self._root or ""), *rest]
         said: dict[str | None, str | None] = {}  # what the command wrote into a file by now
@@ -2221,12 +2279,15 @@ class RecipeCursor:
             return text if _digest_of(now) in later else now
 
         def add(step: Step, ours: bool, within: tuple[str, ...], rest: list[Step]) -> None:
+            nonlocal room
             inner: list[tuple[Step, bool]] = []
             written = [self._at(path, step.folder) for path, _ in _writes(step)]
             said.update(dict.fromkeys(written, printed(step) or None))
             if not written:  # `bash <<E`, `cat <<E | bash`
                 lines.append(step.reads)
-            for name in _run_by(step.words)[0] if len(within) < 5 else []:
+            code, behind = _given_code(_handed_on(step.words) or step.words, step.reads)
+            starts = _starting(code)
+            for name in _run_by(step.words)[0] if len(within) < 5 and room > 0 else []:
                 place = self._at(name, step.folder)
                 if place is None or place in within or (text := text_of(place, rest)) is None:
                     continue
@@ -2235,10 +2296,15 @@ class RecipeCursor:
                     known = any(_same_file(script.path, place) for script in self._scripts)
                     lines.append(text)
                     inner += [(one, known) for one in run_by_a_step(step, text)]
+                    room -= len(inner)
                 else:
-                    in_quotes = _QUOTED.findall("\n".join(_starting(text)))
+                    starts = _starting(text)
+                    in_quotes = _QUOTED.findall("\n".join(starts))
                     step = step._replace(reads=" ".join([step.reads, *in_quotes]))
             found.append((step, ours))
+            if starts:  # what it is given may be what it starts: `python drive.py *.py`
+                names = [word for word in behind if set(".$*?[") & set(word)]
+                inner += [(Step([name], "open", step.folder), ours) for name in names]
             for one, known in inner:
                 add(one, known, within, rest)
 
@@ -2492,14 +2558,14 @@ class RecipeCursor:
             return False
         program = _program(words[0])
         anywhere = _program(step.words[0]) == "xargs" or _is_unsaid(program, known)
-        if program in _INTERPRETERS:
+        if program in _LANGUAGES:
             options, behind = _behind_options(words[1:], program)
             given = "".join(behind[:1])
             if _checks_only(program, options) or not _ASK_ABOUT_IT.isdisjoint(options):
                 return False
-            is_text = options[-1:] == ["-c"] or (step.reads and not behind)
-            if program not in SHELLS and is_text and not given.startswith("$"):
-                text = " ".join(_starting(given or step.reads))
+            code, _ = _given_code(words, step.reads)
+            if code and not code.startswith("$"):
+                text = " ".join(_starting(code))
             elif options[-1:] not in (["-c"], ["-m"]) and (
                 _is_unsaid(given, known) or not (given or step.reads)
             ):

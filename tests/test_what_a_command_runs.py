@@ -101,7 +101,7 @@ posix = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
         ("while a; do b; done", [], ["a", "b"]),
         ("case x in y) a;; esac", [], ["a"]),
         ("f() { a; }", [], ["a"]),
-        ("f() { a; }; f", ["f"], ["a"]),
+        ("f() { a; }; f b", [], ["a", "f b", "a"]),
         # text
         ("echo 'a; b' \"c && d\"", ["echo a; b c && d"], []),
         ("echo $(a; b) `c | d` <(e)", ["echo $(a; b) `c | d` <(e)"], ["a", "b", "c", "d", "e"]),
@@ -332,6 +332,27 @@ def test_the_exit_status_speaks_for_no_more_than_in_a_real_shell(tmp_path: Path)
         assert proven <= ended, lines[number]
         left_out = "\nthen " in lines[number] or re.search(r"\bset -e|bash -e", lines[number])
         assert proven == ended or left_out, lines[number]
+
+
+@pytest.mark.parametrize(
+    ("line", "words"),
+    [
+        ("bash -c 'a $1 ${2} $3' n x y", ["a", "x", "y", "$3"]),
+        ("bash -c 'a $1' x", ["a", "$1"]),
+        ('bash -c \'a "$1" "$@" "$*"\' n x \'y z\'', ["a", "x", "x", "y z", "x y z"]),
+        ("bash -c 'a --at=$1 \"--at=$2\"' n x y", ["a", "--at=x", "--at=y"]),
+        ("bash -c 'a --at=$1' n 'x y'", ["a", "--at=$1"]),
+        ("bash -c 'a ${1:-y}' n x", ["a", "${1:-y}"]),
+        ("bash -s x <<'E'\na $1\nE", ["a", "x"]),
+        ("bash -es -o pipefail -- x <<'E'\na $1\nE", ["a", "x"]),
+        # It may have changed them.
+        ("bash -c 'shift; a $1' n x y", ["a", "$1"]),
+        ("bash -c 'set -- y; a $1' n x", ["a", "$1"]),
+        ("bash -c 'set -e; a $1' n x", ["a", "x"]),
+    ],
+)
+def test_a_shell_text_gets_the_words_behind_it(line: str, words: list[str]) -> None:
+    assert [step.words for step in steps(line) if step.words[0] == "a"] == [words]
 
 
 @pytest.mark.parametrize(
@@ -759,6 +780,8 @@ def test_a_script_counts_if_the_shell_ran_it(command: str, ran: str, tmp_path: P
         ('cat > b.rs <<E\nCommand::new("bash").arg("a.sh").status();\nE\nrust-script b.rs', True),
         ('cat > B.java <<E\nnew ProcessBuilder("bash", "a.sh").start();\nE\njava B.java', True),
         ("bash <<'E'\ns=./a.sh\nx=$($s)\nE", True),
+        ("bash <<'E'\ngrep x a.sh\nE", False),
+        ("cat <<'E' | bash -s x\ngrep -q x ./a.sh\nE", False),
         ("cat > b <<'E'\nf() { x=$(bash \"$1\"); }\nf a.sh\nE\nbash b", True),
     ],
 )

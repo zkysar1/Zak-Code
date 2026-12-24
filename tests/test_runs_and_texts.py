@@ -9,6 +9,7 @@ ran.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 import random
 import re
@@ -19,8 +20,10 @@ from typing import Any
 
 import pytest
 
+from zakcode.agent import recipe, shell
 from zakcode.agent.loop import AgentLoop
 from zakcode.agent.recipe import RecipeCursor
+from zakcode.agent.shell import MOST_ADDED, Step, steps
 from zakcode.config import Settings
 from zakcode.events import AgentDone
 from zakcode.messages import Message, ToolResultBlock
@@ -667,10 +670,73 @@ def test_a_python_script_that_starts_another_leaves_a_doubt(turn: _Turn) -> None
     assert len(turn.asked) == 1
 
 
+@pytest.mark.parametrize(
+    "driver",
+    [
+        "import subprocess\nprint('next is ./a.py')\nsubprocess.run(['git', 'status'])\n",
+        "import subprocess\nsubprocess.run(['git', 'status', 'a.py'])\n",
+        "import a\n",
+    ],
+)
+def test_a_python_script_that_starts_something_else_leaves_none(turn: _Turn, driver: str) -> None:
+    """The harness runs a.py. A module that a script imports runs then as a script, too."""
+    turn.old("drive.py", driver)
+    reason, ran = turn.play(turn.write("a.py", turn.good()), turn.sh("python drive.py"))
+    assert (reason, ran) == ("completed", "aa" if "import a\n" in driver else "a")
+    assert not turn.asked
+
+
 def test_a_driver_that_was_written_in_the_same_command_is_read_too(turn: _Turn) -> None:
     driver = f"set -e\n{PYTHON} a.py\n"
     both = turn.sh(turn.here("a.py", turn.good()) + turn.here("go.sh", driver) + "bash go.sh")
     assert turn.play(both) == ("completed", "a")
+
+
+@pytest.mark.parametrize(
+    ("text", "command"),
+    [
+        ('exec "$@"', "bash go.sh python a.py"),
+        ('set -e\npython "$1"\necho "$1 is over"', "bash -u go.sh ./a.py more"),
+        ("python ${1} --at=$2", "bash -eo pipefail go.sh a.py 'x y'"),
+        ("python $*", "chmod +x go.sh && ./go.sh a.py x"),
+        ('python "$1"', "bash -s a.py < go.sh"),
+        ("", "bash -s a.py x <<'E'\nset -e\npython \"$1\"\necho $2\nE"),
+        ('python "$1"', "cat go.sh | bash -es -- a.py x"),
+        ('python "$2"', 'bash -c "$(cat go.sh)" name x a.py'),
+        ("python $1", "bash -c 'python $1' name a.py"),
+    ],
+)
+def test_a_shell_script_is_read_with_what_it_is_given(turn: _Turn, text: str, command: str) -> None:
+    turn.old("go.sh", turn.sh(f"#!/bin/bash\n{text}\n").arguments["command"])
+    known = "$(cat" not in command
+    ends = ("completed", "a") if known else ("recipe_stalled", "a")
+    assert turn.play(turn.write("a.py", turn.good()), turn.sh(command)) == ends
+    assert len(turn.asked) == (not known)
+    turn.log.unlink()
+    assert turn.play(turn.write("a.py", turn.quiet()), turn.sh(command)) == ("recipe_stalled", "a")
+
+
+def test_functions_that_call_the_next_one_twice_add_no_end_of_commands() -> None:
+    calls = "".join(f"f{at + 1}() {{ f{at}; f{at}; }}\n" for at in range(13))
+    found = steps(f"f0() {{ ./a.sh; }}\n{calls}f13; f13\n./b.sh")
+    assert len(found) < MOST_ADDED + 100  # and not 73,700
+    assert found[-1].words == ["./b.sh"]
+
+
+def test_scripts_that_start_the_next_one_many_times_are_not_all_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, then in itertools.pairwise("abcdef"):
+        (tmp_path / f"{name}.sh").write_text(f"bash {then}.sh\n" * 6, encoding="utf-8")
+    read = []
+
+    def run_by_a_step(step: Step, text: str) -> list[Step]:
+        read.append(text)
+        return shell.run_by_a_step(step, text)
+
+    monkeypatch.setattr(recipe, "run_by_a_step", run_by_a_step)
+    _observe(RecipeCursor(enabled=True, workspace_root=tmp_path), "touch a.sh; bash a.sh")
+    assert MOST_ADDED / 6 <= len(read) < MOST_ADDED / 6 + 5  # and not 1,555
 
 
 def test_a_driver_is_read_as_it_was_when_it_ran(turn: _Turn) -> None:
@@ -767,6 +833,28 @@ def test_a_failure_goes_with_the_text(turn: _Turn) -> None:
     assert "worked: yes" not in turn.asked[-1]
 
 
+def test_a_failure_stays_when_another_script_changes_the_text(turn: _Turn) -> None:
+    turn.old("fix.py", "open('a.py', 'a').write('# mended\\n')\n")
+    turn.says = "a.py worked: yes, it did all that it should"
+    run = turn.sh("python a.py 2>&1 | tail -5; python fix.py")
+    assert turn.play(turn.write("a.py", turn.loud()), run)[0] == "recipe_stalled"
+
+
+def test_a_failure_stays_with_the_copy_when_the_script_is_mended(turn: _Turn) -> None:
+    turn.says = "b.py worked: yes, it did all that it should"
+    failing = [turn.write(name, turn.loud()) for name in ("a.py", "b.py")]
+    mended = turn.write("a.py", turn.good()), turn.sh("python a.py")
+    run = turn.sh("python a.py 2>&1 | tail -5")
+    assert turn.play(failing, run, *mended)[0] == "recipe_stalled"
+
+
+def test_a_failure_stays_when_the_background_writes_no_new_text(turn: _Turn) -> None:
+    turn.says = "a.py worked: yes, it did all that it should"
+    line = "false && " + turn.here("a.py", turn.good())
+    calls = turn.sh("python a.py 2>&1 | tail -5"), turn.sh(line, run_in_background=True)
+    assert turn.play(turn.write("a.py", turn.loud()), *calls)[0] == "recipe_stalled"
+
+
 def test_a_failure_is_over_once_the_script_has_worked(turn: _Turn) -> None:
     turn.says = "b.py worked: yes, its mark is there"
     text = f"open('there').close()\n{turn.good()}"
@@ -781,6 +869,22 @@ def test_a_question_names_the_last_command_that_may_have_run_the_script(turn: _T
     calls = "python a.py; ls", LOOP.format("b.py") + "; ls"
     assert turn.play(*writes, *map(turn.sh, calls)) == ("recipe_stalled", "aa")
     assert "The last command that names it was `for f in b.py" in turn.asked[0]
+
+
+def test_an_answer_about_a_copy_goes_for_the_next_one(cursor: RecipeCursor, tmp_path: Path) -> None:
+    """The run before the first copy had lost its end, so that it counted for no copy."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "touch a.py")
+    _observe(cursor, "python3 a.py | tail -3")
+    assert not cursor.needs_verification()
+    (tmp_path / "a.py").rename(tmp_path / "b.py")
+    _observe(cursor, "mv a.py b.py")
+    assert cursor.needs_verification()
+    cursor.nudge()
+    cursor.take_answer("b.py worked: yes, x is 1")
+    (tmp_path / "b.py").rename(tmp_path / "c.py")
+    _observe(cursor, "mv b.py c.py")
+    assert not cursor.needs_verification()
 
 
 @pytest.mark.parametrize("says", ["a.py worked: yes, x is 1", "Everything is done."])
@@ -853,6 +957,15 @@ def _observe(cursor: RecipeCursor, command: str, output: str = "", **data: Any) 
     cursor.observe([call], [result])
 
 
+#: A Python text that runs a script by its path without a word for the interpreter,
+LOADS_IT = """import importlib.util as u
+spec = u.spec_from_file_location('a', 'a.py')
+spec.loader.exec_module(u.module_from_spec(spec))
+"""
+#: and one that starts a program.
+STARTS = "import subprocess, sys\nsubprocess.run([{}])\n"
+
+
 @pytest.fixture
 def cursor(tmp_path: Path) -> RecipeCursor:
     return RecipeCursor(enabled=True, workspace_root=tmp_path)
@@ -877,15 +990,116 @@ def cursor(tmp_path: Path) -> RecipeCursor:
         ("cat <<E | bash\nfor f in ./a.py; do $f; done\nE", True),
         ('run=(python3 a.py); "${run[@]}"', True),
         ("awk 'BEGIN { system(\"python3 a.py\") }'", True),
+        ("cat > go <<'E'\ns=./a.py\npython3 $s\nE\nfor f in g?; do sh $f; done", True),
+        # A text for another program than a shell: what it starts, and what it only names.
+        ("python3 -c \"import runpy; runpy.run_path('a.py')\"", True),
+        (f"python3 - <<E\n{LOADS_IT}E", True),
+        (f"cat > b.py <<E\n{LOADS_IT}E\npython3 b.py", True),
+        ("python3 - a.py <<E\n" + STARTS.format("sys.executable, sys.argv[1]") + "E", True),
+        ("python3 - b.py <<E\n" + STARTS.format("sys.executable, sys.argv[1]") + "E", False),
+        ("python3 - <<E\n" + STARTS.format("'ls', '-l'") + "print('a.py')\nE", False),
+        ("go() { python3 a.py; }\ncat > a.py <<'E'\nx = 2\nE\ngo", True),
+        # What a text that starts programs is given may be what it starts.
+        (
+            "f=a.py; python3 - a.py <<E\n" + STARTS.format("sys.executable, *sys.argv[1:]") + "E",
+            True,
+        ),
+        ("python3 - ?.py <<E\n" + STARTS.format("sys.executable, *sys.argv[1:]") + "E", True),
+        ("f=a.py; python3 - $f <<E\n" + STARTS.format("sys.executable, sys.argv[1]") + "E", True),
+        ("python3 - ?.sh <<E\n" + STARTS.format("sys.executable, *sys.argv[1:]") + "E", False),
+        ("python3 - ?.py <<E\n" + STARTS.format("'ls', *sys.argv[1:]") + "E", False),
+        (f"python3 -c '{STARTS.format('sys.executable, *sys.argv[1:]')}' ?.py", True),
+        ("python3 starts.py --all ?.py", True),
+        ("./starts.py ?.py", True),
+        ("python3 lists.py ?.py", False),
+        ("perl -e 'system(\"python3 a.py\")'", True),
+        ("perl -e 'print \"a.py\"'", False),
+        ("php -r 'echo \"a.py\";'", False),
+        ("perl -i -pe 's/x/y/' a.py", False),
+        ("node -e \"console.log(require('fs').readFileSync('a.py'))\"", False),
     ],
 )
 def test_a_program_that_only_names_a_script_leaves_no_doubt(
     cursor: RecipeCursor, tmp_path: Path, command: str, may_have: bool
 ) -> None:
+    for name, starts in (("starts", "sys.executable"), ("lists", "'ls'")):
+        driver = STARTS.format(f"{starts}, *sys.argv[1:]")
+        (tmp_path / f"{name}.py").write_text(f"#!/usr/bin/env python3\n{driver}", encoding="utf-8")
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     _observe(cursor, "cat > a.py <<'E'\nx = 1\nE")
     _observe(cursor, command)
     assert cursor.already_ran("a.py") is may_have
+
+
+@pytest.mark.parametrize("driver", ["starts.py", "./starts.py", "starts.sh"])
+def test_a_driver_that_starts_what_it_is_given_has_run_itself(
+    cursor: RecipeCursor, tmp_path: Path, driver: str
+) -> None:
+    """So the question is about the script that it was given, and a suite there proves nothing."""
+    first = "#!/usr/bin/env python3\n" if driver.endswith(".py") else "#!/bin/bash\n"
+    text = (
+        STARTS.format("sys.executable, *sys.argv[1:]") if ".py" in driver else 'python3 $x "$@"\n'
+    )
+    (tmp_path / driver).write_text(first + text, encoding="utf-8")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    command = (
+        driver
+        if driver.startswith("./")
+        else f"{'python3' if '.py' in driver else 'bash'} {driver}"
+    )
+    _observe(cursor, f"touch a.py {driver}")
+    _observe(cursor, f"{command} ?.py")
+    assert cursor.needs_verification()
+    assert cursor.nudge().startswith("a.py may have run")
+    _observe(cursor, f"{command} pytest", "3 passed in 0.10s")
+    assert cursor.needs_verification()
+
+
+@pytest.mark.parametrize(
+    ("command", "ran"),
+    [
+        # What stands behind the program is its argument.
+        ("python3 - a.py < b.py", None),
+        ("cat b.py | python3 - a.py", None),
+        ("python3 - a.py <<E\nprint(1)\nE", None),
+        ("python3 -uc 'print(1)' a.py", None),
+        ("node -p 'process.argv[1]' a.js", None),
+        ("node -e 'console.log(1)' a.js", None),
+        ("ruby -pi -e 'gsub(/x/, %q(y))' a.rb", None),
+        ("bash -s a.sh <<E\nls\nE", None),
+        ("perl -i -pe 's/x/y/' ./a.py", None),
+        ("php b.php ./a.sh", None),
+        ("bash -s <<E\necho 'import a' > b.py\nls ./a.py\nE", None),
+        ("go() { echo $1; }; go ./a.sh", None),
+        # The script is the program.
+        ("python3 - x < a.py", "a.py"),
+        ("cat a.py | python3 -u - x", "a.py"),
+        ("bash -es -- x < a.sh", "a.sh"),
+        ("ruby -rdate a.rb", "a.rb"),
+        ("node --enable-source-maps a.js", "a.js"),
+        # The program loads it.
+        ("python3 - <<E\nfrom a import f\nE", "a.py"),
+        ("python3 -c 'import importlib as i; i.import_module(\"a\")'", "a.py"),
+        ("node -e 'const a = require(\"./a\")'", "a.js"),
+        ("node --input-type=module - <<E\nimport a from './a.js'\nE", "a.js"),
+        ("node -r ./a.js -e 1", "a.js"),
+        ("tsx --eval 'import \"./a\"'", "a.ts"),
+        ("ruby -e 'load \"./a.rb\"'", "a.rb"),
+        ("ruby -ne 'BEGIN { require \"./a\" }' x", "a.rb"),
+        ("python3 -c '__import__(\"a\")'", "a.py"),
+    ],
+)
+def test_a_script_that_a_given_program_gets_has_not_run(
+    cursor: RecipeCursor, tmp_path: Path, command: str, ran: str | None
+) -> None:
+    """It counted, for its name stands where a script's does. The harness does not run it either:
+    it asks, as wherever the gate before ADR-0455 took it for run."""
+    name = ran or re.findall(r"a\.\w+", command)[-1]
+    (tmp_path / name).write_text("1\n", encoding="utf-8")
+    _observe(cursor, f"cat > {name} <<'E'\n1\nE")
+    _observe(cursor, command)
+    assert cursor.needs_verification() is (ran is None)
+    assert cursor.unrun_target() is None
 
 
 @pytest.mark.parametrize(
