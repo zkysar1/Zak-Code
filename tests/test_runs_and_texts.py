@@ -592,6 +592,27 @@ def test_nor_does_the_copy_of_an_earlier_one(turn: _Turn) -> None:
     assert "b.py may have run, but" in turn.asked[0]
 
 
+def test_the_copy_counts_if_one_of_the_runs_was_seen(turn: _Turn) -> None:
+    calls = turn.write("a.py", turn.good()), turn.sh("python a.py | tail -3; python a.py")
+    assert turn.play(*calls, turn.sh("cp a.py b.py")) == ("completed", "aa")
+
+
+@pytest.mark.parametrize("command", ["cp a.py b.py", "mv a.py b.py"])
+def test_what_may_have_run_may_have_done_so_by_its_new_name(turn: _Turn, command: str) -> None:
+    calls = turn.write("a.py", turn.good()), turn.sh(f"ls a.py | xargs python ; {command}")
+    assert turn.play(*calls) == ("recipe_stalled", "a")
+    assert "b.py may have run, but" in turn.asked[0]
+
+
+@pytest.mark.parametrize("command", ["python a.py", "./each a.py"])
+def test_one_question_covers_a_run_and_the_copy_behind_it(turn: _Turn, command: str) -> None:
+    """An older run of that text, which failed, is out of date for both."""
+    calls = turn.write("a.py", turn.loud()), turn.sh("python a.py")
+    assert turn.play(*calls, turn.sh(f"{command}; cp a.py b.py; true"))[0] == "recipe_stalled"
+    assert len(turn.asked) == 1
+    assert "a.py and b.py may have run, but" in turn.asked[0]
+
+
 def test_nor_does_an_old_file_with_the_same_text(turn: _Turn) -> None:
     turn.old("old.py", turn.quiet())
     calls = turn.write("a.py", turn.quiet()), turn.sh("python old.py || true")
@@ -768,10 +789,14 @@ def test_a_driver_is_read_as_it_was_when_it_ran(turn: _Turn) -> None:
     assert turn.play(turn.write("a.py", turn.good()), [ran, later]) == ("completed", "a")
 
 
-def test_a_driver_that_was_never_written_anew_is_read_as_it_is(turn: _Turn) -> None:
-    go = turn.write("go.sh", f"set -e\n{PYTHON} a.py\n")
+@pytest.mark.parametrize("in_one", [False, True])
+def test_a_driver_that_was_never_written_anew_is_read_as_it_is(turn: _Turn, in_one: bool) -> None:
+    go = f"set -e\n{PYTHON} a.py\n"
     line = "test -d nowhere && " + turn.here("go.sh", "true\n") + "bash go.sh"
-    assert turn.play(turn.write("a.py", turn.good()), go, turn.sh(line)) == ("completed", "a")
+    ran = [turn.sh(turn.here("go.sh", go) + line)]
+    if not in_one:
+        ran = [turn.write("go.sh", go), turn.sh(line)]
+    assert turn.play(turn.write("a.py", turn.good()), *ran) == ("completed", "a")
 
 
 @pytest.mark.parametrize(
@@ -790,6 +815,47 @@ def test_one_question_covers_all_that_one_command_ran(turn: _Turn, command: str,
     assert len(turn.asked) == 1
     assert "a.py and b.py may have run, but" in turn.asked[0]
     assert f"The last command that {how} them was `" in turn.asked[0]
+
+
+# ── a name that is put together ──────────────────────────────────────────────────
+
+
+def _starts_each(name: str) -> str:
+    """A Python text that starts the script ``name`` for each ``n``."""
+    return f"import subprocess, sys\nfor n in (1, 2):\n  subprocess.run([sys.executable, {name}])\n"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "for i in 1 2; do python s$i.py; done",
+        "for i in 1 2; do\n  python ./s${i}.py &\ndone\nwait",
+        "n=1; python s$n.py; n=2; python s$n.py",
+        "for i in {1..2}; do python s$i.py; done",
+        "i=1; while [ $i -le 2 ]; do python s$i.py; i=$((i+1)); done",
+        "for ((i=1; i<=2; i++)); do python s$i.py; done",
+        "go() { python s$1.py; }; go 1; go 2",
+        "printf '1\\n2\\n' | xargs -I% python s%.py",
+        "python - <<'E'\n" + _starts_each('f"s{n}.py"') + "E",
+        "cat > all.py <<'E'\n" + _starts_each('"s" + str(n) + ".py"') + "E\npython all.py",
+        "for f in all; do bash $f.sh; done",
+    ],
+)
+def test_scripts_whose_names_are_put_together_are_not_run_again(turn: _Turn, command: str) -> None:
+    turn.old("all.sh", turn.sh("for i in 1 2; do python s$i.py; done\n").arguments["command"])
+    writes = [turn.write(f"s{n}.py", turn.good(n)) for n in "12"]
+    reason, ran = turn.play(*writes, turn.sh(command))
+    assert (reason, sorted(ran)) == ("recipe_stalled", ["1", "2"])
+    assert len(turn.asked) == 1
+    assert "s1.py and s2.py may have run, but" in turn.asked[0]
+
+
+def test_one_that_it_does_not_mean_gets_its_run(turn: _Turn) -> None:
+    turn.says = "s1.py worked: yes, its mark is there\ns2.py worked: yes, so is this one"
+    writes = [turn.write(f"s{n}.py", turn.good(n)) for n in "123"]
+    calls = *writes, turn.sh("for i in 1 2; do python s$i.py; done")
+    assert turn.play(*calls) == ("completed", "123")
+    assert len(turn.asked) == 1
 
 
 # ── what the model says to a question ────────────────────────────────────────────
@@ -1037,6 +1103,8 @@ def cursor(tmp_path: Path) -> RecipeCursor:
         (f"python3 -c '{STARTS.format('sys.executable, *sys.argv[1:]')}' ?.py", True),
         ("python3 starts.py --all ?.py", True),
         ("./starts.py ?.py", True),
+        ("python3 starts.py a*", True),
+        ("x=$(ls a.py); python3 starts.py $x", True),
         ("python3 lists.py ?.py", False),
         ("perl -e 'system(\"python3 a.py\")'", True),
         ("perl -e 'print \"a.py\"'", False),
@@ -1055,6 +1123,85 @@ def test_a_program_that_only_names_a_script_leaves_no_doubt(
     _observe(cursor, "cat > a.py <<'E'\nx = 1\nE")
     _observe(cursor, command)
     assert cursor.already_ran("a.py") is may_have
+
+
+@pytest.mark.parametrize(
+    ("command", "may_have"),
+    [
+        # The command says what the variable holds,
+        ("for i in 1 2; do python3 s$i.py; done", "12"),
+        ("for i in \"1\" '2'\ndo python3 -u ./s${i}.py | tail -1\ndone", "12"),
+        ("for f in s1 s2; do $f.py; done", "12"),
+        ("n=1; python3 s$n.py", "1"),
+        ("x=1.py && python3 s$x; echo $x", "1"),
+        ("p=s; for i in 2 3; do python3 $p$i.py; done", "23"),
+        ("for i in 1 2; do ./run $i --fast; python3 s$i.py --at=$((i+1)); done", "12"),
+        ("for i in 1 2; do python3 other.py s$i.py; done", "12"),
+        ("bash <<'E'\nfor i in 1 2; do python3 s$i.py; done\nE", "12"),
+        ("for i in 4 5 6 7 8 9; do python3 s$i.py; done", ""),
+        ("cat > go <<'E'\nfor i in 1 4; do ./s$i.py; done\nE\n" + "bash go; " * 30, "1"),
+        ("for i in " + " ".join(map(str, range(1, 51))) + "; do python3 s$i.py; done", "123"),
+        # or nobody can tell: then it may be each that the rest of the name fits.
+        ("for i in " + " ".join(map(str, range(4, 60))) + "; do python3 s$i.py; done", "123"),
+        ("for a in 4 5 6 7 8 9 0 4; do for b in 4 5 6 7 8 9 0 4; do ./s$a$b.py; done; done", "123"),
+        ("for i in 1 \\\n 2; do python3 s$i.py; done", "123"),
+        ("i=1; python3 s$i.py; ((i++)); python3 s$i.py", "123"),
+        ("i=1; python3 s$i.py; i+=1; python3 s$i.py", "123"),
+        ("i=1; python3 s$i.py; let i++; python3 s$i.py", "123"),
+        ("i=1; python3 s$i.py; let 'i = 2'; python3 s$i.py", "123"),
+        ("i=1; python3 s$i.py; (( i = 2 )); python3 s$i.py", "123"),
+        ("i=1; python3 s$i.py; : $((++i)); python3 s$i.py", "123"),
+        ("i=1; python3 s$i.py; : $((i++)); python3 s$i.py", "123"),
+        ("i=3; python3 s$i.py; : $((i--)); python3 s$i.py", "123"),
+        ("i=1; python3 s$i.py; : $((i += 2)); python3 s$i.py", "123"),
+        ("i=1; while read i; do python3 s$i.py; done < list", "123"),
+        ("i=1; i=$(cat n); python3 s$i.py", "123"),
+        ("i=`cat n`; python3 s$i.py; i=1; python3 s$i.py", "123"),
+        ("for i in {1,3} 4; do python3 s$i.py; done", "123"),
+        ("for t in 1:a 2:b; do python3 s${t%:*}.py; done", "123"),
+        ("python3 s$(cat n).py; python3 t$(cat n).py", "123"),
+        ("python3 s`cat n`.py", "123"),
+        ("x=s$(cat n).py; $x", "123"),
+        ("for i in 4 5 6 7 8 9; do" + " python3 t$i.py;" * 400 + " python3 s$i.py; done", "123"),
+        ("cat list | xargs -I{} sh -c 'python3 s{}.py'", "123"),
+        ("xargs -n1 -I % sh -c './s%.py' < list", "123"),
+        ("python3 $x", "123"),
+        ("$x.py", "123"),
+        ("ls s1.py s3.py; $x", "13"),
+        ("ls s?.py; $x", "123"),
+        # Nobody looks at so many names one by one.
+        ("ls | xargs wc -l s1.py" + " x%d" * 300 % (*range(300),), "1"),
+        ("xargs python3 < list; ls s2.py", "2"),
+        ("python3 t$x.py; bash s$x.sh; ./t$x.py", ""),
+        ("for i in 1 2; do cat s$i.py; python3 -m py_compile s$i.py; ruff check s$i.py; done", ""),
+        ("for i in 1 2; do echo s$i.py; done; ls s$i.py | xargs wc -l", ""),
+        # The harness runs a test itself: it is made to be run again.
+        ("for i in 1 2; do pytest -q s$i.py; done", ""),
+        # So it is with what a program puts together.
+        ("python3 -c '" + _starts_each('f"s{n}.py"') + "'", "123"),
+        ("python3 -c '" + _starts_each('"s%d.py" % n') + "'", "123"),
+        ("python3 -c '" + _starts_each('"s%.1d.py" % n') + "'", "123"),
+        ("python3 -c '" + _starts_each('"s{}.py".format(n)') + "'", "123"),
+        ("python3 -c '" + _starts_each('str(n) + ".py"') + "'", "123"),
+        ("python3 -c '" + _starts_each('f"t{n}.py"') + "'", ""),
+        ("python3 -c '" + _starts_each('"-V"') + '  print(f"s{n}.py")\'', ""),
+        ("cat > b.py <<'E'\n" + _starts_each('f"s{n}.py"') + "E\npython3 b.py", "123"),
+        ("cat > b.py <<'E'\n" + _starts_each('f"t{n}.py"') + "E\npython3 b.py", ""),
+        ("node -e 'require(\"child_process\").execSync(`python3 s${n}.py`)'", "123"),
+        ("ruby -e '(1..2).each { |n| system(\"python3 s#{n}.py\") }'", "123"),
+        ("cat > b.pl <<'E'\nfor $n (1..2) { system(\"./s$n.py\"); }\nE\nperl b.pl", "123"),
+        ("cat > b.js <<'E'\nrequire('child_process').exec(`./s${n}.py`)\nE\nnode b.js", "123"),
+    ],
+)
+def test_a_command_may_have_run_what_it_puts_together(
+    cursor: RecipeCursor, tmp_path: Path, command: str, may_have: str
+) -> None:
+    for n in "123":
+        (tmp_path / f"s{n}.py").write_text(f"x = {n}\n", encoding="utf-8")
+        _observe(cursor, f"cat > s{n}.py <<'E'\nx = {n}\nE")
+    _observe(cursor, command)
+    assert "".join(n for n in "123" if cursor.already_ran(f"s{n}.py")) == may_have
+    assert cursor.needs_verification()
 
 
 @pytest.mark.parametrize("driver", ["starts.py", "./starts.py", "starts.sh"])

@@ -33,6 +33,8 @@ import fnmatch
 import functools
 import hashlib
 import importlib.util
+import itertools
+import math
 import os
 import posixpath
 import re
@@ -426,6 +428,14 @@ def _given_to(words: list[str]) -> list[str]:
     return behind_the_front(words[at:]) or words[at:]
 
 
+def _in_braces(words: list[str]) -> list[str]:
+    """``xargs -I{} sh {}`` for ``xargs -I% sh %``."""
+    given = _given_to(words)
+    own = words[: len(words) - len(given)]
+    named = re.search(r"\0-I\0?([^\0]+)", "\0".join(own))
+    return [*own, *(word.replace(named[1], "{}") for word in given)] if named else words
+
+
 def _tool(words: list[str]) -> str:
     """The program that does the work of a command: ``ruff`` for ``uv run ruff``, ``black`` for
     ``python -m black``."""
@@ -554,18 +564,67 @@ def _starting(text: str) -> list[str]:
     return [*lines, *(f"{module}{end}" for module in modules for end in (".py", "/__main__.py"))]
 
 
-def _known(line: str) -> set[str]:
-    """The variables that get each value they have in ``line`` in words that stand there:
-    ``f=./a.sh``, ``for f in *.sh``, but not ``f=$(ls)``."""
-    fills = [(match[1] or match[3], match[2] or match[4]) for match in _FILLS.finditer(line)]
-    unsaid = {name for name, value in fills if re.search(r"[$`]", value)}
-    return {name for name, _ in fills} - unsaid
+#: What gives a variable a value that nobody can tell: ``i++``, ``i+=1``, ``((i = 1))``, ``read i``.
+_CHANGES = re.compile(
+    r"\b(\w++)(?:\+\+|--| *+[-+*/%]=)|\+\+(\w++)"
+    r"|(?:(?<!\$)\(\(|\b(?:let|read)\b)([^;|&\n]*)"
+)
+#: A variable in a word: ``$i``, ``${i}``.
+_VARIABLE = re.compile(r"\$(?:(\w+)|\{(\w+)\})")
+#: No command is read for more values of its variables.
+_MOST_VALUES = 50
 
 
-def _is_unsaid(word: str, known: set[str]) -> bool:
-    """Whether nobody can tell what the shell makes of ``word``. It has ``known`` variables."""
-    word = re.sub(r"\$(\w+)", lambda m: "" if m[1] in known else "$", _in_plain(word))
-    return re.search(r"[$`{]", word) is not None
+def _learn(known: dict[str, list[str] | None], text: str) -> None:
+    """Add to ``known`` the values that ``text`` gives a variable in so many words: ``f=./a.sh``,
+    ``for f in *.sh``. It is None for one that gets another value too: ``f=$(ls)``, ``f++``."""
+    for match in _FILLS.finditer(text):
+        name, value = match[1] or match[3], match[2] or match[4]
+        words = value.split() if match[1] else re.split(r"[;&|)]", value)[:1]
+        held = known.setdefault(name, [])
+        if re.search(r"[$`\\]", value):
+            known[name] = None
+        elif held is not None:
+            held += (word.strip("\"'") for word in words)
+    for found in _CHANGES.findall(text):
+        known.update(dict.fromkeys(re.findall(r"\w+", " ".join(found))))
+
+
+def _filled(words: list[str], known: dict[str, list[str] | None], most: int) -> list[list[str]]:
+    """``words`` for each value of their variables: ``python3 step1.py`` and ``python3 step2.py``
+    for ``python3 step$i.py`` in ``for i in 1 2``. ``{}`` stands for what nobody can tell, and for
+    more values than ``most``."""
+    names = {match[1] or match[2] for word in words for match in _VARIABLE.finditer(word)}
+    values = {name: known.get(name) or ["{}"] for name in names}
+    if math.prod(map(len, values.values())) > most:
+        values = dict.fromkeys(names, ["{}"])
+
+    def fill(word: str, held: dict[str, str]) -> str:
+        return _VARIABLE.sub(lambda match: held[match[1] or match[2]], word)
+
+    every = itertools.product(*([(name, one) for one in values[name]] for name in names))
+    return [[fill(word, dict(held)) for word in words] for held in every] if names else []
+
+
+def _is_unsaid(word: str) -> bool:
+    """Whether nobody can tell what the shell makes of ``word``. For its variables there is
+    :func:`_filled`."""
+    return re.search(r"[$`{]", _VARIABLE.sub("", word)) is not None
+
+
+#: What stands in a name for what only a run can tell: ``$i``, ``${i}``, ``$(…)``, ``{i}``, ``%d``.
+_BLANK = re.compile(r"[$#]?\{[^{}\n]*\}|\$\([^()\n]*\)|\$\w+|%[\d.]*[a-z]")
+
+
+def _may_be_put_together(text: str, base: str) -> bool:
+    """Whether ``text`` makes a name out of parts that ``base`` may be: ``step$i.py``,
+    ``f"step{i}.py"``, ``"step" + i + ".py"``."""
+    ending = os.path.splitext(base)[1]
+    words = re.split(r"[\s'\"`=,;()<>|&]+", _BLANK.sub("*", text)) if ending in text else []
+    names = {_basename_any(word) for word in words if word.endswith(ending)}
+    return ending in names or any(
+        fnmatch.fnmatchcase(base, name) for name in names if not _PATTERN.isdisjoint(name)
+    )
 
 
 def _in_full(names: set[str]) -> set[str]:
@@ -602,6 +661,8 @@ def _may_run_from(words: list[str], names: set[str]) -> set[str]:
     doubt a program that nobody knows, such as the ``$line`` of a loop."""
     program, given = _tool(words), _handed_on(words)
     if _program(words[0]) in _GIVEN_MORE:
+        if len(names) * len(given) > 50_000:  # `xargs sh a b …`: to try each would take seconds
+            return names
         with_it = {name: [*(word.replace("{}", name) for word in given), name] for name in names}
         return {
             name
@@ -1596,7 +1657,7 @@ def _shell_write_targets(command: str) -> list[str]:
 
 
 #: What stands in quotes in a script.
-_QUOTED = re.compile(r"""["']([^"'\n]+)["']""")
+_QUOTED = re.compile(r"""["'`]([^"'`\n]+)["'`]""")
 #: With these an interpreter runs nothing.
 _ASK_ABOUT_IT = frozenset({"-V", "-h", "-v", "--help", "--version"})
 
@@ -1704,7 +1765,6 @@ def _is_for_a_shell(step: Step, place: str, text: str) -> bool:
     return (
         ext in (".sh", ".bash")
         or _program(step.words[0]) in _INTERPRETER_BY_EXT[".sh"]
-        or not {".", "source"}.isdisjoint(step.fronts)
         or (not _FOR_ANOTHER.match(text) if text.startswith("#!") else itself)
     )
 
@@ -1906,15 +1966,13 @@ class _Script:
 
 def _copy_of(script: _Script, path: str, text: str | None, born: int) -> _Script:
     """``script`` in another place. Its runs count there too if somebody saw how they ended."""
-    seen = [step for step in script.runs if not step.lost]
     return replace(
         script,
         path=path,
         text=text,
         born=born,
         verified_at=0 if script.unseen else script.verified_at,
-        runs=seen,
-        doubt=script.doubt or len(seen) < len(script.runs),
+        runs=[*script.runs],
     )
 
 
@@ -2149,8 +2207,11 @@ class RecipeCursor:
         words = [step.words for step, _ in found]
         folders = {folder for step, _ in found for folder in (step.folder, folder_behind(step))}
         before = self._now
-        in_line = functools.cache(functools.partial(_names_in, line))  # once for all its steps
-        known = _known(line)
+
+        @functools.cache  # once for all its steps
+        def in_line(base: str) -> tuple[set[str], bool]:
+            names, fits = _names_in(line, base)
+            return names, fits or _may_be_put_together(line, base)
 
         def named(base: str) -> set[str] | None:
             (names, fits), (others, fit) = in_line(base), _names_in(command, base)
@@ -2163,7 +2224,7 @@ class RecipeCursor:
                 if folder is None and over:
                     folder = self._written_in(folders, path, text)
                 self._write(path, folder, source, text, sure=sure, ours=ours, over=over)
-            self._note_a_run(step, in_line, known)
+            self._note_a_run(step, in_line)
         ran = [step for step, _ in found]
         self._follow(ran, line, before, named)
         self._now += 1  # when it was over, or left to itself
@@ -2209,12 +2270,9 @@ class RecipeCursor:
         for script in self._replaced:
             self._share(script)
 
-    def _note_a_run(
-        self, step: Step, in_line: Callable[[str], tuple[set[str], bool]], known: set[str]
-    ) -> None:
+    def _note_a_run(self, step: Step, in_line: Callable[[str], tuple[set[str], bool]]) -> None:
         """Mark the scripts that ``step`` runs or may run. ``in_line`` asks :func:`_names_in` of its
-        command, with the text of the scripts that it runs, and ``known`` are the variables whose
-        value stands there."""
+        command, with the text of the scripts that it runs."""
         tool = _tool(step.words)
         if _is_a_suite(step.words):
             self._tested_at = self._now
@@ -2243,7 +2301,7 @@ class RecipeCursor:
         for script in self._scripts:
             # What a step prints into a file is there once the step is over: it has not run that.
             earlier = max(script.born, script.ran_at) < self._now
-            if earlier and self._may_run(step, script, in_line, known):
+            if earlier and self._may_run(step, script, in_line):
                 script.ran_at, script.doubt = self._now, True
 
     def _follow(
@@ -2320,12 +2378,13 @@ class RecipeCursor:
         came after ``command``."""
         found: list[tuple[Step, bool]] = []
         room = MOST_ADDED
-        lines = [without_texts(command)]
+        lines: list[str] = []
+        known: dict[str, list[str] | None] = {}  # the values of the variables by now
         given = [*steps(command, self._root or ""), *rest]
         said: dict[str | None, str | None] = {}  # what the command wrote into a file by now
         tasks: list[Ran] = []
 
-        def text_of(place: str, rest: list[Step]) -> str | None:
+        def text_of(place: str, at: int) -> str | None:
             """What the script holds that is run now. The command may never have got as far as to
             write what it says (``false && cat > a.sh <<E``), or write it anew later."""
             text, now = said.get(place), _read(place)
@@ -2334,7 +2393,7 @@ class RecipeCursor:
                 return text or now
             later = [
                 _digest_of(_content(step) or "")
-                for step in rest
+                for step in given[at:]
                 for path, _ in _writes(step)
                 if self._at(path, step.folder) == place
             ]
@@ -2346,42 +2405,48 @@ class RecipeCursor:
             names = {_basename_any(script.path) for script in self._scripts}
             return {word for name in names for word in _names_in(text, name)[0]}
 
+        def read(text: str) -> None:
+            if text not in lines:
+                lines.append(text)
+                _learn(known, text)
+
         def add(
-            step: Step, ours: bool, within: tuple[str, ...], rest: list[Step], quiet: bool = False
+            step: Step, ours: bool, within: tuple[str, ...], at: int, quiet: bool = False
         ) -> None:
             nonlocal room
+            step = step._replace(words=_in_braces(step.words))
             inner: list[tuple[Step, bool]] = []
             written = [self._at(path, step.folder) for path, _ in _writes(step)]
             said.update(dict.fromkeys(written, printed(step) or None))
             if not written:  # `bash <<E`, `cat <<E | bash`
-                lines.append(step.reads)
+                read(step.reads)
             code, behind = _given_code(_handed_on(step.words) or step.words, step.reads)
             starts = _starting(code)
             unread: list[tuple[Step, bool]] = []
             for name in _run_by(step.words)[0]:
                 place = self._at(name, step.folder)
-                if place is None or place in within or (text := text_of(place, rest)) is None:
+                if place is None or place in within or (text := text_of(place, at)) is None:
                     continue
                 if len(within) >= 5 or room <= 0:  # it may run what it names
                     unread += [(Step([name], "open", step.folder), ours) for name in named_in(text)]
                     continue
                 within = (*within, place)
                 if _is_for_a_shell(step, place, text):
-                    known = any(_same_file(script.path, place) for script in self._scripts)
-                    lines.append(text)
-                    inner += [(one, known) for one in run_by_a_step(step, text)]
+                    own = any(_same_file(script.path, place) for script in self._scripts)
+                    read(text)
+                    inner += [(one, own) for one in run_by_a_step(step, text)]
                     room -= len(inner)
                 else:
                     starts = _starting(text)
                     in_quotes = _QUOTED.findall("\n".join(starts))
                     step = step._replace(reads=" ".join([step.reads, *in_quotes]))
-            read = functools.partial(text_of, rest=rest)
+            holds = functools.partial(text_of, at=at)
             # A task may start others, or itself.
-            if len(tasks) < 50 and (task := self._task(step, ended, read, quiet=quiet)):
+            if len(tasks) < 50 and (task := self._task(step, ended, holds, quiet=quiet)):
                 tasks.append(task)
                 quiet = quiet or task.quiet
                 for text, surely in task.commands:
-                    lines.append(text)
+                    read(text)
                     # It is only sure of a lost exit status if the runner tells that all went well.
                     status = ("proven" if step.lost else step.status) if surely else "open"
                     shell = step._replace(words=["sh"], folder=task.folder, status=status)
@@ -2391,15 +2456,20 @@ class RecipeCursor:
             if starts:  # what it is given may be what it starts: `python drive.py *.py`
                 names = [word for word in behind if set(".$*?[") & set(word)]
                 inner += [(Step([name], "open", step.folder), ours) for name in names]
-            for one, known in inner:
-                add(one, known, within, rest, quiet)
+            if not (_is_a_handler(_tool(step.words)) or _is_a_suite(step.words)):
+                for words in _filled(step.words, known, min(room, _MOST_VALUES)):
+                    inner.append((step._replace(words=words, status="open"), ours))
+                    room -= 1
+            for one, own in inner:
+                add(one, own, within, at, quiet)
 
+        read(without_texts(command))
         for i, step in enumerate(given[: len(given) - len(rest)]):
-            add(step, True, (), given[i + 1 :])
+            add(step, True, (), i + 1)
         return found, "\n".join(lines)
 
     def _task(
-        self, step: Step, ended: _Ended, read: Callable[[str], str | None], *, quiet: bool
+        self, step: Step, ended: _Ended, holds: Callable[[str], str | None], *, quiet: bool
     ) -> Ran | None:
         """What ``step`` ran if it starts a task: ``make x``. If it does so in a ``quiet`` one, it
         prints no command. Tests that it runs by their name, ``npm test``, are the suite, whatever
@@ -2410,7 +2480,7 @@ class RecipeCursor:
 
         def text_of(path: str) -> str | None:
             place = self._at(path, folder)
-            text = None if place is None else read(place)
+            text = None if place is None else holds(place)
             return "" if text is None and place and os.path.exists(place) else text
 
         words = [_program(words[0]), *words[1:]]
@@ -2648,26 +2718,28 @@ class RecipeCursor:
         return now is not None and says not in (None, now) and not self._is_new(path)
 
     def _may_run(
-        self,
-        step: Step,
-        script: _Script,
-        in_line: Callable[[str], tuple[set[str], bool]],
-        known: set[str],
+        self, step: Step, script: _Script, in_line: Callable[[str], tuple[set[str], bool]]
     ) -> bool:
         """Whether ``step`` may run ``script`` although it does not say so: in doubt, it does
         (ADR-0455).
 
-        Any program that names it may, unless it is known to run nothing that it names. So may one
-        that is named by a variable, and one that is given what it runs by a variable, a pipe or
-        ``xargs``: then the name may stand anywhere in the command (:meth:`_note_a_run`), unless the
-        command says what the variable holds. That, and a pattern, is followed (:meth:`_follow`).
+        Any program that names it may, unless it is known to run nothing that it names: also by a
+        name that it puts together, ``step$i.py`` say. So may one of which nobody can tell what it
+        is, or what it is given to run, or that gets it by a pipe or ``xargs``: then the name may
+        stand anywhere in the command (:meth:`_note_a_run`).
         """
+
+        def may_be_any(word: str) -> bool:
+            """``$f``, but not ``step$i.py``."""
+            return _is_unsaid(word) and not _is_runnable_target(word)
+
         words = _handed_on(step.words)
         text = " ".join([*step.words, step.reads])
+        unsaid = " ".join([*filter(_is_unsaid, step.words), step.reads])
         if not words or _is_a_handler(_tool(words)):
             return False
-        program = _program(words[0])
-        anywhere = _program(step.words[0]) == "xargs" or _is_unsaid(program, known)
+        program, base = _program(words[0]), _basename_any(script.path)
+        anywhere = _program(step.words[0]) == "xargs" or may_be_any(program)
         if program in _LANGUAGES:
             options, behind = _behind_options(words[1:], program)
             given = "".join(behind[:1])
@@ -2675,16 +2747,17 @@ class RecipeCursor:
                 return False
             code, _ = _given_code(words, step.reads)
             if code and not code.startswith("$"):
-                text = " ".join(_starting(code))
+                text = unsaid = " ".join(_starting(code))
             elif options[-1:] not in (["-c"], ["-m"]) and (
-                _is_unsaid(given, known) or not (given or step.reads)
+                may_be_any(given) or not (given or step.reads)
             ):
                 anywhere = True
                 if program in _INTERPRETER_BY_EXT[os.path.splitext(script.path)[1].lower()]:
                     return True
-        base = _basename_any(script.path)
         names = _names_in(text, base)[0] | (in_line(base)[0] if anywhere else set())
-        return any(script in self._meant(name, step.folder, sure=True) for name in names)
+        if any(script in self._meant(name, step.folder, sure=True) for name in names):
+            return True
+        return _may_be_put_together(unsaid, base) or (anywhere and in_line(base)[1])
 
     def _judge_background(self) -> list[_Sent]:
         """Ask how each command sent to the background stands, and return those that have ended.

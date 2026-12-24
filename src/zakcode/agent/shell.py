@@ -19,7 +19,7 @@ import posixpath
 import re
 import shlex
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Literal, NamedTuple
 
 #: What an exit status of 0 for the whole line says of one of its commands.
@@ -53,8 +53,6 @@ class Step(NamedTuple):
     ends_in: tuple[str, ...] = ()
     #: Whether it may run more than once, or never: in a loop, or in a function.
     again: bool = False
-    #: What stands in front of it, by name: ``env`` and ``timeout`` for ``env X=1 timeout 60 a``.
-    fronts: tuple[str, ...] = ()
     #: Whether another command holds it, and not the line itself: ``(a)``, ``$(a)``, ``bash <<E``.
     inside: bool = False
 
@@ -311,9 +309,21 @@ def _open(found: list[Step], proven: Status = "open") -> list[Step]:
     """``found`` with a command behind it that hides how it ended, or leaves what was proven at
     ``proven``. What runs apart still does."""
     return [
-        step if step.status == "apart" else step._replace(status=proven if step.proven else "open")
+        step
+        if step.status in ("apart", "open")
+        else step._replace(status=proven if step.proven else "open")
         for step in found
     ]
+
+
+def _in_turn(lists: Iterable[list[Step]]) -> list[Step]:
+    """The commands of ``lists``, which run one after the other and end as the last one does."""
+    found: list[Step] = []
+    last: list[Step] = []
+    for one in lists:
+        found += _open(last)
+        last = one
+    return found + last
 
 
 def _now(found: list[Step], status: Status) -> list[Step]:
@@ -349,11 +359,12 @@ def _untold(found: list[Step]) -> list[Step]:
 
 def _until(pending: _Pieces, closing: tuple[str, str] | None) -> list[Step]:
     """The lists up to ``closing``, which is taken too, and as for the exit status one list."""
-    found: list[Step] = []
+    lists: list[list[Step]] = []
     while pending:
-        found = _open(found) + _list(pending, outermost=closing is None)
+        lists.append(_list(pending, outermost=closing is None))
         if pending and pending.popleft() == closing:
             break
+    found = _in_turn(lists)
     while pending and pending[0][0] not in ("operator", "word"):  # `{ a; b; } > file`
         kind, text = pending.popleft()
         if kind == "filled":
@@ -426,12 +437,12 @@ def _and_or(pending: _Pieces) -> tuple[bool, list[Step]]:
     start = pending.folder  # of the last pipe
     found = last = _pipe(pending)
     one = bool(found) and not group
-    lost = False
+    lost, sure = False, all(map(_says_why, found))
     while _next_is(pending, "&&", "||"):
         one = False
         found = _untold(found)
         either = pending.popleft()[1] == "||"
-        sure, left = all(map(_says_why, found)), pending.folder
+        left = pending.folder
         if lost or (left != start and len(last) > 1):
             start = None
         start = pending.folder = start if either else left  # `cd a || b`: it is not in `a`
@@ -445,6 +456,7 @@ def _and_or(pending: _Pieces) -> tuple[bool, list[Step]]:
             found = _now(found, "told" if _echoed(other) else "hidden")
             pending.folder = left if left == pending.folder else None
         found += other if needed else _open(other)
+        sure = sure and all(map(_says_why, other))
     if lost:
         pending.folder = None
     return one, found
@@ -507,7 +519,7 @@ def _command(pending: _Pieces) -> list[Step]:
     if pending and pending[0][0] == "word" and pending[0][1] in _COMPOUNDS:
         return _compound(pending)
     given: dict[str, list[str]] = {"word": [], "input": [], "output": [], "script": []}
-    inner: list[Step] = []  # `x=$(a)`
+    filled: list[list[Step]] = []  # `x=$(a)`
     while pending and (pending[0][0] != "operator" or (given["word"] and _next_is(pending, "("))):
         kind, text = pending.popleft()
         if kind == "script":
@@ -516,7 +528,7 @@ def _command(pending: _Pieces) -> list[Step]:
         if kind != "operator":
             if kind != "filled":
                 given[kind].append(_bare(text))
-            inner = _open(inner) + _filled_in(text, pending.folder)
+            filled.append(_filled_in(text, pending.folder))
             continue
         _until(pending, ("operator", ")"))
         if pending and pending[0] == ("word", "{"):  # `f() { ...; }`
@@ -525,7 +537,7 @@ def _command(pending: _Pieces) -> list[Step]:
             pending.folder = folder
             pending.functions.update(dict.fromkeys(given["word"], found))
             return found
-    (fronts, words), writes = _front(given["word"]), given["output"]
+    words, writes, inner = behind_the_front(given["word"]), given["output"], _in_turn(filled)
     if not words:  # an assignment ends as what it is assigned did, and `> file` empties the file
         emptied = Step([":"], "proven", pending.folder)
         return _open(inner) + _writing([emptied], writes) if writes else inner
@@ -545,7 +557,7 @@ def _command(pending: _Pieces) -> list[Step]:
                 found = run_by_a_shell(words[: i + 1], line, pending.folder)
                 return _open(inner) + _writing(found, writes)
     words = _fed(words, given["input"])
-    found = [Step(words, "proven", pending.folder, (), script, fronts=tuple(fronts))]
+    found = [Step(words, "proven", pending.folder, (), script)]
     if script and _runs_what_it_reads(words):
         found += _run_by_reading(words, script, pending.folder)
     found = _open(inner) + _writing(found, writes)
@@ -572,15 +584,13 @@ def _run_by_reading(words: list[str], text: str, folder: str | None) -> list[Ste
     """The commands of ``text``, which the shell ``words`` reads. PowerShell may do so or not."""
     status: Status = "open" if _name(words[0]) in _POWERSHELLS else "proven"
     text = _with_arguments(text, _arguments(words))
-    return inside(run_by_a_shell(words, text, folder, status))
+    return run_by_a_shell(words, text, folder, status)
 
 
 def _filled_in(word: str, folder: str | None) -> list[Step]:
     """The commands whose output stands in ``word``. ``x=$(a)`` gives it a name."""
     name = re.match(r"(\w+)=", word)
-    found: list[Step] = []
-    for line in _substituted(word):
-        found = _open(found) + inside(steps(line, folder))
+    found = _in_turn(inside(steps(line, folder)) for line in _substituted(word))
     return _ending_in(found, [f"${name[1]}"]) if name else found
 
 
@@ -733,26 +743,19 @@ def _compound(pending: _Pieces) -> list[Step]:
 
 def behind_the_front(words: list[str]) -> list[str]:
     """The command that ``words`` run, without what stands in front of it."""
-    return _front(words)[1]
-
-
-def _front(words: list[str]) -> tuple[list[str], list[str]]:
-    """The names of what stands in front of the command that ``words`` run, and that command."""
-    fronts = []
     while words:
         names = [_name(word) for word in words[:2]]
         front = " ".join(names) if " ".join(names) in _FRONTS else names[0]
         if _ASSIGNMENT.fullmatch(words[0]):
             words = words[1:]
         elif front in _FRONTS and " ".join([front, *words[1:2]]) not in _NO_FRONTS:
-            fronts.append(front)
             words = words[len(front.split()) :]
             while words and words[0].startswith("-"):
                 words = words[2 if words[0] in _FRONTS[front] else 1 :]
             words = words[1:] if front == "timeout" else words  # how long
         else:
             break
-    return fronts, words
+    return words
 
 
 def _name(word: str) -> str:

@@ -115,6 +115,25 @@ async def test_run_in_background_returns_at_once_with_an_id_and_an_output_file(
     assert Path(record.output_file).read_text(encoding="utf-8").strip() == "finished"
 
 
+@pytest.mark.parametrize("background", [False, True])
+async def test_a_command_of_several_lines_without_a_space_runs_whole(
+    background: bool, tmp_path: Path
+) -> None:
+    """In Git Bash on Windows it arrived in pieces: none of it ran, and nothing said so."""
+    session, tasks = _tasks(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    res = await BashTool().execute(
+        {"command": ":>one\npwd>&2\necho>two", "run_in_background": background},
+        _ctx(work, tasks),
+    )
+    assert not res.is_error, res.output
+    for task in session.background_tasks if background else ():
+        await _settle(tasks, task)
+        assert tasks.status(task) == ("completed", 0)
+    assert sorted(path.name for path in work.iterdir()) == ["one", "two"]
+
+
 async def test_the_record_round_trips_through_the_session_store(tmp_path: Path) -> None:
     session, tasks = _tasks(tmp_path)
     task = await tasks.start("echo persisted", cwd=str(tmp_path))
