@@ -48,6 +48,8 @@ class Step(NamedTuple):
     reads: str = ""
     #: What stands in front of it, by name: ``env`` and ``timeout`` for ``env X=1 timeout 60 a``.
     fronts: tuple[str, ...] = ()
+    #: The commands behind it that what it prints goes through: ``tail -5`` for ``a | tail -5``.
+    into: tuple[tuple[str, ...], ...] = ()
 
     @property
     def proven(self) -> bool:
@@ -407,6 +409,8 @@ def _pipe(pending: _Pieces) -> list[Step]:
                 found += _run_by_reading(words, text, folder)
             elif one_file and (shell or _name(words[0]) in _READERS):  # as in `bash < a.sh`
                 found = [found[0]._replace(words=words + files)]
+        into = tuple(tuple(step.words) for step in found[:1])
+        given = [step._replace(into=step.into + into) for step in given]
         found = _now(given, "hidden") + found
         pending.folder = folder
     return _open(found) if turned else found

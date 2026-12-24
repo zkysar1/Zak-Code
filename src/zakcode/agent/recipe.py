@@ -30,15 +30,17 @@ happened.
 from __future__ import annotations
 
 import fnmatch
+import functools
 import hashlib
 import importlib.util
 import os
+import posixpath
 import re
 import shlex
 import shutil
 import sys
 import time
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
@@ -52,6 +54,7 @@ from zakcode.agent.shell import (
     steps,
     without_texts,
 )
+from zakcode.agent.tasks import Ran, runs_tasks, what_it_ran
 from zakcode.messages import ToolResultBlock
 from zakcode.providers.base import ToolCall
 
@@ -867,13 +870,26 @@ def _shown(found: list[Step], output: str) -> tuple[bool, bool]:
     first = next((at for at, step in enumerate(found) if _is_a_suite(step.words)), len(found))
     lines = _EXIT_CODE_LINE.sub("", output).splitlines()
     whole = its_end = True
-    for program, *rest in (step.words for step in found[first:] if not _is_a_suite(step.words)):
-        most = re.match(r"-(?:n ?)?(\d+)\b", " ".join(rest))
-        shorter = most is not None and len(lines) < int(most[1])
-        if program not in _HANDS_ON and not (shorter and program in ("head", "tail")):
+    for words in (step.words for step in found[first:] if not _is_a_suite(step.words)):
+        if not _hands_on_all(words, len(lines)):
             whole = False
-            its_end = its_end and (program == "tail" or "-last" in map(str.lower, rest))
+            its_end = its_end and (words[0] == "tail" or "-last" in map(str.lower, words))
     return whole, its_end
+
+
+def _is_shown(step: Step, output: str) -> bool:
+    """Whether all that ``step`` printed is in ``output``. Nobody waited for one that runs apart."""
+    if step.writes or step.status == "apart":
+        return False
+    lines = len(output.splitlines())
+    return all(_hands_on_all(words, lines) for words in step.into)
+
+
+def _hands_on_all(words: Sequence[str], lines: int) -> bool:
+    """Whether a command prints all that it is given, if that was ``lines`` lines."""
+    most = re.match(r"-(?:n ?)?(\d+)\b", " ".join(words[1:]))
+    shorter = most is not None and lines < int(most[1])
+    return words[0] in _HANDS_ON or (shorter and words[0] in ("head", "tail"))
 
 
 #: Options that NARROW a test run to a subset. ``-m`` is deliberately absent: as a pytest
@@ -1334,6 +1350,17 @@ class _Run(NamedTuple):
     alone: bool
 
 
+class _Ended(NamedTuple):
+    """How a command ended, as far as anybody told."""
+
+    output: str
+    #: Whether that is all that it printed, whether it ended without an error, and whether it has
+    #: ended at all.
+    whole: bool
+    well: bool
+    over: bool
+
+
 class _Sent(NamedTuple):
     """What a command that ends well can prove."""
 
@@ -1485,7 +1512,8 @@ class RecipeCursor:
         refusal = result.is_error and self.acceptance is None and _is_usage_refusal(output)
         broke_off = data.get("timed_out") or set(data) == {"command"}
         over = not data.get("background")  # else no file tells yet what the command did
-        found, line = self._steps(command, rest, over=over)
+        ended = _Ended(output, over and not cut, not result.is_error, over)
+        found, line = self._steps(command, rest, ended)
         if not found or (result.is_error and code is None and not broke_off and not refusal):
             return
         for script in self._scripts:
@@ -1570,12 +1598,12 @@ class RecipeCursor:
                 script.ran_at, script.doubt = self._now, True
 
     def _steps(
-        self, command: str, rest: list[Step], *, over: bool = True
+        self, command: str, rest: list[Step], ended: _Ended
     ) -> tuple[list[tuple[Step, bool]], str]:
-        """The commands of ``command``, and behind one that runs a shell script those of the script,
-        each with whether the turn wrote it. Then the text of all of them. Of any other script that
-        starts programs it reads what stands in quotes, which may be the name of one. ``rest`` came
-        after ``command``."""
+        """The commands of ``command``, and behind one that runs a shell script or a task those of
+        that, each with whether the turn wrote it. Then the text of all of them. Of any other script
+        that starts programs it reads what stands in quotes, which may be the name of one. ``rest``
+        came after ``command``."""
         found: list[tuple[Step, bool]] = []
         lines = [without_texts(command)]
         given = [*steps(command, self._root or ""), *rest]
@@ -1585,7 +1613,8 @@ class RecipeCursor:
             """What the script holds that is run now. The command may never have got as far as to
             write what it says (``false && cat > a.sh <<E``), or write it anew later."""
             text, now = said.get(place), _read(place)
-            if text is None or now is None or not over or _digest_of(text) == _digest_of(now):
+            same = text is None or now is None or _digest_of(text) == _digest_of(now)
+            if text is None or now is None or same or not ended.over:
                 return text or now
             later = [
                 _digest_of(_content(step) or "")
@@ -1595,8 +1624,11 @@ class RecipeCursor:
             ]
             return text if _digest_of(now) in later else now
 
-        def add(step: Step, ours: bool, within: tuple[str, ...], rest: list[Step]) -> None:
+        def add(
+            step: Step, ours: bool, within: tuple[str, ...], rest: list[Step], shown: bool
+        ) -> None:
             inner: list[tuple[Step, bool]] = []
+            shown = shown and _is_shown(step, ended.output)
             written = [self._at(path, step.folder) for path, _ in _writes(step)]
             said.update(dict.fromkeys(written, printed(step) or None))
             if not written:  # `bash <<E`, `cat <<E | bash`
@@ -1613,13 +1645,43 @@ class RecipeCursor:
                     inner += [(one, known) for one in ran]
                 elif _STARTS_PROGRAMS.search(text):
                     step = step._replace(reads=" ".join([step.reads, *_QUOTED.findall(text)]))
+            read = functools.partial(text_of, rest=rest)
+            if len(within) < 5 and (task := self._task(step, ended, read, shown=shown)):
+                within = (*within, "")
+                for text, surely in task.commands:
+                    lines.append(text)
+                    status = step.status if surely else "open"
+                    ran = run_by_a_shell(["sh"], text, task.folder, status)
+                    inner += [(one, False) for one in ran]
             found.append((step, ours))
             for one, known in inner:
-                add(one, known, within, rest)
+                add(one, known, within, rest, shown)
 
         for i, step in enumerate(given[: len(given) - len(rest)]):
-            add(step, True, (), given[i + 1 :])
+            add(step, True, (), given[i + 1 :], ended.whole)
         return found, "\n".join(lines)
+
+    def _task(
+        self, step: Step, ended: _Ended, read: Callable[[str], str | None], *, shown: bool
+    ) -> Ran | None:
+        """What ``step`` ran if it starts a task: ``make x``. Tests that it runs by their name,
+        ``npm test``, are the suite, whatever that is."""
+        folder, words = step.folder, _handed_on(step.words)
+        if folder is None or not words or _is_a_suite(words) or not runs_tasks(_program(words[0])):
+            return None
+
+        def text_of(path: str) -> str | None:
+            place = self._at(path, folder)
+            text = None if place is None else read(place)
+            return "" if text is None and place and os.path.exists(place) else text
+
+        words = [_program(words[0]), *words[1:]]
+        known = step.status in ("proven", "told")
+        ran = what_it_ran(words, ended.output, text_of, shown=shown, known=known, well=ended.well)
+        if ran is None:
+            return None
+        where = posixpath.normpath(posixpath.join(folder, ran.folder))
+        return ran._replace(folder="" if where == "." else where)
 
     def _at(self, path: str, folder: str | None) -> str | None:
         """Where ``path`` is for a command that runs in ``folder``, if that can be told."""
