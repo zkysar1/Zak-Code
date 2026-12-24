@@ -1142,9 +1142,13 @@ def test_an_answer_from_before_the_digest_is_no_digest(
     assert endings == ["stopped"]
 
 
+@pytest.mark.parametrize("step", [0.0, 0.25], ids=["clocks that flow", "clocks that jump"])
 def test_a_clock_that_is_set_back_does_not_lose_the_digest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: float
 ) -> None:
+    """Where clocks move in steps, each may be behind by nearly one: here the one that stamps the
+    answer, and the one that says how long the digest took."""
+
     class Clock(datetime):
         back = timedelta(0)
 
@@ -1152,14 +1156,26 @@ def test_a_clock_that_is_set_back_does_not_lose_the_digest(
         def now(cls, tz: tzinfo | None = None) -> Any:
             return datetime.now(tz) - cls.back
 
+    class Stamp(Clock):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Any:
+            return Clock.now(tz) - timedelta(seconds=step * 0.9)
+
+    def monotonic() -> float:
+        return time.monotonic() - (step * 0.9 if Clock.back else 0)
+
+    clocks = {**vars(time), "monotonic": monotonic}
+    if step:
+        clocks["get_clock_info"] = lambda _: SimpleNamespace(resolution=step)
     answers = _TimingAgent.astream_turn
 
     def set_back(self: _TimingAgent, text: str, **said: Any) -> AsyncIterator[AgentEvent]:
         Clock.back = timedelta(hours=1)
         return answers(self, text, **said)
 
-    monkeypatch.setattr("zakcode.messages.datetime", Clock)
+    monkeypatch.setattr("zakcode.messages.datetime", Stamp)
     monkeypatch.setattr("zakcode.server.app.datetime", Clock)
+    monkeypatch.setattr("zakcode.server.app.time", SimpleNamespace(**clocks))
     monkeypatch.setattr(_TimingAgent, "astream_turn", set_back)
     command, out = _sink_command(tmp_path)
     app, _, endings, _t0 = _build_bounded(

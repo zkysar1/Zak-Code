@@ -3642,8 +3642,10 @@ def create_app(
             logger.warning("consolidation turn exceeded its %.0fs reserve", budget)
         except Exception as exc:  # noqa: BLE001 — fail-open; see the docstring
             logger.warning("consolidation turn failed (%s: %s)", type(exc).__name__, exc)
-        # As each message says when it was made. The clock may have been set back meanwhile.
-        began = min(began, datetime.now(UTC) - timedelta(seconds=time.monotonic() - asked))
+        # As each message says when it was made. The clock may have been set back meanwhile, and
+        # each of the two clocks moves in steps: of 15.6 ms on Windows before Python 3.13.
+        step = time.get_clock_info("monotonic").resolution + time.get_clock_info("time").resolution
+        began = min(began, datetime.now(UTC) - timedelta(seconds=time.monotonic() - asked + step))
         return _digest_text(message, began.isoformat())
 
     def _digest_text(prompt: str, began: str) -> str:
