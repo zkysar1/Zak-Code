@@ -56,7 +56,7 @@ _RUNNERS = {
     "yarn": _BUN._replace(header=r"^yarn .*v1\."),
     "bun": _BUN,
     "deno": _Runner(("deno.json",), "tasks", r"Task \S+ ", quiet="q"),
-    "poe": _Runner(("pyproject.toml",), "tool.poe.tasks", "Poe [<=][=>] ", dry="dh", quiet="q"),
+    "poe": _Runner(("pyproject.toml",), "tool.poe.tasks", "Poe => ", dry="dh", quiet="q"),
 }
 _DRY = frozenset(
     {
@@ -105,34 +105,29 @@ class _Command(NamedTuple):
     """A command as it stands in a file of tasks."""
 
     text: str
-    #: Whether more words may come behind it, whether the runner prints it, whether it stops if the
-    #: command fails, and whether it runs each time that the task does.
-    open_end: bool = False
+    #: Whether the runner prints it, whether it stops if the command fails, and whether the command
+    #: runs each time that the task does.
     printed: bool = True
     stops: bool = True
     always: bool = True
 
-    def parts(self) -> list[str]:
-        """What stands around its variables."""
-        return [part.replace("$$", "$") for part in _FILLED_IN.split(self.text)]
-
     def printed_in(self, lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
-        """Those of ``lines`` that are the command, whatever its variables hold."""
-        first, *others = self.parts()
-        *middle, last = others or [""]
+        """Those of ``lines`` that are the command, whatever its variables hold and whatever words
+        come behind it."""
+        first, *others = _FILLED_IN.split(f"{self.text} ")
+        longest = max(first, *others, key=len)  # most lines do not hold it
 
         def fits(line: str) -> bool:
-            if not others:
-                return line == first or (self.open_end and line.startswith(first + " "))
-            at, end = len(first), len(line) - len(last)
-            for part in middle:
-                at = line.find(part, at, end)
+            at = len(first)
+            for part in others:
+                at = line.find(part, at)
                 if at < 0:
                     return False
                 at += len(part)
-            return at <= end and line.endswith(last)
+            return True
 
-        return [(at, line) for at, line in lines if line.startswith(first) and fits(line)]
+        near = [one for one in lines if longest in one[1] and one[1].startswith(first)]
+        return [one for one in near if fits(one[1])]
 
 
 class _Task(NamedTuple):
@@ -197,17 +192,19 @@ def what_it_ran(
     mute = runner.header != "" and not re.search(runner.header, output, re.MULTILINE)
     lines = _printed(runner, output)
     commands: list[tuple[int, str, bool]] = []
+    place = -1  # of the command before
     for name, sure in _reached(goals, tasks).items():
-        always = tasks[name].always or (name in goals and (runner.always or (shown and not idle)))
+        always = tasks[name].always or (name in goals and shown and not idle)
         if not always and not runner.always and not idle and "%" not in name:
             always = read(posixpath.join(folder, name)) is None  # `make` runs what is not there
         for one in tasks[name].commands:
             there = one.printed_in(lines)
-            commands += [(at, line, sure and one.stops and stops) for at, line in there]
+            for place, line in there:  # noqa: B007
+                commands.append((place, line.strip(), sure and one.stops and stops))
             unsaid = quiet or not one.printed or (mute and name in goals)
             if not there and (unsaid or _is_hidden_in(output, one)):
                 surely = sure and well and always and one.always and one.stops and stops
-                commands.append((len(output), _filled(one.text, values), surely))
+                commands.append((place, _filled(one.text, values), surely))
     commands.sort(key=lambda command: command[0])
     return Ran(folder, [(command, surely) for _, command, surely in commands])
 
@@ -265,44 +262,46 @@ def _joined(text: str) -> list[str]:
 
 
 def _printed(runner: _Runner, output: str) -> list[tuple[int, str]]:
-    """The lines of ``output`` that may be commands, each with its place."""
+    """The lines of ``output`` that may be commands, each with its place, and a blank behind it."""
     said = [(at, re.match(runner.prompt, line), line) for at, line in enumerate(_joined(output))]
-    return [(at, line[m.end() :]) for at, m, line in said if m and len(line) > m.end()]
+    return [(at, line[m.end() :] + " ") for at, m, line in said if m and len(line) > m.end()]
 
 
 def _is_hidden_in(output: str, command: _Command) -> bool:
     """Whether the line of ``command`` stands behind other output that had no line end."""
-    first = command.parts()[0].rstrip()
+    first = _FILLED_IN.split(command.text)[0].rstrip()
     return len(first) > 3 and re.search(r"[^\s>$]" + re.escape(first), output) is not None
 
 
 def _reached(goals: list[str], tasks: dict[str, _Task]) -> dict[str, bool]:
-    """The tasks that a runner told to run ``goals`` comes to, each with whether that is sure: those
-    that they need are. One that a command of theirs only names may be run, and any may if it is not
-    known what is needed."""
+    """The tasks that a runner told to run ``goals`` comes to, in that order, each with whether that
+    is sure: those that they need are. One that a command of theirs only names may be run, and any
+    may if it is not known what is needed."""
     reached: dict[str, bool] = {}
-    left = [(goal, True) for goal in goals]
+    patterns = [name.partition("%") for name in tasks if "%" in name]
+    left = [(goal, True, False) for goal in reversed(goals)]
     while left:
-        name, sure = left.pop()
-        found = [name] if name in tasks else [one for one in tasks if _fits(name, one)]
+        name, sure, ready = left.pop()
+        if ready:  # what it needs stands before it now
+            reached[name] = reached.pop(name)
+            continue
+        fits = (p for p in patterns if name.startswith(p[0]) and name.endswith(p[2]))
+        found = [name] if name in tasks else ["".join(p) for p in fits]
         if not found and ("$" in name or name in goals):
             found, sure = list(tasks), False
         for one in found:
             if one in reached and (reached[one] or not sure):
                 continue
             reached[one] = sure
-            left += [(need, sure) for need in tasks[one].needs]
             for text in (command.text for command in tasks[one].commands):
                 named = re.findall(r"[^\s'\",;()&|]+", text) if _RUN_TASKS.search(text) else []
                 named = [word.removeprefix("npm:") for word in named]
-                left += [(o, False) for o in tasks for w in named if fnmatch.fnmatchcase(o, w)]
+                left += [
+                    (o, False, False) for o in tasks for w in named if fnmatch.fnmatchcase(o, w)
+                ]
+            left.append((one, sure, True))
+            left += [(need, sure, False) for need in reversed(tasks[one].needs)]
     return reached
-
-
-def _fits(name: str, rule: str) -> bool:
-    """Whether ``rule`` is a pattern, ``out/%.txt``, that ``name`` fits."""
-    first, percent, last = rule.partition("%")
-    return percent != "" and name.startswith(first) and name.endswith(last)
 
 
 def _filled(text: str, values: dict[str, str]) -> str:
@@ -337,7 +336,7 @@ def _in_rules(text: str, values: dict[str, str], *, always: bool) -> dict[str, _
         marks = body[: len(body) - len(command)]
         if command.startswith("#!"):  # one that `just` runs as a whole
             silent, stops = True, False
-        elif command and not command.startswith("#"):
+        elif command:
             commands.append(
                 _Command(
                     command,
@@ -364,7 +363,7 @@ def _in_a_table(text: str, runner: _Runner) -> dict[str, _Task]:
     return {
         name: _Task(
             [f"pre{name}", f"post{name}", *(word for word in given if word in table)],
-            [_Command(word, open_end=True) for word in given if word not in table],
+            [_Command(word) for word in given if word not in table],
             always=name not in around,
         )
         for name, given in table.items()

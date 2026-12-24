@@ -1645,9 +1645,10 @@ class RecipeCursor:
                     inner += [(one, known) for one in ran]
                 elif _STARTS_PROGRAMS.search(text):
                     step = step._replace(reads=" ".join([step.reads, *_QUOTED.findall(text)]))
-            read = functools.partial(text_of, rest=rest)
-            if len(within) < 5 and (task := self._task(step, ended, read, shown=shown)):
-                within = (*within, "")
+            read, call = functools.partial(text_of, rest=rest), " ".join(step.words)
+            again = len(within) > 4 or call in within  # a task may start itself
+            if not again and (task := self._task(step, ended, read, shown=shown)):
+                within = (*within, call)
                 for text, surely in task.commands:
                     lines.append(text)
                     status = step.status if surely else "open"

@@ -24,7 +24,9 @@ _MAKEFILE = """
 URL = https://example.org
 PY ?= python3
 OUT := out/data.txt
-.PHONY: gen quiet both soft
+NAME = a
+FILE = $(NAME).py
+.PHONY: gen quiet both soft tests
 
 gen:
 	python3 a.py
@@ -36,8 +38,8 @@ quiet:
 	@$(PY) a.py
 var: ; $(PY) a.py --all $(ARGS)
 long:
-	python3 a.py --x \\
-		--y
+	python3 \\
+		a.py --x
 both: gen
 	echo both
 soft: silent
@@ -64,6 +66,23 @@ loop:
 	for t in gen lint; do $(MAKE) $$t; done
 paid:
 	echo $$HOME; python3 a.py
+mixed:
+	-$(MAKE) bad
+	python3 a.py
+bad:
+	false
+tests:
+	@python3 a.py
+twice:
+	@python3 $(FILE)
+say:
+	echo silent
+each:
+	for f in a.py b.py; do python3 $$f; done
+"""
+_MIXED = """make bad
+make[1]: *** [Makefile:55: bad] Error 1
+make: [Makefile:52: mixed] Error 2 (ignored)
 """
 _RAN = "python3 a.py\nfine\n"
 _BAD = "python3 a.py\nmake: *** [Makefile:8: gen] Error 3\n"
@@ -79,23 +98,26 @@ def _verdict(root: Path, files: dict[str, str], command: str, output: str, **dat
 
 
 def _after(
-    root: Path, files: dict[str, str], command: str, output: str, **data: object
+    root: Path,
+    files: dict[str, str],
+    command: str,
+    output: str,
+    leaves: str = "x = 1\n",
+    **data: object,
 ) -> RecipeCursor:
+    """The gate behind ``command``, which ``leaves`` that text in ``a.py``."""
     for path, text in {**files, "a.py": "x = 1\n"}.items():
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).write_text(text, encoding="utf-8")
     cursor = RecipeCursor(enabled=True, workspace_root=root)
-    code = data.setdefault("exit_code", 0)
     path = {"path": str(root / "a.py")}
-    for name, words, said, about in (
-        ("write_file", {**path, "content": "x = 1\n"}, "Wrote it", path),
-        ("bash", {"command": command}, output, data),
-    ):
-        call = ToolCall(id=name, name=name, arguments=dict(words))
-        failed = name == "bash" and bool(code)
-        cursor.observe(
-            [call], [ToolResultBlock(tool_use_id=name, output=said, is_error=failed, data=about)]
-        )
+    wrote = ToolCall(id="w", name="write_file", arguments={**path, "content": "x = 1\n"})
+    cursor.observe([wrote], [ToolResultBlock(tool_use_id="w", output="Wrote it", data=path)])
+    (root / "a.py").write_text(leaves, encoding="utf-8")
+    ran = ToolCall(id="b", name="bash", arguments={"command": command})
+    code = data.setdefault("exit_code", 0)
+    result = ToolResultBlock(tool_use_id="b", output=output, is_error=bool(code), data=data)
+    cursor.observe([ran], [result])
     return cursor
 
 
@@ -109,10 +131,16 @@ def _after(
         ("make lint gen", "echo linted a.py\nlinted a.py\n" + _RAN, "ran"),
         ("make -j 4 gen", _RAN, "ran"),
         ("make lint", "echo linted a.py\nlinted a.py\n", "did not"),
+        ("make lint PY=python", "echo linted a.py\nlinted a.py\n", "did not"),
+        ("make -j 4 lint", "echo linted a.py\nlinted a.py\n", "did not"),
+        ("make mixed", _MIXED + "python3 a.py\nfine\n", "ran"),
+        ("make mixed; echo $?", _MIXED + "python3 a.py\nfine\n0\n", "ran"),
+        ("make say", "echo silent\nsilent\n", "did not"),
         ("make both", _RAN + "echo both\nboth\n", "ran"),
         ("make var", "python3 a.py --all \nfine\n", "ran"),
         ("make var PY=python3.12 ARGS=-x", "python3.12 a.py --all -x\nfine\n", "ran"),
-        ("make long", "python3 a.py --x \\\n  --y\nfine\n", "ran"),
+        ("make long", "python3 \\\n\ta.py --x\nfine\n", "ran"),
+        ("/usr/bin/make gen", _RAN, "ran"),
         ("make paid", "echo $HOME; python3 a.py\n/root\nfine\n", "ran"),
         ("make out/data.txt", "python3 a.py > out/data.txt\n", "ran"),
         ("make data", "python3 a.py > out/data.txt\necho data\ndata\n", "ran"),
@@ -120,7 +148,10 @@ def _after(
         ("make x.csv", "python3 a.py x.csv\nfine\n", "ran"),
         # Its line is there, but behind it the runner went on, or is in doubt itself.
         ("make fix", "python3 a.py\nmake: [Makefile:22: fix] Error 3 (ignored)\n", "may have"),
+        ("make mixed gen || true", _MIXED + _BAD, "may have"),
         ("make -i gen", _RAN, "may have"),
+        ("make -is gen", "fine\n", "may have"),
+        ("make each", "for f in a.py b.py; do python3 $f; done\nfine\n", "may have"),
         ("make --ignore-errors gen", _RAN, "may have"),
         ("make gen; ls", _RAN + "a.py\n", "may have"),
         ("make any", _RAN + "echo any\nany\n", "may have"),
@@ -135,6 +166,9 @@ def _after(
         ("printf x; make data", "xpython3 a.py > out/data.txt\necho data\ndata\n", "may have"),
         # It runs these without a word.
         ("make quiet", "fine\n", "ran"),
+        ("make twice", "fine\n", "ran"),
+        ("make -s loop gen", "fine\nfine\n", "ran"),
+        ("make tests > log.txt", "", "ran"),
         ("make silent", "fine\n", "ran"),
         ("make silent", "make: 'silent' is up to date.\n", "may have"),
         ("make silent > log.txt", "", "ran"),
@@ -148,6 +182,7 @@ def _after(
         ("make --silent var", "fine\n", "ran"),
         ("make --quiet lint", "linted a.py\n", "did not"),
         ("make gen | tail -1", "fine\n", "ran"),
+        ("make gen | tail -1 | cat", "fine\n", "ran"),
         ("make gen &", "", "ran"),
         ("make var | tail -1", "fine\n", "ran"),
         ("make lint | tail -1", "linted a.py\n", "did not"),
@@ -165,6 +200,7 @@ def _after(
         ("make -C sub gen", "python3 ../a.py\nfine\n", "ran"),
         ("make -Otarget gen", _RAN, "ran"),
         ("make -Csub gen", "python3 ../a.py\nfine\n", "ran"),
+        ("make -Csub inner", "python3 ../a.py\nfine\n", "ran"),
         ("make --directory=sub gen", "python3 ../a.py\nfine\n", "ran"),
         ("cd sub && make gen", "python3 ../a.py\nfine\n", "ran"),
         ("make -f sub/Makefile gen", "python3 ../a.py\nfine\n", "may have"),  # not in `sub`
@@ -177,10 +213,11 @@ def _after(
 def test_make_prints_what_it_runs(tmp_path: Path, command: str, output: str, verdict: str) -> None:
     files = {
         "Makefile": _MAKEFILE,
-        "sub/Makefile": "gen:\n\tpython3 ../a.py\n",
+        "sub/Makefile": "gen inner:\n\tpython3 ../a.py\n",
         "sub/deep/x": "",
         "old": "",
         "docs/x": "",
+        "tests/x": "",
         "out/data.txt": "",
         "y.csv": "",
         "other.mk": "gen:\n\tpython3 a.py --other\n",
@@ -227,8 +264,11 @@ def test_a_makefile_can_leave_out_a_line_that_it_does_not_print(
     [("", "ran"), (".DEFAULT_GOAL := lint", "did not"), (".DEFAULT_GOAL = gen", "ran")],
 )
 def test_a_makefile_says_what_make_alone_does(tmp_path: Path, line: str, verdict: str) -> None:
-    files = {"Makefile": f"{line}\n.PHONY: gen lint\ngen:\n\t@python3 a.py\nlint:\n\t@echo ok\n"}
+    gen, lint = "gen:\n\t@python3 a.py\n", "lint:\n\t@echo ok\n"
+    files = {"Makefile": f"{line}\n.PHONY: gen lint\n{gen}{lint}"}
     assert _verdict(tmp_path, files, "make", "ok\n") == verdict
+    files = {"Makefile": f".PHONY: gen lint\n{lint}{gen}"}
+    assert _verdict(tmp_path, files, "make", "ok\n") == "did not"
 
 
 @pytest.mark.parametrize("silent", [".SILENT:", "MAKEFLAGS += -s"])
@@ -236,6 +276,20 @@ def test_a_makefile_that_prints_nothing_hides_a_line(tmp_path: Path, silent: str
     files = {"Makefile": f"{silent}\ngen: low\n\techo x\nlow:\n\tpython3 a.py\n"}
     assert _verdict(tmp_path, files, "make gen", "x\n") == "ran"
     assert _verdict(tmp_path, {**files, "low": ""}, "make gen", "x\n") == "may have"
+
+
+def test_what_is_cut_off_may_hold_the_line(tmp_path: Path) -> None:
+    said = "echo linted a.py\nlinted a.py\n"
+    for cut, verdict in ((True, "ran"), (False, "did not")):
+        files = {"Makefile": _MAKEFILE}
+        assert _verdict(tmp_path, files, "make lint gen", said, truncated=cut) == verdict
+
+
+def test_a_script_that_refused_its_words_says_nothing_of_the_next(tmp_path: Path) -> None:
+    files = {"Makefile": "gen:\n\tpython3 b.py\n\t@python3 a.py\n"}
+    usage = "usage: b.py [-h] x\nb.py: error: the following arguments are required: x\n"
+    said = f"python3 b.py\n{usage}make: *** [Makefile:2: gen] Error 2\n"
+    assert _verdict(tmp_path, files, "make gen", said, exit_code=2) == "may have"
 
 
 def test_a_command_that_failed_ran_what_make_printed(tmp_path: Path) -> None:
@@ -256,6 +310,7 @@ _SCRIPTS = {
     "check": "python3 a.py",
     "build": "python3 a.py",
     "lint": "echo linted a.py",
+    "var": "python3 $X a.py",
     "all": "npm run gen && npm run lint",
     "soft": "npm run gen || true",
     "pretwo": "python3 a.py",
@@ -275,6 +330,11 @@ _NPM = "\n> p@1.0.0 gen\n> python3 a.py\n\nfine\n"
         ("npm --prefix . run gen", _NPM, "ran"),
         ("cd src/deep && npm run gen", _NPM, "ran"),
         ("npm run gen -- --x 'a b'", _NPM.replace("a.py", "a.py --x a b"), "ran"),
+        ("npm run gen -- -w 3", _NPM.replace("a.py", "a.py -w 3"), "ran"),
+        ("npm run var -- -y", "\n> p var\n> python3 $X a.py -y\n\nfine\n", "may have"),
+        ("npm -f run gen", _NPM, "ran"),
+        ("npm.cmd run gen", _NPM, "ran"),
+        ("npm run -s lint gen", "linted a.py gen\n", "did not"),
         ("npm run -s gen", "fine\n", "ran"),
         ("npm run gen | tail -1", "fine\n", "ran"),
         ("npm run gen > log.txt 2>&1", "", "ran"),
@@ -292,6 +352,7 @@ _NPM = "\n> p@1.0.0 gen\n> python3 a.py\n\nfine\n"
         ("npm run two", "\n> p@1.0.0 two\n> echo two\n\ntwo\n", "did not"),
         ("npm run -s two", "two\n", "may have"),
         ("npm run both", "\n> p both\n> npm-run-all gen lint\n\n" + _NPM, "may have"),
+        ("npm run -s both", "fine\n", "may have"),
         ("npm run each", "[0] \n[0] > p@1.0.0 gen\n[0] > python3 a.py\n[0] \n", "may have"),
         ("npm run wild", "\n> p wild\n> run-p g*\n\n" + _NPM, "may have"),
         ("npm run lint", "\n> p@1.0.0 lint\n> echo linted a.py\n\nlinted a.py\n", "did not"),
@@ -334,6 +395,8 @@ low: quiet
     echo low
 lint:
     echo linted a.py
+say word:
+    echo {{word}}
 script:
     #!/usr/bin/env bash
     python3 a.py
@@ -343,6 +406,8 @@ here:
 [linux]
 here:
     @echo here
+last:
+    @python3 a.py
 """
 _POE = """
 [tool.poe.tasks]
@@ -351,7 +416,7 @@ lint = "echo linted a.py"
 both = ["lint", "gen"]
 long = { cmd = "python3 a.py --x", help = "Run it" }
 told = { cmd = "echo x", help = "python3 a.py" }
-some = { control = "x.py", switch = [{ case = 1, cmd = "echo 1" }, { cmd = "python3 a.py" }] }
+some = { control = "x", switch = [{ case = 1, cmd = "echo 1" }, { cmd = "python3 a.py" }] }
 steps = { sequence = [{ cmd = "echo x" }, { ref = "gen" }, { shell = "python3 b.py" }] }
 """
 
@@ -370,6 +435,8 @@ steps = { sequence = [{ cmd = "echo x" }, { ref = "gen" }, { shell = "python3 b.
         ("just lint", "echo linted a.py\nlinted a.py\n", "did not"),
         ("just script", "fine\n", "may have"),
         ("just here", "here\n", "may have"),
+        ("just last", "fine\n", "ran"),
+        ("just say hi", "echo hi\nhi\n", "did not"),
         ("cd sub/deep && just gen", "python3 a.py x\nfine\n", "ran"),
         ("cd sub && just -f ../justfile gen", "python3 a.py x\nfine\n", "ran"),
         ("just --justfile=justfile gen", "python3 a.py x\nfine\n", "ran"),
@@ -384,8 +451,9 @@ steps = { sequence = [{ cmd = "echo x" }, { ref = "gen" }, { shell = "python3 b.
         ("poe long", "Poe => python3 a.py --x\nfine\n", "ran"),
         ("poe lint", "Poe => echo linted a.py\nlinted a.py\n", "did not"),
         ("poe told", "Poe => echo x\nx\n", "did not"),
-        ("poe some", "Poe <= x.py\nPoe => echo 1\n1\n", "did not"),
-        ("poe some", "Poe <= x.py\nPoe => python3 a.py\nfine\n", "ran"),
+        ("poe -q told", "x\n", "did not"),
+        ("poe some", "Poe => echo 1\n1\n", "did not"),
+        ("poe some", "Poe => python3 a.py\nfine\n", "ran"),
         ("poe steps", "Poe => echo x\nx\nPoe => python3 a.py\nPoe => python3 b.py\n", "ran"),
         ("cd sub/deep && poe gen", "Poe => python3 a.py\nfine\n", "ran"),
         ("poe -d gen", "Poe => python3 a.py\n", "did not"),
@@ -429,9 +497,31 @@ def test_a_task_in_a_script_and_a_file_that_the_command_writes(tmp_path: Path) -
 
 
 def test_a_task_that_runs_itself_ends(tmp_path: Path) -> None:
-    scripts = {"gen": "npm run gen && npm run gen && npm run low", "low": "npm run gen"}
+    scripts = {name: " && ".join(f"npm run {other}" for other in "abcdefgh") for name in "abcdefgh"}
     files = {"package.json": json.dumps({"scripts": scripts})}
-    assert _verdict(tmp_path, files, "npm run gen", "") == "did not"
+    assert _verdict(tmp_path, files, "npm run a > log.txt", "") == "did not"
+
+
+@pytest.mark.parametrize(
+    ("makefile", "output"),
+    [
+        ("all: one two\none:\n\t{0}\ntwo:\n\t{1}\n", "{0}\n{1}\n"),
+        ("all: one two\none:\n\t@{0}\ntwo:\n\t@{1}\n", ""),
+        ("all: one\n\t@{1}\none:\n\t@{0}\n", ""),
+        ("all:\n\t{0}\n\t@{1}\n", "{0}\n"),
+        ("all:\n\t@{0}\n\t{1}\n", "{1}\n"),
+        ("all: two one\none:\n\t{0}\ntwo: one\n\t{1}\n", "{0}\n{1}\n"),
+    ],
+)
+def test_the_commands_stand_in_the_order_in_which_they_ran(
+    tmp_path: Path, makefile: str, output: str
+) -> None:
+    """A copy behind the run is another script. One in front of it is the script that ran."""
+    change, run = "cp b.py a.py", "python3 a.py"
+    for i, (*order, ran) in enumerate(((change, run, True), (run, change, False))):
+        files = {"Makefile": makefile.format(*order), "b.py": "y = 2\n"}
+        cursor = _after(tmp_path / str(i), files, "make", output.format(*order), leaves="y = 2\n")
+        assert cursor.verified is ran
 
 
 @pytest.mark.parametrize(
