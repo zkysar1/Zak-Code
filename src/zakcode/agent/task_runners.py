@@ -111,23 +111,22 @@ class _Command(NamedTuple):
     stops: bool = True
     always: bool = True
 
-    def printed_in(self, lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    def printed_in(
+        self, lines: list[tuple[int, str]], values: dict[str, str]
+    ) -> list[tuple[int, str]]:
         """Those of ``lines`` that are the command, whatever its variables hold and whatever words
-        come behind it."""
-        first, *others = _FILLED_IN.split(f"{self.text} ")
-        longest = max(first, *others, key=len)  # most lines do not hold it
-
-        def fits(line: str) -> bool:
-            at = len(first)
-            for part in others:
-                at = line.find(part, at)
-                if at < 0:
-                    return False
-                at += len(part)
-            return True
-
-        near = [one for one in lines if longest in one[1] and one[1].startswith(first)]
-        return [one for one in near if fits(one[1])]
+        come behind it. For ``$(PY) $(FILE)`` any would do, so there it is with their ``values``."""
+        text = f"{self.text} "
+        if not _FILLED_IN.sub("", text).strip():
+            text = _filled(text, values)
+        first, *others = _FILLED_IN.split(text)
+        longest = max(first, *others, key=len)
+        near = [one for one in lines if longest in one[1]]  # few, so the rest takes no time
+        return [
+            one
+            for one in near
+            if one[1].startswith(first) and all(part in one[1] for part in others)
+        ]
 
 
 class _Task(NamedTuple):
@@ -198,8 +197,8 @@ def what_it_ran(
         if not always and not runner.always and not idle and "%" not in name:
             always = read(posixpath.join(folder, name)) is None  # `make` runs what is not there
         for one in tasks[name].commands:
-            there = one.printed_in(lines)
-            for place, line in there:  # noqa: B007
+            there = one.printed_in(lines, values)
+            for place, line in there:
                 commands.append((place, line.strip(), sure and one.stops and stops))
             unsaid = quiet or not one.printed or (mute and name in goals)
             if not there and (unsaid or _is_hidden_in(output, one)):

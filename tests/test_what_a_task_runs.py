@@ -12,11 +12,14 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from tests.test_runs_and_texts import _Turn
+from zakcode.agent import recipe
 from zakcode.agent.recipe import RecipeCursor
+from zakcode.agent.task_runners import Ran, what_it_ran
 from zakcode.messages import ToolResultBlock
 from zakcode.providers.base import ToolCall
 
@@ -78,6 +81,15 @@ twice:
 alike:
 	@$(PY) a.py $(ARGS) --all
 	python3 b.py --all
+near:
+	@python3 a.py
+	python3 a.pyw
+only:
+	$(PY) $(FILE)
+hushed:
+	@$(PY) $(FILE)
+named:
+	@X=./a.py; $$X
 say:
 	echo silent
 each:
@@ -171,6 +183,10 @@ def _after(
         ("make quiet", "fine\n", "ran"),
         ("make twice", "fine\n", "ran"),
         ("make alike", "fine\npython3 b.py --all\n", "ran"),
+        ("make near", "fine\npython3 a.pyw\n", "ran"),
+        ("make only", _RAN, "ran"),
+        ("make hushed", "all is well\n", "ran"),
+        ("make named", "fine\n", "may have"),
         ("make -s loop gen", "fine\nfine\n", "ran"),
         ("make tests > log.txt", "", "ran"),
         ("make silent", "fine\n", "ran"),
@@ -500,15 +516,25 @@ def test_a_task_in_a_script_and_a_file_that_the_command_writes(tmp_path: Path) -
         assert _verdict(tmp_path, {"Makefile": makefile}, command, _RAN) == "ran"
 
 
-def test_a_task_that_runs_itself_ends(tmp_path: Path) -> None:
+def test_a_task_that_runs_itself_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    read = []
+
+    def count(*args: Any, **asked: Any) -> Ran | None:
+        read.append(args)
+        return what_it_ran(*args, **asked)
+
+    monkeypatch.setattr(recipe, "what_it_ran", count)
     scripts = {name: " && ".join(f"npm run {other}" for other in "abcdefgh") for name in "abcdefgh"}
     files = {"package.json": json.dumps({"scripts": scripts})}
     assert _verdict(tmp_path, files, "npm run a > log.txt", "") == "did not"
+    assert len(read) == 50
 
 
 @pytest.mark.parametrize(
     ("makefile", "output"),
     [
+        ("one:\n\t@{0}\ntwo:\n\t@{1}\n.DEFAULT_GOAL = one two\n", ""),
+        ("all:\n\t$(MAKE) low\n\t{1}\nlow:\n\t{0}\n", "make low\n{0}\n{1}\n"),
         ("all: one two\none:\n\t{0}\ntwo:\n\t{1}\n", "{0}\n{1}\n"),
         ("all: one two\none:\n\t@{0}\ntwo:\n\t@{1}\n", ""),
         ("all: one\n\t@{1}\none:\n\t@{0}\n", ""),
@@ -526,6 +552,14 @@ def test_the_commands_stand_in_the_order_in_which_they_ran(
         files = {"Makefile": makefile.format(*order), "b.py": "y = 2\n"}
         cursor = _after(tmp_path / str(i), files, "make", output.format(*order), leaves="y = 2\n")
         assert cursor.verified is ran
+
+
+def test_two_tasks_can_hold_the_same_command(tmp_path: Path) -> None:
+    run, change = "python3 a.py", "cp b.py a.py"
+    makefile = f"all: one two\none:\n\t{run}\n\t{change}\ntwo:\n\t{run}\n"
+    said = f"{run}\n{change}\n{run}\n"
+    files = {"Makefile": makefile, "b.py": "y = 2\n"}
+    assert _after(tmp_path, files, "make", said, leaves="y = 2\n").verified
 
 
 @pytest.mark.parametrize(

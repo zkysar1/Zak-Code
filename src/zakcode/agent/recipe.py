@@ -1620,6 +1620,7 @@ class RecipeCursor:
         lines = [without_texts(command)]
         given = [*steps(command, self._root or ""), *rest]
         said: dict[str | None, str | None] = {}  # what the command wrote into a file by now
+        tasks: list[Ran] = []
 
         def text_of(place: str, rest: list[Step]) -> str | None:
             """What the script holds that is run now. The command may never have got as far as to
@@ -1657,10 +1658,10 @@ class RecipeCursor:
                     inner += [(one, known) for one in ran]
                 elif _STARTS_PROGRAMS.search(text):
                     step = step._replace(reads=" ".join([step.reads, *_QUOTED.findall(text)]))
-            read, call = functools.partial(text_of, rest=rest), " ".join(step.words)
-            again = len(within) > 4 or call in within  # a task may start itself
-            if not again and (task := self._task(step, ended, read, shown=shown)):
-                within = (*within, call)
+            read = functools.partial(text_of, rest=rest)
+            # A task may start others, or itself.
+            if len(tasks) < 50 and (task := self._task(step, ended, read, shown=shown)):
+                tasks.append(task)
                 for text, surely in task.commands:
                     lines.append(text)
                     status = step.status if surely else "open"
