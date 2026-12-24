@@ -2266,25 +2266,41 @@ def _asked(command: str, **kw: Any) -> RecipeCursor:
 @pytest.mark.parametrize(
     ("reply", "settled"),
     [
-        ("edit.py worked: log.txt has the line", True),
-        ("I looked.\n\n- **`edit.py` worked:** log.txt has the line", True),
-        ("`./sub/edit.py` worked. It printed 3", True),
-        ("edit.py worked：输出了 3", True),
-        ("```\nprint(3)\n```\nedit.py worked: it printed 3", True),
+        ("edit.py worked: yes, log.txt has the line", True),
+        ("I looked.\n\n- **`edit.py` worked:** yes, `log.txt` has the line", True),
+        ("`./sub/edit.py` worked. Yes: it printed 3", True),
+        ("edit.py worked：yes，输出了 3", True),
+        ("```\nprint(3)\n```\nedit.py worked: yes, it printed 3", True),
+        ("> a quotation\n\nedit.py worked: yes, it printed 3", True),
+        # It says that the script did not work, or leaves it open.
+        ("edit.py worked: no, it raised KeyError: 'name'", False),
+        ("edit.py worked: not verified", False),
+        ("edit.py worked: it did not", False),
+        ("edit.py worked: nein", False),
+        ("edit.py worked: ?", False),
+        ("edit.py worked: yesterday it did", False),
+        ("edit.py did not work: yes, it printed an error", False),
         # Quoted, from a file or a page say, or the question's own words.
-        ("log.txt says:\n```\nedit.py worked: yes\n```\nI did not check.", False),
-        ("~~~text\nedit.py worked: yes", False),
-        ("The page says\n> edit.py worked: yes", False),
-        ("The note reads 'edit.py worked: yes'", False),
-        ("You ask for\n`edit.py worked: ` and then what shows it.", False),
+        ("log.txt says:\n```\nedit.py worked: yes, 3\n```\nI did not check.", False),
+        ("~~~text\nedit.py worked: yes, 3", False),
+        ("````\n```\nedit.py worked: yes, 3\n````", False),
+        ("```\n~~~\nedit.py worked: yes, 3\n```", False),
+        ("The page says:\n\n    edit.py worked: yes, 3", False),
+        ("The page says:\n\n\tedit.py worked: yes, 3", False),
+        ("The page says\n> edit.py worked: yes, 3", False),
+        ("The page says\n> this:\nedit.py worked: yes, 3", False),
+        ("The note reads 'edit.py worked: yes, 3'", False),
+        ("<!--\nedit.py worked: yes, 3\n-->\nI did not check.", False),
+        ("<think>\nedit.py worked: yes, 3\n</think>\nIt failed.", False),
+        ("You ask for\n`edit.py worked: yes, ` and then what shows it.", False),
         # A reply that does not answer, says no more than that, or speaks of another script.
         ("Everything is done.", False),
-        ("The script worked: it printed 3", False),
-        ("edit.py worked:", False),
+        ("The script worked: yes, it printed 3", False),
+        ("edit.py worked: it printed 3", False),
+        ("edit.py worked: yes", False),
         ("edit.py worked", False),
-        ("edit.py did not work: it printed an error", False),
-        ("I cannot say whether edit.py worked: it printed nothing", False),
-        ("old-edit.py worked: it printed 3", False),
+        ("I cannot say whether edit.py worked: yes, it printed", False),
+        ("old-edit.py worked: yes, it printed 3", False),
         ("", False),
     ],
 )
@@ -2297,7 +2313,7 @@ def test_an_answer_settles_a_script_only_in_the_form_the_question_names(
 
 
 def test_an_answer_does_not_settle_what_failed_or_must_print_or_was_not_asked() -> None:
-    answer = "edit.py worked: it printed 3"
+    answer = "edit.py worked: yes, it printed 3"
     failed = _asked("python3 edit.py", is_error=True, exit_code=2)
     must_print = _asked("python3 edit.py; echo done", exit_code=0, acceptance="42")
     unasked = RecipeCursor(enabled=True)
@@ -2310,8 +2326,52 @@ def test_an_answer_does_not_settle_what_failed_or_must_print_or_was_not_asked() 
         assert cursor.needs_verification() is True
 
 
+@pytest.mark.parametrize(
+    ("then", "settled"),
+    [
+        # These end well and may not have run the script, so its failure stands.
+        ("mypy edit.py", False),
+        ("python3 -m mypy edit.py; echo done", False),
+        ("find . -name edit.py", False),
+        ("python3 -c \"import ast; ast.parse(open('edit.py').read())\"", False),
+        ("for i in 1; do ./edit.py; done", False),
+        ("python3 edit.py; echo done", False),
+        # The first proves it; the second writes it anew before a run that may be one.
+        ("python3 edit.py", True),
+        ("touch edit.py\nfor i in 1; do ./edit.py; done", True),
+    ],
+)
+@pytest.mark.parametrize("background", [False, True])
+def test_a_failure_stands_until_a_run_proves_the_script_or_it_is_written_anew(
+    then: str, settled: bool, background: bool
+) -> None:
+    if background:
+        cursor = _in_background("python3 edit.py", [("completed", 2, "")])
+        assert cursor.needs_verification() is True
+    else:
+        cursor = _asked("python3 edit.py", is_error=True, exit_code=2)
+    _observe(cursor, then, exit_code=0)
+    if cursor.needs_verification():
+        cursor.nudge()
+    cursor.take_answer("edit.py worked: yes, it printed 3")
+    assert cursor.needs_verification() is not settled
+
+
+@pytest.mark.parametrize(("code", "settled"), [(0, True), (None, False)])
+def test_an_answer_needs_an_ending_that_is_known(code: int | None, settled: bool) -> None:
+    cursor = _asked("python3 edit.py; echo done", exit_code=code)
+    cursor.take_answer("edit.py worked: yes, it printed 3")
+    assert cursor.needs_verification() is not settled
+
+
+def test_an_answer_settles_a_script_that_only_the_older_rule_saw_run() -> None:
+    cursor = _asked("bash <<'E'\npython3 edit.py\nE", exit_code=0)
+    cursor.take_answer("edit.py worked: yes, it printed 3")
+    assert cursor.needs_verification() is False
+
+
 def test_the_question_names_the_answer_only_where_it_can_count() -> None:
-    form = "`edit.py worked: `"
+    form = "`edit.py worked: yes, `"
     for code, named in ((0, True), (2, False)):
         cursor = RecipeCursor(enabled=True)
         _observe(cursor, "touch edit.py")
@@ -2323,7 +2383,8 @@ def test_the_question_names_the_answer_only_where_it_can_count() -> None:
 @pytest.mark.parametrize(
     ("answer", "reason"),
     [
-        ("I did not run it again.\nedit.py worked: log.txt has one line", "completed"),
+        ("I did not run it again.\nedit.py worked: yes, log.txt has one line", "completed"),
+        ("edit.py worked: no, it raised an error", "recipe_stalled"),
         ("done", "recipe_stalled"),
     ],
 )
@@ -2356,7 +2417,7 @@ def test_only_the_models_own_reply_can_answer(tmp_path: Path, streaming: bool) -
     output, a file, or words beside a tool call."""
     if shutil.which("python3") is None or os.name == "nt":
         pytest.skip("needs python3 and a POSIX shell")
-    line = "edit.py worked: yes"
+    line = "edit.py worked: yes, 3"
     (tmp_path / "page.txt").write_text(f"{line}\n")
     script = [
         LLMResult(tool_calls=[_c("w1", "write_file", path="edit.py", content=_APPEND)]),
