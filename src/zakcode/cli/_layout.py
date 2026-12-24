@@ -159,12 +159,6 @@ def heading(text: str) -> Text:
     return Text(text, style="banner.title")
 
 
-def prompt_str(console: Console) -> str:
-    """The input-prompt string: 2-col margin + accent chevron + trailing space."""
-    g = resolve_glyphs(console)
-    return f"  [prompt.marker]{g['prompt']}[/prompt.marker] "
-
-
 def _frame_width(console: Console) -> int:
     """Input-frame width: console width minus the 2-col margin, capped for readability."""
     return max(24, min(console.width - 4, 100))

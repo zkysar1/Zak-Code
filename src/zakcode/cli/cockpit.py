@@ -48,7 +48,7 @@ from zakcode._launch_env import pin_grant_in_environment
 from zakcode.build_info import version_line
 from zakcode.cli._layout import kv_table, notice_error, notice_info, panel
 from zakcode.cli._theme import ZAK_THEME
-from zakcode.cli.saybox import INTERRUPT_SENTINEL, MIN_ROWS, SayBoxEditor
+from zakcode.cli.saybox import MIN_ROWS, SayBoxEditor
 from zakcode.session.say_inbox import (
     busy_elsewhere,
     busy_path,
@@ -70,8 +70,6 @@ _HISTORY_LIMIT = 50000
 _CREATE_SIZE = ("220", "50")
 #: Module-level singleton so a call never appears in an argument default (B008).
 _DOT = Path(".")
-#: Re-exported for callers that pinned the old name.
-_INTERRUPT_SENTINEL = INTERRUPT_SENTINEL
 
 
 def _default_history() -> Path:

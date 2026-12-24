@@ -44,20 +44,6 @@ class _EchoAgent:
         yield AgentDone(stop_reason="completed", iterations=1, usage=Usage(total_tokens=1))
 
 
-class _BoomAgent:
-    """Raises inside the stream. No test in this file uses it."""
-
-    def __init__(self, session: Session) -> None:
-        self.session = session
-
-    async def arun_turn(self, user_text: str) -> TurnResult:  # pragma: no cover - unused
-        return TurnResult(stop_reason="completed", iterations=1)
-
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
-        yield AgentTextDelta(text="starting")
-        raise RuntimeError("secret path C:/Users/zak/.env leaked here")
-
-
 class _ScriptedProvider(Provider):
     def __init__(self, text: str = "ok") -> None:
         self._text = text
@@ -94,12 +80,6 @@ def _app(
         provider_factory=lambda m: _ScriptedProvider(),
     )
     return TestClient(app, raise_server_exceptions=False), store
-
-
-def _sid(store: SessionStore) -> str:
-    session = Session(cwd=".", model="scripted/test")
-    store.save(session)
-    return session.id
 
 
 # ── auth off: back-compat ────────────────────────────────────────────────────────

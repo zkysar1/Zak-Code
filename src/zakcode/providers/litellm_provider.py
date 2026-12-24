@@ -95,7 +95,6 @@ from zakcode.providers.base import (
 )
 from zakcode.providers.beta_headers import allow_provider_betas
 from zakcode.providers.endpoints import (
-    GENERIC_OPENAI_PROVIDERS,
     LocalOnlyViolation,
     classify_destination,
     is_sentinel,
@@ -752,13 +751,6 @@ def _is_openai_gpt56_tools_effort_none_model(model: str) -> bool:
 #: words so a future model name outside the predicate above is caught on its first
 #: refusal, not after a failover.
 _EFFORT_NONE_REMEDY = "set reasoning_effort to 'none'"
-
-
-#: Re-exported from :mod:`zakcode.providers.endpoints`, which is the SINGLE SOURCE OF TRUTH.
-#: The allowlist and the ``local_only`` cost predicate must answer "where does this call
-#: actually go?" identically — a second copy here is how they drift into disagreeing, and a
-#: cost guarantee that disagrees with the router is not a guarantee.
-_GENERIC_OPENAI_PROVIDERS = GENERIC_OPENAI_PROVIDERS
 
 
 def _model_uses_generic_endpoint(model: str) -> bool:
