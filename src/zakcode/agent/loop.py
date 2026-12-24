@@ -157,7 +157,7 @@ from zakcode.agent.stuck import (
 )
 from zakcode.agent.trace import TurnTrace
 from zakcode.agent.verify import VerificationGate, derive_verify_command
-from zakcode.background import BackgroundTasks, tasks_dir_for
+from zakcode.background import MAX_BLOCK_MS, BackgroundTasks, tasks_dir_for
 from zakcode.build_info import install_changed, running_build
 from zakcode.config import PermissionTier, Settings, load_settings, zakcode_home
 from zakcode.events import (
@@ -2970,6 +2970,28 @@ def _unexecuted_tool_results(tool_calls: list[ToolCall], reason: str, marker: st
     )
 
 
+#: What a call of a cut-off batch is answered with when it has no result (ADR-0456): it may have
+#: started, it only reads, or it never started.
+_CUT_OFF_RUNNING = (
+    "Interrupted: the turn was cut off before this call gave a result. It may have done all, some "
+    "or none of its work. Check its effects before repeating it."
+)
+_CUT_OFF_READ = (
+    "Interrupted: the turn was cut off before this call gave a result. It only reads, so it is "
+    "safe to run again."
+)
+_CUT_OFF_BEFORE = "Not executed: the turn was cut off before this call started."
+
+
+def _file_mark(path: Path) -> tuple[Path, int, int, int] | None:
+    """What differs once a saved session is written again. ``None`` for one that is no file."""
+    try:
+        stat = path.stat()
+    except (OSError, AttributeError):
+        return None
+    return path, stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
 def _denial_remedy(tier: PermissionTier | None) -> str:
     """Name the concrete way to grant a denied tool, keyed by its required permission tier.
 
@@ -3381,6 +3403,9 @@ class AgentLoop:
         # must never set this: they would steal the user's message into a child
         # conversation. Consumption is exactly-once (read_say deletes).
         self._consume_say_inbox = consume_say_inbox
+        #: Told each line that this loop takes from that inbox in the middle of a turn. A server
+        #: learns from it which chat's turn has the line that ends its run (ADR-0457).
+        self.on_say_taken: Callable[[str], None] | None = None
         # Perception delivery (Portability P4): when True — the MAIN loop only — every
         # iteration boundary consumes whatever the vessel last staged at
         # <workspace>/.observation and folds it in as framed, untrusted DATA. Separate from
@@ -3485,6 +3510,9 @@ class AgentLoop:
         # turn (any executed, non-error call whose tier is not READ_ONLY). A completion that
         # reports a change while this is zero is a fabricated done. Per-turn.
         self._turn_write_calls = 0
+        # The project-verifier gate of the turn (R1), here so that the one place that executes
+        # tools can tell it which of them changed code (ADR-0458). Per-turn; inert until then.
+        self._turn_checks = VerificationGate(command=None)
         # Blocker-without-evidence guard (ADR-0036): tool calls that FAILED this turn. A
         # completion declaring a blocker while this is zero measured nothing. Per-turn.
         self._turn_tool_errors = 0
@@ -3536,6 +3564,10 @@ class AgentLoop:
         #: ``(model, rested_prompt_tokens, flat_cache_read_tokens)`` waits for the call after.
         self._call_has_tail = False
         self._prev_call_had_tail = False
+        #: ADR-0193 (amended): the finished plan whose "answer now" line a completion the
+        #: transcript keeps has answered, named by the plan log's last event number
+        #: (:meth:`_plan_mark`). Written by :meth:`_mark_closing_line`.
+        self._closing_line_carried: int | None = None
         #: ADR-0204: WHICH rails ride the call being assembled beyond the stored history (by
         #: kind, in the order they ride), and whether the tail was withheld for it (ADR-0193).
         #: Set where the tail is built (:meth:`_messages_for_call`) and written onto that
@@ -3738,6 +3770,9 @@ class AgentLoop:
         # dumped to a JSONL file per turn. Tracing is best-effort and must never raise into a turn.
         self._trace: TurnTrace = TurnTrace()
         self._turn_count = 0
+        #: The session file as this loop last saved it, to tell whether anybody wrote it since
+        #: (ADR-0456). ``None`` before the first save, or when the store's sessions are no files.
+        self._saved: tuple[Path, int, int, int] | None = None
         # Network-egress sandbox (opt-in): a lazily-started localhost allowlisting proxy that
         # subprocess tools route through. Kept per running loop (see _egress_env).
         self._egress_proxy: EgressProxy | None = None
@@ -3882,7 +3917,7 @@ class AgentLoop:
             # FIRST, so the cursor the document saves is the one the file really reached; a
             # crash between the two can only leave a message in the file twice, never out.
             self._flush_transcript()
-            self.store.save(self.session)
+            self._saved = _file_mark(self.store.save(self.session))
 
     def _elide_ended_skill_bodies(self) -> int:
         """Drop the skill body from every composed ``/<skill>`` user message whose turn has
@@ -4513,22 +4548,25 @@ class AgentLoop:
         """
         queue: asyncio.Queue[str] = asyncio.Queue()
         self._status_sink = queue.put_nowait
+        getter: asyncio.Future[str] | None = None
         try:
             while not task.done():
-                getter: asyncio.Future[str] = asyncio.ensure_future(queue.get())
+                getter = asyncio.ensure_future(queue.get())
                 done, _ = await asyncio.wait({task, getter}, return_when=asyncio.FIRST_COMPLETED)
                 if getter in done:
                     yield AgentStatus(message=getter.result())
                     continue
                 getter.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await getter
+                # Not `await getter`: its cancellation would have to be suppressed, and that of the
+                # turn, which may come just now, is the same exception. A stop would be lost.
+                await asyncio.wait({getter})
             while not queue.empty():
                 yield AgentStatus(message=queue.get_nowait())
         finally:
             self._status_sink = None
-            if not task.done():
-                task.cancel()
+            for pending in (getter, task):
+                if pending is not None and not pending.done():
+                    pending.cancel()
 
     async def _maybe_compact(self) -> str | None:
         """Auto-compact the session if a compactor is set and the threshold is exceeded.
@@ -4879,6 +4917,7 @@ class AgentLoop:
         """
         if self.compactor is None:
             return False
+        self._close_cut_off_batch()  # what follows may put a hook's words behind it (ADR-0456)
         await self._fire_pre_compact(trigger)
         compacted, _ = await self._compact_or_elide(trigger=trigger)
         return compacted
@@ -5200,6 +5239,10 @@ class AgentLoop:
             # holds a full prompt the NEXT call extends. Nothing is gathered for a tail that
             # is not sent.
             self._call_rails_rested = True
+            if self._answer_now_is_silent():
+                # ADR-0205 / ADR-0208: a finished plan kept silent is said to be on a resting
+                # call too, so a reader of the trace still sees why it has no line.
+                self._call_rails_silenced.append("plan_complete")
             return history
         tail: list[Message] = []
         if self.hook_manager.has_context_hooks():
@@ -5248,19 +5291,43 @@ class AgentLoop:
         self._call_has_tail = True
         return [*history, *tail]
 
+    def _plan_mark(self) -> int:
+        """The plan log's last event number. A finished plan keeps it, and the plan going on (a
+        step opened or closed, a new plan authored) logs an event that moves it. Two steps that
+        share a title can change with no event, so the line then stays carried."""
+        log = self.session.task_network.log
+        return log[-1].seq if log else 0
+
+    def _mark_closing_line(self, kept: bool) -> None:
+        """Record that a completion the transcript keeps has answered the finished plan's
+        "answer now" line (ADR-0193, amended). One the harness discards, or an empty one it
+        asks again for, leaves the line owed."""
+        if kept and "plan_complete" in self._call_rails:
+            self._closing_line_carried = self._plan_mark()
+
     def _tail_rests_this_call(self) -> bool:
         """Whether this call goes out WITHOUT its ephemeral tail (ADR-0193).
 
         On a model this session measured (``tail_sparse_models``): whenever the previous main
         call carried a tail — never two tail-less calls in a row, so the reminder still rides
         every other call, and a turn's first call always carries it. Otherwise only for the
-        single probe call a flat cache read has bought. The finished plan's "answer now" line
-        (ADR-0108) always rides: it is one line, it is what makes the closing call produce
-        the answer, and a turn that is ending has no later call to save. A pure read of
-        state — a retried call decides the same way; :meth:`_observe_prompt_cache` moves it.
+        single probe call a flat cache read has bought. Two lines are owed to one call and are
+        not held back by a rest: ADR-0217's "already answered", recomputed by every completion,
+        and the finished plan's "answer now" line (ADR-0108) until a completion the transcript
+        keeps has answered it. A model that goes on working past that has not ended its turn,
+        and from then on the line rests like any reminder. A line kept silent (ADR-0205,
+        ADR-0208) is owed to no call. A pure read of state — a retried call decides the same
+        way; :meth:`_observe_prompt_cache` and :meth:`_mark_closing_line` move it.
         """
+        if self._answer_already_given:
+            return False
         network = self.session.task_network
-        if network.tasks and network.is_complete():
+        finished = bool(network.tasks) and network.is_complete()
+        if (
+            finished
+            and not self._answer_now_is_silent()
+            and self._closing_line_carried != self._plan_mark()
+        ):
             return False
         if self.provider.model_id() in self.session.tail_sparse_models:
             return self._prev_call_had_tail
@@ -7759,7 +7826,16 @@ class AgentLoop:
                         data={"hook_blocked": True, "protected_path": True, "reason": protected},
                     )
 
+        # What may change files, a background command waited for included, is watched for the code
+        # it changes, once it is approved and until its hooks have run (ADR-0458).
+        may_change = spec is not None and (
+            spec.required_permission is not PermissionTier.READ_ONLY or spec.name == "TaskOutput"
+        )
+        code = self._turn_checks.read_code() if may_change else None
+
         # 3. Execute (registry.execute wraps any failure into an error ToolResult).
+        if self.session.open_batch is not None:
+            self.session.open_batch.running = True  # cut off now, it may have run (ADR-0456)
         tool_res = await self.registry.execute(call.name, arguments, ctx)
         if (
             not tool_res.is_error
@@ -7794,6 +7870,7 @@ class AgentLoop:
                 ),
             )
         )
+        self._turn_checks.note_changes(call, code)
         # Clamp the tool's own text BEFORE hook notes and rails are appended, so guidance
         # can never be lost to the elision. Hooks above saw the full output (they are
         # subprocesses, not context). A verbatim result (a skill body, a rule — ADR-0065)
@@ -8000,24 +8077,33 @@ class AgentLoop:
                 return ToolCall(id=call_id, name=tool.spec.name, arguments=arguments)
         return None
 
+    def _background_run(self, task_id: str) -> tuple[str, int | None, str] | None:
+        """How a background command stands: status, exit code, output so far (ADR-0455)."""
+        task = self.background_tasks.get(task_id)
+        if task is None:
+            return None
+        status, code = self.background_tasks.status(task)
+        return status, code, self.background_tasks.output(task)
+
     async def _try_harness_verify(
         self, cursor: RecipeCursor, ctx: ToolContext
     ) -> tuple[ToolCall, ToolResultBlock] | None:
         """Issue a harness-side verification run of the pending file.
 
-        Always attempted when a target is pending and an interpreter resolves, but ONLY
-        when a harness shell (``bash``, else ``powershell`` — see :meth:`_harness_shell_call`)
-        would auto-allow WITHOUT a prompt (allow-mode or a prior grant) — otherwise returns
-        ``None`` so the caller falls back to nudging the model (never an uninitiated prompt).
+        Always attempted when a target is pending that has not run since it was written and an
+        interpreter resolves, but ONLY when a harness shell (``bash``, else ``powershell`` —
+        see :meth:`_harness_shell_call`) would auto-allow WITHOUT a prompt (allow-mode or a prior
+        grant) — otherwise returns ``None`` so the caller falls back to nudging the model (never
+        an uninitiated prompt).
         No feature flag: this is the one way the harness
         verifies, gated purely by what can run without prompting. The synthetic call funnels
         through the SAME ``_execute_tool_call`` gate; the real output is fed to the cursor and
         injected as a user message. Returns the ``(call, block)`` it ran (so the streaming
         path can surface it as AgentToolCall/AgentToolResult), else ``None``.
         """
-        target = cursor.pending_target()
+        target = cursor.unrun_target()
         if target is None:
-            return None
+            return None  # never run a script a second time (ADR-0455): the nudge asks the model
         command = resolve_run_command(target)
         if command is None:
             return None
@@ -8061,29 +8147,61 @@ class AgentLoop:
         )
         return call, block
 
+    def _harness_wait_call(self, task_id: str | None, call_id: str) -> ToolCall | None:
+        """A synthetic ``TaskOutput`` call that waits for the background command ``task_id``, as
+        long as one call may. ``None`` without one, or where it would raise a prompt."""
+        tool = self.registry.get("TaskOutput")
+        if task_id is None or tool is None or not self.registry.exposure_allows(tool.spec.name):
+            return None
+        arguments = {"task_id": task_id, "timeout": MAX_BLOCK_MS}
+        if self.permission_policy is not None and not self.permission_policy.auto_allows(
+            tool.spec, arguments
+        ):
+            return None
+        return ToolCall(id=call_id, name=tool.spec.name, arguments=arguments)
+
     async def _try_project_verify(
         self, verify: VerificationGate, ctx: ToolContext
-    ) -> tuple[ToolCall, ToolResultBlock] | None:
+    ) -> list[tuple[ToolCall, ToolResultBlock]]:
         """Issue a harness-side run of the configured project verify command (R1).
 
         Mirrors :meth:`_try_harness_verify`: runs the command through the SAME
         ``_execute_tool_call`` gate, but ONLY when a harness shell would auto-allow without a
         prompt (``bash``, else ``powershell`` — see :meth:`_harness_shell_call`) — otherwise
-        returns ``None`` so the caller falls back to nudging the model. The real output is fed
+        returns nothing so the caller falls back to nudging the model. The real output is fed
         back to the gate (so a pass/fail is recorded) and appended
-        as a trusted user observation. Returns the ``(call, block)`` it ran (so the streaming path
-        can surface it), else ``None``.
+        as a trusted user observation. Returns each ``(call, block)`` it ran (so the streaming path
+        can surface them).
+
+        A check that still runs in the background, started there by the model or moved there at the
+        shell tool's time limit, is waited for with ``TaskOutput`` as the model would do it, not
+        started again (ADR-0458).
         """
-        command = verify.command
-        if command is None:
-            return None
-        call = self._harness_shell_call(command, f"verify_run_{verify.harness_runs}")
+        if verify.command is None:
+            return []
+        call_id = f"verify_run_{verify.harness_runs}"
+        call = self._harness_wait_call(verify.running, call_id) or self._harness_shell_call(
+            verify.command, call_id
+        )
         if call is None:
-            return None  # would prompt / no shell available -> fall back to the nudge
-        block = await self._execute_tool_call(call, ctx)
+            return []  # would prompt / no shell available -> fall back to the nudge
+        ran = [(call, await self._execute_tool_call(call, ctx))]
+        verify.observe([call], [ran[0][1]])
+        wait = self._harness_wait_call(verify.running, f"{call_id}_wait")
+        if wait is not None and call.name != wait.name:  # moved to the background at the limit
+            ran.append((wait, await self._execute_tool_call(wait, ctx)))
+            verify.observe([wait], [ran[1][1]])
         verify.harness_runs += 1
-        verify.observe([call], [block])
+        block = ran[-1][1]
         data = block.data if isinstance(block.data, dict) else {}
+        task = self.background_tasks.get(str(data.get("task_id")))
+        if task is not None and verify.running is None:
+            task.notified = True  # the model is told below, so no idle door reports it once more
+        verify.cut_short = "wait_cut_short" in data
+        if verify.cut_short:
+            # The next boundary takes the message, also amid a plan step (ADR-0052): the model has
+            # ended its reply, so there is nothing to finish first.
+            self._say_waited = _SAY_PATIENCE
         self._note(
             "intervention",
             "harness ran the project checks to verify the turn",
@@ -8100,7 +8218,15 @@ class AgentLoop:
                 written_by="harness",
             )
         )
-        return call, block
+        return ran
+
+    def _project_gate(self) -> VerificationGate:
+        """A turn's project-verifier gate, inert without a verify command."""
+        return VerificationGate(
+            command=self._verify_command(),
+            attempt_cap=self.attempt_cap,
+            root=self.workspace_root,
+        )
 
     def _verify_command(self) -> str | None:
         """The project-verifier gate's command: configured, else derived under ``verify_auto``."""
@@ -8203,6 +8329,7 @@ class AgentLoop:
                         data={"plan_first": True},
                     )
                 )
+            self._hold_result(blocks[-1])
         return Message.tool_results(blocks)
 
     def _turn_is_deep(self, user_text: str, hint: str | None) -> bool:
@@ -8285,7 +8412,7 @@ class AgentLoop:
         self._note("intervention", "request anchor closed at the conclusion", kind="plan")
         return True
 
-    def _is_read_only_safe(self, call: ToolCall) -> bool:
+    def _is_read_only_safe(self, call: ToolCall | ToolUseBlock) -> bool:
         """Whether ``call`` may join a concurrent batch.
 
         Requires BOTH a ``READ_ONLY_SAFE`` concurrency class AND a ``READ_ONLY``
@@ -8301,6 +8428,54 @@ class AgentLoop:
             and tool.spec.concurrency is ConcurrencyClass.READ_ONLY_SAFE
             and tool.spec.required_permission is PermissionTier.READ_ONLY
         )
+
+    def _hold_result(self, block: ToolResultBlock) -> None:
+        """Keep a finished call's result until its whole batch enters the history (ADR-0456).
+
+        The session is saved with it when this call or the next can change something, so whatever
+        kills the process, there is at most ONE call nobody can speak for: the first without a
+        result. A row of calls that only read is not worth a save each; reading again is harmless.
+        """
+        batch = self.session.open_batch
+        if batch is None:
+            return
+        batch.results.append(block)
+        batch.running = False
+        done = len(batch.results)
+        this_and_next = self.session.messages[-1].tool_uses[done - 1 : done + 1]
+        if len(this_and_next) == 2 and not all(map(self._is_read_only_safe, this_and_next)):
+            self._persist()
+
+    def _close_cut_off_batch(self) -> None:
+        """Answer the calls of a batch that a turn was cut off in, each with what is known about it
+        (ADR-0456).
+
+        Runs when a turn unwinds, and at the start of the next one for a process that was killed.
+        A call that finished keeps its result. Of the others only the first can have started: a
+        batch with a call that can change something runs in order on both paths, and
+        :meth:`_hold_result` saved what came before such a call.
+        """
+        batch = self.session.open_batch
+        self.session.open_batch = None
+        uses = self.session.messages[-1].tool_uses if self.session.messages else []
+        if batch is None or not uses:
+            return
+        blocks = batch.results[: len(uses)]
+        finished = len(blocks)
+        for index, use in enumerate(uses[finished:]):
+            if self._is_read_only_safe(use):
+                known = _CUT_OFF_READ
+            elif index == 0 and batch.running:
+                known = _CUT_OFF_RUNNING
+            else:
+                known = _CUT_OFF_BEFORE
+            blocks.append(
+                ToolResultBlock(
+                    tool_use_id=use.id, output=known, is_error=True, data={"interrupted": True}
+                )
+            )
+        self.session.add_message(Message.tool_results(blocks))
+        logger.info("turn cut off in a tool batch: finished=%d of=%d", finished, len(uses))
 
     async def _execute_batch(
         self, calls: list[ToolCall], ctx: ToolContext, *, restrict_to: set[str] | None = None
@@ -8325,6 +8500,7 @@ class AgentLoop:
             blocks = []
             for call in calls:
                 blocks.append(await self._execute_tool_call(call, ctx, restrict_to=restrict_to))
+                self._hold_result(blocks[-1])
         return blocks
 
     def _refuse_plan_only(
@@ -8490,19 +8666,20 @@ class AgentLoop:
         for c in tool_calls:
             if c is not call:
                 blocks.append(await self._execute_tool_call(c, ctx, restrict_to=restrict_to))
-                continue
-            blocks.append(
-                ToolResultBlock(
-                    tool_use_id=call.id,
-                    output=(
-                        "Not executed: a newer zakcode build is installed, so this session "
-                        "is restarting into it at this skill boundary; the restarted process "
-                        f"makes this {shown} call first (ADR-0101)."
-                    ),
-                    is_error=True,
-                    data={"restart": True},
+            else:
+                blocks.append(
+                    ToolResultBlock(
+                        tool_use_id=call.id,
+                        output=(
+                            "Not executed: a newer zakcode build is installed, so this session "
+                            "is restarting into it at this skill boundary; the restarted process "
+                            f"makes this {shown} call first (ADR-0101)."
+                        ),
+                        is_error=True,
+                        data={"restart": True},
+                    )
                 )
-            )
+            self._hold_result(blocks[-1])
         self.session.add_message(Message.tool_results(blocks))
         self.restart_continuation = (
             f"Call {shown} now. That call was not executed: a newer zakcode build was "
@@ -9025,24 +9202,17 @@ class AgentLoop:
         # Reset the per-turn decision trace before any work (this turn's events only).
         self._trace = TurnTrace()
         self._turn_count += 1
+        turn = self._turn_count
         _status_writer().set_turn_start(self.session.id, plan=self._plan_position)
         lease = self._busy_lease()
         if lease is not None:
             await lease.acquire()
         try:
             return await self._run_turn(user_text, written_by)
-        except asyncio.CancelledError as exc:
-            # Cancellation is a control signal, not a stop reason. The session has
-            # only ever been mutated + persisted at message boundaries (see
-            # _run_turn), so on-disk state is consistent here. Best-effort persist
-            # once more, swallowing a save error so the original CancelledError is
-            # what propagates, then re-raise.
-            self._status_leave_turn(exc)
-            with contextlib.suppress(Exception):
-                self._persist()
-            raise
         except BaseException as exc:
-            self._status_leave_turn(exc)  # an unwinding turn must not stay "working" (ADR-0266)
+            # Cancellation is a control signal, not a stop reason, and a crash is not one either:
+            # the session is left whole and saved, and the exception goes on.
+            self._unwind_turn(exc, turn)
             raise
         finally:
             self._complete_transcript()  # the record holds the whole turn (ADR-0206)
@@ -9507,6 +9677,51 @@ class AgentLoop:
             return None
         return BusyLease(busy_path(self.workspace_root), self.session.id)
 
+    def _unwind_turn(self, exc: BaseException, turn: int) -> None:
+        """Leave the session whole, and saved, when ``turn`` unwinds by ``exc``. Never raises, so
+        ``exc`` is what the caller of the turn sees.
+
+        The calls of a batch the turn was cut off in are answered first (ADR-0456), so the turn's
+        end is kept after them and not between a call and its answer.
+
+        Nothing is written into a session that another turn has by now (:meth:`_is_taken_over`).
+        """
+        if turn != self._turn_count:
+            return
+        taken_over = self._is_taken_over(exc, turn)
+        if not taken_over:
+            with contextlib.suppress(Exception):
+                self._close_cut_off_batch()
+        self._status_leave_turn(exc)
+        if not taken_over:
+            with contextlib.suppress(Exception):
+                self._persist()
+
+    def _is_taken_over(self, exc: BaseException, turn: int) -> bool:
+        """Whether another turn has the session, now that ``turn`` unwinds by ``exc``.
+
+        A stream that its reader dropped without closing it unwinds when Python collects it, which
+        can be long after. By then a later turn of this loop may have the session, or one of
+        another loop its file. Asked before anything is saved: a save makes the file this loop's.
+        """
+        if turn != self._turn_count:
+            return True
+        return isinstance(exc, GeneratorExit) and self._is_saved_by_another_turn()
+
+    def _is_saved_by_another_turn(self) -> bool:
+        """Whether the stored session is gone, or holds other messages than this loop's.
+
+        One that was only given a name is a new file with the same messages.
+        """
+        if self.store is None or self._saved is None or _file_mark(self._saved[0]) == self._saved:
+            return False
+        try:
+            stored = self.store.load(self.session.id)
+        except Exception:  # deleted, or not one that this build reads
+            return True
+        said = {"messages"}
+        return stored.model_dump_json(include=said) != self.session.model_dump_json(include=said)
+
     def _status_leave_turn(self, exc: BaseException) -> None:
         """Close the live status file's turn when the turn unwinds by ``exc`` (ADR-0266).
 
@@ -9520,8 +9735,8 @@ class AgentLoop:
         page reopened later draws it too (ADR-0361). Any other exception keeps none here: the say
         consumer that catches it publishes the turn's end itself, and keeps that one.
 
-        Called from the ``except`` clauses of :meth:`arun_turn` and :meth:`astream_turn`,
-        never from their ``finally``: there the only view of an in-flight exception is
+        Runs in the ``except`` clauses of :meth:`arun_turn` and :meth:`astream_turn`,
+        never in their ``finally``: there the only view of an in-flight exception is
         ``sys.exc_info()``, and that also reports an exception the CALLER is handling, so a
         turn run from inside an ``except`` block would read as an error when it ended well.
         """
@@ -9625,6 +9840,9 @@ class AgentLoop:
         self._say_waited = 0
         if text is None:
             return None
+        if not typed and self.on_say_taken is not None:
+            self.on_say_taken(text)
+        self._turn_checks.note_message_taken()
         self._loop_floor = False  # a person has spoken (ADR-0421)
         if text.startswith("/") and self._compose_skill is not None:
             return await self._deliver_midturn_skill(text, source=source)
@@ -9905,6 +10123,7 @@ class AgentLoop:
         # once the busy lease is held, so the streamed twin measures the same span and
         # neither includes lease wait.
         turn_started = time.monotonic()
+        self._close_cut_off_batch()  # a killed process left it open (ADR-0456)
         await self._fire_session_start_once()
         self._elide_ended_skill_bodies()  # before the compactor measures (ADR-0045)
         self._compact_due = None  # a lookup loop's compaction is for its own turn (ADR-0422)
@@ -10105,12 +10324,13 @@ class AgentLoop:
             # ADR-0141 (amended): a run "scoped" to every test file the workspace holds ran
             # the whole suite. Read on demand, only when a scoped green run is recorded.
             test_file_census=lambda: workspace_test_files(self.workspace_root),
+            background_run=self._background_run,
         )
         # Project-verifier gate (R1): inert unless a verify command is configured; arms only when
         # this turn actually changes code, then requires the project's checks to pass before
         # finishing. Domain-agnostic — the engine never guesses the command; with ``verify_auto``
         # it reads the one the workspace declares (review lever L4).
-        verify = VerificationGate(command=self._verify_command(), attempt_cap=self.attempt_cap)
+        verify = self._turn_checks = self._project_gate()
         # Multi-signal stuck detection + recovery ladder (always on; self-paces). When a
         # NARROW step fires, the next iteration is restricted to read-only tools.
         stuck = StuckTracker(
@@ -10482,9 +10702,11 @@ class AgentLoop:
             self.session.add_message(assistant_msg)
             turn_assistant.append(assistant_msg)
             self._answer_already_given = _answered_then_called_a_tool(assistant_msg)  # ADR-0217
+            self._mark_closing_line(bool(result.text or result.has_tool_calls))  # ADR-0193
             turn_saw_text = turn_saw_text or bool(result.text)
             if result.text or result.has_tool_calls:
                 empty_retries = 0  # visible output: the silence, if any, is over
+                self.background_tasks.note_answered()
             self._persist()
 
             # Cost/token budget stop (parity #4): the call's actuals were folded into the
@@ -10662,6 +10884,7 @@ class AgentLoop:
                 # Recipe gate: a create-and-run turn may not end until the written file
                 # has actually been run successfully. Nudge the model to verify; give up
                 # gracefully (recipe_stalled) once the attempt cap is hit.
+                cursor.take_answer(result.text or "")
                 if cursor.needs_verification():
                     if not cursor.can_nudge():
                         # ADR-0244: the give-up is a turn end like any other, so a TURN_END hook
@@ -10701,8 +10924,9 @@ class AgentLoop:
                     # Prefer a harness-issued run (only when it would auto-allow without a
                     # prompt); else nudge the model. Either way consumes one attempt, so an
                     # unfixable file still stalls gracefully rather than looping.
-                    if await self._try_harness_verify(cursor, ctx) is not None:
+                    if (ran := await self._try_harness_verify(cursor, ctx)) is not None:
                         cursor.consume_attempt()
+                        verify.observe([ran[0]], [ran[1]])  # the script may have changed code
                     else:
                         self._note(  # ADR-0204: the nudge itself, not only how it can end
                             "intervention",
@@ -10730,7 +10954,7 @@ class AgentLoop:
                         )
                         break
                     signal_latched = True  # struggling to verify → latch the user's deep coder
-                    if await self._try_project_verify(verify, ctx) is None:
+                    if not await self._try_project_verify(verify, ctx):
                         self._note(  # ADR-0204: the nudge itself, not only how it can end
                             "intervention",
                             "changed code has not passed the project checks; asked to run them",
@@ -11732,6 +11956,7 @@ class AgentLoop:
         # Reset the per-turn decision trace before any work (streaming twin of arun_turn).
         self._trace = TurnTrace()
         self._turn_count += 1
+        turn = self._turn_count
         _status_writer().set_turn_start(self.session.id, plan=self._plan_position)
         lease = self._busy_lease()
         if lease is not None:
@@ -11742,6 +11967,7 @@ class AgentLoop:
         try:
             # duration_s span — see _run_turn (buffered twin): started once the lease is held.
             turn_started = time.monotonic()
+            self._close_cut_off_batch()  # a killed process left it open (ADR-0456)
             await self._fire_session_start_once()
             self._elide_ended_skill_bodies()  # before the compactor measures (ADR-0045)
             self._compact_due = None  # ADR-0422 — see _run_turn (buffered twin)
@@ -11943,12 +12169,13 @@ class AgentLoop:
                 # ADR-0141 (amended): a run "scoped" to every test file the workspace holds ran
                 # the whole suite. Read on demand, only when a scoped green run is recorded.
                 test_file_census=lambda: workspace_test_files(self.workspace_root),
+                background_run=self._background_run,
             )
             # Project-verifier gate (R1): inert unless a verify command is configured; arms only
             # when this turn actually changes code, then requires the project's checks to pass
             # before finishing. Domain-agnostic — the engine never guesses the command; with
             # ``verify_auto`` it reads the one the workspace declares (review lever L4).
-            verify = VerificationGate(command=self._verify_command(), attempt_cap=self.attempt_cap)
+            verify = self._turn_checks = self._project_gate()
             # Stuck detection + recovery ladder (identical semantics to the buffered path).
             stuck = StuckTracker(
                 uncounted_outcome_tools=_UNOBSERVING_TOOLS,
@@ -12689,6 +12916,7 @@ class AgentLoop:
                 turn_saw_text = turn_saw_text or bool(assistant_text)
                 if assistant_text or tool_calls:
                     empty_retries = 0  # visible output: the silence, if any, is over
+                    self.background_tasks.note_answered()
                 # The streamed thinking as blocks: each signed block as it closed, then
                 # any text no signature closed (another backend's reasoning, or a stream
                 # cut before its signature) as one unsigned block. An unsigned block is
@@ -12705,6 +12933,7 @@ class AgentLoop:
                 self._reply_parts = None  # the reply is the session's now (ADR-0363)
                 turn_assistant.append(assistant_msg)
                 self._answer_already_given = _answered_then_called_a_tool(assistant_msg)  # ADR-0217
+                self._mark_closing_line(bool(assistant_text or tool_calls))  # ADR-0193
                 self._persist()
 
                 # Cost/token budget stop (parity #4), streaming twin. Usage was folded into
@@ -12879,6 +13108,7 @@ class AgentLoop:
                     # A full answer passes the floor to the loop (ADR-0421): see the buffered twin.
                     if continued_answer or len(assistant_text.strip()) > _LOOP_PROSE_CAP:
                         self._loop_floor = True
+                    cursor.take_answer(assistant_text or "")
                     if cursor.needs_verification():
                         if not cursor.can_nudge():
                             # ADR-0244 — see the buffered twin.
@@ -12934,6 +13164,7 @@ class AgentLoop:
                                 name=hcall.name,
                             )
                             cursor.consume_attempt()
+                            verify.observe([hcall], [hblock])  # it may have changed code
                             yield AgentStatus(message="ran the file to verify it works")
                         else:
                             self._note(  # ADR-0204, as the buffered twin
@@ -12963,9 +13194,8 @@ class AgentLoop:
                             )
                             break
                         signal_latched = True  # struggling to verify → latch the user's deep coder
-                        vrun = await self._try_project_verify(verify, ctx)
-                        if vrun is not None:
-                            vcall, vblock = vrun
+                        vruns = await self._try_project_verify(verify, ctx)
+                        for vcall, vblock in vruns:
                             yield AgentToolCall(
                                 id=vcall.id, name=vcall.name, arguments=vcall.arguments
                             )
@@ -12977,6 +13207,7 @@ class AgentLoop:
                                 artifacts=vblock.artifacts,
                                 name=vcall.name,
                             )
+                        if vruns:
                             yield AgentStatus(message="ran the project checks to verify")
                         else:
                             self._note(  # ADR-0204, as the buffered twin
@@ -13772,6 +14003,13 @@ class AgentLoop:
                         try:
                             async for relayed in _relay_until(running, relayed_steps):
                                 yield relayed
+                        except BaseException as exc:
+                            # The stream stopped on one of the last steps, with the delegation over:
+                            # its result is known, so its batch keeps it (ADR-0456).
+                            if running.done() and not self._is_taken_over(exc, turn):
+                                with contextlib.suppress(Exception, asyncio.CancelledError):
+                                    self._hold_result(running.result())
+                            raise
                         finally:
                             ctx.progress = None
                             if not running.done():
@@ -13787,6 +14025,7 @@ class AgentLoop:
                     else:
                         block = await self._execute_tool_call(call, ctx, restrict_to=restrict_now)
                     result_blocks.append(block)
+                    self._hold_result(block)
                     yield AgentToolResult(
                         tool_use_id=block.tool_use_id,
                         output=block.output,
@@ -13955,18 +14194,11 @@ class AgentLoop:
                     yield AgentStatus(
                         message="note: summary near — asked to write down what was read"
                     )
-        except asyncio.CancelledError as exc:
-            # Cancellation is a control signal, not a stop reason. State has only
-            # been mutated + persisted at message boundaries, so it is consistent.
-            # Best-effort persist (swallow save errors) then re-raise so the
-            # CancelledError propagates rather than becoming a normal AgentDone.
-            self._status_leave_turn(exc)
-            with contextlib.suppress(Exception):
-                self._persist()
-            raise
         except BaseException as exc:
-            # Includes GeneratorExit: a consumer that closes the stream mid-turn.
-            self._status_leave_turn(exc)  # an unwinding turn must not stay "working" (ADR-0266)
+            # Cancellation is a control signal, not a stop reason: it is raised again, and never
+            # becomes a normal AgentDone. So is GeneratorExit, a consumer that closes the stream
+            # mid-turn, and so is a crash.
+            self._unwind_turn(exc, turn)
             raise
         finally:
             self._reply_parts = None  # a Stop mid-reply saves none of it (ADR-0363)

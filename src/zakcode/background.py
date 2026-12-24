@@ -27,7 +27,8 @@ The contract, matching Claude Code's:
   :meth:`BackgroundTasks.take_notifications`: every exited task not yet reported is
   reported ONCE, as one harness line carrying a ``<task-notification>`` block per task —
   the shape Claude Code delivers, so a rule written for it ("read the log before
-  accepting the exit code") reads the same text here. Never mid-turn.
+  accepting the exit code") reads the same text here. Never mid-turn. A task whose end the
+  model has read in a ``TaskOutput`` or ``TaskStop`` result is reported already (ADR-0459).
 * ``TaskOutput`` returns status, exit code and the latest output (a bounded tail);
   ``TaskStop`` kills the whole process group. A session's end kills what it started.
 * A FOREGROUND command runs here too (ADR-0236, :meth:`BackgroundTasks.run_foreground`): it
@@ -58,6 +59,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from zakcode._subprocess import (
+    bash_argument,
     create_group_subprocess_exec,
     create_group_subprocess_shell,
     find_bash,
@@ -67,6 +69,7 @@ from zakcode._subprocess import (
     terminate_process_tree,
 )
 from zakcode.config import zakcode_home
+from zakcode.messages import ToolResultBlock
 
 #: The output tail ``TaskOutput`` returns. It was the foreground bash tool's budget until ADR-0234.
 MAX_OUTPUT_CHARS = 64_000
@@ -91,6 +94,10 @@ NOTIFICATION_HEAD = (
     "harness, not a message from a person: read the output file before acting on the exit "
     "code."
 )
+
+#: What :func:`task_status` says of a task whose end is known. "lost" is no such word: where the
+#: watcher records the exit code, a look can fall between the exit and the record.
+_ENDED = ("completed", "killed")
 
 #: Live handles for the tasks THIS process spawned: the watcher task (so it is never
 #: garbage-collected before the child is reaped) and the process (for an in-process kill).
@@ -119,7 +126,8 @@ class BackgroundTask(BaseModel):
     #: on (:func:`prepare_restart`), so the new process can still kill the task's whole tree
     #: by this name. ``None`` elsewhere, when the spawn got no job, or on an older record.
     job_name: str | None = None
-    #: Its exit was reported to the session (a notification is delivered once).
+    #: Its exit was reported to the session: by a notification, which is delivered once, or by a
+    #: tool result that the model has answered (:meth:`BackgroundTasks.note_answered`).
     notified: bool = False
     #: ``TaskStop`` asked for it: a missing exit code then means "killed", not "lost".
     stopped: bool = False
@@ -520,7 +528,9 @@ class BackgroundTasks:
         )
         try:
             # shield: the timeout ends the WAIT, never the watcher that reaps the child.
-            await asyncio.wait_for(asyncio.shield(watcher), max(0.0, timeout_seconds))
+            # Not wait_for: on Python 3.11 it loses a stop that comes as the command ends (ADR-0100)
+            async with asyncio.timeout(max(0.0, timeout_seconds)):
+                await asyncio.shield(watcher)
         except TimeoutError:
             self._record(task)
             return task
@@ -574,7 +584,7 @@ class BackgroundTasks:
                 "-c",
                 script,
                 "zakcode-task",
-                command,
+                bash_argument(command),
                 output_file.as_posix(),
                 exit_file.as_posix(),
                 bash,
@@ -671,6 +681,21 @@ class BackgroundTasks:
         return killed
 
     # ── the idle doors ────────────────────────────────────────────────────────────
+
+    def note_answered(self) -> None:
+        """The model has just answered the session's messages. A task whose end one of them says
+        is reported by it: a notification would start a turn for no news (ADR-0459). The text
+        must still name the task, because a compaction may have put a stub in its place before
+        the model read it. Not persisted here: it is saved with the reply."""
+        due = {task.id: task for task in self._session.background_tasks if not task.notified}
+        for message in self._session.messages if due else []:
+            for block in message.blocks:
+                if not isinstance(block, ToolResultBlock) or block.data is None:
+                    continue
+                over = block.data.get("stopped") is True or block.data.get("status") in _ENDED
+                task = due.get(str(block.data.get("task_id")))
+                if over and task is not None and task.id in block.output:
+                    task.notified = True
 
     def take_notifications(self) -> str | None:
         """One harness line reporting every exited task not yet reported — each marked

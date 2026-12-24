@@ -433,8 +433,8 @@ _STALL = SimpleNamespace(name="stall", arguments="{}")
 async def test_a_turn_cancelled_mid_batch_does_not_end_the_session(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The cancel stores the call with no result. Without an answer in the request, the next turn
-    and every turn after it would be refused."""
+    """The loop answers the call when the turn is cut off (ADR-0456). Without an answer in the
+    request, the next turn and every turn after it would be refused."""
     call = SimpleNamespace(id="c1", type="function", function=_STALL)
     gateway = StrictGateway(first=_buffered(None, [call]))
     monkeypatch.setattr(lp.litellm, "acompletion", gateway)
@@ -446,7 +446,7 @@ async def test_a_turn_cancelled_mid_batch_does_not_end_the_session(
     turn.cancel()
     with pytest.raises(asyncio.CancelledError):
         await turn
-    assert [use.id for use in loop.session.messages[-1].tool_uses] == ["c1"], "premise"
+    assert [m.role for m in loop.session.messages] == ["user", "assistant", "tool"]
 
     result = await loop.arun_turn("continue")
 
@@ -467,7 +467,7 @@ async def test_a_stream_closed_before_its_tool_ran_does_not_end_the_session(
         if isinstance(event, AgentToolCall):
             break
     await stream.aclose()
-    assert [use.id for use in loop.session.messages[-1].tool_uses] == ["c1"], "premise"
+    assert [m.role for m in loop.session.messages] == ["user", "assistant", "tool"]
 
     events = [event async for event in loop.astream_turn("continue")]
 

@@ -164,7 +164,8 @@ class MCPClient:
 
         if self._request_timeout is None:
             return await _read_until_response()
-        return await asyncio.wait_for(_read_until_response(), timeout=self._request_timeout)
+        async with asyncio.timeout(self._request_timeout):  # wait_for can lose a stop (ADR-0100)
+            return await _read_until_response()
 
 
 __all__ = ["MCPClient", "McpToolDef", "McpCallResult", "PROTOCOL_VERSION"]
