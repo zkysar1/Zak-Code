@@ -454,7 +454,8 @@ def _in_full(names: set[str]) -> set[str]:
 
 def _may_run_of(words: list[str], targets: set[str]) -> set[str]:
     """The names of what a command may run: ``go`` for ``bash go``, for ``bash <(cat go)`` and, as
-    nobody knows ``strace``, for ``strace ./go``. ``Makefile`` for ``make``."""
+    nobody knows ``strace``, for ``strace ./go``. ``Makefile`` for ``make``. As ``git`` can start
+    what it is given, ``go`` for ``git submodule foreach ./go``, but not for ``git add go``."""
     program = _tool(words)
     if program == "eval":
         lines = steps(" ".join(words[1:]))
@@ -465,6 +466,8 @@ def _may_run_of(words: list[str], targets: set[str]) -> set[str]:
     ran, sure = _run_by(words, targets | set(map(_basename_any, words)))
     if program not in _HANDLERS | SHELLS:  # `python3 -c "…"`
         ran |= {name for word in words for name in _started_in(word)}
+    if _can_start(words):
+        ran |= {w for w in words if w.startswith(("./", ".\\")) or program in _START_IN_TEXT}
     if not sure:
         ran |= {*words}
     elif not _is_known(program):
@@ -487,6 +490,8 @@ def _may_run_from(words: list[str], names: set[str]) -> set[str]:
         if any(map(_CHECK_OPTIONS["sh"].fullmatch, options)):
             return set()
         return names if not script or script[0].startswith("/dev/") else set()
+    if program in _START_IN_TEXT and _can_start(words):
+        return names
     return set() if _is_known(program) else _in_full(names)
 
 
@@ -730,6 +735,28 @@ _HANDLERS = frozenset(
 _HANDLING_CMDLET = re.compile(
     r"(?:add|compare|copy|format|get|move|new|out|remove|rename|select|set|test|unblock|write)-\w+"
 )
+#: Those of :data:`_HANDLERS` that can start a program that they are given:
+#: ``git submodule foreach ./a.sh``, ``rsync -e ./a.sh``, ``less '+!%' ./a.sh``.
+_START_OTHERS = frozenset(
+    {
+        *("bat", "gh", "git", "install", "less", "mapfile", "more", "nano", "readarray", "rg"),
+        *("rsync", "scp", "sort", "tar", "vi", "vim", "zip"),
+    }
+)
+#: What does so in a text of ``awk``, ``system($0)`` or ``print | "sh"``, and in one of ``sed``:
+#: ``1e ls``, ``s/^/sh /ge``. In doubt, any word that looks like it. A text in a file may too.
+_START_IN_TEXT = {
+    "awk": re.compile(r"system|\||^(?:-f|--file)"),
+    "sed": re.compile(r"(?:^|[^\w\\-])[gimpIM\d]*e(?:$|[\s;}gimpwIM\d])|^(?:-\w*f|--file)"),
+}
+
+
+def _can_start(words: list[str]) -> bool:
+    """Whether a program that handles files can start one of them here."""
+    program = _tool(words)
+    if text := _START_IN_TEXT.get(program):
+        return any(map(text.search, words[1:]))
+    return program in _START_OTHERS
 
 
 def _is_known(program: str) -> bool:
@@ -739,6 +766,21 @@ def _is_known(program: str) -> bool:
         or program in _TEST_RUNNER_HEADS | _TEST_RUNNER_MODULES
         or _HANDLING_CMDLET.fullmatch(program) is not None
     )
+
+
+def _only_handles(command: str) -> bool:
+    """Whether no program in ``command`` can have run a file: each one reads, checks, changes or
+    moves what it is given, and has no option that starts a program."""
+    found = steps(command) + in_substitutions(command)
+    for words in filter(None, (_behind_xargs(step.words) for step in found)):
+        program = _tool(words)
+        if check := _CHECK_OPTIONS.get(program):
+            handles = any(map(check.fullmatch, _behind_options(words[1:])[0]))
+        else:
+            handles = program in _HANDLERS or _HANDLING_CMDLET.fullmatch(program) is not None
+        if not handles or _can_start(words):
+            return False
+    return bool(found)
 
 
 def _tool(words: list[str]) -> str:
@@ -799,8 +841,9 @@ def _run_by(words: list[str], targets: set[str]) -> tuple[set[str], bool]:
     return {base for name in named if (base := _basename_any(name)) in targets}, sure
 
 
-def _named_in_a_run(command: str, targets: set[str]) -> set[str]:
-    """What :func:`_executed_targets` counted before ADR-0460.
+def _named_in_a_run(command: str, targets: set[str], *, first: bool = False) -> set[str]:
+    """What :func:`_executed_targets` counted before ADR-0460, or, with ``first``, before ADR-0455:
+    that rule took the command as one line, here-document and all.
 
     Unlike a naive ``basename in command`` substring test, each target must appear as a
     whole path token in an execution position — run by an interpreter
@@ -814,8 +857,8 @@ def _named_in_a_run(command: str, targets: set[str]) -> set[str]:
     if not command or not targets:
         return set()
     executed: set[str] = set()
-    parts = _counted_parts(_statements(command))
-    for seg in (_unwrapped(seg) for part in parts for seg in _segments(part)):
+    parts = [command] if first else _counted_parts(_statements(command))
+    for seg in (seg if first else _unwrapped(seg) for part in parts for seg in _segments(part)):
         if not seg:
             continue
         head = _interpreter_name(seg[0])
@@ -921,6 +964,17 @@ def _was_a_suite(command: str, *, piped: bool = False) -> bool:
     return any(_is_a_suite(seg, behind_a_front=False) for seg in _segments(seen) if seg)
 
 
+def _passed_before(command: str, output: str) -> bool:
+    """Whether the gate took ``command``, which ended without an error, for a green suite before
+    ADR-0460: by its exit status, whatever stood around the suite, or in a pipe by its text."""
+    if _only_handles(command):  # a README that says `pytest`
+        return False
+    if _was_a_suite(command):
+        return True
+    passed = re.search(r"\b\d+\s+passed\b", output, re.IGNORECASE) is not None
+    return passed and _was_a_suite(command, piped=True) and not _FAILED_BEFORE.search(output)
+
+
 def _is_a_suite(words: list[str], *, behind_a_front: bool = True) -> bool:
     """Whether one command runs tests: see :func:`_runs_test_suite`."""
     # Strip an env-manager run-wrapper (`uv run pytest`, `poetry run pytest`, ...) so the
@@ -1014,10 +1068,14 @@ _FILES_LINE = re.compile(
 #: A summary (or per-test line) that reports failure. The counted forms require a NON-ZERO count,
 #: so a runner that prints ``0 failed, 0 errors`` on a clean run is not read as red. What follows
 #: the first two lines is whole lines again.
-_SUITE_FAILED = re.compile(
+_FAILED_BEFORE = re.compile(
     r"\b[1-9]\d*\s+(?:failed|errors?)\b|\bFAILED\s+\S+::"
-    r"|\berrors?\s+during\s+collection\b|\bno\s+tests\s+ran\b"
-    r"|^[ \t]*[1-9]\d* (?:fail|failing|tests? failed|uncaught exceptions?|unhandled rejections?)$"
+    r"|\berrors?\s+during\s+collection\b|\bno\s+tests\s+ran\b",
+    re.IGNORECASE,
+)
+_SUITE_FAILED = re.compile(
+    _FAILED_BEFORE.pattern
+    + r"|^[ \t]*[1-9]\d* (?:fail|failing|tests? failed|uncaught exceptions?|unhandled rejections?)$"
     r"|^\S?[ \t]*(?:fail|cancelled) [1-9]\d*$"  # node --test
     r"|^\d+ examples?, [1-9]\d* failures?\b"  # rspec
     r"|^FAILED \([\w ]+=\d|^error: (?:test|\d+ targets?) failed\b"  # unittest, cargo
@@ -1529,6 +1587,11 @@ class RecipeCursor:
         #: model is told of the last one: its text and how it stands.
         self._ran: dict[str, tuple[str, str]] = {}
         self._asked: set[str] = set()  # those of them the model has been asked about since
+        #: What the gate counted as run before ADR-0455, kept by that rule alone, and what the last
+        #: suite that was green to it may have run. Both prove nothing here. They bound the harness:
+        #: see :meth:`unrun_target`.
+        self._counted_before: set[str] = set()
+        self._suite_counted_before: set[str] = set()
         #: Commands sent to the background, by task id: the command (None once a script was written
         #: after it started, so it cannot speak for the suite), the basenames its end can prove, and
         #: those of them that no earlier command had run.
@@ -1602,6 +1665,7 @@ class RecipeCursor:
                     command = call.arguments.get("command")
                     if isinstance(command, str):
                         self._verified |= _executed_targets(command, self._targets)
+                        self._counted_before |= self._named_before(command)
                 continue
             if call.name in _WRITE_TOOLS:
                 path = _runnable_path(call, result)
@@ -1656,6 +1720,7 @@ class RecipeCursor:
                 executed = _executed_targets(command, self._targets, output, cut=cut, over=over)
                 ran_before = set(self._ran)
                 executed &= self._note_runs(command, result)
+                self._count_as_before(command, output, over=over)
                 if not over:
                     # Answered before the command ended: judged when the turn wants to (ADR-0455).
                     first = executed - ran_before
@@ -1695,8 +1760,41 @@ class RecipeCursor:
         self._asked -= set(ran)
         return set(ran)
 
+    def _named_before(self, command: str) -> set[str]:
+        """The scripts that the gate before ADR-0455 took for run by ``command``.
+
+        That rule read the command as one line, here-document and all. So it saw runs that
+        :func:`_may_have_run` may miss. But it also took a script for run that was only read,
+        checked or moved, or named in a text. Where the command can have done no more than that,
+        there is none, and the harness gives the script its first run (ADR-0460).
+        """
+        if _only_handles(command):
+            return set()
+        return _named_in_a_run(command, self._targets, first=True)
+
+    def _count_as_before(self, command: str, output: str, *, over: bool) -> None:
+        """Note what the gate counted before ADR-0455 for a command that ended without an error,
+        or (not ``over``) that was sent to the background.
+
+        The model is asked about each script that this rule alone has seen. A green suite of that
+        rule may have run them all. If it now shows no verdict, its Python test files are left to
+        the harness: they are made to be run again, and they tell how the suite stands.
+        """
+        if self.acceptance is None or self.acceptance in output:
+            counted = self._named_before(command)
+            self._counted_before |= counted
+            for base in counted - set(self._ran):
+                self._ran[base] = (" ".join(command.split()), "ended without an error")
+                self._asked.discard(base)
+        if self.acceptance is None and _passed_before(command, output):
+            unknown = over and not _SUITE_FAILED.search(output)
+            tests = {base for base in self._targets if _TEST_MODULE_RE.match(base)}
+            self._suite_counted_before = self._targets - (tests if unknown else set())
+
     def _forget_runs(self, base: str) -> None:
         """A script was written: what ran or runs before it says nothing about the new text."""
+        self._counted_before.discard(base)
+        self._suite_counted_before = set()
         self._verified.discard(base)
         self._ran.pop(base, None)
         self._asked.discard(base)
@@ -1732,6 +1830,7 @@ class RecipeCursor:
             for base in named:
                 if base in never & first:
                     self._ran.pop(base, None)
+                    self._counted_before.discard(base)  # it was counted as the command started
                 elif base in self._ran and code is not None:
                     self._ran[base] = (self._ran[base][0], f"ended with exit code {code}")
             if not over or code == 0:
@@ -1859,11 +1958,17 @@ class RecipeCursor:
         return None
 
     def unrun_target(self) -> str | None:
-        """The newest written script that is neither verified nor run yet: the harness's to run."""
+        """The script that is the harness's to run, if there is one: the newest one that is not
+        verified, and only if it has not run yet.
+
+        One that the gate counted before ADR-0455 is passed over, and so is what a suite may have
+        run that was green to it (:meth:`_count_as_before`). So whatever way a command has of
+        starting a script, the harness repeats no run that it did not repeat then.
+        """
+        counted = self._counted_before | self._suite_counted_before
         for path in reversed(self._abs_targets):
-            base = os.path.basename(path)
-            if base not in self._verified | self._alive and not self.already_ran(path):
-                return path
+            if os.path.basename(path) not in self._verified | self._alive | counted:
+                return None if self.already_ran(path) else path
         return None
 
     def already_ran(self, path: str) -> bool:

@@ -29509,11 +29509,12 @@ Decision.
   a later command's success would hide its failure. That holds for a run on the first line too, which
   used to count. Inside the statement, `&&`, `||` and `|` are read as the gate already read them.
 - The harness runs a script only if it has not run since it was last written, by the model or the
-  harness, whether or not it failed (`unrun_target`). An older script that never ran still gets its
-  run. After that the remaining attempts are nudges. The model knows whether a second run is safe and
-  which arguments the script needs; the harness does not. So the nudge for a script that ran says so,
-  and asks for another run only if that is safe. It is given once, until the script is written or run
-  again: a model that checked the result instead has nothing new to say to a second one.
+  harness, whether or not it failed (`unrun_target`), and only where the gate would have run it before
+  this record (see the amendment below). After that the remaining attempts are nudges. The model knows
+  whether a second run is safe and which arguments the script needs; the harness does not. So the
+  nudge for a script that ran says so, and asks for another run only if that is safe. It is given
+  once, until the script is written or run again: a model that checked the result instead has nothing
+  new to say to a second one.
 - A script that may have run is never run again by the harness (`_may_run`). Any command that names
   it may have run it, except one that only reads, moves or writes files (`cat`, `chmod`, `cp`). The
   harness gives a script its run after an attempt only when that provably started nothing: a call the
@@ -29547,16 +29548,29 @@ instead, and if it does nothing the turn ends `recipe_stalled`. The same holds f
 looks at a script with a tool outside the list, a linter for example (`ruff check a.py`): it counts as
 one that may have run it, so the harness no longer gives that script its run.
 
+Amended 2026-12-24: the harness repeats no run that it did not repeat before. The rule above reads
+fewer commands as a run than the older one, which took a command as one line, here-document and all.
+So a script that worked in `bash <<'E'` or `cat <<'E' | bash` was run a second time, where the older
+gate had counted it. More patterns do not settle that: a shell has more ways to start a script than a
+list holds. So the older rule stays beside the new one, word for word (`_count_as_before`). It proves
+nothing any more and only bounds the harness: `unrun_target` is the newest script that the older rule
+did not count, and only if it has not run as far as the new rule can tell. Every run of the harness is
+therefore one that the older gate made at the same point too. A script that only the older rule counts
+is one that may have run, and the model is asked about it. That costs a question, and a model that does
+nothing with it ends `recipe_stalled` where the turn used to end `completed`. An older script is run
+only once the older rule counts each newer one; else the model is asked to run it.
+
 Not done. A script run through another script that does not name it (`tool.sh` that calls `tool.py`,
-when only `tool.sh` stands in the command) or in a here-document fed to a shell is still not seen as
-run. The harness may then run it, once instead of three times.
+when only `tool.sh` stands in the command) is still not seen as run. The harness may then run it, once
+instead of three times.
 
 The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last
 line and on the first; the nudge for a script that ran; attempts that provably never started and
 attempts that may have run, on both loops, with children of the script that print the shell's words;
 background runs, with real processes on both loops: a server left running, one moved at its timeout,
-one that ended with 0 and one with 2; an older script that never ran gets its one run; an append
-script the model ran leaves one line; an append script that fails is run once by the harness, on both
+one that ended with 0 and one with 2; an older script that never ran gets its one run
+once the newer one counts; an append script the model ran leaves one line, also when a here-document
+ran it; an append script that fails is run once by the harness, on both
 loops; a script that needs arguments is verified by the model's own run.
 `tests/test_run_stop_message.py`: a taken line whose turn ends `recipe_stalled` ends the run at once,
 and `provider_error` and `veto_stall` still wait.
@@ -29808,21 +29822,33 @@ last stage, `a || b` for neither, `a &` for nothing. `a || exit 1` still speaks 
     here-document or by `echo`, and a line of Python, Node or Perl that starts a shell or `./a.sh`.
   A program that is known to do something else with a script still runs none: `ls *.sh | xargs wc -l`. Nor does
   a README that names one, next to a script that is run.
+- The rule from before ADR-0455 still bounds the harness, as that record was amended: what it took for run the
+  harness does not run again, whatever this rule makes of the command. So a way of starting a script that nobody
+  thought of costs a question, not a second run. In three places the harness runs a script all the same, and in
+  none of them for a second time:
+  - The older rule took a script for run if `./a.sh` stood anywhere in the command, or on a line of a README.
+    Where each program in the command is known to run no file (`chmod +x ./a.sh`, `cat ./a.py`), the script gets
+    its first run. `git`, `rsync -e` and `awk '{system($0)}'` are not among them: they can start one.
+  - An older script gets its first run once each newer one has provably run: `lib.py` behind `timeout 20 python3
+    main.py`. The older rule does not see that run, so it kept `lib.py` waiting.
+  - Where the older rule had a green suite and this one sees no verdict (`pytest > out.txt; echo done`), a Python
+    test file is run by its name. It is made to be run again, and a green run of it settles the turn. The scripts
+    that the suite may have run are left alone.
 
 With this, each of the 78 runs is seen and none of the 47 others counts. No red suite of the 23 ends
 `completed`. 13 of the 38 good runs end `recipe_stalled`: they are asked about, and none is run again. With
 the real runners, the 10 green suites end `completed` at once, and none of 16 commands does that ran a red
 suite, tested nothing or only listed the tests. Seen through 36,660 command lines, what the runners print at a
 red end never counts where it did not before. Of 201 more commands that run a script by a detour, through a
-copy, a loop, a pipe or a here-document, 115 had it run twice before this change, and 2 do now. Of 46 that
-only list it, copy it or name it in a text, none is newly asked about. The gate's limits, its attempts and its
-permissions are as they were.
+copy, a loop, a pipe or a here-document, 45 had it run twice before this change, and 1 does now. Of 46 that
+only list it, copy it or name it in a text, 33 were asked about, and 13 are now. The gate's limits, its attempts
+and its permissions are as they were.
 
 What it costs. Where the exit status is hidden and the text shows no verdict (`pytest > out.txt; echo
-done`), a green suite no longer counts, nor does one that skipped each of its tests. The harness then runs
-the script once. That cannot work for a test file of jest or vitest: the model is asked, and the turn ends
-`recipe_stalled` if it has nothing to add. `make setup || pytest` did count, and one line of a test said so.
-It does not any more: where `make setup` succeeds, no test has run.
+done`), a green suite no longer counts, nor does one that skipped each of its tests. If the turn wrote no
+Python test file that the harness can run then, or the runner is jest or vitest, the model is asked, and the
+turn ends `recipe_stalled` if it has nothing to add. `make setup || pytest` did count, and one line of a test
+said so. It does not any more: where `make setup` succeeds, no test has run.
 
 Not done.
 - Where a cut text counted before, it can still hide what went wrong. `| tail -1` and `| grep passed` do that
@@ -29834,13 +29860,14 @@ Not done.
   as in a loop, a condition, a glob, a variable, `eval` or on an earlier line, the model is asked once.
 - What a file holds that was there before the command is not read. So a script that `make x`, `npm run x` or
   `while read f; do sh $f; done < list` starts from one still runs twice. So does one that is named by
-  `{a,b}.sh`, or that a Python text starts over several lines.
+  `{a,b}.sh`, that a loop of PowerShell starts by its `FullName`, or that a Python text starts over several
+  lines and without a `./`.
 - The end of a package's own tests is not enough unless it says `3 passed`: `npm test | tail -5` with mocha,
   rspec or `node --test` is asked about, as before.
 
 The proof. `tests/test_what_a_command_runs.py`. The reading is held against bash: 120 random lines, each
-with every way its commands can end, and 85 commands around a real script. What the runners print was
-captured from them. Whole turns run on both turn paths, with real files. 94 of those 182 turns end
+with every way its commands can end, and 87 commands around a real script. What the runners print was
+captured from them. Whole turns run on both turn paths, with real files. 124 of those 226 turns end
 otherwise on the gate before this change.
 
 ## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
