@@ -1765,6 +1765,11 @@ def test_a_script_that_a_here_document_ran_is_asked_about(
     assert (tmp_path / "log.txt").read_text() == "line\n"
     assert reason == "recipe_stalled"
     assert not any("I ran the file" in text for text in said)
+    # Asked once, as one that may have run. "Run it now" alone would have the model run it twice.
+    assert len(said) == 1
+    assert "edit.py may have run" in said[0]
+    assert "only if a second run is safe" in said[0]
+    assert "have not run it" not in said[0]
 
 
 def test_the_harness_runs_no_script_that_it_did_not_run_before_adr_0455() -> None:
