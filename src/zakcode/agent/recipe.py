@@ -32,7 +32,6 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import importlib.util
-import itertools
 import os
 import re
 import shlex
@@ -318,7 +317,7 @@ def _tool(words: list[str]) -> str:
     ``python -m black``."""
     words = _handed_on(words)
     program = _program(words[0]) if words else ""
-    options, behind = _behind_options(words[1:])
+    options, behind = _behind_options(words[1:], program)
     first = "".join(behind[:1]).lower()
     if program in _INTERPRETERS and options[-1:] == ["-m"]:
         return first
@@ -473,11 +472,9 @@ _PRELOAD_OPTIONS = frozenset(
 )
 #: Interpreters' options that check a script and run nothing.
 _CHECK_OPTIONS = {
-    "bash": re.compile(r"-\w*n\w*"),
+    **dict.fromkeys(("bash", "dash", "ksh", "sh", "zsh"), re.compile(r"-\w*n\w*|noexec")),
     "node": re.compile(r"-c|--check"),
     "ruby": re.compile(r"-\w*c"),
-    "sh": re.compile(r"-\w*n\w*"),
-    "zsh": re.compile(r"-\w*n\w*"),
 }
 #: Programs that run a script behind the word ``run``, and take its name without it too.
 _RUN_SCRIPTS = frozenset({"bun", "coverage", "deno"})
@@ -494,15 +491,17 @@ def _program(word: str) -> str:
     return re.sub(r"^python[\d.]+$", "python", _interpreter_name(word))
 
 
-def _behind_options(words: list[str]) -> tuple[list[str], list[str]]:
-    """``words`` up to where a script, a program or the value of ``-m`` or ``-c`` stands, and from
-    there on."""
+def _behind_options(words: list[str], program: str = "") -> tuple[list[str], list[str]]:
+    """``words`` behind ``program`` up to where a script, a program or the value of ``-m`` or ``-c``
+    stands, and from there on."""
     at = 0
     while at < len(words) and words[at].startswith(("-", "+")):
         option, value = words[at], "".join(words[at + 1 : at + 2])
         at += 1
-        if option in _PRELOAD_OPTIONS or (
-            option in _VALUE_OPTIONS and not _is_runnable_target(value)
+        if (
+            option in _PRELOAD_OPTIONS
+            or (option in _VALUE_OPTIONS and not _is_runnable_target(value))
+            or (program in SHELLS and re.fullmatch(r"[-+]\w*[oO]", option))  # `-eo pipefail`
         ):
             at += 1
     return words[:at], words[at:]
@@ -558,7 +557,7 @@ def _run_by(words: list[str], reads: str = "") -> tuple[list[str], bool]:
         elif _is_known(program):
             rest = []
         return words[:1] + [word for word in rest if word.startswith(("./", ".\\"))], True
-    options, behind = _behind_options(rest)
+    options, behind = _behind_options(rest, program)
     named, last = "".join(behind[:1]), "".join(options[-1:])
     pairs = zip(options, options[1:], strict=False)
     loaded = [value for option, value in pairs if option in _PRELOAD_OPTIONS]
@@ -575,8 +574,8 @@ def _run_by(words: list[str], reads: str = "") -> tuple[list[str], bool]:
     if (last == "-c" and program in _PYTHONS) or (not behind and program not in SHELLS):
         modules = _IMPORTED_MODULES.findall(named or reads)
         return [module.replace(".", "/") + ".py" for module in modules], True
-    # Of a shell only few options take a value: `bash -e x`, `bash -eo pipefail x`.
-    valued = r"--[^=]+|[-+]\w*[oO]" if program in SHELLS else "[-+][^=]+"
+    # Of a shell's other options only long ones may take a value: `bash -e x`, `bash --rcfile y x`.
+    valued = "--[^=]+" if program in SHELLS else "[-+][^=]+"
     if re.fullmatch(valued, last) and not _is_runnable_target(named):
         return [*list(filter(_is_runnable_target, behind))[:1], *loaded], False
     return [*behind[:1], *loaded], True
@@ -1474,14 +1473,13 @@ class RecipeCursor:
         refusal = result.is_error and self.acceptance is None and _is_usage_refusal(output)
         broke_off = data.get("timed_out") or set(data) == {"command"}
         over = not data.get("background")  # else no file tells yet what the command did
-        found = self._steps(command, rest, over=over)
+        found, line = self._steps(command, rest, over=over)
         if not found or (result.is_error and code is None and not broke_off and not refusal):
             return
         for script in self._scripts:
             script.runs, script.doubt = [], False
         self._replaced = []
         words = [step.words for step, _ in found]
-        line = " ".join([without_texts(command), *itertools.chain(*words)])
         folders = {folder for step, _ in found for folder in (step.folder, folder_behind(step))}
         before = self._now
         for step, ours in found:
@@ -1531,7 +1529,7 @@ class RecipeCursor:
 
     def _note_a_run(self, step: Step, line: str, counts: bool) -> None:
         """Mark the scripts that ``step`` runs or may run, and whether that ``counts``, or may do so
-        when it has ended. ``line`` is its command, with the words of the scripts that it runs."""
+        when it has ended. ``line`` is its command, with the text of the scripts that it runs."""
         tool = _tool(step.words)
         if _is_a_suite(step.words):
             self._tested_at = self._now
@@ -1561,11 +1559,13 @@ class RecipeCursor:
 
     def _steps(
         self, command: str, rest: list[Step], *, over: bool = True
-    ) -> list[tuple[Step, bool]]:
+    ) -> tuple[list[tuple[Step, bool]], str]:
         """The commands of ``command``, and behind one that runs a shell script those of the script,
-        each with whether the turn wrote it. Of any other script that starts programs it reads what
-        stands in quotes, which may be the name of one. ``rest`` came after ``command``."""
+        each with whether the turn wrote it. Then the text of all of them. Of any other script that
+        starts programs it reads what stands in quotes, which may be the name of one. ``rest`` came
+        after ``command``."""
         found: list[tuple[Step, bool]] = []
+        lines = [without_texts(command)]
         given = [*steps(command, self._root or ""), *rest]
         said: dict[str | None, str | None] = {}  # what the command wrote into a file by now
 
@@ -1587,6 +1587,8 @@ class RecipeCursor:
             inner: list[tuple[Step, bool]] = []
             for path, _ in _writes(step):
                 said[self._at(path, step.folder)] = printed(step) or None
+            if not _writes(step):  # `bash <<E`, `cat <<E | bash`
+                lines.append(step.reads)
             for name in _run_by(step.words)[0] if len(within) < 5 else []:
                 place = self._at(name, step.folder)
                 if place is None or place in within or (text := text_of(place, rest)) is None:
@@ -1594,8 +1596,9 @@ class RecipeCursor:
                 within = (*within, place)
                 if _is_for_a_shell(step, place, text):
                     written = any(_same_file(script.path, place) for script in self._scripts)
-                    lines = run_by_a_shell(step.words, text, step.folder, step.status)
-                    inner += [(one, written) for one in lines]
+                    lines.append(text)
+                    ran = run_by_a_shell(step.words, text, step.folder, step.status)
+                    inner += [(one, written) for one in ran]
                 elif _STARTS_PROGRAMS.search(text):
                     step = step._replace(reads=" ".join([step.reads, *_QUOTED.findall(text)]))
             found.append((step, ours))
@@ -1604,7 +1607,7 @@ class RecipeCursor:
 
         for i, step in enumerate(given[: len(given) - len(rest)]):
             add(step, True, (), given[i + 1 :])
-        return found
+        return found, "\n".join(lines)
 
     def _at(self, path: str, folder: str | None) -> str | None:
         """Where ``path`` is for a command that runs in ``folder``, if that can be told."""
@@ -1635,10 +1638,10 @@ class RecipeCursor:
     def _copied(self, name: str, folder: str | None) -> list[_Script]:
         """The written scripts whose text the file ``name`` holds, if it does the same there:
         ``cp a.sh b; bash b``."""
-        place = self._at(name, folder)
-        text = self._digest(place)
-        alike = [script for script in self._scripts if script.text == text]
-        return [s for s in alike if place and text and self._works_alike(s.path, place)]
+        if (place := self._at(name, folder)) is None:
+            return []
+        alike = [script for script in self._scripts if script.text == self._digest(place)]
+        return [script for script in alike if self._works_alike(script.path, place)]
 
     def _written_in(self, folders: set[str | None], path: str, text: str | None) -> str | None:
         """In which of ``folders`` a command has just written ``path``, where nobody can tell from
@@ -1832,7 +1835,7 @@ class RecipeCursor:
 
         Any program that names it may, unless it is known to run nothing that it names. So may one
         that is named by a variable, and one that is given what it runs by a variable, a pipe or
-        ``xargs``. ``line`` is the whole command.
+        ``xargs``. ``line`` is the whole command, as in :meth:`_note_a_run`.
         """
         words = _handed_on(step.words)
         text = " ".join([*step.words, step.reads])
@@ -1842,7 +1845,7 @@ class RecipeCursor:
         if _program(step.words[0]) == "xargs" or re.search(r"[$`{]", program):
             text = f"{line} {step.reads}"
         if program in _INTERPRETERS:
-            options, behind = _behind_options(words[1:])
+            options, behind = _behind_options(words[1:], program)
             named = "".join(behind[:1])
             if _checks_only(program, options) or not _ASK_ABOUT_IT.isdisjoint(options):
                 return False

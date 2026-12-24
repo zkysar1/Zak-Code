@@ -652,6 +652,7 @@ def cursor(tmp_path: Path) -> RecipeCursor:
         ("echo ./a.py | xargs nice", True),
         ("xargs -I x sh -c x <<< ./a.py", True),
         ("find . -name a.py -exec {} \\;", True),
+        ("find . -name a.py -exec ./each {} \\;", True),
         ("for f in ./a.py; do $f; done", True),
         ('run=(python3 a.py); "${run[@]}"', True),
         ("awk 'BEGIN { system(\"python3 a.py\") }'", True),
