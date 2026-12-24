@@ -20,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -162,6 +163,22 @@ async def test_a_text_in_a_command_arrives_as_it_was_written(
         await _settle(tasks, task)
     assert (work / "a.txt").read_bytes().decode("utf-8") == text
     assert (work / "end").exists()  # and what stands behind the text ran too
+
+
+async def test_a_command_runs_where_the_path_holds_an_apostrophe() -> None:
+    """Git Bash took it for a quotation mark, and what followed for one argument. (The folder of
+    the other tests has a space in its name on CI, which hides that.)"""
+    with tempfile.TemporaryDirectory(prefix="it's_{a,b}_") as folder:
+        session, tasks = _tasks(Path(folder))
+        res = await BashTool().execute(
+            {"command": "printf x > end; exit 3", "run_in_background": True},
+            _ctx(Path(folder), tasks),
+        )
+        assert not res.is_error, res.output
+        (task,) = session.background_tasks
+        await _settle(tasks, task)
+        assert tasks.status(task) == ("completed", 3)
+        assert (Path(folder) / "end").exists()
 
 
 async def test_the_record_round_trips_through_the_session_store(tmp_path: Path) -> None:

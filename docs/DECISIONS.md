@@ -11354,6 +11354,24 @@ it the quotes and means nothing to a shell. Tests:
 `test_a_command_of_several_lines_without_a_space_runs_whole` in `tests/test_background_bash.py`, and
 two in `tests/test_proc.py`.
 
+**Amended 2026-12-24 (on Windows a command arrives as it was written).** Git Bash does more to a
+command than to split it. Its runtime takes each argument that another Windows program gives it for a
+pattern of file names. So two backslashes in a row arrived as one, and only about the first 8,190
+characters of an argument arrived at all. Seen on the Windows CI runner: a here-document of 2,000
+lines left a file that ends in the middle of line 920, nothing behind it ran, and the tool reported no
+error. And where the path of a task's output file held an apostrophe and no space, that took the next
+argument with it. `bash_call`, which replaces `bash_argument`, doubles backslashes in a row and hands
+a command of more than 4,000 characters over in pieces, which a line of bash puts together. The two
+paths get the space in front as well. A bash that does not stand on that runtime, a port of busybox
+say, reads a command line as Python writes it, so it gets the space and no more.
+
+Checked with the runtime's public source: of 40,000 random commands 32,984 arrived whole before, and
+all do now. One limit stays: Windows starts no program with a command line of more than 32,767
+characters. That is an error which the model sees. Tests:
+`test_a_text_in_a_command_arrives_as_it_was_written` and
+`test_a_command_runs_where_the_path_holds_an_apostrophe` in `tests/test_background_bash.py`, and six
+in `tests/test_proc.py`.
+
 ## ADR-0192: a skill that fits is delivered whole — paging and the seeded skeleton are the shape of a body that cannot
 
 **Status:** Accepted (2026-09-18)
