@@ -447,8 +447,9 @@ def test_a_piped_suite_run_does_not_hand_the_gate_the_pipes_exit_code() -> None:
     assert _recipe._suite_exit_belongs_to_the_runner("cd sub && uv run pytest -q") is True
     assert _recipe._suite_exit_belongs_to_the_runner("uv run pytest 2>&1 | tail -10") is False
     assert _recipe._suite_exit_belongs_to_the_runner("uv run pytest | head -5") is False
-    # `||` is not a pipe, and a pipeline ENDING in the runner keeps its own status.
-    assert _recipe._suite_exit_belongs_to_the_runner("make setup || uv run pytest") is True
+    # `||` is not a pipe, but no test has run where `make setup` succeeds (ADR-0460).
+    assert _recipe._suite_exit_belongs_to_the_runner("make setup || uv run pytest") is False
+    # A pipeline ENDING in the runner keeps its own status.
     assert _recipe._suite_exit_belongs_to_the_runner("echo hi | uv run pytest") is True
 
     # When the status is not the runner's, the verdict is read from the TEXT.
