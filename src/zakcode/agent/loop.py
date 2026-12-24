@@ -157,7 +157,7 @@ from zakcode.agent.stuck import (
 )
 from zakcode.agent.trace import TurnTrace
 from zakcode.agent.verify import VerificationGate, derive_verify_command
-from zakcode.background import BackgroundTasks, tasks_dir_for
+from zakcode.background import MAX_BLOCK_MS, BackgroundTasks, tasks_dir_for
 from zakcode.build_info import install_changed, running_build
 from zakcode.config import PermissionTier, Settings, load_settings, zakcode_home
 from zakcode.events import (
@@ -3507,6 +3507,9 @@ class AgentLoop:
         # turn (any executed, non-error call whose tier is not READ_ONLY). A completion that
         # reports a change while this is zero is a fabricated done. Per-turn.
         self._turn_write_calls = 0
+        # The project-verifier gate of the turn (R1), here so that the one place that executes
+        # tools can tell it which of them changed code (ADR-0458). Per-turn; inert until then.
+        self._turn_checks = VerificationGate(command=None)
         # Blocker-without-evidence guard (ADR-0036): tool calls that FAILED this turn. A
         # completion declaring a blocker while this is zero measured nothing. Per-turn.
         self._turn_tool_errors = 0
@@ -7785,6 +7788,13 @@ class AgentLoop:
                         data={"hook_blocked": True, "protected_path": True, "reason": protected},
                     )
 
+        # What may change files, a background command waited for included, is watched for the code
+        # it changes, once it is approved and until its hooks have run (ADR-0458).
+        may_change = spec is not None and (
+            spec.required_permission is not PermissionTier.READ_ONLY or spec.name == "TaskOutput"
+        )
+        code = self._turn_checks.read_code() if may_change else None
+
         # 3. Execute (registry.execute wraps any failure into an error ToolResult).
         if self.session.open_batch is not None:
             self.session.open_batch.running = True  # cut off now, it may have run (ADR-0456)
@@ -7822,6 +7832,7 @@ class AgentLoop:
                 ),
             )
         )
+        self._turn_checks.note_changes(call, code)
         # Clamp the tool's own text BEFORE hook notes and rails are appended, so guidance
         # can never be lost to the elision. Hooks above saw the full output (they are
         # subprocesses, not context). A verbatim result (a skill body, a rule — ADR-0065)
@@ -8098,29 +8109,61 @@ class AgentLoop:
         )
         return call, block
 
+    def _harness_wait_call(self, task_id: str | None, call_id: str) -> ToolCall | None:
+        """A synthetic ``TaskOutput`` call that waits for the background command ``task_id``, as
+        long as one call may. ``None`` without one, or where it would raise a prompt."""
+        tool = self.registry.get("TaskOutput")
+        if task_id is None or tool is None or not self.registry.exposure_allows(tool.spec.name):
+            return None
+        arguments = {"task_id": task_id, "timeout": MAX_BLOCK_MS}
+        if self.permission_policy is not None and not self.permission_policy.auto_allows(
+            tool.spec, arguments
+        ):
+            return None
+        return ToolCall(id=call_id, name=tool.spec.name, arguments=arguments)
+
     async def _try_project_verify(
         self, verify: VerificationGate, ctx: ToolContext
-    ) -> tuple[ToolCall, ToolResultBlock] | None:
+    ) -> list[tuple[ToolCall, ToolResultBlock]]:
         """Issue a harness-side run of the configured project verify command (R1).
 
         Mirrors :meth:`_try_harness_verify`: runs the command through the SAME
         ``_execute_tool_call`` gate, but ONLY when a harness shell would auto-allow without a
         prompt (``bash``, else ``powershell`` — see :meth:`_harness_shell_call`) — otherwise
-        returns ``None`` so the caller falls back to nudging the model. The real output is fed
+        returns nothing so the caller falls back to nudging the model. The real output is fed
         back to the gate (so a pass/fail is recorded) and appended
-        as a trusted user observation. Returns the ``(call, block)`` it ran (so the streaming path
-        can surface it), else ``None``.
+        as a trusted user observation. Returns each ``(call, block)`` it ran (so the streaming path
+        can surface them).
+
+        A check that still runs in the background, started there by the model or moved there at the
+        shell tool's time limit, is waited for with ``TaskOutput`` as the model would do it, not
+        started again (ADR-0458).
         """
-        command = verify.command
-        if command is None:
-            return None
-        call = self._harness_shell_call(command, f"verify_run_{verify.harness_runs}")
+        if verify.command is None:
+            return []
+        call_id = f"verify_run_{verify.harness_runs}"
+        call = self._harness_wait_call(verify.running, call_id) or self._harness_shell_call(
+            verify.command, call_id
+        )
         if call is None:
-            return None  # would prompt / no shell available -> fall back to the nudge
-        block = await self._execute_tool_call(call, ctx)
+            return []  # would prompt / no shell available -> fall back to the nudge
+        ran = [(call, await self._execute_tool_call(call, ctx))]
+        verify.observe([call], [ran[0][1]])
+        wait = self._harness_wait_call(verify.running, f"{call_id}_wait")
+        if wait is not None and call.name != wait.name:  # moved to the background at the limit
+            ran.append((wait, await self._execute_tool_call(wait, ctx)))
+            verify.observe([wait], [ran[1][1]])
         verify.harness_runs += 1
-        verify.observe([call], [block])
+        block = ran[-1][1]
         data = block.data if isinstance(block.data, dict) else {}
+        task = self.background_tasks.get(str(data.get("task_id")))
+        if task is not None and verify.running is None:
+            task.notified = True  # the model is told below, so no idle door reports it once more
+        verify.cut_short = "wait_cut_short" in data
+        if verify.cut_short:
+            # The next boundary takes the message, also amid a plan step (ADR-0052): the model has
+            # ended its reply, so there is nothing to finish first.
+            self._say_waited = _SAY_PATIENCE
         self._note(
             "intervention",
             "harness ran the project checks to verify the turn",
@@ -8137,7 +8180,15 @@ class AgentLoop:
                 written_by="harness",
             )
         )
-        return call, block
+        return ran
+
+    def _project_gate(self) -> VerificationGate:
+        """A turn's project-verifier gate, inert without a verify command."""
+        return VerificationGate(
+            command=self._verify_command(),
+            attempt_cap=self.attempt_cap,
+            root=self.workspace_root,
+        )
 
     def _verify_command(self) -> str | None:
         """The project-verifier gate's command: configured, else derived under ``verify_auto``."""
@@ -9751,6 +9802,7 @@ class AgentLoop:
         self._say_waited = 0
         if text is None:
             return None
+        self._turn_checks.note_message_taken()
         self._loop_floor = False  # a person has spoken (ADR-0421)
         if text.startswith("/") and self._compose_skill is not None:
             return await self._deliver_midturn_skill(text, source=source)
@@ -10238,7 +10290,7 @@ class AgentLoop:
         # this turn actually changes code, then requires the project's checks to pass before
         # finishing. Domain-agnostic — the engine never guesses the command; with ``verify_auto``
         # it reads the one the workspace declares (review lever L4).
-        verify = VerificationGate(command=self._verify_command(), attempt_cap=self.attempt_cap)
+        verify = self._turn_checks = self._project_gate()
         # Multi-signal stuck detection + recovery ladder (always on; self-paces). When a
         # NARROW step fires, the next iteration is restricted to read-only tools.
         stuck = StuckTracker(
@@ -10829,8 +10881,9 @@ class AgentLoop:
                     # Prefer a harness-issued run (only when it would auto-allow without a
                     # prompt); else nudge the model. Either way consumes one attempt, so an
                     # unfixable file still stalls gracefully rather than looping.
-                    if await self._try_harness_verify(cursor, ctx) is not None:
+                    if (ran := await self._try_harness_verify(cursor, ctx)) is not None:
                         cursor.consume_attempt()
+                        verify.observe([ran[0]], [ran[1]])  # the script may have changed code
                     else:
                         self._note(  # ADR-0204: the nudge itself, not only how it can end
                             "intervention",
@@ -10858,7 +10911,7 @@ class AgentLoop:
                         )
                         break
                     signal_latched = True  # struggling to verify → latch the user's deep coder
-                    if await self._try_project_verify(verify, ctx) is None:
+                    if not await self._try_project_verify(verify, ctx):
                         self._note(  # ADR-0204: the nudge itself, not only how it can end
                             "intervention",
                             "changed code has not passed the project checks; asked to run them",
@@ -12079,7 +12132,7 @@ class AgentLoop:
             # when this turn actually changes code, then requires the project's checks to pass
             # before finishing. Domain-agnostic — the engine never guesses the command; with
             # ``verify_auto`` it reads the one the workspace declares (review lever L4).
-            verify = VerificationGate(command=self._verify_command(), attempt_cap=self.attempt_cap)
+            verify = self._turn_checks = self._project_gate()
             # Stuck detection + recovery ladder (identical semantics to the buffered path).
             stuck = StuckTracker(
                 uncounted_outcome_tools=_UNOBSERVING_TOOLS,
@@ -13065,6 +13118,7 @@ class AgentLoop:
                                 name=hcall.name,
                             )
                             cursor.consume_attempt()
+                            verify.observe([hcall], [hblock])  # it may have changed code
                             yield AgentStatus(message="ran the file to verify it works")
                         else:
                             self._note(  # ADR-0204, as the buffered twin
@@ -13094,9 +13148,8 @@ class AgentLoop:
                             )
                             break
                         signal_latched = True  # struggling to verify → latch the user's deep coder
-                        vrun = await self._try_project_verify(verify, ctx)
-                        if vrun is not None:
-                            vcall, vblock = vrun
+                        vruns = await self._try_project_verify(verify, ctx)
+                        for vcall, vblock in vruns:
                             yield AgentToolCall(
                                 id=vcall.id, name=vcall.name, arguments=vcall.arguments
                             )
@@ -13108,6 +13161,7 @@ class AgentLoop:
                                 artifacts=vblock.artifacts,
                                 name=vcall.name,
                             )
+                        if vruns:
                             yield AgentStatus(message="ran the project checks to verify")
                         else:
                             self._note(  # ADR-0204, as the buffered twin

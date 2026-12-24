@@ -29595,3 +29595,62 @@ that fails mid-batch; a withheld batch and a restart boundary; a process killed 
 command runs; a history an older build left; a batch that finishes is stored as before; and the
 number of saves. `tests/test_unanswered_tool_calls.py`: two tests that took the missing answer as their
 premise now pin the answer.
+
+## ADR-0458: a project check speaks for the code it has seen, once it has ended
+
+Status: accepted. 2026-12-23. Extends ADR-0139 from a pipe to every other way a check's result gets
+lost.
+
+Context. With `verify_command` set, a turn that changed code may not end `completed` until that command
+has passed. Fifteen turns whose check fails were played with a scripted model and a real shell. Twelve
+ended `completed`, on both turn paths:
+- the check passed and code changed after it, or it passed once before the turn's first edit;
+- a shell command made the edit (a redirect, `sed -i`, a program). The gate knew the edit tools only, so
+  no check ran at all;
+- the exit status was not the check's: `check || true`, `check &`, or another command on the next line;
+- it was not the check: `check one_file`, `echo check`;
+- the check had not ended. One started in the background counted as passed, and so did the harness's own
+  run once it outlasted the shell tool's time limit (120 seconds), because the tool then moves the
+  command to the background and reports no error.
+
+Decision. A check has passed when the whole command ran, by itself, to its end, and no code changed after
+it. What cannot be told counts as not passed, and the harness runs the check itself.
+- **The code it has seen.** An edit tool's write takes an earlier pass back. So does any other tool that
+  may change files, if code under the workspace differs right before and right after it ran. Reading at
+  those two moments leaves out what the user saves while the model thinks. Code is what has a source or
+  build file's name: programs write logs, data and prose all the time. The folders and the size limit are
+  those of the test-file census (ADR-0141). In a larger tree only the edit tools are seen, as before.
+- **By itself.** The configured command always counts. Anything else around it is read, but not the text
+  of a here-document. Assignments and known wrappers (`uv run`, `python -m`, `timeout 600`) may stand right
+  before it; redirects, pytest's options for what it prints, and `&&` right behind it. Commands before it
+  may not skip it (`cd app || check`) or end the shell first (`exit 0; check`), and must leave the shell in
+  the workspace root for certain. A `cd` in an `if`, or behind `&&` in an earlier statement, may not have
+  run, and one into a folder that is not there has not worked.
+- **To its end.** A check in the background is remembered by its task. When the turn wants to end, the
+  harness waits for it with `TaskOutput`, for as long as one such call may wait, and starts no second one.
+  Both limits stay as they were. An agent that may not call `TaskOutput` checks again instead. The model is
+  told how the check ended, so no idle door reports it once more (ADR-0191).
+- **A message that comes meanwhile** ends the wait (ADR-0433). The model gets it at the next boundary, also
+  amid a plan step (ADR-0052), because it has ended its reply and is in the middle of nothing. Then the wait
+  goes on. That is no failed attempt, or three messages in a row would fail a turn whose check is fine.
+- The cap on attempts counts failures in a row: a pass gives the next change its own.
+
+What it costs. One more check and one more model call in a turn that hid the result, ran only a part, or
+edited through the shell and never checked. A turn whose model runs the whole check last pays nothing. With
+a check configured, each command that may change files is read around: 8 ms a reading in this repository, 40
+ms at the size limit. Code that somebody else saves while a command runs is taken for the turn's. A check
+that never ends holds the turn for 32 minutes: the shell tool's two, and three waits of ten.
+
+Not done.
+- What a sub-agent changes does not hold its parent's turn. The sub-agent's own turn runs the check, and
+  its report says how it ended.
+- Code that some other background command writes counts only if a later command or wait is running at that
+  moment, also if that command then runs the check itself.
+- `set -e`, `pipefail`, `|| exit 1`, `sh -c "check"` and an option with a value of its own (`pytest -n 4`)
+  are not read. They cost one more check.
+- The gate is still one turn's. A new turn does not know that the last one ended unchecked.
+
+The proof. `tests/test_project_check_evidence.py`: real files and a real shell, on both turn paths. The
+fifteen turns above and those that must not pay; what the user saves meanwhile; the forms a command may and
+may not have; a check that outlasts the time limit or every wait, one that is already out of date when it
+ends, and one during which messages come. Of its 117 tests of whole turns, 85 fail without this change.
