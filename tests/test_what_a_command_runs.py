@@ -1298,11 +1298,13 @@ def test_a_test_file_that_skips_its_only_test_can_be_finished(
         ("vitest", "timeout 20 bin/npm test 2>&1 | grep passed", "recipe_stalled"),
     ],
 )
+@pytest.mark.parametrize("behind", [False, True], ids=["waited for", "in the background"])
 def test_a_red_suite_whose_tests_passed_does_not_pass(
-    runner: str, command: str, ended: str, streaming: bool, tmp_path: Path
+    behind: bool, runner: str, command: str, ended: str, streaming: bool, tmp_path: Path
 ) -> None:
     write = _project(tmp_path, good=False, says=RED_ENDS[runner], runner="npm")
-    assert _turn(tmp_path, streaming, write, _bash(command))[0] == ended
+    runs = [_bash(command, run_in_background=True), ITS_END] if behind else [_bash(command)]
+    assert _turn(tmp_path, streaming, write, *runs)[0] == ended
     assert _marks(tmp_path, "suite") == 1
 
 
@@ -1386,6 +1388,8 @@ _NOTHING = "No tests found, exiting with code 0"
         ("npx jest a.js -t x", ("completed", 0, "Tests:       2 skipped, 2 total"), False),
         ("npx jest a.js -t x", ("completed", 0, "Tests:       1 skipped, 1 passed, 2 total"), True),
         ("npx mocha; echo", ("completed", 0, "  2 passing (2ms)\r\n\r\n"), True),
+        ("npm test | tail -2", ("completed", 0, "\n  2 tests passed\n"), False),  # what is above?
+        ("npm test | tail -3", ("completed", 0, "\n  2 tests passed\n"), True),
         ("npm test", ("completed", 0, _NOTHING), False),
         ("npm test", ("completed", 0, f"[... 9 earlier chars omitted; ...]\n{_NOTHING}"), True),
     ],

@@ -29654,5 +29654,5 @@ Not done.
 
 The proof. `tests/test_what_a_command_runs.py`. The reading is held against bash: 120 random lines, each
 with every way its commands can end, and 76 commands around a real script. What the runners print was
-captured from them. Whole turns run on both turn paths, with real files. 80 of those 148 turns end
+captured from them. Whole turns run on both turn paths, with real files. 80 of those 158 turns end
 otherwise on the gate before this change.

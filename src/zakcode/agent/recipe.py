@@ -838,6 +838,8 @@ _SUITE_FAILED = re.compile(
 )
 
 
+#: What the shell tools add to the text of a command that they waited for.
+_EXIT_CODE_LINE = re.compile(r"\[exit code: -?\d+\]\s*\Z")
 #: Commands that print all that they are given, or something of their own.
 _HANDS_ON = frozenset({":", "cat", "echo", "exit", "printf", "tee", "true"})
 
@@ -902,10 +904,11 @@ def _shown(command: str, output: str) -> tuple[bool, bool]:
     fewer lines."""
     found = steps(command)
     first = next((at for at, step in enumerate(found) if _is_a_suite(step.words)), len(found))
+    lines = _EXIT_CODE_LINE.sub("", output).splitlines()
     whole = its_end = True
     for program, *rest in (step.words for step in found[first:] if not _is_a_suite(step.words)):
         most = re.match(r"-(?:n ?)?(\d+)\b", " ".join(rest))
-        shorter = most is not None and len(output.splitlines()) <= int(most[1])
+        shorter = most is not None and len(lines) < int(most[1])
         if program not in _HANDS_ON and not (shorter and program in ("head", "tail")):
             whole = False
             its_end = its_end and (program == "tail" or "-last" in map(str.lower, rest))
