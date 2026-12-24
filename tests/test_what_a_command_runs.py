@@ -1246,6 +1246,14 @@ def test_the_start_of_a_long_text_does_not_say_that_nothing_was_tested() -> None
     assert not _suite_run_is_green("npm test", start)
     assert not _suite_run_is_green("npm test | cat", start, cut=True)
     assert not _executed_targets("npx jest a.py -t x", {"a.py"}, start)
+    path = "a.test.js"
+    calls = {"write_file": {"path": path}, "bash": {"command": f"npx jest {path} -t x"}}
+    for cut, wanted in ((True, None), (False, None), (True, "b@1.0.0"), (False, "b@1.0.0")):
+        cursor = RecipeCursor(enabled=True, acceptance=wanted)
+        for name, arguments in calls.items():
+            result = ToolResultBlock(tool_use_id=name, output=start, data={"truncated": cut})
+            cursor.observe([ToolCall(id=name, name=name, arguments=arguments)], [result])
+        assert (cursor.verified, cursor.already_ran(path)) == (cut, True)
 
 
 @pytest.mark.parametrize("runner", NOTHING)

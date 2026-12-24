@@ -447,7 +447,7 @@ def _executed_targets(
     What counts is a run that the exit status speaks for (:mod:`zakcode.agent.shell`) or that has
     lost its own, as in ``python x.py | tail``, whatever stands in front of it: ``PYTHONPATH=.
     timeout 60 python x.py``. A run that a later command follows does not: ``python x.py; ls``. For
-    the rest see :func:`_counts`.
+    the rest see :func:`_counts`. The gate asks this of each step; the tests ask it of a command.
     """
     return {
         base
@@ -1032,7 +1032,8 @@ def _shell_write_targets(command: str) -> list[str]:
     looked at on disk as well (ADR-0461).
 
     Returns raw tokens; the caller applies the SAME runnable test as :func:`_runnable_path`, so
-    ``pytest > out.log`` and ``echo x >> notes.md`` arm nothing.
+    ``pytest > out.log`` and ``echo x >> notes.md`` arm nothing. The gate asks this of each step;
+    the tests ask it of a command.
     """
     return [path for step in steps(command) for path, _ in _writes(step)]
 
@@ -1501,7 +1502,7 @@ class RecipeCursor:
                 if folder is None and over:
                     folder = self._written_in(folders, path, text)
                 self._write(path, folder, source, text, sure=sure, ours=ours, over=over)
-            self._note_a_run(step, line, not over or _counts(step, output, cut=cut))
+            self._note_a_run(step, line)
         self._now += 1  # when it was over, or left to itself
         if not over:
             stands = "is in the background"
@@ -1539,9 +1540,9 @@ class RecipeCursor:
         for script in self._replaced:
             self._share(script)
 
-    def _note_a_run(self, step: Step, line: str, counts: bool) -> None:
-        """Mark the scripts that ``step`` runs or may run, and whether that ``counts``, or may do so
-        when it has ended. ``line`` is its command, with the text of the scripts that it runs."""
+    def _note_a_run(self, step: Step, line: str) -> None:
+        """Mark the scripts that ``step`` runs or may run. ``line`` is its command, with the text of
+        the scripts that it runs."""
         tool = _tool(step.words)
         if _is_a_suite(step.words):
             self._tested_at = self._now
@@ -1560,7 +1561,7 @@ class RecipeCursor:
             )
             for script in meant:
                 script.ran_at = self._now
-                if len(meant) == 1 and counts and seen:
+                if len(meant) == 1 and seen:
                     script.runs.append(step)
                     script.surely_at = self._now
                 else:
