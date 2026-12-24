@@ -429,7 +429,7 @@ def _unwrapped(seg: list[str]) -> list[str]:
     return seg
 
 
-def _executed_targets(command: str, targets: set[str]) -> set[str]:
+def _executed_targets(command: str, targets: set[str], *, unwrap: bool = True) -> set[str]:
     """The subset of ``targets`` (basenames) that ``command`` actually *executes*.
 
     Unlike a naive ``basename in command`` substring test, each target must appear as a
@@ -440,11 +440,12 @@ def _executed_targets(command: str, targets: set[str]) -> set[str]:
     (``./x.py`` / ``.\\x.py``) — within a single command segment. So a command that merely
     *names* the file (``echo``/``cat``/``ls``/``rm`` ``x.py``) does not count, and a longer
     unrelated filename (``aa.py`` for target ``a.py``) no longer false-positives.
+    ``unwrap=False`` reads the command as the gate did before ADR-0455.
     """
     if not command or not targets:
         return set()
     executed: set[str] = set()
-    for seg in map(_unwrapped, _segments(command)):
+    for seg in map(_unwrapped, _segments(command)) if unwrap else _segments(command):
         if not seg:
             continue
         head = _interpreter_name(seg[0])
@@ -968,6 +969,10 @@ class RecipeCursor:
         #: model is told of the last one: its text and how it stands.
         self._ran: dict[str, tuple[str, str]] = {}
         self._asked: set[str] = set()  # those of them the model has been asked about since
+        #: What the gate counted as run before ADR-0455, kept by that rule alone. It proves nothing
+        #: here. It bounds the harness: see :meth:`unrun_target`.
+        self._counted_before: set[str] = set()
+        self._suite_counted_before = False
         #: Commands sent to the background, by task id: the command (None once a script was written
         #: after it started, so it cannot speak for the suite), the basenames its end can prove, and
         #: those of them that no earlier command had run.
@@ -1041,6 +1046,9 @@ class RecipeCursor:
                     command = call.arguments.get("command")
                     if isinstance(command, str):
                         self._verified |= _executed_targets(command, self._targets)
+                        self._counted_before |= _executed_targets(
+                            command, self._targets, unwrap=False
+                        )
                 continue
             if call.name in _WRITE_TOOLS:
                 path = _runnable_path(call, result)
@@ -1094,6 +1102,7 @@ class RecipeCursor:
                     executed |= _executed_targets(part, self._targets)
                 ran_before = set(self._ran)
                 executed &= self._note_runs(statements, result)
+                self._count_as_before(command, result.output or "")
                 data = result.data or {}
                 if data.get("background"):
                     # Answered before the command ended: judged when the turn wants to (ADR-0455).
@@ -1130,8 +1139,24 @@ class RecipeCursor:
         self._asked -= set(ran)
         return set(ran)
 
+    def _count_as_before(self, command: str, output: str) -> None:
+        """Note what the gate would have counted before ADR-0455 for a command without an error.
+
+        That rule read the command as one line, here-document and all. So it saw runs that
+        :func:`_may_run` does not see, and the model is asked about those too.
+        """
+        if self.acceptance is None or self.acceptance in output:
+            counted = _executed_targets(command, self._targets, unwrap=False)
+            self._counted_before |= counted
+            for base in counted - set(self._ran):
+                self._ran[base] = (" ".join(command.split()), "ended without an error")
+                self._asked.discard(base)
+        self._suite_counted_before |= self._suite_is_green(command, output)
+
     def _forget_runs(self, base: str) -> None:
         """A script was written: what ran or runs before it says nothing about the new text."""
+        self._counted_before.discard(base)
+        self._suite_counted_before = False
         self._verified.discard(base)
         self._ran.pop(base, None)
         self._asked.discard(base)
@@ -1276,11 +1301,20 @@ class RecipeCursor:
         return None
 
     def unrun_target(self) -> str | None:
-        """The newest written script that is neither verified nor run yet: the harness's to run."""
+        """The script that is the harness's to run, if there is one.
+
+        It is the one that the gate would have run at this point before ADR-0455, the newest that
+        its rule did not count, and only if it is neither verified nor run yet. So whatever way a
+        command has of starting a script, the harness repeats no run that it did not repeat then.
+        """
+        if self._suite_counted_before:
+            return None
         for path in reversed(self._abs_targets):
             base = os.path.basename(path)
-            if base not in self._verified | self._alive and not self.already_ran(path):
-                return path
+            if base in self._counted_before:
+                continue
+            settled = base in self._verified | self._alive or self.already_ran(path)
+            return None if settled else path
         return None
 
     def already_ran(self, path: str) -> bool:
