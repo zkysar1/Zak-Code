@@ -7894,6 +7894,7 @@ class AgentLoop:
                 )
                 self._turn_fatal = ("skill_too_large", too_large)
         output = tool_res.output if tool_res.verbatim else self._clamp_tool_output(tool_res.output)
+        clamped = output != tool_res.output
         # An ALLOWED PreToolUse hook's additionalContext reaches the model with this call's result,
         # as in Claude Code. HookManager.run aggregates it for every event, but only the
         # PostToolUse fold below read it, so PreToolUse context was silently dropped (measured
@@ -7927,6 +7928,8 @@ class AgentLoop:
                 output = f"{output}\n{_WRITE_AFTER_FAILED_READ_NOTE}"
 
         data = tool_res.data
+        if clamped:  # the finish gate must not take what is left for all of it
+            data = {**(data or {}), "truncated": True}
         if tool_res.hint or tool_res.fix:
             rail = {k: v for k, v in (("hint", tool_res.hint), ("fix", tool_res.fix)) if v}
             data = {**(data or {}), **rail}
