@@ -11323,6 +11323,9 @@ Windows has no zombies and is unchanged. Tests in `tests/test_background_bash.py
 `test_a_zombie_that_is_not_the_task_is_left_alone`; six single-line mutations each fail one of
 them.
 
+**Amended 2026-12-23 (ADR-0459).** Point 4 reports a task only if the model has not yet read how it
+ended in a `TaskOutput` or `TaskStop` result.
+
 ## ADR-0192: a skill that fits is delivered whole — paging and the seeded skeleton are the shape of a body that cannot
 
 **Status:** Accepted (2026-09-18)
@@ -11445,7 +11448,7 @@ steps, each read from the provider's own usage on main-conversation calls (the t
    joins `Session.tail_sparse_models`, one `intervention` note says so with the numbers, and
    from then on the tail rests whenever the previous main call carried one. Never two
    tail-less calls in a row; a turn's first call is always tailed; the finished plan's
-   ADR-0108 "answer now" line always rides. Anything else is a miss, counted per model in
+   ADR-0108 "answer now" line always rides (amended below). Anything else is a miss, counted per model in
    `Session.tail_probe_misses`; at 2 (`_CACHE_PROBE_LIMIT`) the model is left alone for the
    rest of the session. A probe that measured nothing — the "answer now" line rode it, a
    compaction rewrote the history before the reading, another model answered — is not a
@@ -11565,6 +11568,38 @@ for Anthropic models, which today cache the system block alone (since done: ADR-
 to its sub-agents; and the fresh-eyes reviewer's blind spot (ADR-0194) — it flagged the
 correct answer in all four luna runs that kept a transcript here, and in neither gpt-5-mini
 run; it cannot see the tool results.
+
+**Amendment (2026-12-23): the finished plan's line rides the first call after the plan closes,
+then rests like any reminder.** Read on a served resident on `openai/gpt-6-luna`: three runs of
+one build, each measured and confirmed for this cache shape. After the measurement had settled,
+two of the three still held long stretches where the cache read sat at one value while the prompt
+grew: 101,923 tokens for 11 calls, then 21,732 for 25 and 21,656 for 40 (a compaction between
+them dropping the read) in one run, and 74,573 for 17 and 20,672 for 28 in the other. Every
+frozen stretch of 9 or more calls after confirmation lay between a plan's last step closing and
+the next plan being authored. The exception above kept the finished plan's line on every call for
+as long as the model went on working, so no prompt after the close was a prefix of the next. It
+also blocked the measurement itself on an unmeasured model: a probe call that carried the line
+measures nothing, so every probe raised there was thrown away.
+
+The line is meant for the call that produces the answer, the first one after the plan closes. A
+model that goes on working past it has not ended its turn, so from then on the line follows the
+reminder's own rule: on a measured model it rides every other call, and on an unmeasured one a
+probe can rest it. "Carried" is recorded when a completion the transcript keeps answers a call
+that carried the line, keyed to the plan log's last event: an empty completion the harness asks
+again for, or a request rebuilt after an overflow, leaves the line owed, and a new or reopened
+plan gets its own first call.
+
+Two more cases follow from it. ADR-0217's "already answered" line is also owed to one call, so a
+rest no longer holds it back: on a measured model with an open plan it could fall on a resting
+call and be lost. A finished plan kept silent (ADR-0205, ADR-0208) is owed no line at all,
+so it no longer holds the tail back. This replaces "a finished plan still never rests its tail" in
+those two decisions; whether their line is sent, which is what they measured, is unchanged, and a
+resting call still records the plan as silenced.
+
+Not measured: the cache read of a live run after this change, and the quality of an answer that
+arrives on a resting call after work that followed a closed plan. `tests/test_cache_friendly_tail.py`
+drives a turn that closes its plan and then works seven more units, for a measured model and an
+unmeasured one, in both turn paths.
 
 ## ADR-0194: the broken-record guard speaks twice for one text, then the answer stands
 
@@ -12440,9 +12475,11 @@ the bench's placement fails. The reminder and the trace label read one predicate
 
 What is left alone. A finished plan still never rests its tail (ADR-0193), silenced or not: with a
 non-plan tail on a sparse-cache model that costs a few uncached calls until the next plan, and changing
-it would ship something the bench did not run. The fence is untouched (ADR-0187): three deliveries with
-no skill run between them and the fourth such veto ends the turn `veto_stall`, with the line silent
-throughout. At the next turn start a finished plan leaves the board as before, which forgets it too.
+it would ship something the bench did not run (changed 2026-12-23, see the amendment to ADR-0193: a
+silenced finished plan rests like any reminder, and so does one whose line has been answered). The
+fence is untouched (ADR-0187): three deliveries with no skill run between them and the fourth such
+veto ends the turn `veto_stall`, with the line silent throughout. At the next turn start a finished
+plan leaves the board as before, which forgets it too.
 
 What is not claimed. The bench does not separate "this line" from "any change to the last message of
 the request", so nothing here says WHY the silence works; that every miss began in words and R had none
@@ -12671,10 +12708,10 @@ Decision.
 
 What is left alone. The OPEN checklist still rides in a governed turn; only the finished plan's line is
 withheld. The fence is untouched (ADR-0187): three deliveries with no skill run between them and the
-fourth such veto ends the turn `veto_stall`. A finished plan still never rests its tail (ADR-0193). A
-session with no turn-end hook, or one whose hook never names a skill, never sets the flag, so nothing
-changes outside a hook-governed loop. Claude Code has no such line, so the host framework changes nothing and the
-two harnesses stay on one contract.
+fourth such veto ends the turn `veto_stall`. A finished plan still never rests its tail (ADR-0193;
+changed 2026-12-23, see its amendment). A session with no turn-end hook, or one whose hook never names
+a skill, never sets the flag, so nothing changes outside a hook-governed loop. Claude Code has no such
+line, so the host framework changes nothing and the two harnesses stay on one contract.
 
 What differs from the bytes the sample ran. The measurement build drew lots and kept HALF the plans in
 scope silent; this keeps all of them silent. The scope rule, the single predicate, the note and the two
@@ -28892,7 +28929,8 @@ turn in flight running, as before (measured on main and on this change: a stop a
 reason `duration_cap`, which `POST /run/stop` can name as well: a stop naming it ended the chat turn at
 1.5 s. The two other interrupts the watcher raises, when a window opened by `POST /run/stop` runs out (the
 spend gate's soft trip opens the same window), still write the file alone, so a chat turn running then goes
-on. A `POST /chat` that arrives after the Stops were set, on a session no turn holds, is accepted, and
+on (amended 2026-12-23: they set every turn's Stop too, and the run takes the file it wrote with it when it
+ends, ADR-0462). A `POST /chat` that arrives after the Stops were set, on a session no turn holds, is accepted, and
 nothing stops its turn: measured on a loopback uvicorn server wired as `zakcode webapp` wires it, with a cap
 of 3.0 s, a reserve of 2 s and a digest of 1.5 s, a chat posted at 1.41 s was accepted at 1.42 s,
 `on_run_end` fired at 2.51 s, and the server was still up when the probe forced it out at 8.0 s. While that
@@ -29556,6 +29594,28 @@ Decision.
   the batch before it does anything else.
 - No result is ever made up, and no call without one reads as done.
 
+Amended 2026-12-23 (after this ADR's two reviews), for three cases they found.
+- A stream whose reader walked off without closing it. Python closes it when it collects it, which can
+  be long after, and the old turn then wrote into a session that another turn had. It answered the
+  running batch of the next turn on its loop, so those calls had two results and the model was sent
+  the wrong one. And it saved its older copy over a turn that another loop had completed. Now a turn
+  that unwinds after a later turn of its loop began writes nothing, and a closed stream leaves the
+  stored session alone when that is gone, or holds other messages than its loop does. A chat that was
+  only renamed is still the turn's own. This is asked before the stream's end saves anything. The
+  session is read back only when its file is not the one the loop saved last, told by the file's
+  inode, time and size, so each save also reads those once. The old turn also took the workspace's
+  busy marker (ADR-0060) away from the turn that runs now: a lease now drops the marker only when no
+  later lease of its process has claimed it.
+- A compaction somebody asks for between turns (`compact_now`, for `/compact` and a resume) answers an
+  open batch first, as a turn does at its start. When a SessionStart hook spoke after the compaction,
+  its words closed the batch, and what a killed process had finished was lost.
+- A delegation that had ended keeps its result when the stream stops on one of its last steps, which
+  are relayed after its end. It read as interrupted.
+The tests are with the others below, that of the marker in `tests/test_busy_marker.py`, and one more
+pins that a turn's start answers the batch before a compaction of its own. Left as it was: a stream
+that ends that late still marks its process's live status file (ADR-0266) as interrupted, also when
+another loop of the process runs a turn on the same session by then.
+
 What it costs. One more save of the session at each of those points: none for a batch of one or for
 calls that only read, N-1 for N calls that write. On the machine it was measured on, a save took 1 ms
 for a session of 0.08 MB and 12 ms for one of 3.9 MB (1,000 tool calls).
@@ -29573,6 +29633,101 @@ that fails mid-batch; a withheld batch and a restart boundary; a process killed 
 command runs; a history an older build left; a batch that finishes is stored as before; and the
 number of saves. `tests/test_unanswered_tool_calls.py`: two tests that took the missing answer as their
 premise now pin the answer.
+
+## ADR-0458: a project check speaks for the code it has seen, once it has ended
+
+Status: accepted. 2026-12-23. Extends ADR-0139 from a pipe to every other way a check's result gets
+lost.
+
+Context. With `verify_command` set, a turn that changed code may not end `completed` until that command
+has passed. Fifteen turns whose check fails were played with a scripted model and a real shell. Twelve
+ended `completed`, on both turn paths:
+- the check passed and code changed after it, or it passed once before the turn's first edit;
+- a shell command made the edit (a redirect, `sed -i`, a program). The gate knew the edit tools only, so
+  no check ran at all;
+- the exit status was not the check's: `check || true`, `check &`, or another command on the next line;
+- it was not the check: `check one_file`, `echo check`;
+- the check had not ended. One started in the background counted as passed, and so did the harness's own
+  run once it outlasted the shell tool's time limit (120 seconds), because the tool then moves the
+  command to the background and reports no error.
+
+Decision. A check has passed when the whole command ran, by itself, to its end, and no code changed after
+it. What cannot be told counts as not passed, and the harness runs the check itself.
+- **The code it has seen.** An edit tool's write takes an earlier pass back. So does any other tool that
+  may change files, if code under the workspace differs right before and right after it ran. Reading at
+  those two moments leaves out what the user saves while the model thinks. Code is what has a source or
+  build file's name: programs write logs, data and prose all the time. The folders and the size limit are
+  those of the test-file census (ADR-0141). In a larger tree only the edit tools are seen, as before.
+- **By itself.** The configured command always counts. Anything else around it is read, but not the text
+  of a here-document. Assignments and known wrappers (`uv run`, `python -m`, `timeout 600`) may stand right
+  before it; redirects, pytest's options for what it prints, and `&&` right behind it. Commands before it
+  may not skip it (`cd app || check`) or end the shell first (`exit 0; check`), and must leave the shell in
+  the workspace root for certain. A `cd` in an `if`, or behind `&&` in an earlier statement, may not have
+  run, and one into a folder that is not there has not worked.
+- **To its end.** A check in the background is remembered by its task. When the turn wants to end, the
+  harness waits for it with `TaskOutput`, for as long as one such call may wait, and starts no second one.
+  Both limits stay as they were. An agent that may not call `TaskOutput` checks again instead. The model is
+  told how the check ended, so no idle door reports it once more (ADR-0191).
+- **A message that comes meanwhile** ends the wait (ADR-0433). The model gets it at the next boundary, also
+  amid a plan step (ADR-0052), because it has ended its reply and is in the middle of nothing. Then the wait
+  goes on. That is no failed attempt, or three messages in a row would fail a turn whose check is fine.
+- The cap on attempts counts failures in a row: a pass gives the next change its own.
+
+What it costs. One more check and one more model call in a turn that hid the result, ran only a part, or
+edited through the shell and never checked. A turn whose model runs the whole check last pays nothing. With
+a check configured, each command that may change files is read around: 8 ms a reading in this repository, 40
+ms at the size limit. Code that somebody else saves while a command runs is taken for the turn's. A check
+that never ends holds the turn for 32 minutes: the shell tool's two, and three waits of ten.
+
+Not done.
+- What a sub-agent changes does not hold its parent's turn. The sub-agent's own turn runs the check, and
+  its report says how it ended.
+- Code that some other background command writes counts only if a later command or wait is running at that
+  moment, also if that command then runs the check itself.
+- `set -e`, `pipefail`, `|| exit 1`, `sh -c "check"` and an option with a value of its own (`pytest -n 4`)
+  are not read. They cost one more check.
+- The gate is still one turn's. A new turn does not know that the last one ended unchecked.
+
+The proof. `tests/test_project_check_evidence.py`: real files and a real shell, on both turn paths. The
+fifteen turns above and those that must not pay; what the user saves meanwhile; the forms a command may and
+may not have; a check that outlasts the time limit or every wait, one that is already out of date when it
+ends, and one during which messages come. Of its 117 tests of whole turns, 85 fail without this change.
+
+## ADR-0459: the end of a background command is told to the model once
+
+Status: accepted. 2026-12-23. Amends ADR-0191, point 4.
+
+Context. An idle door (the terminal's prompt, the server's beat) reports each background command that
+exited and was not reported yet, and that report starts a turn. Only the report itself marked a command as
+reported. So when the model had waited for it with `TaskOutput` and read its exit code, or had killed it
+with `TaskStop`, the door still said that it had exited, and a whole turn ran for no news. A command that
+outlasted the shell tool's time limit always went that way, because its result tells the model to wait for
+it with `TaskOutput` (ADR-0236). Measured with a scripted model behind the real server: a message, a
+background command, a wait for it and "done" took 2 turns and 4 model calls. A real model may also take the
+notice for something left to do, and do it again.
+
+Decision. A result that says how a command ended is its report, once the model has answered it. At each reply
+that says or does something, the loop looks at the results before it. A `TaskOutput` result that says
+completed or killed, and a `TaskStop` result that says stopped, mark their command as reported. The mark is
+saved with the reply. In the measured case that leaves 1 turn and 3 model calls.
+- Until the model has answered, the end is still news. When the provider fails first, the door reports it. So
+  it does when every reply was empty or was thrown away as a repetition (ADR-0018).
+- A result whose text a compaction cut out before the model read it (ADR-0083) reports nothing. Its `data`
+  still says how the command ended, but the model never saw that.
+- `lost` is no end. Where there is no bash, the harness records the exit code itself, and a look can fall
+  between the exit and the record. The door looks again later, and has the code then.
+- A command nobody asked about, or that was still running when asked, is reported as before. "Background
+  the suite, end the turn, the harness notifies" is unchanged.
+
+What it costs. Nothing starts a turn after such a command any more. A framework that counted on that extra
+turn has to arm a wake-up.
+
+Not done. A result that a compaction folds into its summary before the model's next reply is not seen, so its
+command is reported once more. A wake-up that the model armed for the same command still fires.
+
+The proof. `tests/test_background_end_told_once.py`, with a real shell, on both turn paths and behind the
+real server. Of its 39 tests of whole turns, 24 fail without this change. The others hold what must
+still be reported.
 
 ## ADR-0460: a run counts if the shell made it, and a green suite if something says it was green
 
@@ -29687,3 +29842,67 @@ The proof. `tests/test_what_a_command_runs.py`. The reading is held against bash
 with every way its commands can end, and 85 commands around a real script. What the runners print was
 captured from them. Whole turns run on both turn paths, with real files. 94 of those 182 turns end
 otherwise on the gate before this change.
+
+## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
+
+Status: accepted. 2026-12-23. Amends ADR-0446 (what an ending whose window closed reaches), follows ADR-0336
+(a say turn's own Stop), ADR-0047 (the first reason wins) and ADR-0256 (a spent cap is kept across a restart).
+
+Context. A run that was over, or a turn a person had stopped, went on in three cases. Each was reproduced
+with the real server and loop, a scripted model and no network. The model asks for one call per reply, 40 in
+all.
+
+1. A say turn that waits on a permission. The interrupt file stops such a turn: `zakcode interrupt`, a
+   cockpit's Esc, a server that shuts down and an ending whose window closes all write it. The turn's watcher
+   looks for it every 0.3 s, and so does the prompt, and whoever comes first takes it. When the prompt came
+   first, it read the file as a "no" to its one question. The model was told so and went on: 39 more model
+   calls and 39 tool runs after the stop, the whole rest of its work.
+2. A `POST /chat` or `POST /chat/stream` turn when the window of an ending closes. ADR-0446 lists it as not
+   covered. The turn waits on its own Stop, which nothing set: 30 model calls after the window had closed.
+3. A second `POST /run/stop` while a run wraps up on its cap or on the idle bound. ADR-0047 says that the
+   first reason wins, and that held between two stops only. After a cap the second one renamed the ending,
+   say to `budget_exhausted`. Only a `duration_cap` is kept across a restart on the same boot, so the
+   supervisor's restart then opened a new run, with a new clock, on whatever the inbox held.
+
+Decision.
+
+1. A prompt that finds the interrupt file sets the Stop of its say turn, and waits to be cancelled with it.
+   The answers `y`, `a`, `n`, a timeout and a prompt outside a say turn are as before: they decide one call.
+   Amended 2026-12-23: a prompt of a `POST /chat` turn that finds the file sets the Stop of the say turn at
+   work too, which the file is for. A second request that comes while the first one still ends the say turn
+   goes with it: left on disk, it was the "no" of the next chat turn's first prompt, which nobody gave. One
+   that comes later still finds no turn to stop. A chat turn that starts then removes the file, as a say
+   turn always did, unless a say turn or another process's turn is at work, whose stop it is.
+2. An ending whose window closed sets the Stop of every turn in flight, from both places that can notice it,
+   as the cap does since ADR-0446. A window of no length still bounds nothing: `/run/stop` with no ending
+   configured, or with a zero reserve, lets the turn in flight finish.
+   Amended 2026-12-23: the Stops are set before the file is written. On a full disk the write fails, and
+   the turn went on past the window and past the cap. The ending's own line is written before either of
+   them. A disk that does not take it now counts as an inbox that is full: the line is tried again at each
+   beat, and the window closes with or without it. The error used to end the watcher or the consumer's loop,
+   and with it the run's end, and `/run/stop` answered 500.
+3. `POST /run/stop` and the spend gate's soft trip name an ending only when nothing has named it yet. The
+   answer gives the reason that stands.
+4. When the consumer's loop has left, an interrupt file that is still on disk is removed. The turn it was for
+   ends on its Stop now, so its watcher no longer takes the file, and the first prompt of the next run would
+   have read it as a "no". ADR-0446 measured the same leftover at the cap.
+
+Consequences. After a stop at a prompt no model call follows, and the call that was asked about reads as not
+run. After a window closes, a chat turn ends within one beat of the loop (0.5 s) or one tick of the watcher
+(1 s). No turn ends that nobody stopped, and no answer to a prompt changes its meaning.
+
+Left open. The cap that lands between two beats of a window something else opened still names the ending
+`duration_cap`, where the watcher leaves the first name. The run is over either way, and a run whose time is
+spent stays ended across a restart under that name. A stop of the process (ADR-0322) still does not set the
+Stop of a chat turn. Neither does the file reach a chat turn that waits on a permission: there it still
+decides that one call, as `POST /interrupt` with no chat named always has. A chat turn that is at work when
+the run wraps up holds the run until the window closes, which ends it. One that is posted only then, in the
+beat before the run leaves its loop or during the digest, is bounded by nothing: the run ends without it, and
+the server waits for it before it exits.
+
+The proof. `tests/test_a_stop_ends_the_turn.py`: a stop at a prompt through each of its writers, with a stand-in
+for the loop that ends only when it is cancelled, and with the real one; a "no" that is only a no; the closed
+window through each door and with each clock alone; a stop without a window; no interrupt left behind; the
+second stop after each kind of first one, up to the restart; a stop asked for twice, while the turn ends and
+after it; a chat that starts while the file is meant for another turn; a chat's prompt that finds the file while
+a say turn works; and a disk that takes no file, for good and for a while.
