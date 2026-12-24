@@ -100,6 +100,9 @@ class _LoopAgent:
         async for event in self.loop.astream_turn(user_text, **kwargs):
             yield event
 
+    async def arun_turn(self, user_text: str, **kwargs: Any) -> Any:
+        return await self.loop.arun_turn(user_text, **kwargs)
+
 
 class _Home:
     """One Mind: its workspace, its server, and what its model read and did."""
@@ -291,6 +294,31 @@ def test_input_after_the_run_has_finished_starts_nothing(tmp_path: Path) -> None
     calls = asyncio.run(scenario())
     assert home.model_calls == calls
     assert "AFTER-SUGGESTION" in _on_disk(nudge_path(home.root))
+
+
+@pytest.mark.parametrize("route", ["/chat", "/chat/stream"])
+@pytest.mark.parametrize("ending", [False, True])
+def test_a_chat_turn_reads_no_staged_frame_while_the_run_ends(
+    tmp_path: Path, route: str, ending: bool
+) -> None:
+    """A client's own chat turn is a turn like any other: it reads the staged frame, and after the
+    stop it does not. The frame waits on disk."""
+    home = _Home(tmp_path / "one", brief=True)
+
+    async def scenario() -> None:
+        if ending:
+            await home.stop()
+        await home.perceive("STAGED-FRAME")
+        transport = httpx.ASGITransport(app=home.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            answer = await client.post(route, json={"message": "what do you see"})
+        assert answer.status_code == 200, answer.text
+        assert "all done" in answer.text
+
+    asyncio.run(scenario())
+    assert "what do you see" in home.read
+    assert ("STAGED-FRAME" in home.read) is not ending
+    assert ("STAGED-FRAME" in _on_disk(observation_path(home.root))) is ending
 
 
 def test_stopping_one_character_leaves_the_other_ones_senses_alone(tmp_path: Path) -> None:
