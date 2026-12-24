@@ -92,6 +92,7 @@ _COMPOUNDS = {
 }
 #: The words that end a list inside of one.
 _ENDS = frozenset(("word", end) for end in ("then", "elif", "else", "do", *_COMPOUNDS.values()))
+_OPENINGS = frozenset({("operator", "("), *(("word", opening) for opening in _COMPOUNDS)})
 
 _REDIRECT = re.compile(r"(?:\d*|\*)(?:<<<|<<-?|<>|<&|<|>>|>&|>\||>)|&>>?")
 #: What the word behind a redirect is. Without one it is a word of the command.
@@ -400,17 +401,30 @@ def _pipe(pending: _Pieces) -> list[Step]:
         given, found = found, _command(pending)
         if len(given) == len(found) == 1:
             (program, *files), words = given[0].words, found[0].words
-            runs = _name(words[0]) in _READERS or _runs_what_it_reads(words)
-            if runs and _name(program) == "cat" and len(files) == 1:  # as in `bash < a.sh`
+            shell, text = _runs_what_it_reads(words), printed(given[0])
+            one_file = _name(program) == "cat" and len(files) == 1 and not text
+            if shell and text:  # as in `bash <<E`
+                found += _run_by_reading(words, text, folder)
+            elif one_file and (shell or _name(words[0]) in _READERS):  # as in `bash < a.sh`
                 found = [found[0]._replace(words=words + files)]
         found = _now(given, "hidden") + found
         pending.folder = folder
     return _open(found) if turned else found
 
 
+def printed(step: Step) -> str:
+    """The text that ``echo a`` or ``cat <<E`` hands on, if it can be told."""
+    program, words = _name(step.words[0]), step.words[1:]
+    if program == "echo":
+        return " ".join(word for word in words if not re.fullmatch("-[neE]+", word))
+    return step.reads if program == "tee" or (program == "cat" and words in ([], ["-"])) else ""
+
+
 def _command(pending: _Pieces) -> list[Step]:
     """One command, a subshell or a compound command."""
     _skip_line_ends(pending)
+    if len(pending) > 1 and pending[0] == ("word", "time") and pending[1] in _OPENINGS:
+        pending.popleft()  # `time (a; b)` ends as `(a; b)` does
     if _next_is(pending, "("):
         pending.popleft()
         outer = pending.folder
@@ -452,12 +466,16 @@ def _command(pending: _Pieces) -> list[Step]:
     step = Step(words + given["input"], "proven", pending.folder, writes, script, tuple(fronts))
     found = [*_open(inner), step]
     if script and _runs_what_it_reads(words):
-        # Nobody knows whether PowerShell reads it.
-        status: Status = "open" if _name(words[0]) in _POWERSHELLS else "proven"
-        found += run_by_a_shell(words, script, pending.folder, status)
+        found += _run_by_reading(words, script, pending.folder)
     if _name(words[0]) in _CDS:
         pending.folder = _behind_a_cd(pending.folder, words[1:])
     return found
+
+
+def _run_by_reading(words: list[str], text: str, folder: str | None) -> list[Step]:
+    """The commands of ``text``, which the shell ``words`` reads. PowerShell may do so or not."""
+    status: Status = "open" if _name(words[0]) in _POWERSHELLS else "proven"
+    return run_by_a_shell(words, text, folder, status)
 
 
 def _substituted(word: str) -> Iterator[str]:

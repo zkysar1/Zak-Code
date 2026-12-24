@@ -69,6 +69,7 @@ Format: each ADR has Context, Decision, Consequences, and Status.
 - **Consequences:** Parallelism and rigor at scale; requires disciplined scoping and
   verification so parallel work stays coherent.
 
+
 ## ADR-0007 — Reabsorb the provider package into the core (one src tree)
 
 - **Status:** Accepted (2026-06-10)
@@ -92,6 +93,7 @@ Format: each ADR has Context, Decision, Consequences, and Status.
   fully supported as `zakcode.providers.*` modules. If an external consumer ever
   materializes, re-extraction is mechanical — the modules stay pydantic-only by enforced
   contract, so the boundary survives the merge.
+
 
 ## ADR-0008 — Hierarchical task-network planning in the cognitive core
 
@@ -1602,7 +1604,6 @@ prompt only 4,096 of answer room on an alias with no declared output cap.
   shutdown stays immediate. The digest turn is visible in the transcript, deliberately — a
   receipt that appeared with no prompt anyone could point at would read as the machine
   talking to itself.
-
 ## ADR-0040: A miss is a fact about one path; a challenge is a request to re-measure; a typo is not an unknown command
 
 - **Status:** Accepted (shipped, 2026-08-27). Three field transcripts from one afternoon on
@@ -1747,7 +1748,6 @@ trade the CLI already makes, and strictly better than a conversation that can no
 be spoken to. A session already past the window is not rescued retroactively (the
 summarize call would overflow too); it needs a fresh session, which the Talk surface
 provides.
-
 ## ADR-0044: A claim about what something IS, or how many there are, needs a tool call behind it
 
 - **Status:** Accepted (shipped, 2026-08-27). Two field answers from the same afternoon, each
@@ -5409,7 +5409,6 @@ and a flag serving two semantics cannot be put in lockstep with one of them with
 silently changing the other's consumers. The fix belongs where the two diverge, which is
 the renderer. *Styling a recovery as `ok`* — that walks straight back into 2026-08-25,
 where a degraded turn was visually indistinguishable from a clean one.
-
 ## ADR-0123: A search that ran and found nothing is an empty result, not a failure
 
 **Status.** Accepted (2026-09-10).
@@ -5563,7 +5562,6 @@ ADR-0116 measured. *An entropy threshold alone* — a 22-character camelCase ide
 digit scores close to a token; the explicit shape rules are testable and their false
 positives are enumerable. *Refusing to read files named like credentials* — the model has
 legitimate reasons to check a token's expiry, and the skill in the field did exactly that.
-
 ## ADR-0126: A skill that names a host that does not exist is refused at write time
 
 **Status.** Accepted (2026-09-10).
@@ -6875,6 +6873,7 @@ WRONG box, never corroborated against the host the notes name. The worker machin
 there. A negative conclusion from one signal — asserted while writing the guardrails about exactly
 that — cost this ADR its confirming evidence for most of a campaign.
 
+
 ## ADR-0147: Three micro-tasks are the only instrument here with enough precision to see an engine change
 
 The suite's binary metric is saturated. Three model generations now pass essentially everything:
@@ -7123,6 +7122,7 @@ are **not in the bench's 25 at all** — `echo` 297, `use_skill` 208, `read` 33,
 skills are enabled there. A deny-list computed against the bench registry does not even *describe*
 the deployment's tool surface, let alone prune it correctly. The same population caveat as ADR-0146 applies:
 ~48% of the corpus is pytest residue, so these counts support the existence claims made and no rate.
+
 
 ## ADR-0150: Most of the variance this bench measures is the sampler's, not the engine's
 
@@ -7885,7 +7885,6 @@ cheaply. Recorded here so the claim is not later cited as though it were measure
 P3 (FIRST still loses to FULL, direction only — the one prediction where the magnitude was
 deliberately not predicted) is confirmed. P2 (NAMES collapses by less on the smaller catalogue) came
 in at 35.9 against 37.6, but the intervals overlap heavily and it is not claimed.
-
 ## ADR-0156: zakcode on a 35b local model matched Claude Code on Opus 5, 3/3, on the three tasks built to discriminate
 
 ADR-0151 found the suite saturated for both agents and prescribed harder tasks; its addendum records
@@ -8662,6 +8661,7 @@ Shortlisting is a cost lever within a 5-point margin at N=420 (third addendum) a
 lever. Rewriting by the model is retired. The next question for small models is end-to-end — task
 outcomes under a shortlisted catalogue — and it is pre-registered before it runs.
 
+
 ## ADR-0159
 
 **`ZAKCODE_HOME` re-roots the terminal client's session store and its transcript projection — the
@@ -9036,6 +9036,7 @@ letter is kept and the data are stated beside it.)
    file) follows as hardening; L4–L6 wait for tasks whose contract lives in tests or in other convention files.
 3. **Wall time on the shared pod is not a per-run measurement.** Report medians, and separate driver from pod
    with interleaved controls; a single slow run is a stall until proven otherwise.
+
 
 ## ADR-0164: a turn-1 workspace survey in the prompt — review lever L2, measured
 
@@ -10541,7 +10542,6 @@ costs exactly 12 calls with the elision note in the ninth slice and both ends of
 present; a fold whose join exceeds the budget runs in packed groups, pass by pass, each call under
 the budget; a never-shrinking summarizer ends in the clamped last fold after exactly `n + 2n + 1`
 calls; unit tests pin the packer and the clamp.
-
 ## ADR-0184: closed plan steps fold out of the model's working memory — a row per run, carrying its ids — and the fold is round-trip-safe under the full-replace
 
 **Status.** Accepted (2026-09-17).
@@ -10624,6 +10624,7 @@ long-running served session: 40 identical resends in 6 hours, 21% of its turns. 
 equals the last one the model sent, the hidden done steps still come back, with no event and no
 advisory: the model already had that receipt. A worked step resent that way is still advanced
 (ADR-0202). Pinned in `tests/test_plan_unchanged.py`.
+
 
 ## ADR-0185: the transcript reads at a glance — the operator's line and the tool line stay bright, every receipt opens with its outcome and names its tool, body text wraps at a reading width, and inline markdown renders what models write
 
@@ -10718,6 +10719,7 @@ bold-italic span; a longer delimiter that fails to close no longer stops a short
 from being tried at the same position. The web client's Fetch receipt says `no output`
 for an empty fetch, as the terminal does. Regression test:
 `test_code_shaped_text_survives_the_emphasis_parser`.
+
 
 ## ADR-0186: the transcript's chrome is grey by colour index, log records are transcript lines, and the operator's line is orange at the root of the turn
 
@@ -27554,6 +27556,7 @@ by one of them: each sabotage was applied to the source with the tests green bef
 red, was restored byte for byte and left them green. The stand-in agents and loop stubs of six other
 test files take the new keyword.
 
+
 ## ADR-0433: a message waiting for the loop ends a TaskOutput wait
 
 Status: accepted. 2026-12-02. Builds on ADR-0051 (a say reaches a running turn at an iteration
@@ -27632,6 +27635,7 @@ turn through the interrupt file when the ending opens: that stops the work the w
 the ending would run as a later turn, where a message read at a boundary arrives inside the
 conversation that has the context for the stop. Reading the say slot inside `TaskOutput`: a second copy
 of the question the boundary asks, which would drift from it.
+
 
 ## ADR-0434: the card-billed pool account is seated only while the month's ledger can be vouched for
 
@@ -28811,6 +28815,7 @@ Not claimed. That the figure for a cut stream that had reported usage is the who
 reported by then. That a call that failed, stalled or was cancelled before its first chunk was not billed.
 That a session already saved with a `null` price loads: nothing here repairs one. That a price in litellm's
 own map is finite: only the reply's `response_cost` is read through `_coerce_cost`.
+
 
 ## ADR-0446: the run's cap ends a turn a client posted to /chat or /chat/stream
 

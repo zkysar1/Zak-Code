@@ -123,6 +123,8 @@ posix = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
         ("sudo bash -eu <<'E' && d\na; b\nE\n", ["bash -eu", "a", "b", "d"], []),
         ("bash -ec 'a; b' && sh -o errexit -c 'c; d'", ["a", "b", "c", "d"], []),
         ("cat <<A | bash -s x <<-B\n1\nA\n\ta && b\n\tB\nc", ["c"], ["cat", "bash -s x", "a", "b"]),
+        ("time (a; b) && c", ["b", "c"], ["a"]),
+        ("time { a; } && time for i in 1 2; do b; done", ["a"], ["b"]),
         ("bash -xo pipefail - <<< 'a; b'", ["bash -xo pipefail -", "b"], ["a"]),
         ("bash <<E\na", ["bash", "a"], []),
         ("a 3<<E\nb\nE\nc", ["c"], ["a"]),

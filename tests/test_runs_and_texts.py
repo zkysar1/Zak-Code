@@ -232,6 +232,22 @@ def test_a_copy_that_may_do_something_else_there_is_run(turn: _Turn, text: str) 
     assert turn.play(*calls) == ("completed", "aa")
 
 
+@pytest.mark.parametrize(
+    ("more", "line", "ran"),
+    [
+        ("", "cp a.py b.txt; python b.txt", "a"),
+        ("", "ln -s a.py b; python b", "a"),
+        ("", "mkdir sub; cp a.py sub/b; python sub/b", "a"),
+        ("print(__file__)\n", "mkdir sub; cp a.py sub/b; python sub/b", "aa"),
+    ],
+)
+def test_a_copy_that_no_name_shows_as_a_script_runs_for_it(
+    turn: _Turn, more: str, line: str, ran: str
+) -> None:
+    calls = turn.write("a.py", turn.good() + more), turn.sh(line)
+    assert turn.play(*calls) == ("completed", ran)
+
+
 def test_a_test_does_not_get_the_run_of_a_script(turn: _Turn) -> None:
     text = f"def test_it():\n    {turn.good('t')}"
     calls = turn.write("a.py", text), turn.sh("python a.py"), turn.sh("cp a.py test_a.py")
@@ -451,6 +467,7 @@ print("went on")
         ("good", "nosuchpython a.py || python a.py", "completed"),
         ("good", "x=$(python a.py)", "completed"),
         ("good", "set -e\npython a.py\necho done", "completed"),
+        ("good", "time (cd . && python a.py) && echo done", "completed"),
         # What could not be told: the model is asked.
         ("good", "python a.py; ls", "recipe_stalled"),
         ("good", "python a.py || echo failed && echo hi", "recipe_stalled"),
@@ -503,6 +520,25 @@ def test_an_exit_status_that_the_script_prints_is_not_the_shells(turn: _Turn) ->
 def test_a_shell_script_shows_what_it_runs(turn: _Turn, driver: str, ends: str) -> None:
     go = turn.write("go.sh", driver.replace("python ", f"{PYTHON} "))
     assert turn.play(turn.write("a.py", turn.good()), go, turn.sh("bash go.sh")) == (ends, "a")
+
+
+@pytest.mark.parametrize(
+    ("name", "run"),
+    [
+        ("go", "bash go"),
+        ("go.txt", "sh -e < go.txt"),
+        ("go.txt", ". ./go.txt"),
+        ("go", "chmod +x go && ./go"),
+    ],
+)
+def test_so_does_a_file_of_any_name_that_a_shell_runs(turn: _Turn, name: str, run: str) -> None:
+    go = turn.write(name, f"#!/usr/bin/env bash\nset -e\n{PYTHON} a.py\n")
+    assert turn.play(turn.write("a.py", turn.good()), go, turn.sh(run)) == ("completed", "a")
+
+
+def test_a_file_that_no_shell_runs_shows_no_run(turn: _Turn) -> None:
+    line = f"echo '{PYTHON} a.py' > go.txt; cat go.txt; python -c 'print(1)' go.txt"
+    assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
 
 
 def test_a_driver_that_was_written_in_the_same_command_is_read_too(turn: _Turn) -> None:
@@ -608,9 +644,17 @@ def cursor(tmp_path: Path) -> RecipeCursor:
         ("cat a.py; Get-Content ./a.py; python3 -m black a.py; uv run mypy a.py", False),
         ("git add a.py && ls -l ./a.py && vim a.py", False),
         ("uv run env X=1 ruff check a.py; ls a.py | xargs env X=1 wc -l a.py", False),
+        ("ls a.py | xargs; awk '/system/' a.py", False),
         ("nobodyknows a.py", True),
         ("bash other.sh a.py", True),
         ("cat a.py | python3", True),
+        ("ls a.py | xargs env python3 -u", True),
+        ("echo ./a.py | xargs nice", True),
+        ("xargs -I x sh -c x <<< ./a.py", True),
+        ("find . -name a.py -exec {} \\;", True),
+        ("for f in ./a.py; do $f; done", True),
+        ('run=(python3 a.py); "${run[@]}"', True),
+        ("awk 'BEGIN { system(\"python3 a.py\") }'", True),
     ],
 )
 def test_a_program_that_only_names_a_script_leaves_no_doubt(
