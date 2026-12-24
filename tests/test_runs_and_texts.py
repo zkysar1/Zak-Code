@@ -34,10 +34,11 @@ PYTHON = f'"{sys.executable}"'
 
 class _Model(Provider):
     """Makes the calls it is given, one answer for each list of them, then only says that it is
-    done. It waits for what it sent to the background."""
+    done, or what else it is given to say. It waits for what it sent to the background."""
 
-    def __init__(self, calls: list[list[ToolCall]]) -> None:
+    def __init__(self, calls: list[list[ToolCall]], says: str) -> None:
         self.calls = list(calls)
+        self.says = says
         self.loop: AgentLoop | None = None
         self.asked: list[str] = []
 
@@ -51,7 +52,7 @@ class _Model(Provider):
         if self.calls:
             return LLMResult(tool_calls=self.calls.pop(0))
         self.asked = [m.text for m in messages if m.role == "user" and "Hint: " in (m.text or "")]
-        return LLMResult(text="Everything is done.")
+        return LLMResult(text=self.says)
 
     def count_tokens(self, messages: list[Message], *, system: str | None = None) -> int:
         return 0
@@ -69,6 +70,7 @@ class _Turn:
         self.log = root / "log.txt"
         self.streaming = streaming
         self.asked: list[str] = []
+        self.says = "Everything is done."
 
     def good(self, mark: str = "a") -> str:
         return f"open({self.log.as_posix()!r}, 'a').write({mark!r})\n"
@@ -105,7 +107,7 @@ class _Turn:
         answers = [call if isinstance(call, list) else [call] for call in calls]
         for i, call in enumerate(call for answer in answers for call in answer):
             call.id = f"c{i}"
-        model = _Model(answers)
+        model = _Model(answers, self.says)
         model.loop = loop = AgentLoop(
             model,
             default_registry(),
@@ -675,6 +677,75 @@ def test_one_question_covers_all_that_one_command_ran(turn: _Turn, command: str,
     assert len(turn.asked) == 1
     assert "a.py and b.py may have run, but" in turn.asked[0]
     assert f"The last command that {how} them was `" in turn.asked[0]
+
+
+# ── what the model says to a question ────────────────────────────────────────────
+
+LOOP = 'for f in {}; do python "$f"; done'
+
+
+@pytest.mark.parametrize(
+    ("says", "ends"),
+    [
+        ("a.py worked: yes, its mark is there\nb.py worked: yes, so is this one", "completed"),
+        ("a.py worked: yes, its mark is there", "recipe_stalled"),
+    ],
+)
+def test_each_script_of_one_question_needs_its_answer(turn: _Turn, says: str, ends: str) -> None:
+    turn.says = says
+    writes = turn.write("a.py", turn.good()), turn.write("b.py", turn.good("b"))
+    assert turn.play(*writes, turn.sh(LOOP.format("*.py"))) == (ends, "ab")
+    assert len(turn.asked) == 1
+    assert "For each that did work, say so in your answer" in turn.asked[0]
+
+
+@pytest.mark.parametrize(
+    ("says", "ends"),
+    [
+        ("x/a.py worked: yes, there is an x\n./y/a.py worked: yes, there is a y", "completed"),
+        ("a.py worked: yes, there is an x and a y", "recipe_stalled"),
+        ("x/a.py worked: yes, there is an x", "recipe_stalled"),
+    ],
+)
+def test_an_answer_says_which_namesake_it_means(turn: _Turn, says: str, ends: str) -> None:
+    turn.says = says
+    writes = turn.write("x/a.py", turn.good("x")), turn.write("y/a.py", turn.good("y"))
+    assert turn.play(*writes, turn.sh(LOOP.format("*/a.py"))) == (ends, "xy")
+    assert "x/a.py and y/a.py may have run, but" in turn.asked[0]
+    assert "`x/a.py worked: yes, `" in turn.asked[0]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python a.py 2>&1 | tail -5",
+        "python a.py; echo $?",
+        "python a.py || echo failed",
+        "python a.py & wait",
+    ],
+)
+def test_no_answer_settles_a_script_that_is_known_to_have_failed(turn: _Turn, command: str) -> None:
+    """ADR-0455 holds it by an exit code. Here its text tells it, or what the shell prints."""
+    turn.says = "a.py worked: yes, it did all that it should"
+    failing = turn.write("a.py", turn.loud())
+    assert turn.play(failing, turn.sh(command)) == ("recipe_stalled", "a")
+    assert turn.asked and "worked: yes" not in turn.asked[-1]
+
+
+def test_a_failure_goes_with_the_text(turn: _Turn) -> None:
+    turn.says = "a.py worked: yes, it did all that it should\nb.py worked: yes, it did too"
+    calls = "python a.py", "cp a.py b.py", LOOP.format("b.py") + "; true"
+    reason, ran = turn.play(turn.write("a.py", turn.quiet()), *map(turn.sh, calls))
+    assert (reason, ran) == ("recipe_stalled", "aa")
+    assert "worked: yes" not in turn.asked[-1]
+
+
+def test_a_failure_is_over_once_the_script_has_worked(turn: _Turn) -> None:
+    turn.says = "b.py worked: yes, its mark is there"
+    text = f"open('there').close()\n{turn.good()}"
+    calls = "python a.py", "touch there; python a.py | cat", "cp a.py b.py; " + LOOP.format("b.py")
+    assert turn.play(turn.write("a.py", text), *map(turn.sh, calls)) == ("completed", "aa")
+    assert len(turn.asked) == 1 and "b.py may have run" in turn.asked[0]
 
 
 # ── in the background ────────────────────────────────────────────────────────────

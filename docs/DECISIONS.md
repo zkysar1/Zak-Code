@@ -29580,6 +29580,23 @@ is one that may have run, and the model is asked about it. That costs a question
 nothing with it ends `recipe_stalled` where the turn used to end `completed`. An older script is run
 only once the older rule counts each newer one; else the model is asked to run it.
 
+Amended 2026-12-24, second: an answered question ends the turn `completed`. The nudge tells the model
+to check the result where a second run would repeat a change, but the gate could not take that for an
+answer. Played with two real models, 50 of 60 turns whose script had worked ended `recipe_stalled`
+under a correct reply. That ending shows as "stopped", and a turn-end hook that knows only `completed`
+as a normal end treats the lap as a stall. So the nudge now also names the answer: a line `<script>
+worked: yes, <what shows it>` (`take_answer`, `_says_it_worked`). It settles a script only if the
+model was asked about it since its last run, its text as it now is has not failed, the last command
+that may have run it ended without an error, and the turn demands no exact output. Only the reply that
+wants to end the turn is read, never a tool's output, a file or a person's message; in it a code
+block, a quotation, a comment or a `<think>` span does not count, and neither does a line without the
+`yes`: `worked: no, ...` is a report of a failure. A failure stands until a run proves the script or
+it is written again: a later command that ends well may only have looked at it, as a linter or a
+`find` does. Any other reply leaves the script unverified and the turn ends `recipe_stalled` as
+before, so a model that ignores the question gains nothing. A tool call alone is no answer: it does
+not say what the model saw. What it costs: a model that states the line falsely, after a command that
+hides the script's failure, ends `completed`.
+
 Not done. A script run through another script that does not name it (`tool.sh` that calls `tool.py`,
 when only `tool.sh` stands in the command) is still not seen as run. The harness may then run it, once
 instead of three times.
@@ -29916,7 +29933,8 @@ last stage, `a || b` for neither, `a &` for nothing. `a || exit 1` still speaks 
   - a pipe into a shell, into `xargs` or `find -exec`, or into a loop that runs what it reads, and what runs
     only for its text (`diff <(./a.sh) want`);
   - a script, a `Makefile`, a git hook or a `package.json` that the command writes and runs, whether by a
-    here-document or by `echo`, and a line of Python, Node or Perl that starts a shell or `./a.sh`.
+    here-document or by `echo`, and a text in Python, Node or Perl that starts programs and names a shell
+    or `./a.sh`. The script's name may stand lines away from the start: `s = "a.sh"`, then `run(["bash", s])`.
   A program that is known to do something else with a script still runs none: `ls *.sh | xargs wc -l`. Nor does
   a README that names one, next to a script that is run.
 - The rule from before ADR-0455 still bounds the harness, as that record was amended: what it took for run the
@@ -29944,7 +29962,9 @@ and its permissions are as they were.
 What it costs. Where the exit status is hidden and the text shows no verdict (`pytest > out.txt; echo
 done`), a green suite no longer counts, nor does one that skipped each of its tests. If the turn wrote no
 Python test file that the harness can run then, or the runner is jest or vitest, the model is asked, and the
-turn ends `recipe_stalled` if it has nothing to add. `make setup || pytest` did count, and one line of a test
+turn ends `recipe_stalled` if it has nothing to add. Where it is asked about a script, the answer that
+ADR-0455 names settles that script (`a.sh worked: yes, <what shows it>`). A text that starts some program and
+also reads a script asks too, though the script has not run. `make setup || pytest` did count, and one line of a test
 said so. It does not any more: where `make setup` succeeds, no test has run.
 
 Not done.
@@ -29957,8 +29977,7 @@ Not done.
   as in a loop, a condition, a glob, a variable, `eval` or on an earlier line, the model is asked once.
 - What a file holds that was there before the command is not read. So a script that `make x`, `npm run x` or
   `while read f; do sh $f; done < list` starts from one still runs twice. So does one that is named by
-  `{a,b}.sh`, that a loop of PowerShell starts by its `FullName`, or that a Python text starts over several
-  lines and without a `./`.
+  `{a,b}.sh`, or that a loop of PowerShell starts by its `FullName`.
 - The end of a package's own tests is not enough unless it says `3 passed`: `npm test | tail -5` with mocha,
   rspec or `node --test` is asked about, as before.
 

@@ -510,15 +510,22 @@ def _names(words: Iterable[str]) -> set[str]:
 _STARTS_PROGRAMS = re.compile(
     r"subprocess|\bsystem\b|popen|exec|spawn|runpy|import_module", re.IGNORECASE
 )
+#: What a line of it holds that starts one, also by a name of its own.
+_STARTS = re.compile(rf"{_STARTS_PROGRAMS.pattern}|\b(?:call|check_\w+|run)\(", re.IGNORECASE)
+#: A line in such a text that only prints.
+_PRINTS = re.compile(r"\s*(?:console\.\w+|print|puts|say)\b")
 
 
 def _started_in(text: str) -> set[str]:
-    """The names in a text of another language than the shell's that may start a script: one line of
-    it says how to start a program, and names an interpreter or ``./x``."""
-    starts = filter(_STARTS_PROGRAMS.search, text.splitlines())
-    if any("./" in line or not _INTERPRETERS.isdisjoint(_names([line])) for line in starts):
-        return _names([text])
-    return set()
+    """The names in a text in another language than the shell's that starts programs: it says how to
+    start one, and names an interpreter or ``./x``. The script's name may stand lines away from the
+    start: ``s = "a.sh"``, then ``run(["bash", s])``. A line that only prints names none."""
+    if not _STARTS.search(text):
+        return set()
+    lines = [line for line in text.splitlines() if _STARTS.search(line) or not _PRINTS.match(line)]
+    names = _names(lines)
+    starts = any("./" in line for line in lines) or not _INTERPRETERS.isdisjoint(names)
+    return names if starts else set()
 
 
 def _known(line: str) -> set[str]:
@@ -623,14 +630,14 @@ def _may_have_run(found: list[Step], line: str, targets: set[str]) -> dict[str, 
     > go; sh go``. What goes through a pipe does too: ``ls *.sh | xargs -n 1 sh``.
     """
     held: dict[str, set[str]] = {}
-    for match in _FILLS.finditer(line):
+    texts = dict.fromkeys([line, *(printed(step) or step.reads for step in found)])
+    for match in (match for text in texts for match in _FILLS.finditer(text)):
         held.setdefault(f"${match[1] or match[3]}", set()).update(_names([match[2] or match[4]]))
 
     @functools.cache  # each command of a loop reads the same text
     def run_by(text: str) -> set[str]:
         found = [] if _FOR_ANOTHER.match(text) else steps(text)
-        named = {name for step in found for name in _run_by(step.words, step.reads)[0]}
-        return targets & set(map(_basename_any, named))
+        return {name for step in found for name in _may_run_of(step.words)}
 
     ran: list[set[str]] = []
     for step in found:
@@ -1776,6 +1783,8 @@ class _Script:
     surely_at: int = 0
     failed: bool = False
     asked: bool = False
+    #: Whether any of its runs is known to have failed. Then no word of the model settles it.
+    refuted: bool = False
     #: Its runs in the command that is being read, and whether that may have run it unsaid.
     runs: list[Step] = field(default_factory=list)
     doubt: bool = False
@@ -1786,7 +1795,8 @@ class _Script:
 
 
 def _copy_of(script: _Script, path: str, text: str | None, born: int) -> _Script:
-    """``script`` in another place. Its runs count there too if somebody saw how they ended."""
+    """``script`` in another place. Its runs count there too if somebody saw how they ended. If not,
+    a question that the model has answered is open again for the copy."""
     seen = [step for step in script.runs if not step.lost]
     return replace(
         script,
@@ -1794,6 +1804,7 @@ def _copy_of(script: _Script, path: str, text: str | None, born: int) -> _Script
         text=text,
         born=born,
         verified_at=0 if script.unseen else script.verified_at,
+        asked=script.asked and not script.verified_at,
         runs=seen,
         doubt=script.doubt or len(seen) < len(script.runs),
     )
@@ -1823,6 +1834,49 @@ class _Sent(NamedTuple):
     runs: list[_Run]
     #: The scripts that it writes.
     writes: list[_Script]
+
+
+#: How a command stands (``_note_runs``) when nothing in its ending speaks against the script.
+_ENDED_WELL = frozenset({"ended with exit code 0", "ended without an error"})
+
+
+#: What a reply may hold that is not said to the reader: a span of reasoning, a comment.
+_UNSAID_RE = re.compile(r"(?s)<think>.*?(?:</think>|\Z)|<!--.*?(?:-->|\Z)")
+_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+
+
+def _own_lines(text: str) -> list[str]:
+    """The lines of a reply that are the model's own words, not a code block or a quotation."""
+    lines: list[str] = []
+    fence = ""  # the run of marks that opened the code block we are in
+    quoted = False
+    for line in _UNSAID_RE.sub("", text).splitlines():
+        mark = _FENCE_RE.match(line)
+        if fence:
+            if mark and mark[1].startswith(fence) and not mark[2].strip():
+                fence = ""
+            continue
+        if mark:
+            fence = mark[1]
+            continue
+        # A quotation goes on until an empty line, with or without its mark.
+        quoted = line.lstrip().startswith(">") or (quoted and bool(line.strip()))
+        if not quoted and not line.expandtabs(4).startswith("    "):
+            lines.append(line)
+    return lines
+
+
+def _says_it_worked(text: str, base: str) -> bool:
+    """Whether a line of the reply reads ``<script> worked: yes, <what shows it>``.
+
+    Bold and code marks do not matter, and a full stop or a full-width mark will do for the colon:
+    models write them now and then. The question's own words are no answer.
+    """
+    said = (
+        rf"[\s-]*(?:\S*/)?{re.escape(base)}\s+worked\s*[:.：。]\s*yes\b"
+        r"(?!\W*and then what shows it)\W*\w"
+    )
+    return any(re.match(said, re.sub(r"[*`]", "", line), re.I) for line in _own_lines(text))
 
 
 class RecipeCursor:
@@ -2017,6 +2071,7 @@ class RecipeCursor:
             if script.doubt or (script.runs and script not in never):
                 script.ran = (without_texts(command).strip(), stands)
                 script.failed, script.asked = result.is_error, False
+                script.refuted |= result.is_error
                 if refusal and any(step.status != "open" for step in script.runs):
                     script.verified_at = self._now
         tested_at = self._tested_at if self._tested_at > before else 0
@@ -2347,6 +2402,7 @@ class RecipeCursor:
             new = _Script(script.path, text, None, changed_at, renamed=script.renamed)
             if script.ran_at > since:  # it ran as well: before the change or after it
                 new.ran, new.ran_at, new.failed = script.ran, script.ran_at, script.failed
+                new.refuted = script.failed
                 if script.verified_at >= script.surely_at >= self._stirred_at > since:
                     new.verified_at = script.verified_at
             self._take(new, [script])
@@ -2363,7 +2419,7 @@ class RecipeCursor:
         script.born = old.born
         if script.ran is None:
             script.ran, script.ran_at, script.failed = old.ran, old.ran_at, old.failed
-            script.asked = old.asked
+            script.asked, script.refuted = old.asked, old.refuted
         script.verified_at = script.verified_at or old.verified_at
         if old in self._alive:
             self._alive.add(script)
@@ -2384,6 +2440,7 @@ class RecipeCursor:
                 and self._works_alike(script.path, copy.path)
             ):
                 copy.ran, copy.ran_at, copy.failed = script.ran, script.ran_at, script.failed
+                copy.refuted |= script.refuted
                 copy.verified_at = 0 if script.unseen else script.verified_at
 
     def _digest(self, path: str | None) -> str | None:
@@ -2484,6 +2541,7 @@ class RecipeCursor:
                 elif script.ran is not None and code is not None:
                     script.ran = (script.ran[0], f"ended with exit code {code}")
                     script.failed = code != 0
+                    script.refuted |= script.failed
             over = status == "completed"
             if not over or code == 0:
                 self._credit(sent, output, cut=cut, over=over)
@@ -2495,10 +2553,11 @@ class RecipeCursor:
         if self.acceptance is None or self.acceptance in output:
             for run in sent.runs:
                 worked = _worked(run, sent.steps[-1], output, cut=cut, over=over)
+                run.script.failed = worked is False
+                run.script.refuted = not worked and (run.script.refuted or run.script.failed)
                 if worked:
                     run.script.verified_at = self._now
                     run.script.unseen = all(step.lost for step in run.steps)
-                run.script.failed = worked is False
         # A green run of a recognized test runner (this is the success path — is_error
         # is False here) verifies the written modules through their tests even though
         # their filenames are imported, not named as run tokens. It satisfies the gate
@@ -2622,6 +2681,43 @@ class RecipeCursor:
         """The newest unverified script the model still has something to be told about."""
         return next((script for script in self._unverified() if not script.asked), None)
 
+    def _may_vouch(self, script: _Script) -> bool:
+        """Whether the model's word can settle ``script``: its last command ended without an error.
+
+        Not once it has failed as it now is: a later command may only have looked at it. And not
+        where the turn demands an exact output, which only a run shows.
+        """
+        return (
+            self.acceptance is None
+            and not script.refuted
+            and script.ran is not None
+            and script.ran[1] in _ENDED_WELL
+        )
+
+    def _name(self, script: _Script) -> str:
+        """The end of the script's path that no other script of the turn has."""
+        parts = script.path.replace("\\", "/").split("/")
+        others = [f"/{s.path}".replace("\\", "/") for s in self._scripts if s.path != script.path]
+        ends = ["/".join(parts[at:]) for at in range(len(parts))][::-1]
+        return next(
+            (end for end in ends if not any(o.endswith(f"/{end}") for o in others)), ends[-1]
+        )
+
+    def take_answer(self, text: str) -> None:
+        """Read the reply that wants to end the turn for the answer that :meth:`nudge` asks for.
+
+        A script the model was asked about counts once the reply says, on a line of its own, that it
+        worked and what shows it (ADR-0455). Any other reply leaves it unverified. That speaks for
+        no copy of the script.
+        """
+        for script in self._unverified():
+            if (
+                script.asked
+                and self._may_vouch(script)
+                and _says_it_worked(text, self._name(script))
+            ):
+                script.verified_at, script.unseen = self._now, True
+
     def consume_attempt(self) -> None:
         """Count one verification attempt (e.g. a harness-issued run) toward the cap."""
         self.nudges += 1
@@ -2679,25 +2775,32 @@ class RecipeCursor:
             how = "names" if _basename_any(script.path) in command else "may have run"
             if len(command) > 200:
                 command = command[:200] + "..."
-            if len(alike) > 1:
-                *names, last = [_basename_any(one.path) for one in alike]
+            asked = alike or [script]
+            names = [self._name(one) for one in asked]
+            if len(names) > 1:
                 message = (
-                    f"{', '.join(names)} and {last} may have run, but nothing shows that they "
-                    f"worked. The last command that {how} them was `{command}`, and it {stands}. "
-                    "Read what it printed and decide for each: it failed, it did not start, or the "
-                    "exit code is another command's. If one failed, fix the file. Then, and only "
-                    "if a second run of it is safe, run it by itself: for "
-                    f"{_basename_any(script.path)}, {hint}. If a second run would repeat a change, "
-                    "do not run it: check its result instead."
+                    f"{', '.join(names[:-1])} and {names[-1]} may have run, but nothing shows that "
+                    f"they worked. The last command that {how} them was `{command}`, and it "
+                    f"{stands}. Read what it printed and decide for each: it failed, it did not "
+                    "start, or the exit code is another command's. If one failed, fix the file. "
+                    "Then, and only if a second run of it is safe, run it by itself: for "
+                    f"{names[0]}, {hint}. If a second run would repeat a change, do not run it: "
+                    "check its result instead."
                 )
             else:
                 message = (
-                    f"{_basename_any(script.path)} may have run, but nothing shows that it worked. "
-                    f"The last command that {how} it was `{command}`, and it {stands}. Read what "
-                    "it printed and decide: the script failed, it did not start, or the exit code "
-                    "is another command's. If it failed, fix the file. Then, and only if a second "
-                    f"run is safe, {hint}, with nothing after it. If a second run would repeat a "
-                    "change, do not run it: check its result instead."
+                    f"{names[0]} may have run, but nothing shows that it worked. The last command "
+                    f"that {how} it was `{command}`, and it {stands}. Read what it printed and "
+                    "decide: the script failed, it did not start, or the exit code is another "
+                    "command's. If it failed, fix the file. Then, and only if a second run is "
+                    f"safe, {hint}, with nothing after it. If a second run would repeat a change, "
+                    "do not run it: check its result instead."
+                )
+            if vouched := [self._name(one) for one in asked if self._may_vouch(one)]:
+                which = "If it did work" if len(names) == 1 else "For each that did work"
+                message += (
+                    f" {which}, say so in your answer, on a line of its own: "
+                    f"`{vouched[0]} worked: yes, ` and then what shows it."
                 )
         else:
             message = (
