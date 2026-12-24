@@ -30111,7 +30111,7 @@ Not done.
   background command that writes what another one is running.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
-background processes, each rule by itself. Of its 464 whole turns 296 fail with ADR-0455, and 294 with
+background processes, each rule by itself. Of its 476 whole turns 306 fail with ADR-0455, and 300 with
 ADR-0460. `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random
 lines with every way their commands can end.
 

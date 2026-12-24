@@ -289,6 +289,25 @@ def test_the_run_of_a_copy_counts_for_the_script(turn: _Turn, line: str) -> None
     assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
 
 
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ["cp a.py b.py && echo 'raise SystemExit(2)' >> ./b.py"],
+        ["cp a.py b.py && echo 'raise SystemExit(2)' >> \"$PWD/b.py\""],
+        ["cp a.py b.py && sed -i '$ a raise SystemExit(2)' ./b.py"],
+        ["cp a.py b.py && python -c \"open('b.py', 'a').write('raise SystemExit(2)')\""],
+        ["cp a.py b.py", "python -c \"open('b.py', 'a').write('raise SystemExit(2)')\""],
+        ["cp -n a.py old.py; true"],  # that one is there, so it stays as it was
+    ],
+)
+def test_a_copy_that_is_changed_or_was_never_made_gets_its_run(
+    turn: _Turn, commands: list[str]
+) -> None:
+    turn.old("old.py", turn.quiet())
+    calls = turn.write("a.py", turn.good()), turn.sh("python a.py")
+    assert turn.play(*calls, *map(turn.sh, commands)) == ("recipe_stalled", "aa")
+
+
 def test_the_run_of_a_copy_counts_for_each_script_with_its_text(turn: _Turn) -> None:
     line = "mkdir -p src && cp a.py src && cp -r src out && python out/a.py"
     assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
