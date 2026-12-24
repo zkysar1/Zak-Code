@@ -125,6 +125,18 @@ posix = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
         ("cat <<A | bash -s x <<-B\n1\nA\n\ta && b\n\tB\nc", ["c"], ["cat", "bash -s x", "a", "b"]),
         ("time (a; b) && c", ["b", "c"], ["a"]),
         ("time { a; } && time for i in 1 2; do b; done", ["a"], ["b"]),
+        ("cat <<A | sh -e\na\nb\nA", ["sh -e", "a", "b"], ["cat"]),
+        ("cat - <<A | env X=1 bash && c\na\nb\nA\n", ["bash", "b", "c"], ["cat -", "a"]),
+        ("cat - <<A | node\na\nA", ["node"], ["cat -"]),
+        ("tee x <<A | bash -s y\na\nA", ["bash -s y", "a"], ["tee x"]),
+        ("echo -n 'a; b' c | bash", ["bash", "b c"], ["echo -n a; b c", "a"]),
+        ("cat x <<A | bash\na\nA\ncat x <<A | sort\na\nA", ["sort"], ["cat x", "bash x", "cat x"]),
+        (
+            "cat <<A | sort | bash\na\nA\necho a | bash -n",
+            ["bash -n"],
+            ["cat", "sort", "bash", "echo a"],
+        ),
+        ("cat <<A | bash x.sh\na\nA\necho a | node", ["node"], ["cat", "bash x.sh", "echo a"]),
         ("bash -xo pipefail - <<< 'a; b'", ["bash -xo pipefail -", "b"], ["a"]),
         ("bash <<E\na", ["bash", "a"], []),
         ("a 3<<E\nb\nE\nc", ["c"], ["a"]),
@@ -398,6 +410,10 @@ RUNS = [
     "bash <<'E'\npython3 a.py\nE",
     "cat <<'A' | sh -e - <<-'B' && echo ok\n./gone.sh\nA\n\tpython3 a.py\n\techo done\n\tB",
     "bash -s x <<< './a.sh'",
+    "cat <<'E' | bash\n./a.sh\nE",
+    "cat - <<'E' | timeout 60 sh -e\npython3 a.py\necho done\nE",
+    "tee x.txt <<'E' | env X=1 bash -s x\n./a.sh\nE",
+    "echo './a.sh > out.txt' | bash",
     "/bin/bash -c './a.sh'",
     "false || ./a.sh || exit 2",
     "cd . && exec ./a.sh",
@@ -436,6 +452,11 @@ RUNS_NOTHING = [
     "cat <<'A' | bash <<'B'\n./a.sh\nA\ntrue\nB",
     "bash -n <<'E'\n./a.sh\nE",
     "python3 gen.py <<'E'\n./a.sh\nE",
+    "cat <<'E' | bash\ncat ./a.sh\nE",
+    "cat <<'E' | bash -n\n./a.sh\nE",
+    "cat <<'E' | sort\n./a.sh\nE",
+    "echo './a.sh' | bash -n",
+    "echo ./a.sh a.py | xargs wc -l",
     "if false; then ./a.sh; fi",
     "exec cat ./a.sh",
 ]
@@ -495,6 +516,60 @@ def test_a_script_counts_if_the_shell_ran_it(command: str, ran: str, tmp_path: P
     log = tmp_path / "ran.log"
     assert (end.returncode, log.read_text() if log.exists() else "") == (0, ran), end.stderr
     assert bool(_counted(command)) is bool(ran)
+
+
+@pytest.mark.parametrize(
+    ("command", "may"),
+    [
+        ("cat a.sh | sed 1d | bash", True),
+        ("cat a.sh | sed 1d | env X=1 sh -e", True),
+        ("cat a.sh | sed 1d | sort", False),
+        ("echo a.sh | xargs bash", True),
+        ("echo ./a.sh | nohup xargs env", True),
+        ("ls a.sh | xargs -I x ./each x", True),
+        ("echo a.sh | xargs -I x -L 1 -P 2 -a f -d , -n 1 -s 9 cat", False),
+        ("echo a.sh | xargs -0 uv run ruff check", False),
+        ("echo a.sh | xargs nice python -m black", False),
+        ("echo a.sh | xargs", False),
+        ("echo a.sh; ls | xargs bash", True),
+        ("cat > b.sh <<E\nbash a.sh\nE\nchmod +x b.sh", False),
+        ("cat > b.sh <<E\nbash a.sh\nE\nbash -n b.sh", False),
+        ("cat > b.sh <<E\nbash a.sh\nE\nbash c.sh", False),
+        ("cat > b.sh <<E\ncat ./a.sh\nE\nbash b.sh", False),
+        ("cat > README.md <<E\nbash a.sh\nE\necho b.sh", False),
+        ("echo bash a.sh; node --x b", False),
+    ],
+)
+def test_a_script_may_have_run_where_no_word_says_so(
+    command: str, may: bool, tmp_path: Path
+) -> None:
+    cursor = _after(command, tmp_path)
+    assert (cursor.already_ran("a.sh"), cursor.verified) == (may, False)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo ./a.sh > b; sh < b",
+        "echo ./a.sh > bin/b && sh bin/b",
+        "echo ./a.sh > b && sh -e b",
+        "echo ./a.sh > b.txt && . ./b.txt",
+        "tee b.sh <<E; sh b.sh\n./a.sh\nE",
+        "cat > b.sh <<E\nset -e\nbash a.sh\nE\nchmod +x b.sh && ./b.sh",
+    ],
+)
+def test_what_a_command_writes_and_runs_shows_the_run(command: str, tmp_path: Path) -> None:
+    assert _after(command, tmp_path).verified
+
+
+def _after(command: str, root: Path) -> RecipeCursor:
+    """The gate when ``a.sh`` was written and then this command run."""
+    cursor = RecipeCursor(enabled=True, workspace_root=root)
+    written = ToolCall(id="w", name="write_file", arguments={"path": "a.sh"})
+    cursor.observe([written], [ToolResultBlock(tool_use_id="w", output="Wrote a.sh")])
+    ran = ToolCall(id="b", name="bash", arguments={"command": command})
+    cursor.observe([ran], [ToolResultBlock(tool_use_id="b", output="")])
+    return cursor
 
 
 @pytest.mark.parametrize(
@@ -1565,6 +1640,11 @@ def test_what_ran_in_the_background_is_not_run_again(
         "# the change\n{python} core.py",
         "echo go; env X=1 {python} core.py",
         "bash <<'E'\n{python} core.py\nE",
+        "cat <<'E' | bash\n{python} core.py\nE",
+        "echo '{python} core.py' | env X=1 bash -s x",
+        "echo '{python} core.py' > cmds; bash < cmds",
+        "echo '{python} core.py' > cmds.txt && . ./cmds.txt",
+        "cat > run.sh <<'E'\nset -e\n{python} core.py\nE\nchmod +x run.sh && ./run.sh",
     ],
 )
 def test_a_script_that_has_run_is_not_run_again(run: str, streaming: bool, tmp_path: Path) -> None:
@@ -1576,8 +1656,34 @@ def test_a_script_that_has_run_is_not_run_again(run: str, streaming: bool, tmp_p
 
 @BOTH
 @pytest.mark.parametrize(
+    "run",
+    [
+        "echo core.py | xargs {python}",
+        "ls core.py | xargs -n 1 env X=1 {python}",
+    ],
+)
+def test_the_model_is_asked_about_a_run_that_no_word_shows(
+    run: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _project(tmp_path, good=True)
+    command = run.replace("{python}", f'"{sys.executable}"')
+    assert _turn(tmp_path, streaming, write, _bash(command))[0] == "recipe_stalled"
+    assert _marks(tmp_path, "core") == 1
+
+
+@BOTH
+@pytest.mark.parametrize(
     "command",
-    ["chmod +x ./core.py", "cat ./core.py", "echo ./core.py"],
+    [
+        "chmod +x ./core.py",
+        "cat ./core.py",
+        "echo ./core.py",
+        "echo core.py | xargs",
+        "ls core.py | xargs -n 1 cat",
+        "echo core.py | xargs -r env wc -l",
+        "echo 'python core.py' > cmds.txt; cat cmds.txt",
+        "cat > cmds.txt <<'E'\npython core.py\nE\nbash -c 'cat cmds.txt'",
+    ],
 )
 def test_a_script_that_was_only_looked_at_is_run(
     command: str, streaming: bool, tmp_path: Path
