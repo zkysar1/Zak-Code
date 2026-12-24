@@ -694,6 +694,36 @@ def test_a_line_that_the_process_before_this_one_left_does_not_hide_the_run_s_ow
     assert log == [STOP_LINE]
 
 
+@pytest.mark.parametrize("then", ["completed", "max_iterations"])
+def test_a_line_that_nobody_here_took_rests_on_what_the_current_chat_did_last(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, then: str
+) -> None:
+    """Another process on the workspace took it. The current chat stands in for the one that did,
+    and what its older turn ended with is not kept while another chat's reply holds the run open."""
+    log: list[str] = []
+    completes = then == "completed"
+    gates = {"long": asyncio.Event()}
+    window = LONG if completes else 1.0
+    app = _served(tmp_path, window, log, then={"later": then}, gates=gates)
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            assert (await run.post("/chat", "hello", run.chat)).status_code == 200
+            reply = run.post("/chat", "long", run.other)
+            await _until(lambda: "long" in log)
+            await _post_stop(app)
+            assert read_say(say_path(tmp_path)) == STOP_LINE
+            await _until(lambda: "taken" in _ending(caplog))
+            assert (await run.post("/chat", "later", run.chat)).status_code == 200
+            gates["long"].set()
+            await reply
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == ["hello", "long", "later"]
+    assert _ending(caplog).count("completed") == completes
+
+
 def test_a_line_whose_chat_cannot_be_read_just_now_waits_for_the_next_beat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
