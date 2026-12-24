@@ -122,6 +122,21 @@ def test_lease_yields_to_a_foreign_holder(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+def test_a_lease_let_go_late_leaves_the_marker_of_the_next_one(tmp_path: Path) -> None:
+    """A stream nobody closed ends when Python collects it, maybe while the next turn runs."""
+
+    async def run() -> None:
+        old, new = BusyLease(busy_path(tmp_path), "s1"), BusyLease(busy_path(tmp_path), "s1")
+        await old.acquire()
+        await new.acquire()
+        await old.release()
+        assert busy_path(tmp_path).exists()
+        await new.release()
+        assert not busy_path(tmp_path).exists()
+
+    asyncio.run(run())
+
+
 # ── the loop holds it for a turn ──────────────────────────────────────────────
 
 

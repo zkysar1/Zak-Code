@@ -148,7 +148,8 @@ async def test_each_request_says_which_rails_rode_it(tmp_path: Path, streamed: b
 async def test_a_withheld_tail_is_said_to_be_withheld(tmp_path: Path) -> None:
     """On a model whose cache reuses only whole prompts the reminder rides every OTHER call
     (ADR-0193). A request that went out without it must not read as "there was no plan": it
-    says the tail rested. The finished plan's line never rests."""
+    says the tail rested. The finished plan's line is owed to the call right after the plan
+    closes, so that call is never rested (ADR-0193, amended)."""
     script = [
         _plan("in_progress", "pending"),
         _judge_ok(),
@@ -169,7 +170,7 @@ async def test_a_withheld_tail_is_said_to_be_withheld(tmp_path: Path) -> None:
         ([], True),  # withheld: the plan is still there
         (["plan"], False),
         ([], True),
-        (["plan_complete"], False),  # the closing line always rides
+        (["plan_complete"], False),  # the call right after the close carries the line
     ]
     # And the wire agrees, request by request (call 1 is the judge, call 7 the review): a
     # rested request really did end without a reminder.

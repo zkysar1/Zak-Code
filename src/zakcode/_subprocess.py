@@ -365,6 +365,19 @@ def find_bash() -> str | None:
     return None
 
 
+def bash_argument(command: str) -> str:
+    """``command`` as the one argument of ``bash -c`` that it has to be.
+
+    On Windows a child gets one string and splits it itself. Python puts quotes around an argument
+    only if it holds a space or a tab, but Git Bash also splits at a line end. ``pwd\\nls`` arrived
+    as two arguments, and nothing of it ran (ADR-0191). A space in front gets the quotes, and means
+    nothing to a shell.
+    """
+    if sys.platform == "win32" and not {" ", "\t"} & set(command):
+        return f" {command}"
+    return command
+
+
 def resolve_executable(name: str) -> str:
     """Resolve a bare command name to a real absolute path, dodging the Windows app-exec stubs.
 
@@ -568,7 +581,8 @@ async def terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
     except (ProcessLookupError, OSError):
         pass  # already gone / race
     with contextlib.suppress(Exception):  # TimeoutError: a stray holds the pipes (see above)
-        await asyncio.wait_for(proc.wait(), timeout=_REAP_GRACE_S)
+        async with asyncio.timeout(_REAP_GRACE_S):  # wait_for can lose a stop (ADR-0100)
+            await proc.wait()
     # asyncio exposes no public way to let go of a child's pipes, so close its transport. After
     # a normal exit this is a no-op; with a stray it closes our ends.
     transport = getattr(proc, "_transport", None)

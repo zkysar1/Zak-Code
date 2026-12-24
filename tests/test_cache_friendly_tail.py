@@ -34,7 +34,13 @@ from zakcode.agent.loop import (
 )
 from zakcode.messages import Message
 from zakcode.permissions import PermissionTier
-from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
+from zakcode.providers.base import (
+    Capabilities,
+    ContextWindowExceeded,
+    LLMResult,
+    Provider,
+    ToolCall,
+)
 from zakcode.session.store import Session
 from zakcode.tasks import Task
 from zakcode.tools.base import (
@@ -192,8 +198,8 @@ def test_a_checkpoint_cache_is_suspected_probed_confirmed_and_then_spared(tmp_pa
     assert result.stop_reason == "completed"
     # 1: no plan yet. 2-4: tailed, the read holds at call 1's prompt while the prompt grows
     # past the bar. 5: the probe. 6: reads the probe's whole prompt — confirmed. Then every
-    # other call, until 11: it follows a tailed call but carries the finished plan's
-    # "answer now" line, which always rides.
+    # other call, until 11: it follows a tailed call but is the first after the plan closed, so
+    # it carries the finished plan's "answer now" line.
     assert provider.tails == [F, T, T, T, F, T, F, T, F, T, T]
     assert provider.reads[1] == provider.reads[2] == provider.reads[3] > 0
     assert provider.prompts[3] - provider.prompts[1] >= _CACHE_FLAT_MIN_GROWTH
@@ -282,6 +288,209 @@ def test_a_settled_miss_is_never_probed_again_and_one_miss_leaves_one_probe(
     # Call 1 is cold (nothing cached to read), so the flat run is calls 2-4 and 5 is the probe.
     assert provider.tails == [T, T, T, T, F, T, T, T]
     assert loop.session.tail_probe_misses == {"fake/system": 2}
+
+
+# ── a model that keeps working past its finished plan ─────────
+
+
+def _turn_over(loop: AgentLoop, text: str, *, streamed: bool) -> str:
+    """Run one turn through the buffered or the streaming twin; its stop reason."""
+
+    async def run() -> str:
+        if not streamed:
+            return (await loop.arun_turn(text)).stop_reason
+        async for _ in loop.astream_turn(text):
+            pass
+        return str(loop.session.last_stop_reason)
+
+    return asyncio.run(run())
+
+
+def _keeps_working(
+    tmp_path: Path, *, streamed: bool = False, **fields: Any
+) -> tuple[_CachingProvider, AgentLoop]:
+    """A turn that closes its plan on the first call and then does seven more units of work
+    before it answers — a turn that runs on past a finished plan."""
+    session = Session(cwd=str(tmp_path), model="test", **fields)
+    session.task_network.replace_from_author(
+        [Task(title="unit 1", status="in_progress"), Task(title="unit 2"), Task(title="unit 3")]
+    )
+
+    def script(n: int) -> LLMResult:
+        if n == 1:
+            return _plan("done", "done", "done")
+        return _work(n) if n <= 8 else LLMResult(text="All three units are done.")
+
+    provider = _CachingProvider(script, CHECKPOINT)
+    loop = _loop(provider, tmp_path, session)
+    assert _turn_over(loop, "continue", streamed=streamed) == "completed"
+    return provider, loop
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize(
+    ("measured", "tails"),
+    [
+        (True, [T, T, F, T, F, T, F, T, F]),
+        (False, [T, T, T, T, F, T, F, T, F]),
+    ],
+    ids=["already-measured", "measured-after-the-plan-closed"],
+)
+def test_the_finished_plans_line_rests_once_the_model_goes_on_working(
+    tmp_path: Path, measured: bool, tails: list[bool], streamed: bool
+) -> None:
+    """The "answer now" line is for the call right after the plan closes. A model that goes on
+    working has not ended its turn: a line that then rode every call held the cache read where
+    the last tail-less prompt had left it for as long as the work went on, and a model not yet
+    measured never could be, because every probe call carried the line."""
+    fields: dict[str, Any] = {"tail_sparse_models": ["fake/checkpoint"]} if measured else {}
+    provider, loop = _keeps_working(tmp_path, streamed=streamed, **fields)
+    assert provider.tails == tails
+    rails = [event.data["rails"] for event in loop._trace.of_kind("usage")]
+    assert rails[1] == ["plan_complete"]  # the call right after the close still asks
+    assert loop.session.tail_sparse_models == ["fake/checkpoint"]
+    # A plan that is finished but not silenced is never said to be, resting call or not.
+    assert not any(event.data["rails_silenced"] for event in loop._trace.of_kind("usage"))
+    # Every call that follows a tail-less one reads that whole prompt, so the read climbs.
+    rested = [i for i, tail in enumerate(provider.tails[:-1]) if not tail]
+    assert [provider.reads[i + 1] for i in rested] == [provider.prompts[i] for i in rested]
+
+
+def _measured(
+    tmp_path: Path, provider: _CachingProvider
+) -> tuple[AgentLoop, Callable[[], list[list[str]]]]:
+    """A loop on a measured model, mid-plan, and a reader of the rails each request carried."""
+    session = Session(cwd=str(tmp_path), model="test", tail_sparse_models=[provider.name])
+    session.task_network.replace_from_author(
+        [Task(title="unit 1", status="in_progress"), Task(title="unit 2"), Task(title="unit 3")]
+    )
+    loop = _loop(provider, tmp_path, session)
+    return loop, lambda: [event.data["rails"] for event in loop._trace.of_kind("usage")]
+
+
+def test_a_new_finished_plan_gets_its_own_first_call(tmp_path: Path) -> None:
+    """The line is owed to each finished plan, not once per turn: a plan authored and closed
+    later is asked for its answer again, although the reminder is resting by then."""
+
+    def script(n: int) -> LLMResult:
+        if n == 1:
+            return _plan("done", "done", "done")
+        if n in (2, 3):
+            return _work(n)
+        if n == 4:
+            new = [{"title": f"next {k}", "status": "done"} for k in (1, 2)]
+            call = ToolCall(id="q", name="update_plan", arguments={"tasks": new})
+            return LLMResult(tool_calls=[call])
+        return LLMResult(text="Both plans are done.")
+
+    provider = _CachingProvider(script, CHECKPOINT)
+    loop, rails = _measured(tmp_path, provider)
+    assert asyncio.run(loop.arun_turn("continue")).stop_reason == "completed"
+    assert provider.tails == [T, T, F, T, T]
+    assert rails()[-1] == ["plan_complete"]
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+def test_a_reply_the_harness_asks_again_for_leaves_the_line_owed(
+    tmp_path: Path, streamed: bool
+) -> None:
+    """An empty completion is not the answer the line asked for. The retry is the call that has
+    to produce it, so it still carries the line."""
+
+    def script(n: int) -> LLMResult:
+        if n == 1:
+            return _plan("done", "done", "done")
+        return LLMResult(text="" if n == 2 else "All three units are done.")
+
+    provider = _CachingProvider(script, CHECKPOINT)
+    loop, rails = _measured(tmp_path, provider)
+    assert _turn_over(loop, "continue", streamed=streamed) == "completed"
+    assert provider.tails == [T, T, T]
+    assert rails()[1:] == [["plan_complete"], ["plan_complete"]]
+
+
+#: Replies the harness discards and asks for again: a degenerate repeat and a pile of apologies.
+_DEGENERATE = "I am done now. " + "the same words again " * 300
+_APOLOGY = (
+    "I apologize for the confusion. You're right, I was wrong. I'm sorry for the error. "
+    "My apologies, I made a mistake. I apologize again."
+)
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize("bad", [_DEGENERATE, _APOLOGY], ids=["degenerate", "apology"])
+def test_a_discarded_reply_leaves_the_line_owed(tmp_path: Path, streamed: bool, bad: str) -> None:
+    """A reply the harness throws away is not the answer the line asked for."""
+
+    def script(n: int) -> LLMResult:
+        if n == 1:
+            return _plan("done", "done", "done")
+        return LLMResult(text=bad if n == 2 else "All three units are done.")
+
+    provider = _CachingProvider(script, CHECKPOINT)
+    loop, _ = _measured(tmp_path, provider)
+    _turn_over(loop, "continue", streamed=streamed)
+    # Read off the wire: a stream cut for repetition writes no usage event.
+    assert ["[plan] Plan complete" in sent[-1] for sent in provider.sent[1:3]] == [True, True]
+
+
+def test_the_line_is_owed_on_a_probe_call(tmp_path: Path) -> None:
+    """The probe a flat read buys can fall on the first call after the plan closes, and that
+    call still asks for the answer."""
+    session = Session(cwd=str(tmp_path), model="test")
+    session.task_network.replace_from_author(
+        [Task(title="unit 1", status="in_progress"), Task(title="unit 2"), Task(title="unit 3")]
+    )
+
+    def script(n: int) -> LLMResult:
+        if n <= 3:
+            return _work(n)
+        return _plan("done", "done", "done") if n == 4 else LLMResult(text="All done.")
+
+    provider = _CachingProvider(script, CHECKPOINT)  # the probe falls on call 5
+    loop = _loop(provider, tmp_path, session)
+    assert asyncio.run(loop.arun_turn("continue")).stop_reason == "completed"
+    assert "[plan] Plan complete" in provider.sent[4][-1]
+
+
+class _OverflowsOnce(_CachingProvider):
+    """Refuses one main request as too long, which the loop compacts and builds again."""
+
+    def __init__(self, script: Callable[[int], LLMResult], style: str, at: int) -> None:
+        super().__init__(script, style)
+        self._at = at
+        self.refused = False
+
+    async def acomplete(
+        self, messages: list[Message], *, system: str | None = None, tools: Any = None, **kw: Any
+    ) -> LLMResult:
+        if tools and not self.refused and self.main_calls + 1 == self._at:
+            self.refused = True
+            raise ContextWindowExceeded("too long")
+        return await super().acomplete(messages, system=system, tools=tools, **kw)
+
+
+def test_a_request_rebuilt_after_an_overflow_still_carries_the_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Building a request is not answering it: the line is recorded from the reply, so the
+    request built again after a refusal asks as the refused one did."""
+
+    def script(n: int) -> LLMResult:
+        if n == 1:
+            return _plan("done", "done", "done")
+        return LLMResult(text="All three units are done.")
+
+    provider = _OverflowsOnce(script, CHECKPOINT, at=2)
+    loop, rails = _measured(tmp_path, provider)
+
+    async def recovered(attempt: int) -> bool:
+        return True
+
+    monkeypatch.setattr(loop, "_recover_context", recovered)
+    assert asyncio.run(loop.arun_turn("continue")).stop_reason == "completed"
+    assert provider.refused
+    assert rails()[1] == ["plan_complete"]
 
 
 # ── the rule, driven directly with the measured numbers ───────

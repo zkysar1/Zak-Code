@@ -607,13 +607,15 @@ class SessionStore:
             payload = path.read_text(encoding="utf-8")
         except FileNotFoundError as exc:
             raise SessionNotFound(session_id) from exc
+        except UnicodeDecodeError as exc:
+            raise SessionCorruptError(session_id, f"invalid UTF-8 ({exc})") from exc
 
         # Parse JSON ourselves first so we can inspect the declared version
         # before handing the document to the model validator, and so non-JSON or
         # non-object content yields a precise, non-crashing error.
         try:
             raw = json.loads(payload)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except json.JSONDecodeError as exc:
             raise SessionCorruptError(session_id, f"invalid JSON ({exc})") from exc
 
         if not isinstance(raw, dict):
