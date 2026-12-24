@@ -538,6 +538,7 @@ def test_a_script_counts_if_the_shell_ran_it(command: str, ran: str, tmp_path: P
         ("cat <<E | bash\nfor f in ./a.sh; do $f; done\nE", True),
         ("cat > b <<E\nfor f in ./a.sh; do $f; done\nE\nbash b", True),
         ("cat > b <<E\nX=./a.sh\n$X\nE\nbash b", True),
+        ("X=a.sh; bash -eo pipefail $X", True),
         ("cat > b <<E\nX=./a.sh\ncat $X\nE\nbash b", False),
         ("cat > b <<E\nfor f in ./a.sh; do $f; done\nE\nls | xargs env", False),
         ('cat > b <<E\n#!/usr/bin/env python3\n"""\n./a.sh\n"""\nE\nchmod +x b && ./b', False),
@@ -639,6 +640,7 @@ def _after(command: str, root: Path) -> RecipeCursor:
         "timeout.exe 5 a.sh",
         "x=$(./a.sh)",
         "exec python3 a.py",
+        "python3 -O a.py",
     ],
 )
 def test_a_run_counts_by_its_words(command: str) -> None:

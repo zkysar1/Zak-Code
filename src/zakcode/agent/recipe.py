@@ -317,7 +317,7 @@ def _tool(words: list[str]) -> str:
     ``python -m black``."""
     words = _handed_on(words)
     program = _program(words[0]) if words else ""
-    options, behind = _behind_options(words[1:], program)
+    options, behind = _behind_options(words[1:])
     first = "".join(behind[:1]).lower()
     if program in _INTERPRETERS and options[-1:] == ["-m"]:
         return first
@@ -663,11 +663,13 @@ def _runs_test_suite(command: str) -> bool:
     env-manager run-wrapper (``uv run pytest``, ``poetry run pytest``) is unwrapped first. A
     runner that is only named, or told to run no test (``pytest --collect-only``), is no suite run.
     """
-    return next(_suite_runs(command), None) is not None
+    return _suite_runs(command) != []
 
 
-def _suite_runs(command: str) -> Iterator[Step]:
-    return (step for step in steps(command) if _is_a_suite(step.words))
+def _suite_runs(command: str | list[Step]) -> list[Step]:
+    """The test runs in ``command``, or among its steps, which hold those of its scripts too."""
+    found = steps(command) if isinstance(command, str) else command
+    return [step for step in found if _is_a_suite(step.words)]
 
 
 def _was_a_suite(command: str, *, piped: bool = False) -> bool:
@@ -794,7 +796,7 @@ _EXIT_CODE_LINE = re.compile(r"\[exit code: -?\d+\]\s*\Z")
 _HANDS_ON = frozenset({":", "cat", "echo", "exit", "printf", "tee", "true"})
 
 
-def _suite_exit_belongs_to_the_runner(command: str) -> bool:
+def _suite_exit_belongs_to_the_runner(command: str | list[Step]) -> bool:
     """Whether the shell exit status the harness saw is the TEST RUNNER's own.
 
     ``pytest | tail -10`` reports *tail's* status, so a suite with failures exits 0 and the
@@ -805,7 +807,14 @@ def _suite_exit_belongs_to_the_runner(command: str) -> bool:
     return all(step.proven for step in _suite_runs(command))
 
 
-def _suite_run_is_green(command: str, output: str, *, cut: bool = False, over: bool = True) -> bool:
+def _suite_run_is_green(
+    command: str,
+    output: str,
+    *,
+    cut: bool = False,
+    over: bool = True,
+    found: list[Step] | None = None,
+) -> bool:
     """Whether a recognized test-runner run actually DEMONSTRATES a green suite.
 
     Called only for a non-error result, so when the exit status is the runner's own it is 0 and
@@ -819,12 +828,15 @@ def _suite_run_is_green(command: str, output: str, *, cut: bool = False, over: b
     leaves has to begin higher up.
     A run in the background that nobody saw end (not ``over``) has shown nothing yet: it counts
     where it did before ADR-0460, whatever its text or its command.
+    ``found`` are the steps of the command and of the scripts that it runs: a suite in one of those
+    counts as it would in the command itself.
     """
     if not over and _was_a_suite(command):
         return True
-    if over and _suite_exit_belongs_to_the_runner(command):
+    found = steps(command) if found is None else found
+    if over and _suite_exit_belongs_to_the_runner(found):
         return cut or _tested_something(output)
-    whole, its_end = _shown(command, output) if over and not cut else (False, False)
+    whole, its_end = _shown(found, output) if over and not cut else (False, False)
     if _SUITE_FAILED.search(output) or (whole and not _tested_something(output)):
         return False
     if _was_a_suite(command, piped=True) and _PASSED_BEFORE.search(output):
@@ -848,11 +860,10 @@ def _tested_something(output: str) -> bool:
     return passed is not None or not _NOTHING_TESTED.search(output)
 
 
-def _shown(command: str, output: str) -> tuple[bool, bool]:
-    """Whether ``output`` is all that the suites of ``command`` print, and whether it is the end of
-    that, with no gap. What comes behind them may cut it, but ``| tail -20`` doesn't when it shows
-    fewer lines."""
-    found = steps(command)
+def _shown(found: list[Step], output: str) -> tuple[bool, bool]:
+    """Whether ``output`` is all that the suites among the steps ``found`` print, and whether it is
+    the end of that, with no gap. What comes behind them may cut it, but ``| tail -20`` doesn't when
+    it shows fewer lines."""
     first = next((at for at, step in enumerate(found) if _is_a_suite(step.words)), len(found))
     lines = _EXIT_CODE_LINE.sub("", output).splitlines()
     whole = its_end = True
@@ -874,7 +885,7 @@ _SCOPE_FLAGS = frozenset({"-k", "--lf", "--last-failed", "--ff", "--failed-first
 _TEST_FILE_EXTS = frozenset({".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".rb", ".go"})
 
 
-def _suite_run_is_scoped(command: str) -> bool:
+def _suite_run_is_scoped(command: str | list[Step]) -> bool:
     """True if a test-runner command narrows what it runs to a subset (ADR-0141).
 
     A DIRECTORY argument (``pytest tests/``) is deliberately NOT scoping: it is how most
@@ -895,7 +906,7 @@ def _suite_run_is_scoped(command: str) -> bool:
     return False
 
 
-def _selected_test_files(command: str) -> frozenset[str] | None:
+def _selected_test_files(command: str | list[Step]) -> frozenset[str] | None:
     """The test FILES a scoped runner command names, as lowercased basenames — or ``None``
     when it narrows by something a file census cannot answer for: a ``::`` node id or a
     narrowing flag runs PART of a file, and no count of files says what part.
@@ -1328,7 +1339,8 @@ class _Sent(NamedTuple):
 
     command: str
     began_at: int
-    last: Step
+    #: Its steps, and behind a script that a shell runs those of the script.
+    steps: list[Step]
     #: When its last test runner started, if there is one, or 0.
     tested_at: int
     runs: list[_Run]
@@ -1517,7 +1529,7 @@ class RecipeCursor:
                     script.verified_at = self._now
         tested_at = self._tested_at if self._tested_at > before else 0
         written = [script for script in self._scripts if script.born > before]
-        sent = _Sent(command, before, found[-1][0], tested_at, runs, written)
+        sent = _Sent(command, before, [step for step, _ in found], tested_at, runs, written)
         if not over:
             # Answered before the command ended: judged when the turn wants to (ADR-0455).
             self._background[str(data.get("task_id"))] = sent
@@ -1585,9 +1597,9 @@ class RecipeCursor:
 
         def add(step: Step, ours: bool, within: tuple[str, ...], rest: list[Step]) -> None:
             inner: list[tuple[Step, bool]] = []
-            for path, _ in _writes(step):
-                said[self._at(path, step.folder)] = printed(step) or None
-            if not _writes(step):  # `bash <<E`, `cat <<E | bash`
+            written = [self._at(path, step.folder) for path, _ in _writes(step)]
+            said.update(dict.fromkeys(written, printed(step) or None))
+            if not written:  # `bash <<E`, `cat <<E | bash`
                 lines.append(step.reads)
             for name in _run_by(step.words)[0] if len(within) < 5 else []:
                 place = self._at(name, step.folder)
@@ -1595,15 +1607,15 @@ class RecipeCursor:
                     continue
                 within = (*within, place)
                 if _is_for_a_shell(step, place, text):
-                    written = any(_same_file(script.path, place) for script in self._scripts)
+                    known = any(_same_file(script.path, place) for script in self._scripts)
                     lines.append(text)
                     ran = run_by_a_shell(step.words, text, step.folder, step.status)
-                    inner += [(one, written) for one in ran]
+                    inner += [(one, known) for one in ran]
                 elif _STARTS_PROGRAMS.search(text):
                     step = step._replace(reads=" ".join([step.reads, *_QUOTED.findall(text)]))
             found.append((step, ours))
-            for one, written in inner:
-                add(one, written, within, rest)
+            for one, known in inner:
+                add(one, known, within, rest)
 
         for i, step in enumerate(given[: len(given) - len(rest)]):
             add(step, True, (), given[i + 1 :])
@@ -1907,7 +1919,7 @@ class RecipeCursor:
         :func:`_counts`."""
         if self.acceptance is None or self.acceptance in output:
             for run in sent.runs:
-                worked = _worked(run, sent.last, output, cut=cut, over=over)
+                worked = _worked(run, sent.steps[-1], output, cut=cut, over=over)
                 if worked:
                     run.script.verified_at = self._now
                 run.script.failed = worked is False
@@ -1925,7 +1937,7 @@ class RecipeCursor:
         # and a text carrying no verdict credits nothing.
         if self._suite_is_green(sent, output, cut=cut, over=over):
             self._green_at = max(self._green_at, sent.tested_at)
-            if not _suite_run_is_scoped(sent.command) or self._selection_is_the_suite(sent.command):
+            if not _suite_run_is_scoped(sent.steps) or self._selection_is_the_suite(sent.steps):
                 self._unscoped_at = max(self._unscoped_at, sent.tested_at)
 
     def _suite_is_green(
@@ -1936,10 +1948,10 @@ class RecipeCursor:
             self.acceptance is None
             and self.wrote_runnable
             and sent.tested_at > 0
-            and _suite_run_is_green(sent.command, output, cut=cut, over=over)
+            and _suite_run_is_green(sent.command, output, cut=cut, over=over, found=sent.steps)
         )
 
-    def _selection_is_the_suite(self, command: str) -> bool:
+    def _selection_is_the_suite(self, command: str | list[Step]) -> bool:
         """Whether a run that narrowed itself to test FILES named every test file the workspace
         holds — so the narrowing was the spelling of the command, not its scope.
 

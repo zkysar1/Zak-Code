@@ -654,6 +654,7 @@ def cursor(tmp_path: Path) -> RecipeCursor:
         ("find . -name a.py -exec {} \\;", True),
         ("find . -name a.py -exec ./each {} \\;", True),
         ("for f in ./a.py; do $f; done", True),
+        ("cat <<E | bash\nfor f in ./a.py; do $f; done\nE", True),
         ('run=(python3 a.py); "${run[@]}"', True),
         ("awk 'BEGIN { system(\"python3 a.py\") }'", True),
     ],
@@ -665,6 +666,42 @@ def test_a_program_that_only_names_a_script_leaves_no_doubt(
     _observe(cursor, "cat > a.py <<'E'\nx = 1\nE")
     _observe(cursor, command)
     assert cursor.already_ran("a.py") is may_have
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "pytest -q || true",
+        "pytest -q\necho done",
+        "pytest -q | tail -5",
+        "for x in 1 2; do pytest -q; done",
+        "if pytest -q; then echo fine; fi",
+        "bash all.sh || true",
+        "set -e\npytest -q other || true\npytest -q",
+    ],
+)
+def test_a_suite_in_a_script_counts_as_in_the_command(
+    cursor: RecipeCursor, tmp_path: Path, script: str
+) -> None:
+    (tmp_path / "ci.sh").write_text(script, encoding="utf-8")
+    (tmp_path / "all.sh").write_text("pytest -q\n", encoding="utf-8")
+    seen = []
+    for at, says in enumerate(("1 failed, 2 passed in 0.10s", "3 passed in 0.10s")):
+        (tmp_path / "a.py").write_text(f"x = {at}\n", encoding="utf-8")
+        _observe(cursor, f"cat > a.py <<'E'\nx = {at}\nE")
+        _observe(cursor, "bash ci.sh", says)
+        seen.append(cursor.verified)
+    assert seen == [False, True]
+
+
+def test_a_suite_that_a_script_narrows_is_not_the_whole(
+    cursor: RecipeCursor, tmp_path: Path
+) -> None:
+    (tmp_path / "ci.sh").write_text("pytest -q tests/test_b.py\n", encoding="utf-8")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "cat > a.py <<'E'\nx = 1\nE")
+    _observe(cursor, "bash ci.sh", "3 passed in 0.10s")
+    assert cursor.verified and cursor.suite_scoped_only
 
 
 @pytest.mark.parametrize("command", ["uv run viztracer a.py", "uv run python -m viztracer a.py"])
