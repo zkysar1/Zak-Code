@@ -510,14 +510,27 @@ def _names(words: Iterable[str]) -> set[str]:
 #: What a text in Python, Node, Ruby, Rust and so on holds that starts programs,
 _STARTS = re.compile(
     r"subprocess|child_process|popen|exec|spawn|\bsystem\b|\b(?:call|check_\w+|run|worker)\("
-    r"|runpy|(?:%x|\bqx)[({\[/]|command::new|processbuilder",
+    r"|runpy|\brunin\w*context\(|\beval\(|(?:%x|\bqx)[({\[/]|command::new|processbuilder",
     re.IGNORECASE,
 )
 #: and what stands there for an interpreter: ``[sys.executable, "a.py"]``.
 _ITS_OWN = re.compile(
-    r"sys\.executable|\bexecPath\b|\brunpy\b|(?<!\.)\bexec(?:file)?\((?![\s\"'`)])"
-    r"|\b(?:fork|Worker)\((?!\))|\bexec_module\("
+    r"sys\.executable|\bexecPath\b|\bprocess\.argv(?:0\b|\[0\])|\brunpy\b|\bexec_module\("
+    r"|(?<!\.)\bexec(?:file)?\((?![\s\"'`)])|\beval\(.*\bread|\brunIn\w*Context\("
+    r"|\bfork\((?!\))|\bnew\s+[\w.]*Worker\("
 )
+#: How ``python -m`` stands there. Between two words are quotes, commas and the like.
+_PYTHON_M = r"(?:\bsys\.executable|\bpython[\d.]*)(?:[^\w-]+-\w+)*?[^\w-]+-m[^\w-]+"
+#: What only checks a file there: ``[sys.executable, "-m", "py_compile", "a.py"]``,
+#: ``["bash", "-n", "a.sh"]``. It ends where the next command can begin.
+_ONLY_CHECKS = re.compile(
+    rf"(?:{_PYTHON_M}(?:ast|black|compileall|flake8|isort|mypy|pip|py_compile|pycodestyle|pyflakes"
+    r"|pylint|pyright|ruff|tabnanny)|(?:\bexecPath|\bnode)[^\w-]+(?:-c|--check)"
+    r"|\b(?:ba|da|k|z)?sh[^\w-]+-n)(?![\w.-])[^\n\\&;|)\]]*"
+)
+#: The module that such a text runs as a script: ``[sys.executable, "-m", "a"]``,
+#: ``runpy.run_module("a")``.
+_RUNS_A_MODULE = re.compile(rf"(?:{_PYTHON_M}|\brun_module\(\s*[\"'])([\w.]+)")
 #: A line in such a text that only prints, or that says what runs the text itself.
 _PRINTS = re.compile(r"\s*(?:console\.\w+|print|puts|say)\b|#!")
 
@@ -525,12 +538,18 @@ _PRINTS = re.compile(r"\s*(?:console\.\w+|print|puts|say)\b|#!")
 def _starting(text: str) -> list[str]:
     """The lines that tell what a text in another language than the shell's starts: it says how to
     start a program, and names an interpreter or ``./x``. The script's name may stand lines away
-    from the start: ``s = "a.sh"``, then ``run(["bash", s])``. A line that only prints is none."""
+    from the start: ``s = "a.sh"``, then ``run(["bash", s])``. A line that only prints is none, and
+    a start that only checks a file is none either. Behind them, the files of the modules it runs.
+    """
     if not _STARTS.search(text):
         return []
     lines = [line for line in text.splitlines() if _STARTS.search(line) or not _PRINTS.match(line)]
-    starts = any("./" in line or _ITS_OWN.search(line) for line in lines)
-    return lines if starts or not _INTERPRETERS.isdisjoint(_names(lines)) else []
+    runs = _ONLY_CHECKS.sub("", "\n".join(lines))
+    named = _names(runs.splitlines())
+    if not ("./" in runs or _ITS_OWN.search(runs)) and _INTERPRETERS.isdisjoint(named):
+        return []
+    modules = [module.replace(".", "/") for module in _RUNS_A_MODULE.findall(runs)]
+    return [*lines, *(f"{module}{end}" for module in modules for end in (".py", "/__main__.py"))]
 
 
 def _known(line: str) -> set[str]:
@@ -639,21 +658,30 @@ def _may_have_run(found: list[Step], line: str, targets: set[str]) -> dict[str, 
     for match in (match for text in texts for match in _FILLS.finditer(text)):
         held.setdefault(f"${match[1] or match[3]}", set()).update(_names([match[2] or match[4]]))
 
+    room = MOST_ADDED
+
     @functools.cache  # each command of a loop reads the same text
     def run_by(text: str) -> set[str]:
+        nonlocal room
+        if room <= 0:  # each `echo` of `x=$(echo $(echo $(…)))` has a text, which holds the next
+            return _names([text])
         found = [] if _FOR_ANOTHER.match(text) else steps(text)
+        room -= len(found)
         return {name for step in found for name in _may_run_of(step.words)}
 
     ran: list[set[str]] = []
     for step in found:
         ran.append(_may_run_of(step.words))
+        places = _goes_to(step)
+        if not (step.reads or step.into or places):
+            continue
         text = printed(step) or step.reads
         names = _names([*step.words, *_starting(text)]) | run_by(text)
         if step.reads:
             ran[-1] |= _may_run_from(step.words, names)
         for words in step.into[:_PIPE_LENGTH]:
             ran[-1] |= _may_run_from([*words], names)
-        for place in (places := _goes_to(step)):
+        for place in places:
             held.setdefault(place, set()).update(names)
         for match in _NAMED.finditer(text) if places else ():
             named = run_by(match[2] or match[3] or match[4])
@@ -2278,6 +2306,12 @@ class RecipeCursor:
             ]
             return text if _digest_of(now) in later else now
 
+        @functools.cache
+        def named_in(text: str) -> set[str]:
+            """The turn's scripts that ``text`` names."""
+            names = {_basename_any(script.path) for script in self._scripts}
+            return {word for name in names for word in _names_in(text, name)[0]}
+
         def add(step: Step, ours: bool, within: tuple[str, ...], rest: list[Step]) -> None:
             nonlocal room
             inner: list[tuple[Step, bool]] = []
@@ -2287,9 +2321,13 @@ class RecipeCursor:
                 lines.append(step.reads)
             code, behind = _given_code(_handed_on(step.words) or step.words, step.reads)
             starts = _starting(code)
-            for name in _run_by(step.words)[0] if len(within) < 5 and room > 0 else []:
+            unread: list[tuple[Step, bool]] = []
+            for name in _run_by(step.words)[0]:
                 place = self._at(name, step.folder)
                 if place is None or place in within or (text := text_of(place, rest)) is None:
+                    continue
+                if len(within) >= 5 or room <= 0:  # it may run what it names
+                    unread += [(Step([name], "open", step.folder), ours) for name in named_in(text)]
                     continue
                 within = (*within, place)
                 if _is_for_a_shell(step, place, text):
@@ -2301,7 +2339,7 @@ class RecipeCursor:
                     starts = _starting(text)
                     in_quotes = _QUOTED.findall("\n".join(starts))
                     step = step._replace(reads=" ".join([step.reads, *in_quotes]))
-            found.append((step, ours))
+            found.extend([(step, ours), *unread])
             if starts:  # what it is given may be what it starts: `python drive.py *.py`
                 names = [word for word in behind if set(".$*?[") & set(word)]
                 inner += [(Step([name], "open", step.folder), ours) for name in names]

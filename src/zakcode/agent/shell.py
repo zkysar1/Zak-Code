@@ -268,7 +268,8 @@ def steps(command: str, folder: str | None = "") -> list[Step]:
 
 
 #: How many commands the functions that a line calls may add to its own, and the scripts that it
-#: starts: if each starts the next one twice, there is no end to them.
+#: starts: if each starts the next one twice, there is no end to them. And how many are read of the
+#: texts that a line prints or hands on.
 MOST_ADDED = 2_000
 
 

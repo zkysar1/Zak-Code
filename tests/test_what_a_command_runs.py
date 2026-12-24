@@ -35,7 +35,7 @@ from zakcode.agent.recipe import (
     _suite_run_is_green,
     _suite_run_is_scoped,
 )
-from zakcode.agent.shell import steps, without_texts
+from zakcode.agent.shell import MOST_ADDED, Step, steps, without_texts
 from zakcode.background import output_tail
 from zakcode.config import Settings
 from zakcode.events import AgentDone
@@ -850,6 +850,36 @@ def test_where_the_files_leave_a_doubt_the_model_is_asked(command: str, tmp_path
         ("require('child_process').spawnSync(process.execPath, ['a.js'])", True),
         ("const { fork } = require('child_process');\nfork('a.js');", True),
         ("new Worker('a.js');", True),
+        ("new wt.Worker(resolve('a.js'));", True),
+        ("spawnSync(process.argv[0], [resolve('a.js')]);", True),
+        ("spawnSync(process.argv0, [resolve('a.js')]);", True),
+        ("vm.runInThisContext(readFileSync('a.js', 'utf8'));", True),
+        ("eval(readFileSync('a.js', 'utf8'));", True),
+        ("const n = eval('1 + 1');\nconst s = readFileSync('a.js', 'utf8');", False),
+        ("class Worker(Thread):\n    size = len(open('a.py').read())\nWorker(3).start()", False),
+        ("runpy.run_module('a')", True),
+        ("run([sys.executable, '-m', 'a'])", True),
+        ("run(\n    [\n        sys.executable,\n        '-m',\n        'a',\n    ]\n)", True),
+        ("os.system(f'{sys.executable} -u -m a')", True),
+        ("os.system('python3 -m a')", True),
+        # It is checked, and run as well, or that is not sure.
+        ("s = Path('a.py')\nos.system(f'python3 -m py_compile {s} && python3 {s}')", True),
+        ("s = Path('a.py')\nos.system(f'python3 -m mypy {s}; ./{s}')", True),
+        ("s = Path('a.py')\nx = [[sys.executable, '-m', 'mypy', s], [sys.executable, s]]", True),
+        ("s = Path('a.py')\nos.system(f'bash -n {s}') or os.system(f'bash {s}')", True),
+        ("s = Path('a.py')\nrun([sys.executable, '-m', 'pip-run', s])", True),
+        ("s = Path('a.py')\nrun([sys.executable, '-m', 'ast.x', s])", True),
+        ("s = Path('a.py')\nrun([sys.executable, 'm', 'ast', s])", True),
+        ("const s = resolve('a.js');\nexecFileSync(process.execPath, [s, '--check']);", True),
+        ("const s = resolve('a.js');\nexecFileSync(process.execPath, ['c', s]);", True),
+        ("s = Path('a.py')\nrun([sys.executable, '-W', 'error', '-m', 'mypy', s])", True),
+        # It is only checked.
+        ("s = Path('a.py')\nrun([sys.executable, '-m', 'py_compile', str(s)])", False),
+        ("s = Path('a.py')\nrun([sys.executable, '-I', '-m', 'mypy', s])", False),
+        ("s = Path('a.py')\nos.system(f'python3 -m ruff check ./{s}')", False),
+        ("s = Path('a.py')\nos.system(f'bash -n ./{s}')", False),
+        ("const s = resolve('a.js');\nexecFileSync(process.execPath, ['--check', s]);", False),
+        ("const s = resolve('a.js');\nexecSync(`node -c ${s}`);", False),
         ("print('see a.py')\nsubprocess.run([sys.executable, 'b.py'])", False),
         ("text = open('a.py').read()  # to make it executable\nsubprocess.run(['ls'])", False),
         ("subprocess.run(['ls'])\npid = os.fork()\ntext = open('a.py').read()", False),
@@ -864,6 +894,32 @@ def test_a_driver_may_start_a_script_without_a_word_for_the_interpreter(
     script = "a.js" if "a.js" in text else "a.py"
     command = way.format("node" if script == "a.js" else "python3", text)
     assert _after(command, wrote=script).unrun_target() == (None if may else script)
+
+
+@pytest.mark.parametrize(
+    ("script", "module"), [("pkg/a.py", "pkg.a"), ("pkg/__main__.py", "pkg"), ("a.py", "pkg.b")]
+)
+def test_a_driver_may_start_a_module_of_a_package(script: str, module: str, tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    command = f"python3 - <<E\nrun([sys.executable, '-m', '{module}'])\nE"
+    seen = _after(command, wrote=script, root=tmp_path).already_ran(script)
+    assert seen is (module != "pkg.b")
+
+
+def test_substitutions_deep_in_each_other_are_not_all_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    read = []
+
+    def counted(command: str, folder: str | None = "") -> list[Step]:
+        read.append(command)
+        return steps(command, folder)
+
+    monkeypatch.setattr(recipe, "steps", counted)
+    writes = "cat > go <<E\n{}\nE\n. ./go"
+    deep = f"x={'$(echo ' * 200}y{')' * 200}\n"
+    assert _after(deep + writes.format("nice $PWD/a.sh")).already_ran("a.sh")  # in doubt it has
+    assert len(read) < 80  # and not 200
+    prints = "".join(f"echo {number}\n" for number in range(MOST_ADDED))
+    assert not _after(prints + writes.format("wc -l a.sh")).already_ran("a.sh")
 
 
 def _after(

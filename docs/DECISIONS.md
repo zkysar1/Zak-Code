@@ -30027,7 +30027,8 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   run a text. A script that the text loads counts as run, as `python -c "import a"` always did. But a text can
   run what it is given. So a shell text is read with its arguments, `bash go.sh a.py` with `python "$1"` in it,
   unless it changes them itself. What a text that starts programs gets may be what it starts, `python drive.py
-  *.py`, and what a function runs that the command calls is not proven: the model is asked.
+  *.py`, and what a function runs that the command calls is not proven: the model is asked. Not where the text
+  only checks a file, `[sys.executable, "-m", "py_compile", path]`.
 - **A copy** goes on from the original's run, unless it may do something else in its place: it asks where
   it is, imports from beside it, or is a test and the original is not. In the same way the run of another file
   with the script's text counts for the script. If nobody saw how that run ended, the model is asked.
@@ -30071,8 +30072,9 @@ The one that is left in the first row fails without a word behind a pipe. The ad
 and the repair of scripts whose failure went unseen before.
 
 What it costs. One read of each written script after each answer. A file over 5 MB is not read. A question
-where a run was in doubt and used to count. Scripts that start scripts are read five deep, and they and the
-functions of a line add up to 2,000 commands each: where each starts the next one twice, there is no end.
+where a run was in doubt and used to count. Scripts that start scripts are read five deep, and they, the
+functions of a line and the texts that it prints add up to 2,000 commands each: where each starts the next
+one twice, there is no end. Behind that, the model is asked.
 
 Not done.
 - A script that the command names and that fails without a word behind `| tail`, `|| true` or `&`, or with its
@@ -30085,7 +30087,7 @@ Not done.
   background command that writes what another one is running.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
-background processes, each rule by itself. Of its 250 whole turns 158 fail on `dev`, and 156 with ADR-0460
+background processes, each rule by itself. Of its 386 whole turns 224 fail on `dev`, and 220 with ADR-0460
 alone. `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random
 lines with every way their commands can end.
 

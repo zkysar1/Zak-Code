@@ -739,6 +739,26 @@ def test_scripts_that_start_the_next_one_many_times_are_not_all_read(
     assert MOST_ADDED / 6 <= len(read) < MOST_ADDED / 6 + 5  # and not 1,555
 
 
+@pytest.mark.parametrize(
+    ("files", "command", "asked"),
+    [
+        ({"5.sh": "python a.py"}, "bash 1.sh", 0),
+        ({"5.sh": "bash 6.sh", "6.sh": "python a.py"}, "bash 1.sh", 1),
+        ({"5.sh": "", "long.sh": "true\n" * MOST_ADDED}, "bash long.sh; bash go.sh", 1),
+        ({"5.sh": "", "long.sh": "true\n" * MOST_ADDED}, "bash long.sh; python a.py", 0),
+    ],
+)
+def test_a_script_that_is_not_read_any_more_leaves_a_doubt(
+    turn: _Turn, files: dict[str, str], command: str, asked: int
+) -> None:
+    files |= {f"{at}.sh": f"bash {at + 1}.sh" for at in range(1, 5)} | {"go.sh": "python a.py"}
+    for name, text in files.items():
+        turn.old(name, turn.sh(text).arguments["command"])
+    ends = "recipe_stalled" if asked else "completed"
+    assert turn.play(turn.write("a.py", turn.good()), turn.sh(command)) == (ends, "a")
+    assert len(turn.asked) == asked
+
+
 def test_a_driver_is_read_as_it_was_when_it_ran(turn: _Turn) -> None:
     ran = turn.sh(turn.here("go.sh", f"set -e\n{PYTHON} a.py\n") + "bash go.sh")
     later = turn.write("go.sh", "true\n")  # the file holds this when the gate looks
