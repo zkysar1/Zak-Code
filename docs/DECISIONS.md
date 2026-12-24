@@ -30031,8 +30031,9 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   model gets ADR-0455's question instead of a second run. So it does where the command does not say what it
   runs: `bash $x`, `ls | xargs bash`. ADR-0460 follows a script's name through copies, patterns, variables
   and texts. Here the files tell which script such a name means, and only what ran behind the script's last
-  write counts. Behind a file that the shell sources, "command not found" no longer proves that nothing
-  started: the file can change where a program is found.
+  write counts. "command not found" proves that nothing started, for `uv run a.py` too where there is no `uv`,
+  and the harness gives the script its run. Behind a file that the shell sources it proves nothing: the file can
+  change where a program is found.
 - **A name that is put together** may be a script's too: `python step$i.py`, `xargs -I{} sh step{}.sh`,
   `f"step{i}.py"` in a text that starts programs. Where the command says what its variables hold, it means these
   scripts and no other: `step1.py` and `step2.py` for `for i in 1 2`. Where it does not (`step$(cat n).py`, `i++`,
@@ -30046,9 +30047,10 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   unless it changes them itself. What a text that starts programs gets may be what it starts, `python drive.py
   *.py`, and what a function runs that the command calls is not proven: the model is asked. Not where the text
   only checks a file, `[sys.executable, "-m", "py_compile", path]`.
-- **A copy** goes on from the original's run, unless it may do something else in its place: it asks where
-  it is, imports from beside it, or is a test and the original is not. In the same way the run of another file
-  with the script's text counts for the script. If nobody saw how that run ended, the model is asked.
+- **A copy** goes on from the original's run, one in the background too, unless it may do something else in
+  its place: it asks where it is, imports from beside it, or is a test and the original is not. In the same way
+  the run of another file with the script's text counts for the script. If nobody saw how that run ended, the
+  model is asked. So it is about a script that is written again as it was behind such a run.
 - **A script that is not there** holds no turn, unless its last run is known to have failed.
 - **A green suite** covers what was written before it ran and is still there as it was then.
 - **A shell script** is read when it runs, whatever it is called and however a shell gets it: `bash go`,
@@ -30069,14 +30071,14 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
 - **The bound of ADR-0455** goes by the script as well. The older rule is asked only about what ran behind the
   script's last write, and each script gets its first run, whatever ran the others.
 
-Measured with a scripted provider and real files. `dev` has ADR-0455.
+Measured with a scripted provider and real files, with each of the three decisions on top of the one before.
 
-| | `dev` | with ADR-0460 | with this |
+| | ADR-0455 | ADR-0460 | this one |
 |---|---|---|---|
 | Of 1,000 random turns: `completed`, though the last text of a script had failed or never run | 106 | 96 | 1 |
 | Of these turns: the harness ran a text that had run | 11 | 4 | 0 |
 | Of these turns: `recipe_stalled`, though all was well | 57 | 59 | 57 |
-| Their model calls | 2,490 | 2,475 | 2,592 |
+| Their model calls behind the last of the work | 2,490 | 2,475 | 2,593 |
 | Of 1,050 commands that ran a good script: the run counts | 386 | 537 | 634 |
 | Of these commands: the model is asked | 521 | 513 | 416 |
 | Of these commands: the harness would run the script again | 143 | 0 | 0 |
@@ -30091,7 +30093,8 @@ The one that is left in the first row fails without a word behind a pipe. The ad
 and the repair of scripts whose failure went unseen before.
 
 What it costs. One read of each written script after each answer. A file over 5 MB is not read. A question
-where a run was in doubt and used to count. Scripts that start scripts are read five deep, and they, the
+where a run was in doubt and used to count. More first runs by the harness, 1,072 in the 1,000 turns instead of
+839, all of texts that had never run. Scripts that start scripts are read five deep, and they, the
 functions of a line and the texts that it prints add up to 2,000 commands each: where each starts the next
 one twice, there is no end. Behind that, the model is asked.
 
@@ -30108,8 +30111,8 @@ Not done.
   background command that writes what another one is running.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
-background processes, each rule by itself. Of its 430 whole turns 266 fail on `dev`, and 262 with ADR-0460
-alone. `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random
+background processes, each rule by itself. Of its 464 whole turns 296 fail with ADR-0455, and 294 with
+ADR-0460. `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random
 lines with every way their commands can end.
 
 ## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
