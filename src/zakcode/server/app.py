@@ -179,6 +179,9 @@ _UNREADABLE_CHAT_SECONDS = 30.0
 #: costs at most this much billed time — it is not part of the cap arithmetic.
 _DEADLINE_WATCH_SECONDS = 1.0
 
+#: How long the run's digest waits for a chat turn that was stopped to save its chat (ADR-0465).
+_STOPPED_TURN_SECONDS = 5.0
+
 #: How long the lifespan shutdown waits for the loop to wind down once it had to INTERRUPT a turn
 #: that nothing else would end (`_stop_consumer`, ADR-0322). The supervisor kills a stop that
 #: outlives its timeout (120 s, then SIGKILL), and what is left
@@ -1568,8 +1571,8 @@ def create_app(
         ``stop`` is the Stop :func:`_claim_session` handed this turn. When the registry holds a
         different one, a later turn has taken the session, and the reservation, the Stop and the
         agent in the registry are that turn's. The run's digest turn takes the current session
-        over from a chat turn the cap has stopped on it, and the chat turn lets go after that
-        (ADR-0446).
+        over from a chat turn that was stopped on it and takes long to unwind, and the chat turn
+        lets go after that (ADR-0446, ADR-0465).
         """
         if turn_stops.get(session_id) is not stop:
             return
@@ -3546,6 +3549,21 @@ def create_app(
         effective_reserve = min(resolved_settings.run_consolidation_reserve, cap)
         turn_deadline = started + (cap - effective_reserve)
 
+    async def _stopped_turn_lets_go() -> None:
+        """Wait until a chat turn that was stopped on the current chat has saved it (ADR-0465).
+
+        The digest runs on that chat, and each of the two saves its own copy. Started beside the
+        turn, the digest read the chat without what the turn had finished last, and its save took
+        that out again. The loop itself waits for a say turn. Not for long: a client that does not
+        read its stream holds its turn, and must not hold the run's end.
+        """
+        chat, until = _current_session_id(), time.monotonic() + _STOPPED_TURN_SECONDS
+        while chat is not None and time.monotonic() < until:
+            stop = turn_stops.get(chat)
+            if stop is None or not stop.is_set():
+                return
+            await asyncio.sleep(0.01)
+
     async def _consolidate_run() -> str:
         """Spend the reserved budget on one final turn, so the run ends in a digest.
 
@@ -3572,6 +3590,7 @@ def create_app(
         message = resolved_settings.run_consolidation_message
         if not message:
             return ""
+        await _stopped_turn_lets_go()
         reserve = effective_reserve
         budget: float | None
         if run_deadline is None:

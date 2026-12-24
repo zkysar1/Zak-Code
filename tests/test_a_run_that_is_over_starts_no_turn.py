@@ -6,6 +6,8 @@ one of them, and nothing was left to end it: neither the cap's clock nor the end
 at a turn any more. So the server stayed up for as long as that turn took.
 
 The turns that a chat starts here end only when something cancels them.
+
+The digest runs on the current chat. A turn that the run's end stops there saves the chat first.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import pytest
 from zakcode.agent.loop import TurnResult
 from zakcode.config import Settings
 from zakcode.events import AgentDone, AgentEvent
+from zakcode.messages import Message
 from zakcode.server.app import create_app
 from zakcode.session.store import Session, SessionStore
 from zakcode.usage import Usage
@@ -62,8 +65,32 @@ class _Agent:
         yield AgentDone(stop_reason="completed", iterations=1, usage=Usage())
 
 
+class _Finishes(_Agent):
+    """A chat's turn that takes ``needs`` seconds to stop, and has something to add by then. The
+    digest's turn says what it reads in the chat."""
+
+    needs = 0.2
+
+    async def _turn(self, text: str) -> None:
+        if text == DIGEST:
+            self.log.extend(message.text for message in self.session.messages)
+        try:
+            await super()._turn(text)
+        except asyncio.CancelledError:
+            await asyncio.sleep(self.needs)
+            self.session.messages.append(Message.assistant_text("what the turn had finished"))
+            raise
+        self.session.messages.append(Message.assistant_text(f"answer to {text!r}"))
+
+
 def _app(
-    tmp_path: Path, log: list[str], finish: asyncio.Event, *, exits: bool = True, **settings: Any
+    tmp_path: Path,
+    log: list[str],
+    finish: asyncio.Event,
+    *,
+    exits: bool = True,
+    agent: type[_Agent] = _Agent,
+    **settings: Any,
 ) -> tuple[Any, list[str]]:
     ends: list[str] = []
 
@@ -79,7 +106,7 @@ def _app(
             **settings,
         ),
         store=SessionStore(base_dir=tmp_path / "sessions"),
-        agent_factory=lambda session, model, prompter: _Agent(session, log, finish),
+        agent_factory=lambda session, model, prompter: agent(session, log, finish),
         on_run_end=ended if exits else None,
     )
     return app, ends
@@ -153,7 +180,9 @@ async def test_a_chat_posted_right_behind_the_ending_holds_the_run_until_the_win
         await client.post("/run/stop")
         await _until(lambda: log == [LINE])
         await asyncio.sleep(0.1)
-        waits = asyncio.create_task(client.post(path, json={"message": "work"}))
+        chat = (tmp_path / ".current-session").read_text(encoding="utf-8").strip()
+        body = {"message": "work", "session_id": chat}
+        waits = asyncio.create_task(client.post(path, json=body))
         await _soon(asyncio.shield(run))
         await _soon(waits)
 
@@ -161,15 +190,83 @@ async def test_a_chat_posted_right_behind_the_ending_holds_the_run_until_the_win
     assert ends == ["stopped"]
 
 
-async def test_a_chat_that_was_at_work_when_the_run_was_stopped_may_finish(tmp_path: Path) -> None:
-    """With no ending configured a stop bounds nothing, as before."""
+def _current_chat(tmp_path: Path) -> tuple[SessionStore, Session]:
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    chat = Session(cwd=str(tmp_path), model="scripted/test")
+    store.save(chat)
+    (tmp_path / ".current-session").write_text(chat.id, encoding="utf-8")
+    return store, chat
+
+
+@pytest.mark.parametrize("path", ["/chat", "/chat/stream"])
+@pytest.mark.parametrize("bound", ["cap", "window"])
+async def test_the_digest_reads_what_the_stopped_chat_turn_had_finished(
+    tmp_path: Path, bound: str, path: str
+) -> None:
+    """Each saves its own copy of the chat. The digest's, which comes last, left that out."""
     log: list[str] = []
     finish = asyncio.Event()
     finish.set()
+    store, chat = _current_chat(tmp_path)
+    bounds: dict[str, Any] = (
+        {"run_max_duration": 1.0, "run_consolidation_reserve": 0.5}
+        if bound == "cap"
+        else {"run_stop_message": LINE, "run_consolidation_reserve": 0.5}
+    )
+    app, ends = _app(tmp_path, log, finish, agent=_Finishes, **bounds)
+
+    async with _running(app) as (client, run):
+        body = {"message": "work", "session_id": chat.id}
+        waits = asyncio.create_task(client.post(path, json=body))
+        await _until(lambda: "work" in log)
+        if bound == "window":
+            await client.post("/run/stop")
+        await _soon(asyncio.shield(run))
+        await _soon(waits)
+
+    kept = ["what the turn had finished"]
+    assert log[-2:] == [*kept, DIGEST]
+    assert [m.text for m in store.load(chat.id).messages][-2:] == [*kept, f"answer to {DIGEST!r}"]
+    assert len(ends) == 1
+
+
+async def test_the_digest_does_not_wait_long_for_a_turn_that_does_not_let_go(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("zakcode.server.app._STOPPED_TURN_SECONDS", 0.1)
+    monkeypatch.setattr(_Finishes, "needs", 1.0)
+    log: list[str] = []
+    finish = asyncio.Event()
+    finish.set()
+    _, chat = _current_chat(tmp_path)
+    bounds = {"run_max_duration": 0.6, "run_consolidation_reserve": 0.3}
+    app, ends = _app(tmp_path, log, finish, agent=_Finishes, **bounds)
+
+    async with _running(app) as (client, run):
+        body = {"message": "work", "session_id": chat.id}
+        waits = asyncio.create_task(client.post("/chat", json=body))
+        await _soon(asyncio.shield(run))
+        assert log == ["work", "work: cancelled", DIGEST]  # nothing of the turn is in the chat yet
+        assert not waits.done()
+        assert ends == ["duration_cap"]
+        await _soon(waits)
+
+
+async def test_a_chat_that_was_at_work_when_the_run_was_stopped_may_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no ending configured a stop bounds nothing, as before. The digest waits for no turn
+    that nothing has stopped."""
+    monkeypatch.setattr("zakcode.server.app._STOPPED_TURN_SECONDS", 3600.0)
+    log: list[str] = []
+    finish = asyncio.Event()
+    finish.set()
+    _, chat = _current_chat(tmp_path)
     app, ends = _app(tmp_path, log, finish)
 
     async with _running(app) as (client, run):
-        waits = asyncio.create_task(client.post("/chat", json={"message": "work"}))
+        body = {"message": "work", "session_id": chat.id}
+        waits = asyncio.create_task(client.post("/chat", json=body))
         await _until(lambda: log == ["work"])
         await client.post("/run/stop")
         await _soon(asyncio.shield(run))
