@@ -2336,6 +2336,15 @@ def test_an_answer_does_not_settle_what_failed_or_must_print_or_was_not_asked() 
         ("python3 -c \"import ast; ast.parse(open('edit.py').read())\"", False),
         ("for i in 1; do ./edit.py; done", False),
         ("python3 edit.py; echo done", False),
+        # Each of these only LOOKS at the script (a compiler, a type checker, a syntax check)
+        # or runs a snippet that ignores its name, or waits behind `||` on a side that already
+        # succeeded: the script never ran, so its failure stands.
+        ("python3 -m py_compile edit.py", False),
+        ("bash -n edit.py", False),
+        ("python3 -m mypy edit.py", False),
+        ("true || ./edit.py", False),
+        ("python3 -m compileall edit.py", False),
+        ("python3 -c 'print(1)' edit.py", False),
         # The first proves it; the second writes it anew before a run that may be one.
         ("python3 edit.py", True),
         ("touch edit.py\nfor i in 1; do ./edit.py; done", True),

@@ -84,6 +84,9 @@ _INTERPRETER_BY_EXT: dict[str, tuple[str, ...]] = {
 #: Shell tokens that separate one command from the next; matching is per-segment so an
 #: interpreter in one segment never blesses a filename merely named in another.
 _SEGMENT_SEPARATORS = {"&&", "||", ";", "|", "&", "\n"}
+#: Shells: a head that runs a script given to it as a file. ``-n`` makes it only check syntax,
+#: so the file is a target of the check, not of a run.
+_SHELL_INTERPRETERS = {"bash", "sh", "zsh", "pwsh", "powershell"}
 #: Windows executable suffixes stripped from a command's head before the interpreter check,
 #: so a Windows invocation (``python.exe x.py``, ``node.cmd x.js``, and the very common
 #: ``sys.executable`` form) is recognized as a real run — not just the bare ``python``/``py``.
@@ -416,6 +419,25 @@ def _hides_a_start(command: str, output: str) -> bool:
 _IMPORTED_MODULES = re.compile(r"\b(?:import|from)\s+([\w.]+)")
 
 
+def _after_or(command: str, seg_index: int) -> bool:
+    """Whether the segment at ``seg_index`` stands right after a ``||`` separator.
+
+    A right-hand side of ``||`` runs only when the left side fails, so it does not prove a
+    script ran — and a failed run verifies nothing anyway. Reads the same tokens as
+    :func:`_segments`, so a ``||`` inside quotes or a here-document (data to both) counts
+    the same way in each.
+    """
+    if seg_index <= 0:
+        return False
+    segs = 0
+    for tok in _tokenize(command):
+        if tok in _SEGMENT_SEPARATORS:
+            if segs == seg_index - 1:
+                return tok == "||"
+            segs += 1
+    return False
+
+
 def _unwrapped(seg: list[str]) -> list[str]:
     """A segment without what may stand before its program, as in ``X=1 timeout 9 ./x``."""
     while seg:
@@ -445,7 +467,9 @@ def _executed_targets(command: str, targets: set[str], *, unwrap: bool = True) -
     if not command or not targets:
         return set()
     executed: set[str] = set()
-    for seg in map(_unwrapped, _segments(command)) if unwrap else _segments(command):
+    for idx, seg in enumerate(
+        map(_unwrapped, _segments(command)) if unwrap else _segments(command)
+    ):
         if not seg:
             continue
         head = _interpreter_name(seg[0])
@@ -455,9 +479,9 @@ def _executed_targets(command: str, targets: set[str], *, unwrap: bool = True) -
             body = seg[2:]
         else:
             body = []
-        executed |= {b for tok in body if (b := _basename_any(tok)) in targets}
         # `python -m pkg.mod` executes pkg/mod.py without ever naming the file: the module
         # path's last component is the executed basename (ADR-0114).
+        module = ""
         for i, tok in enumerate(body[:-1]):
             if tok.strip().strip("'\"") == "-m":
                 module = body[i + 1].strip().strip("'\"")
@@ -468,14 +492,54 @@ def _executed_targets(command: str, targets: set[str], *, unwrap: bool = True) -
         # executed at import time, so its last component is an executed basename too.
         for i, tok in enumerate(body[:-1]):
             if tok.strip().strip("'\"") == "-c":
-                for module in _IMPORTED_MODULES.findall(body[i + 1]):
-                    if (b := module.rsplit(".", 1)[-1] + ".py") in targets:
+                for module_ in _IMPORTED_MODULES.findall(body[i + 1]):
+                    if (b := module_.rsplit(".", 1)[-1] + ".py") in targets:
                         executed.add(b)
-        # Direct execution: a ./x.py or .\x.py token anywhere in the segment.
-        for tok in seg:
-            stripped = tok.strip().strip("'\"")
-            if stripped.startswith(("./", ".\\")) and (b := _basename_any(stripped)) in targets:
-                executed.add(b)
+        if unwrap:
+            # Reading the command as the gate reads it now: a command that merely LOOKS at a
+            # script (compiles it, type-checks it, syntax-checks it, or runs a snippet that
+            # ignores its name) is not a run of it, so it does not settle a failed run.
+            # A `-m` tool runs a MODULE, not a file: its bare arguments are not executed
+            # scripts. A `-c` snippet runs code; trailing tokens are its arguments. A shell
+            # given `-n` only checks syntax. None of them may credit a target that stands
+            # beside them; the module path and the import snippet above still do.
+            plain = body
+            if "-m" in [t.strip().strip("'\"") for t in body]:
+                plain = []
+            elif "-c" in [t.strip().strip("'\"") for t in body]:
+                plain = []
+            elif head in _SHELL_INTERPRETERS:
+                plain = []
+                skip = False
+                for tok in body:
+                    t = tok.strip().strip("'\"")
+                    if skip and not t.startswith("-"):
+                        skip = False
+                        continue
+                    if t == "-n":
+                        skip = True
+                        continue
+                    if t.startswith("-n") and len(t) > 2:
+                        continue
+                    plain.append(tok)
+            executed |= {b for tok in plain if (b := _basename_any(tok)) in targets}
+            # Direct execution: a ./x.py or .\x.py token counts where it can run. A segment
+            # that stands after `||` runs only when the left side failed, and a failed run
+            # verifies nothing, so it never proves a script ran.
+            behind_or = _after_or(command, idx)
+            for tok in seg:
+                stripped = tok.strip().strip("'\"")
+                if stripped.startswith(("./", ".\\")) and not behind_or and (
+                    b := _basename_any(stripped)
+                ) in targets:
+                    executed.add(b)
+        else:
+            executed |= {b for tok in body if (b := _basename_any(tok)) in targets}
+            # Direct execution: a ./x.py or .\x.py token anywhere in the segment.
+            for tok in seg:
+                stripped = tok.strip().strip("'\"")
+                if stripped.startswith(("./", ".\\")) and (b := _basename_any(stripped)) in targets:
+                    executed.add(b)
     return executed
 
 
