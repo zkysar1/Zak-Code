@@ -98,7 +98,7 @@ posix = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
         ("f() { a; }; f", ["f"], ["a"]),
         # text
         ("echo 'a; b' \"c && d\"", ["echo a; b c && d"], []),
-        ("echo $(a; b) `c | d` <(e)", ["echo $(a; b) `c | d` <(e)"], []),
+        ("echo $(a; b) `c | d` <(e)", ["echo $(a; b) `c | d` <(e)"], ["a", "b", "c", "d", "e"]),
         ("cat > x <<'E'\na && b it's (\nE\nc", ["c"], ["cat"]),
         ("cat <<A <<-B && c\n1\nA\n\t2\n\tB\nd", ["d"], ["cat", "c"]),
         ("cat <<E\n\tE\nx\nE\nb", ["b"], ["cat"]),
@@ -124,9 +124,12 @@ posix = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
         ("bash <<E\na", ["bash", "a"], []),
         ("a 3<<E\nb\nE\nc", ["c"], ["a"]),
         ("bash x.sh <<E && { a; } <<E\nb\nE\nc\nE", ["bash x.sh", "a"], []),
-        ("pwsh <<E\na\nE", ["pwsh"], []),
+        ("pwsh <<E\na\nE", ["pwsh"], ["a"]),  # does it read that?
+        ("a && false || b", ["b"], ["a", "false"]),
+        ("false || a || exit 1", ["a"], ["false", "exit 1"]),
         # what stands in front
-        ("X=1 Y='a b' Z=\"$(c; d)\" a", ["a"], []),
+        ("X=1 Y='a b' Z=\"$(c; d)\" a", ["a"], ["c", "d"]),
+        ("x=$(a; b)", ["b"], ["a"]),
         ("env -u X Y=1 timeout -k 5 10s nice -n 3 a b", ["a b"], []),
         ("sudo -u me nohup /usr/bin/time -p a", ["a"], []),
         ("source ./a && . b", ["./a", "b"], []),
@@ -258,6 +261,84 @@ def test_the_exit_status_speaks_for_no_more_than_in_a_real_shell(tmp_path: Path)
         assert proven <= ended, lines[number]
         left_out = "\nthen " in lines[number] or re.search(r"\bset -e|bash -e", lines[number])
         assert proven == ended or left_out, lines[number]
+
+
+@pytest.mark.parametrize(
+    ("line", "folders"),
+    [
+        ("t; cd a; t", ["", "a"]),
+        ("cd a && t; t", ["a", "a"]),
+        ("cd ./a/b/.. && t && cd . && t && cd .. && t", ["a", "a", ""]),
+        ("cd /x; cd a && t", ["/x/a"]),
+        ("mkdir -p a && cd a && t; t", ["a", "a"]),
+        ("(cd a && t); t", ["a", ""]),
+        ("{ cd a; t; } && t", ["a", "a"]),
+        ("cd a | t; t", ["", ""]),
+        ("cd a & t", [""]),
+        ("x=$(cd a; t); t", ["a", ""]),
+        ("bash -c 'cd a; t'; t", ["a", ""]),
+        ("cd a || exit 1; t", ["a"]),
+        ("cd a || t", [""]),
+        ("f() { cd a; }; t", [""]),
+        ("for x in 1 2; do cd a; t; cd ..; done; t", ["a", ""]),
+        # Nobody knows where these are.
+        ('cd "$X"; t', [None]),
+        ("cd; t", [None]),
+        ("cd -; t", [None]),
+        ("t && cd a; t", ["", None]),
+        ("t && cd a && t || t; t", ["", "a", None, None]),
+        ("{ cd a; t; } || t", ["a", None]),
+        ("if t; then cd a; fi; t", ["", None]),
+        ("for x in 1 2; do cd a; t; done; t", [None, None]),
+    ],
+)
+def test_a_command_runs_where_each_cd_before_it_leads(line: str, folders: list[str | None]) -> None:
+    assert [step.folder for step in steps(line) if step.words == ["t"]] == folders
+
+
+class _Walks(_Lines):
+    """Such lines that change the folder as well. Each folder that they name is there."""
+
+    def _simple(self) -> str:
+        if self.random.random() < 0.55:
+            return super()._simple()
+        folder = self.random.choice(["a", "b", "./a", "a/b", ".", "a/..", '"b"', "b/", "~/a", "~"])
+        return self.random.choice([f"cd {folder}"] * 4 + ["pushd a > log", "mkdir -p a", "true"])
+
+
+@posix
+def test_no_command_runs_elsewhere_than_the_reader_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """80 lines with every way their commands can end. None is no answer, so never a wrong one."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for folder in itertools.product("ab", repeat=6):
+        tmp_path.joinpath("home", *folder).mkdir(parents=True, exist_ok=True)
+    lines = [_Walks(seed).line() for seed in range(80)]
+    script = ['r() { echo "$1 $PWD" >> "$LOG"; eval "return \\$S$1"; }']
+    script += [f"t{i}() {{ r {i}; }}" for i in range(1, 5)]
+    script += ["export LOG S1 S2 S3 S4; export -f r t1 t2 t3 t4"]
+    plays = []
+    for number, line in enumerate(lines):
+        (tmp_path / f"{number}.line").write_text(line, encoding="utf-8")
+        script.append(f'LINE=$(cat "{tmp_path}/{number}.line")')
+        for ends in itertools.product("01", repeat=4):
+            log = tmp_path / f"{len(plays)}.log"
+            told = " ".join(f"S{name}={end}" for name, end in enumerate(ends, 1))
+            script.append(f'LOG="{log}"; {told}; (cd ~; eval "$LINE"; wait) > /dev/null 2>&1')
+            plays.append((number, log))
+    (tmp_path / "all.sh").write_text("\n".join(script), encoding="utf-8")
+    subprocess.run(["bash", tmp_path / "all.sh"], timeout=120)
+    home, seen, said = os.environ["HOME"], 0, 0
+    for number, log in plays:
+        ran = [line.split(" ", 1) for line in log.read_text().splitlines()] if log.exists() else []
+        for name, where in ran:
+            folders = {s.folder for s in steps(lines[number]) if s.words[0] == f"t{name}"}
+            there = {os.path.normpath(os.path.join(home, f)) for f in folders if f is not None}
+            seen, said = seen + 1, said + (None not in folders)
+            assert None in folders or where in there, lines[number]
+    assert seen > 1000
+    assert said / seen > 0.8
 
 
 def test_what_a_here_document_holds_is_cut_out() -> None:
@@ -441,6 +522,8 @@ def test_a_script_counts_if_the_shell_ran_it(command: str, ran: str, tmp_path: P
         "sudo -u me ./a.sh",
         "/usr/bin/time -v ./a.sh",
         "timeout.exe 5 a.sh",
+        "x=$(./a.sh)",
+        "exec python3 a.py",
     ],
 )
 def test_a_run_counts_by_its_words(command: str) -> None:
@@ -490,7 +573,6 @@ def test_a_program_that_is_not_known_may_have_run_the_script(command: str) -> No
         "powershell 'Get-Content .\\a.sh'",
         "cp ./a.sh ./b.sh",
         "strace ls && cat ./a.sh",
-        "x=$(./a.sh)",
         "make -f a.sh",
         "",
     ],
@@ -506,10 +588,11 @@ def test_what_only_reads_a_script_does_not_count(command: str) -> None:
         "python3 a.py 2>&1 | tee log",
         "./a.sh || true",
         "python3 a.py & sleep 1",
-        "python3 a.py\necho done",
+        "nice python3 a.py | tail",
+        "(python3 a.py) || true",
     ],
 )
-def test_a_run_that_hides_its_own_status_counts_as_before(command: str) -> None:
+def test_a_run_that_hides_its_own_status_counts(command: str) -> None:
     """Whether it worked is for ADR-0455's question to the model, not for a second run."""
     assert _counted(command)
 
@@ -518,12 +601,11 @@ def test_a_run_that_hides_its_own_status_counts_as_before(command: str) -> None:
     "command",
     [
         "python3 a.py; echo done",
-        "nice python3 a.py | tail",
-        "(python3 a.py) || true",
+        "python3 a.py\necho done",
         "cd sub\npython3 a.py\necho done",
     ],
 )
-def test_no_run_that_hides_its_own_status_is_new(command: str) -> None:
+def test_a_run_that_a_later_command_follows_does_not_count(command: str) -> None:
     assert not _counted(command)
 
 
@@ -787,10 +869,12 @@ def test_a_summary_that_leaves_it_open_is_no_verdict(text: str) -> None:
 def test_a_line_in_a_document_writes_no_script() -> None:
     readme = "cat > README.md <<'E'\nFirst:\nsetup && cp config.example.py config.py\nE"
     assert _shell_write_targets(readme) == ["README.md"]
-    # What the command can run still counts: a script's text, or what a shell reads.
+    # Nor does a script's, until it runs. What a shell reads does.
     script = "cat > new.sh <<'E'\nmkdir x && cp a.py b.py && ls\nE"
-    assert _shell_write_targets(script) == ["new.sh", "b.py"]
-    for shell in ("bash", "pwsh", "powershell"):
+    assert _shell_write_targets(script) == ["new.sh"]
+    for made in ("bash gen.sh", "bash -c 'cat a b'", "powershell -c 'cat a b'", "{ cat a b; }"):
+        assert _shell_write_targets(f"{made} > new.py") == ["new.py"]
+    for shell in ("bash", "pwsh", "powershell", "pwsh -Command -"):
         assert _shell_write_targets(f"{shell} <<'E'\ntrue && cp a.py b.py && ls\nE") == ["b.py"]
 
 
@@ -982,6 +1066,7 @@ def test_what_ran_in_the_background_is_not_run_again(
         "(cd . && X=1 {python} -u core.py)",
         "# the change\n{python} core.py",
         "echo go; env X=1 {python} core.py",
+        "bash <<'E'\n{python} core.py\nE",
     ],
 )
 def test_a_script_that_has_run_is_not_run_again(run: str, streaming: bool, tmp_path: Path) -> None:

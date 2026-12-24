@@ -4,8 +4,8 @@ speaks for (ADR-0460).
 A finish gate sees one number for a whole command line. When that is 0, the commands it speaks for
 have run and ended with 0 themselves. ``a && b`` speaks for both, a list for its last entry (behind
 ``set -e`` for each) and a pipe for its last stage. ``a || b`` speaks for neither, ``a &`` for
-nothing. A command that is quoted, substituted or written into a here-document is text here, unless
-a shell is given it to run: ``bash -c "a"``, ``bash <<E``.
+nothing. Of the others :class:`Step` says what is lost. A command that is quoted or written into a
+here-document is text here, unless a shell is given it to run: ``bash -c "a"``, ``bash <<E``.
 
 This reads the grammar that ``sh``, ``bash``, ``zsh`` and PowerShell share. Of what it does not
 follow, a loop, a condition or a function, it says that the exit status does not speak for it. No
@@ -14,10 +14,21 @@ shell is started and nothing is expanded.
 
 from __future__ import annotations
 
+import os
+import posixpath
 import re
 from collections import deque
 from collections.abc import Iterator
-from typing import NamedTuple
+from typing import Literal, NamedTuple
+
+#: What an exit status of 0 for the whole line says of one of its commands.
+Status = Literal[
+    "proven",  # it has run and ended with 0 itself
+    "told",  # the `echo` behind it tells: `a; echo "exit=$?"`, `a || echo failed`
+    "hidden",  # it has run, and what it ended with was thrown away: `a | tail`, `a || true`
+    "apart",  # it was started, and nobody waited for it: `a &`
+    "open",  # it may not have run, or have failed unseen: `a; b`, `x || a`, a loop
+]
 
 
 class Step(NamedTuple):
@@ -27,8 +38,18 @@ class Step(NamedTuple):
     #: ``python a.py`` for ``PYTHONPATH=. timeout 60 python a.py > log``. A file that it reads is
     #: the last one: ``python a.py`` for ``python < a.py`` too.
     words: list[str]
-    #: Whether it has run and ended with 0 when the command line has ended with 0.
-    proven: bool
+    status: Status
+    #: Where it runs, as far as each ``cd`` before it tells, seen from where the line starts. None
+    #: if they do not tell: ``cd "$X"``.
+    folder: str | None = ""
+    #: The files its redirects write.
+    writes: tuple[str, ...] = ()
+    #: The text of its here-document or here-string.
+    reads: str = ""
+
+    @property
+    def proven(self) -> bool:
+        return self.status == "proven"
 
 
 #: What may stand in front of a command, runs it as it is and ends with its exit status, with those
@@ -72,16 +93,26 @@ _ENDS = frozenset(("word", end) for end in ("then", "elif", "else", "do", *_COMP
 
 _REDIRECT = re.compile(r"(?:\d*|\*)(?:<<<|<<-?|<>|<&|<|>>|>&|>\||>)|&>>?")
 #: What the word behind a redirect is. Without one it is a word of the command.
-_GIVES = {"": "word", "<": "input", "<<": "opened", "<<-": "opened", "<<<": "string"}
+_GIVES = {
+    "": "word",
+    **dict.fromkeys(("<<", "<<-"), "opened"),
+    **dict.fromkeys((">", ">>", ">|", "&>", "&>>"), "output"),
+    "<": "input",
+    "<<<": "string",
+}
 _OPERATOR = re.compile(r"&&|\|\||\|&|;+|[|&()\n]")
 _SUBSTITUTIONS = ("$(", "<(", ">(")
 
 _POWERSHELLS = frozenset({"powershell", "pwsh"})
-_SHELLS = _POWERSHELLS | {"bash", "dash", "ksh", "sh", "zsh"}
+SHELLS = _POWERSHELLS | {"bash", "dash", "ksh", "sh", "zsh"}
 #: PowerShell's options whose value is the next word. ``-ep`` and ``-Exec`` are one of them.
 _POWERSHELL_VALUES = re.compile(r"-(?:config|cus|e|if|inp|o|psc|set|w)\w*|-version")
 #: Behind these the shell runs nothing more.
 _EXITS = ("exec", "exit", "return")
+#: These change the folder.
+_CDS = ("cd", "popd", "pushd", "set-location")
+#: These print why they fail, if they do.
+_SAY_WHY = (*_CDS, ":", "echo", "export", "mkdir", "set", "true")
 
 
 def _past(text: str, at: int) -> int:
@@ -117,10 +148,10 @@ def _bare(word: str) -> str:
 
 
 def _pieces(command: str) -> Iterator[tuple[str, int, int]]:
-    """The words, the operators, the files read by ``<``, the text behind ``<<<`` and the
-    here-documents of ``command``, each with where it starts and ends. Of a here-document that is
-    its ending where it is opened, and later its text and the line that ends it. Other redirects,
-    comments and blanks are left out."""
+    """The words, the operators, the files that ``<`` reads and ``>`` writes, the text behind
+    ``<<<`` and the here-documents of ``command``, each with where it starts and ends. Of a
+    here-document that is its ending where it is opened, and later its text and the line that ends
+    it. Other redirects, comments and blanks are left out."""
     at = 0
     redirect = ""  # whose file, or ending, is the next word
     endings: list[tuple[str, bool]] = []  # of the here-documents opened on this line
@@ -176,13 +207,8 @@ def without_texts(command: str) -> str:
     return command
 
 
-def runs_a_shell(command: str) -> bool:
-    """Whether a word of ``command`` is a shell, which may run what a here-document holds."""
-    return any(_name(word) in _SHELLS for step in steps(command) for word in step.words)
-
-
-def steps(command: str) -> list[Step]:
-    """The commands that ``command`` is made of, in order.
+def steps(command: str, folder: str | None = "") -> list[Step]:
+    """The commands that ``command`` is made of, in order. The shell starts in ``folder``.
 
     One that cannot be read, for an unfinished quote say, is split at each operator, and none of
     its commands is proven.
@@ -191,29 +217,39 @@ def steps(command: str) -> list[Step]:
         pieces = [(kind, command[start:end]) for kind, start, end in _pieces(command)]
         texts = iter([text for kind, text in pieces if kind == "text"])  # as they were opened
         given = {"opened": lambda _: next(texts, ""), "string": _bare}
-        pending = deque(
+        pending = _Pieces(
             ("script", given[kind](text)) if kind in given else (kind, text)
             for kind, text in pieces
             if kind not in ("text", "end")
         )
+        pending.folder = folder
         found = _until(pending, None)
     except (IndexError, RecursionError):
         parts = [[_bare(word) for word in part.split()] for part in _OPERATOR.split(command)]
-        return [Step(words, False) for part in parts if (words := behind_the_front(part))]
+        return [Step(words, "open", None) for part in parts if (words := behind_the_front(part))]
     for i, step in enumerate(found):
         if step.words[0] in _EXITS and step.words != ["exec"] and not _fails(step):
             if step.words[0] == "exec":
-                step = Step(behind_the_front(step.words[1:]) or step.words, step.proven)
-            return [*found[:i], step, *_unproven(found[i + 1 :])]  # `exit 0; pytest`
+                step = step._replace(words=behind_the_front(step.words[1:]) or step.words)
+            return [*found[:i], step, *_open(found[i + 1 :])]  # `exit 0; pytest`
     return found
 
 
-_Pieces = deque[tuple[str, str]]  # its kind and its text
+class _Pieces(deque[tuple[str, str]]):
+    """What is left to read of a line, the kind and the text of each piece, and where its shell
+    is by then."""
+
+    folder: str | None = ""
 
 
 def _fails(step: Step) -> bool:
     """Whether ``step`` cannot end with 0: ``exit 1``."""
     return bool(re.fullmatch(r"(?:exit|return) [1-9]\d*|false", " ".join(step.words)))
+
+
+def _cannot_work(found: list[Step]) -> bool:
+    """Whether ``found`` cannot end with 0: ``a && false``."""
+    return any(step.proven and _fails(step) for step in found)
 
 
 def _next_is(pending: _Pieces, *operators: str) -> bool:
@@ -226,57 +262,123 @@ def _skip_line_ends(pending: _Pieces) -> None:
         pending.popleft()
 
 
-def _unproven(found: list[Step]) -> list[Step]:
-    return [Step(step.words, False) for step in found]
+def _open(found: list[Step], proven: Status = "open") -> list[Step]:
+    """``found`` with a command behind it that hides how it ended, or leaves what was proven at
+    ``proven``. What runs apart still does."""
+    return [
+        step if step.status == "apart" else step._replace(status=proven if step.proven else "open")
+        for step in found
+    ]
+
+
+def _now(found: list[Step], status: Status) -> list[Step]:
+    """``found``, where what was proven has only this ``status``.
+
+    Of ``{ a && b; } | tail`` only ``a`` is sure to have run: ``b`` needs an ``a`` that worked. A
+    ``cd`` says why it fails.
+    """
+    seen: list[Step] = []
+    sure = True
+    for step in found:
+        if step.proven:
+            step = step._replace(status=status if sure or status != "hidden" else "open")
+            sure = sure and _name(step.words[0]) in _SAY_WHY
+        seen.append(step)
+    return seen
+
+
+def _untold(found: list[Step]) -> list[Step]:
+    """``found`` with more behind it: an ``echo`` that tells how a command ended does so only at the
+    end of the line."""
+    return [step._replace(status="open") if step.status == "told" else step for step in found]
 
 
 def _until(pending: _Pieces, closing: tuple[str, str] | None) -> list[Step]:
     """The lists up to ``closing``, which is taken too, and as for the exit status one list."""
     found: list[Step] = []
     while pending:
-        found = _unproven(found) + _list(pending, outermost=closing is None)
+        found = _open(found) + _list(pending, outermost=closing is None)
         if pending and pending.popleft() == closing:
             break
-    while pending and pending[0][0] in ("input", "script"):  # `{ a; b; } < file`
-        pending.popleft()
+    while pending and pending[0][0] in ("input", "output", "script"):  # `{ a; b; } > file`
+        kind, text = pending.popleft()
+        if kind == "output":
+            found = _writing(found, (_bare(text),))
     return found
+
+
+def _writing(found: list[Step], files: tuple[str, ...]) -> list[Step]:
+    """``found``, whose output goes to ``files``: it is there when the last of them has ended."""
+    if not found:
+        return found
+    return [*found[:-1], found[-1]._replace(writes=(*found[-1].writes, *files))]
 
 
 def _list(pending: _Pieces, *, outermost: bool) -> list[Step]:
     """``a; b``. Its exit status is its last entry's, and ``a &`` has none. Behind ``set -e`` the
     shell ends where a command fails, but goes on behind ``a && b``, and in ``(set -e; a; b) && c``
     it does not listen."""
-    found: list[Step] = []
-    kept: list[Step] = []  # proven whatever comes next
+    entries: list[tuple[bool, list[Step]]] = []  # whether what comes next leaves it as it is
     stops = False
     while pending and not _next_is(pending, ")") and pending[0] not in _ENDS:
         if pending[0][1].strip(";\n") == "":
             pending.popleft()
             continue
+        folder = pending.folder
         one, entry = _and_or(pending)
         if _next_is(pending, "&"):
             pending.popleft()
-            one, entry = False, _unproven(entry)
-        kept += entry if one and stops else _unproven(entry)
-        found = kept[: -len(entry) or None] + entry
+            pending.folder = folder
+            one, entry = False, _now(entry, "apart")
+        entries.append((one and stops, entry))
         if outermost and one and entry[-1].words[0] == "set":
             stops = _stops(entry[-1].words)
+    found: list[Step] = []
+    for left, (sure, entry) in zip(range(len(entries) - 1, -1, -1), entries, strict=True):
+        if left and not sure:
+            told = left == 1 and "$?" in _echoed(entries[-1][1])
+            entry = _open(entry, "told" if told else "open")
+        found += entry
     return found
+
+
+def _echoed(entry: list[Step]) -> str:
+    """What ``entry`` prints, if it is one ``echo``."""
+    words = entry[0].words if len(entry) == 1 else [""]
+    return " ".join(words[1:]) if words[0] in ("echo", "printf") else ""
 
 
 def _and_or(pending: _Pieces) -> tuple[bool, list[Step]]:
     """Whether it is only one pipe, and its commands. ``a && b`` needs both sides. With ``a || b``
-    nobody knows which side it was, unless the other one cannot end with 0: ``a || exit 1``."""
+    nobody knows which side it was, unless one cannot end with 0: ``a || exit 1``, ``false || b``.
+
+    Behind ``a && cd b`` the shell is in ``b`` as long as ``&&`` follows, then nobody knows. Nor
+    does anybody behind ``{ cd b; c; } ||``."""
     group = pending[0] == ("word", "{")  # it may end with such a list: `{ a; b && c; }`
-    found = _pipe(pending)
+    start = pending.folder  # of the last pipe
+    found = last = _pipe(pending)
     one = bool(found) and not group
+    lost = False
     while _next_is(pending, "&&", "||"):
         one = False
+        found = _untold(found)
         either = pending.popleft()[1] == "||"
-        other = _pipe(pending)
-        if either and not any(step.proven and _fails(step) for step in other):
-            found = _unproven(found)
-        found += _unproven(other) if either else other
+        sure, left = all(_name(step.words[0]) in _SAY_WHY for step in found), pending.folder
+        if lost or (left != start and len(last) > 1):
+            start = None
+        start = pending.folder = start if either else left  # `cd a || b`: it is not in `a`
+        other = last = _pipe(pending)
+        needed = not either or _cannot_work(found)
+        if not either:
+            lost = lost or (pending.folder != start and not sure)
+        elif _cannot_work(other):
+            pending.folder = left
+        else:
+            found = _now(found, "told" if _echoed(other) else "hidden")
+            pending.folder = left if left == pending.folder else None
+        found += other if needed else _open(other)
+    if lost:
+        pending.folder = None
     return one, found
 
 
@@ -286,11 +388,14 @@ def _pipe(pending: _Pieces) -> list[Step]:
     turned = bool(pending) and pending[0] == ("word", "!")
     if turned:
         pending.popleft()
+    folder = pending.folder
     found = _command(pending)
     while _next_is(pending, "|", "|&"):
         pending.popleft()
-        found = _unproven(found) + _command(pending)
-    return _unproven(found) if turned else found
+        pending.folder = folder  # each stage is a shell of its own
+        found = _now(found, "hidden") + _command(pending)
+        pending.folder = folder
+    return _open(found) if turned else found
 
 
 def _command(pending: _Pieces) -> list[Step]:
@@ -298,47 +403,105 @@ def _command(pending: _Pieces) -> list[Step]:
     _skip_line_ends(pending)
     if _next_is(pending, "("):
         pending.popleft()
-        return _until(pending, ("operator", ")"))
+        outer = pending.folder
+        found = _until(pending, ("operator", ")"))
+        pending.folder = outer
+        return found
     if pending and pending[0][0] == "word" and pending[0][1] in _COMPOUNDS:
         return _compound(pending)
-    words: list[str] = []
-    inputs: list[str] = []
-    script: str | None = None
-    while pending and (pending[0][0] != "operator" or (words and _next_is(pending, "("))):
+    given: dict[str, list[str]] = {"word": [], "input": [], "output": [], "script": []}
+    inner: list[Step] = []  # `x=$(a)`
+    while pending and (pending[0][0] != "operator" or (given["word"] and _next_is(pending, "("))):
         kind, text = pending.popleft()
         if kind == "script":
-            script = text
+            given[kind].append(text)
             continue
         if kind != "operator":
-            (words if kind == "word" else inputs).append(_bare(text))
+            given[kind].append(_bare(text))
+            for line in _substituted(text):
+                inner = _open(inner) + steps(line, pending.folder)
             continue
         _until(pending, ("operator", ")"))
         if pending and pending[0] == ("word", "{"):  # `f() { ...; }`
-            return _unproven(_compound(pending))
-    words = behind_the_front(words)
+            folder = pending.folder
+            found = _open(_compound(pending))
+            pending.folder = folder
+            return found
+    words, writes = behind_the_front(given["word"]), tuple(given["output"])
+    if not words:  # an assignment ends as what it is assigned did, and `> file` empties the file
+        return [*_open(inner), Step([":"], "proven", pending.folder, writes)] if writes else inner
+    script = "".join(given["script"][-1:])
     if words[1:] and _name(words[0]) in _POWERSHELLS:
-        return _run_by_powershell(words[1:])
-    if words and _name(words[0]) in _SHELLS:
+        found = _writing(_run_by_powershell(words[1:], pending.folder), writes)
+        return [*_open(inner), *found, *_open(steps(script, pending.folder))]
+    if _name(words[0]) in SHELLS:
         for i, option in enumerate(words[:-1]):
             if re.fullmatch(r"-\w*c", option):  # `bash -lc "a; b"`
-                return _run_by_a_shell(words[: i + 1], words[i + 1])
-    found = [Step(words + inputs, True)] if words else []
+                found = run_by_a_shell(words[: i + 1], words[i + 1], pending.folder)
+                return _open(inner) + _writing(found, writes)
+    step = Step(words + given["input"], "proven", pending.folder, writes, script)
+    found = [*_open(inner), step]
     if script and _runs_what_it_reads(words):
-        found += _run_by_a_shell(words, script)
+        # Nobody knows whether PowerShell reads it.
+        status: Status = "open" if _name(words[0]) in _POWERSHELLS else "proven"
+        found += run_by_a_shell(words, script, pending.folder, status)
+    if _name(words[0]) in _CDS:
+        pending.folder = _behind_a_cd(pending.folder, words[1:])
     return found
 
 
-def _run_by_a_shell(words: list[str], line: str) -> list[Step]:
-    """The commands of ``line``, which the shell ``words`` runs: ``bash -e`` as if by ``set -e``."""
-    return steps("set -e\n" + line)[1:] if _stops(words) else steps(line)
+def _substituted(word: str) -> Iterator[str]:
+    """The commands whose output stands in ``word``: ``$(a)``, ``<(a)`` and the one in backticks."""
+    at = 0
+    quoted = False  # in double quotes, where they are run too
+    while at < len(word):
+        start = at
+        plain = word[at] == '"' or (quoted and word[at] in "'(")
+        at = at + 1 if plain else _past(word, at)
+        if word[start] == '"':
+            quoted = not quoted
+        elif word.startswith(_SUBSTITUTIONS, start):
+            yield word[start + 2 : at - 1]
+        elif word[start] == "`":
+            yield word[start + 1 : at - 1]
 
 
-def _run_by_powershell(words: list[str]) -> list[Step]:
+def folder_behind(step: Step) -> str | None:
+    """Where the shell is behind ``step``, if that worked: a ``cd`` may lead it elsewhere."""
+    if _name(step.words[0]) not in _CDS:
+        return step.folder
+    return _behind_a_cd(step.folder, step.words[1:])
+
+
+def _behind_a_cd(folder: str | None, words: list[str]) -> str | None:
+    """Where ``cd words`` leads from ``folder``."""
+    to = [word for word in words if not word.startswith("-")]
+    if len(to) != 1 or re.search(r"[$`*?]", to[0]):
+        return None
+    path = os.path.expanduser(to[0])
+    if not path.startswith(("/", "\\")) and not os.path.isabs(path):
+        if folder is None:
+            return None
+        path = posixpath.join(folder, path)
+    path = posixpath.normpath(path)
+    return "" if path == "." else path
+
+
+def run_by_a_shell(
+    words: list[str], line: str, folder: str | None = "", status: Status = "proven"
+) -> list[Step]:
+    """The commands of ``line``, which the shell ``words`` runs: ``bash -e`` as if by ``set -e``.
+    ``status`` is what is known of how that shell itself ended."""
+    found = steps("set -e\n" + line, folder)[1:] if _stops(words) else steps(line, folder)
+    return _open(found) if status == "open" else _now(found, status)
+
+
+def _run_by_powershell(words: list[str], folder: str | None) -> list[Step]:
     """All that follows the options is one line, with or without ``-Command`` or ``-File``."""
     at = 0
     while at < len(words) and words[at].startswith("-"):
         at += 2 if _POWERSHELL_VALUES.fullmatch(words[at].lower()) else 1
-    return steps(" ".join(words[at:]))
+    return steps(" ".join(words[at:]), folder)
 
 
 def _stops(words: list[str]) -> bool:
@@ -348,7 +511,7 @@ def _stops(words: list[str]) -> bool:
 
 def _runs_what_it_reads(words: list[str]) -> bool:
     """Whether ``words`` is a shell that is given no script: ``bash``, ``bash -s arg``."""
-    if not words or _name(words[0]) not in _SHELLS - _POWERSHELLS:
+    if not words or _name(words[0]) not in SHELLS:
         return False
     at = 1
     while at < len(words) and re.match(r"[-+]\w|--\w", words[at]):
@@ -359,14 +522,22 @@ def _runs_what_it_reads(words: list[str]) -> bool:
 
 
 def _compound(pending: _Pieces) -> list[Step]:
-    """``{ a; b; }`` is a list. Which commands of a loop or a condition ran, nobody knows."""
+    """``{ a; b; }`` is a list. Which commands of a loop or a condition ran, nobody knows, nor
+    where those of a loop did that is in another folder each time."""
     opening = pending.popleft()[1]
     while opening in ("case", "for", "select") and pending and pending[0][0] == "word":
         if pending[0] in _ENDS:
             break
         pending.popleft()  # what it goes through
+    folder = pending.folder
     found = _until(pending, ("word", _COMPOUNDS[opening]))
-    return found if opening == "{" else _unproven(found)
+    if opening == "{":
+        return found
+    if folder != pending.folder:
+        pending.folder = None
+        if opening in ("for", "select", "until", "while"):
+            found = [step._replace(folder=None) for step in found]
+    return _open(found)
 
 
 def behind_the_front(words: list[str]) -> list[str]:

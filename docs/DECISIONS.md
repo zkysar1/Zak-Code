@@ -29637,3 +29637,77 @@ The proof. `tests/test_what_a_command_runs.py`. The reading is held against bash
 with every way its commands can end, and 66 commands around a real script. What the runners print was
 captured from them. Whole turns run on both turn paths, with real files. 277 of its 522 tests fail on the
 gate before this change.
+
+## ADR-0461: a run counts for one text of one script, and the files tell which
+
+Status: accepted. 2026-12-24. Completes ADR-0455 (never a second run) and ADR-0460 (what a command
+runs) for ADR-0140's gate, and keeps ADR-0246.
+
+Context. The gate for written scripts knew a script by its file name, and went by the commands alone. It
+noted what a command wrote behind what it ran, and took every write for a new text. So a run could count
+for a text that never ran, and a text that had run could be run again. Each of these is a whole turn on
+real files with a scripted provider:
+- A script changed behind its run in the same command, or broken by another script, ended `completed`. So
+  did `y/run.py`, which fails, when only `x/run.py` had run.
+- A good script that was run and then moved, copied, touched, written again as it was or searched by a
+  `sed` that changed nothing was run again. So was one that a shell script runs.
+- A probe that a command wrote, ran and removed held the turn, and so did a script that was never written.
+- `python a.py | tail` and `python a.py || true` counted with a traceback in the output, and `python a.py;
+  echo "exit=$?"` did not count with `exit=0` in it.
+
+Decision. What is known of a run belongs to one text of one script: a file, and what it held.
+- **Order.** `RecipeCursor` goes through the commands of a line, and the calls of an answer, in their order.
+  A run counts for the text that the script had then. A script's file is its folder and its name, and
+  `shell.steps()` now says in which folder each command runs, as far as each `cd` before it surely ran.
+- **The files decide.** After each answer's calls, and when a background command has ended, the gate
+  compares the scripts with their files. It reads them and changes nothing. The same text is no change,
+  whatever wrote it. Another text needs a run of its own, also when no command names the change. A
+  formatter is trusted to leave what a script does. What a command says it writes counts as far as the
+  file bears it out, because the shell may not have got that far: `[ -f a.py ] || cat > a.py`.
+- **In doubt, ask.** Where a script ran and was changed in one answer and nobody knows in which order, the
+  model gets ADR-0455's question instead of a second run. Behind a file that the shell sources, "command not
+  found" no longer proves that nothing started: the file can change where a program is found.
+- **No doubt behind a program that is known to run nothing**: a linter, `find`, `tar`, `[ -f a.py ]`. The
+  harness gives the script its run, as before ADR-0455, which names this as a price.
+- **A copy** goes on from the original's run, unless it may do something else in its place: it asks where
+  it is, imports from beside it, or is a test and the original is not.
+- **A script that is not there** holds no turn, unless its last run is known to have failed.
+- **A green suite** covers what was written before it ran and is still there as it was then.
+- **A shell script** is read when it runs, so that what it runs counts too. What the turn did not write
+  itself arms nothing new.
+- **A lost exit status.** What the command prints of it counts: `echo "exit=$?"`, `|| echo failed`. An
+  uncaught error at the end of the output is a failure. One further up leaves a doubt if something else
+  printed behind it, else the script went on from it.
+- **One question** covers all the scripts that one command ran.
+
+Measured. Of 67 whole turns around one or two scripts, 18 end as they should on `dev`, 20 with ADR-0455 and
+ADR-0460, and all 67 with this. Of 1,000 random turns (scripted answers, real commands, real files), which
+the scripts themselves judge by what they log:
+
+| | `dev` | with ADR-0455 and ADR-0460 | with this |
+|---|---|---|---|
+| ended `completed` on a script whose last text never ended well | 127 | 97 | 1 |
+| had a text run again that the model had run | 320 | 19 | 0 |
+| ended `recipe_stalled` on scripts that were all well | 19 | 61 | 56 |
+
+The one that is left failed without a word behind a pipe. The 56 are asked about: a run was in doubt. That
+is what the two other rows cost, and a model that acts on the question, and does not only say "done" once
+more, ends its turn `completed`. The number of model calls hardly changes: 2,611 on `dev`, 2,587 with this.
+
+What it costs. One read of each written script after each answer. A file over 5 MB is not read. A question
+where a run was in doubt and used to count.
+
+Not done.
+- A script that fails without a word behind `| tail`, `|| true` or `&`, or with its words thrown away, counts,
+  as before (ADR-0455).
+- `make x` and `npm run x` are not read, so what they run is not seen.
+- A script that a Python program imports or starts is only seen where the program names it, and then the
+  model is asked.
+- Of a folder that nobody can know (`cd "$X"`), the gate goes by the names, as it did everywhere.
+- A change that no command names is not noticed where the same answer writes the script as well. Nor is one
+  background command that writes what another one is running.
+
+The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
+background processes, each rule by itself. Of its 230 whole turns 174 fail on `dev`, and 142 with ADR-0455
+and ADR-0460 alone. `tests/test_what_a_command_runs.py`: the folder of each command is held against bash,
+on 80 random lines with every way their commands can end.

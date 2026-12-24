@@ -2223,8 +2223,8 @@ def _silenced_query(command: str) -> str | None:
 
     Split at separators that begin a NEW command (``&&``, ``;``, newline) but deliberately
     NOT at ``||`` — ``cmd || echo 0`` is one evidence unit, the fallback being precisely what
-    fakes the value. That is why :func:`zakcode.agent.recipe._segments` is not reused here:
-    its contract is the opposite (a token in one segment must never bless another).
+    fakes the value. That is why :func:`zakcode.agent.shell.steps` is not reused here:
+    its contract is the opposite (a token in one command must never bless another).
     """
     for part in re.split(r"&&|;|\n", command):
         part = part.strip()
@@ -10187,6 +10187,7 @@ class AgentLoop:
             # the whole suite. Read on demand, only when a scoped green run is recorded.
             test_file_census=lambda: workspace_test_files(self.workspace_root),
             background_run=self._background_run,
+            workspace_root=self.workspace_root,
         )
         # Project-verifier gate (R1): inert unless a verify command is configured; arms only when
         # this turn actually changes code, then requires the project's checks to pass before
@@ -12027,6 +12028,7 @@ class AgentLoop:
                 # the whole suite. Read on demand, only when a scoped green run is recorded.
                 test_file_census=lambda: workspace_test_files(self.workspace_root),
                 background_run=self._background_run,
+                workspace_root=self.workspace_root,
             )
             # Project-verifier gate (R1): inert unless a verify command is configured; arms only
             # when this turn actually changes code, then requires the project's checks to pass

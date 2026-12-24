@@ -1678,9 +1678,9 @@ def test_the_nudge_does_not_order_a_second_run() -> None:
 def test_the_nudge_does_not_call_a_command_that_only_names_the_script_its_start() -> None:
     cursor = RecipeCursor(enabled=True)
     _observe(cursor, "touch edit.py")
-    _observe(cursor, "ruff check edit.py")
+    _observe(cursor, "mytool check edit.py")  # a linter that nobody here knows
     message = cursor.nudge()
-    assert "The last command that names it was `ruff check edit.py`" in message
+    assert "The last command that names it was `mytool check edit.py`" in message
     assert "that starts it" not in message
 
 
@@ -1806,6 +1806,8 @@ _SH = "/usr/bin/bash: line 1: "
         ("touch x\npy edit.py", _SH + "py: command not found", 127, False, True),
         ("py edit.py", "/bin/sh: 1: py: not found", 127, False, True),
         ("/no/py edit.py", _SH + "/no/py: No such file or directory", 127, False, True),
+        ("X=1 py edit.py", _SH + "py: command not found", 127, False, True),
+        ("cd . && py edit.py", _SH + "py: command not found", 127, False, True),
         # Each of these leaves a doubt.
         ("py edit.py", _SH + "py: command not found", 127, True, False),  # py is there
         ("py edit.py", _SH + "py: command not found", 1, False, False),
@@ -1816,7 +1818,11 @@ _SH = "/usr/bin/bash: line 1: "
         ("py edit.py & nosuch", _SH + "py: command not found", 127, False, False),
         ("py edit.py\nnosuch", _SH + "py: command not found", 127, False, False),
         ("py edit.py; bash edit.py", _SH + "py: command not found", 127, False, False),
-        ("X=1 py edit.py", _SH + "py: command not found", 127, False, False),
+        ("PATH=bin py edit.py", _SH + "py: command not found", 127, False, False),
+        (". env/activate && py edit.py", _SH + "py: command not found", 127, False, False),
+        ("set -e\nsource env.sh\npy edit.py", _SH + "py: command not found", 127, False, False),
+        ("if x; then . y; fi; py edit.py", _SH + "py: command not found", 127, False, False),
+        ('eval "$(setup)"; py edit.py', _SH + "py: command not found", 127, False, False),
         ("cd / && py edit.py", "/usr/bin/python3: can't open file '//edit.py'", 2, False, False),
         ("py -m pkg.edit", "/usr/bin/python3: No module named pkg.edit", 1, False, False),
         ('& "py" "edit.py"', "py: The term 'py' is not recognized as a name", 1, False, False),
