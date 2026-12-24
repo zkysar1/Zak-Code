@@ -568,7 +568,8 @@ async def terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
     except (ProcessLookupError, OSError):
         pass  # already gone / race
     with contextlib.suppress(Exception):  # TimeoutError: a stray holds the pipes (see above)
-        await asyncio.wait_for(proc.wait(), timeout=_REAP_GRACE_S)
+        async with asyncio.timeout(_REAP_GRACE_S):  # wait_for can lose a stop (ADR-0100)
+            await proc.wait()
     # asyncio exposes no public way to let go of a child's pipes, so close its transport. After
     # a normal exit this is a no-op; with a stray it closes our ends.
     transport = getattr(proc, "_transport", None)
