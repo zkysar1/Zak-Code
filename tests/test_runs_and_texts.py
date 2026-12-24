@@ -124,9 +124,12 @@ class _Turn:
             return done.stop_reason
 
         reason, self.asked = asyncio.run(turn()), model.asked
+        # To be read where a test fails.
         for block in (block for message in loop.session.messages for block in message.blocks):
             if isinstance(block, ToolResultBlock):
-                print(block.output)  # to be read where a test fails
+                print(block.output)
+        for file in sorted(path for path in self.root.rglob("*") if path.is_file()):
+            print(file, file.read_bytes()[:500])
         return reason, self.log.read_text(encoding="utf-8") if self.log.exists() else ""
 
 
@@ -251,6 +254,18 @@ def test_a_copy_that_no_name_shows_as_a_script_runs_for_it(
     """It is asked about if the text may do something else there. None of them runs again."""
     calls = turn.write("a.py", turn.good() + more), turn.sh(line)
     assert turn.play(*calls) == (ends, "a")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "cp a.py b.py && python b.py",
+        "cat a.py > b.py && python b.py",
+        "mkdir -p out && cp a.py out/ && python out/a.py",
+    ],
+)
+def test_the_run_of_a_copy_counts_for_the_script(turn: _Turn, line: str) -> None:
+    assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
 
 
 def test_a_test_does_not_get_the_run_of_a_script(turn: _Turn) -> None:
@@ -473,6 +488,8 @@ print("went on")
         ("good", "chmod +x a.py && python a.py || true", "completed"),
         ("good", "mkdir -p b && cp a.py b/ && cd b && python a.py", "completed"),
         ("good", "x=$(python a.py)", "completed"),
+        ("good", "cat ./a.py | python - | tail -3", "completed"),
+        ("loud", "cat a.py | python - 2>&1 | tail -3", "recipe_stalled"),
         ("good", "set -e\npython a.py\necho done", "completed"),
         ("good", "time (cd . && python a.py) && echo done", "completed"),
         # What could not be told: the model is asked.
@@ -521,6 +538,21 @@ def test_a_failure_that_nobody_saw_is_asked_about(turn: _Turn, command: str) -> 
     calls = turn.write("a.py", turn.quiet()), turn.sh(command)
     assert turn.play(*calls) == ("recipe_stalled", "a")
     assert len(turn.asked) == 1
+
+
+@pytest.mark.parametrize("front", ["mkdir made", "chmod +x gone", "cp gone kept", "ls gone"])
+def test_a_script_behind_a_command_that_failed_has_not_run(turn: _Turn, front: str) -> None:
+    """What the command prints is the only sign of it."""
+    (turn.root / "made").mkdir()
+    calls = turn.write("a.py", turn.good()), turn.sh(f"{front} && python a.py || true")
+    assert turn.play(*calls) == ("recipe_stalled", "")
+    assert len(turn.asked) == 1
+
+
+def test_a_script_that_says_it_found_something_missing_is_asked_about(turn: _Turn) -> None:
+    text = turn.good() + "raise SystemExit('settings.toml not found')\n"
+    calls = turn.write("a.py", text), turn.sh("python a.py 2>&1 | tail -3")
+    assert turn.play(*calls) == ("recipe_stalled", "a")
 
 
 def test_nor_does_the_copy_of_a_later_answer_count(turn: _Turn) -> None:
@@ -597,6 +629,13 @@ def test_a_file_that_no_shell_runs_shows_no_run(turn: _Turn) -> None:
     go = turn.write("go", f"#!/bin/cat\n{PYTHON} a.py\n")
     calls = turn.write("a.py", turn.good("b")), go, turn.sh("chmod +x go && ./go")
     assert turn.play(*calls) == ("completed", "b")
+
+
+def test_a_python_script_that_starts_another_leaves_a_doubt(turn: _Turn) -> None:
+    turn.old("drive.py", "import subprocess, sys\nsubprocess.run([sys.executable, 'a.py'])\n")
+    calls = turn.write("a.py", turn.good()), turn.sh("python drive.py")
+    assert turn.play(*calls) == ("recipe_stalled", "a")
+    assert len(turn.asked) == 1
 
 
 def test_a_driver_that_was_written_in_the_same_command_is_read_too(turn: _Turn) -> None:
