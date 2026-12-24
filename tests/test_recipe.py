@@ -2251,3 +2251,92 @@ def test_the_model_can_verify_a_script_that_needs_arguments(tmp_path: Path) -> N
     assert result.stop_reason == "completed"
     ran = [m for m in loop.session.messages if "[harness] I ran" in (m.text or "")]
     assert len(ran) == 1
+
+
+def _asked(command: str, **kw: Any) -> RecipeCursor:
+    """A cursor that wrote edit.py, saw this command and has asked the model about it."""
+    cursor = RecipeCursor(enabled=True, acceptance=kw.pop("acceptance", None))
+    _observe(cursor, "touch edit.py")
+    _observe(cursor, command, **kw)
+    assert cursor.needs_verification() is True
+    cursor.nudge()
+    return cursor
+
+
+@pytest.mark.parametrize(
+    ("reply", "settled"),
+    [
+        ("edit.py worked: log.txt has the line", True),
+        ("I looked.\n\n- **`edit.py` worked:** log.txt has the line", True),
+        ("`./sub/edit.py` worked. It printed 3", True),
+        # A reply that does not answer, says no more than that, or speaks of another script.
+        ("Everything is done.", False),
+        ("The script worked: it printed 3", False),
+        ("edit.py worked:", False),
+        ("edit.py worked", False),
+        ("edit.py did not work: it printed an error", False),
+        ("I cannot say whether edit.py worked: it printed nothing", False),
+        ("old-edit.py worked: it printed 3", False),
+        ("", False),
+    ],
+)
+def test_an_answer_settles_a_script_only_in_the_form_the_question_names(
+    reply: str, settled: bool
+) -> None:
+    cursor = _asked("python3 edit.py; echo done", exit_code=0)
+    cursor.take_answer(reply)
+    assert cursor.needs_verification() is not settled
+
+
+def test_an_answer_does_not_settle_what_failed_or_must_print_or_was_not_asked() -> None:
+    answer = "edit.py worked: it printed 3"
+    failed = _asked("python3 edit.py", is_error=True, exit_code=2)
+    must_print = _asked("python3 edit.py; echo done", exit_code=0, acceptance="42")
+    unasked = RecipeCursor(enabled=True)
+    _observe(unasked, "touch edit.py")
+    _observe(unasked, "python3 edit.py; echo done", exit_code=0)
+    rewritten = _asked("python3 edit.py; echo done", exit_code=0)
+    _observe(rewritten, "touch edit.py")
+    for cursor in (failed, must_print, unasked, rewritten):
+        cursor.take_answer(answer)
+        assert cursor.needs_verification() is True
+
+
+def test_the_question_names_the_answer_only_where_it_can_count() -> None:
+    form = "`edit.py worked: `"
+    for code, named in ((0, True), (2, False)):
+        cursor = RecipeCursor(enabled=True)
+        _observe(cursor, "touch edit.py")
+        _observe(cursor, "python3 edit.py; echo done", is_error=code != 0, exit_code=code)
+        assert (form in cursor.nudge()) is named
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        ("I did not run it again.\nedit.py worked: log.txt has one line", "completed"),
+        ("done", "recipe_stalled"),
+    ],
+)
+def test_a_turn_whose_question_was_answered_ends_completed(
+    tmp_path: Path, answer: str, reason: str, streaming: bool
+) -> None:
+    if shutil.which("python3") is None or os.name == "nt":
+        pytest.skip("needs python3 and a POSIX shell")
+    script = [
+        LLMResult(tool_calls=[_c("w1", "write_file", path="edit.py", content=_APPEND)]),
+        LLMResult(tool_calls=[_c("r1", "bash", command="python3 edit.py; echo done")]),
+        LLMResult(text="done"),
+        LLMResult(text=answer),
+    ]
+    provider = _ScriptedProvider(script)
+    loop = _loop(provider, tmp_path)
+    if streaming:
+        events = _drain_stream(loop, "make edit.py")
+        ended = next(e for e in events if isinstance(e, AgentDone)).stop_reason
+    else:
+        ended = asyncio.run(loop.arun_turn("make edit.py")).stop_reason
+    assert ended == reason
+    assert provider.calls == 4  # asked once
+    assert (tmp_path / "log.txt").read_text() == "line\n"

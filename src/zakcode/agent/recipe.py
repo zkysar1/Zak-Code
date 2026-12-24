@@ -938,6 +938,19 @@ def resolve_run_command(path: str) -> str | None:
     return None
 
 
+#: How a command stands (``_note_runs``) when nothing in its ending speaks against the script.
+_ENDED_WELL = frozenset({"ended with exit code 0", "ended without an error"})
+
+
+def _says_it_worked(text: str, base: str) -> bool:
+    """Whether a line of ``text`` reads ``<script> worked: <what shows it>``, however marked up.
+
+    A full stop will do for the colon: models write it now and then.
+    """
+    said = rf"[\s>-]*(?:\S*/)?{re.escape(base)} worked[:.] *\S"
+    return any(re.match(said, re.sub(r"[*`]", "", line)) for line in text.splitlines())
+
+
 class RecipeCursor:
     """Per-turn 'verify what you wrote before finishing' gate (see the module docstring)."""
 
@@ -1333,6 +1346,23 @@ class RecipeCursor:
                 return path
         return None
 
+    def _may_vouch(self, base: str) -> bool:
+        """Whether the model's word can settle ``base``: its last command ended without an error.
+
+        Not after a failure, and not where the turn demands an exact output, which only a run shows.
+        """
+        return self.acceptance is None and self._ran.get(base, ("", ""))[1] in _ENDED_WELL
+
+    def take_answer(self, text: str) -> None:
+        """Read the reply that wants to end the turn for the answer that :meth:`nudge` asks for.
+
+        A script the model was asked about counts once the reply says, on a line of its own, that it
+        worked and what shows it (ADR-0455). Any other reply leaves it unverified.
+        """
+        for base in self._asked - self._verified:
+            if self._may_vouch(base) and _says_it_worked(text, base):
+                self._verified.add(base)
+
     def consume_attempt(self) -> None:
         """Count one verification attempt (e.g. a harness-issued run) toward the cap."""
         self.nudges += 1
@@ -1394,6 +1424,11 @@ class RecipeCursor:
                 f"{self._run_hint(target)}, with nothing after it. If a second run would repeat a "
                 "change, do not run it: check its result instead."
             )
+            if self._may_vouch(base):
+                message += (
+                    " If it did work, say so in your answer, on a line of its own: "
+                    f"`{base} worked: ` and then what shows it."
+                )
         else:
             message = (
                 "You created or edited a runnable script but have not run it successfully yet. "
