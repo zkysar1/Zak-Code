@@ -231,11 +231,205 @@ def _segments(command: str) -> list[list[str]]:
     return segments
 
 
+#: A here-document's opening, ``<<EOF`` / ``<<-'EOF'``; ``<<<`` (a here-string) has no body.
+_HEREDOC_RE = re.compile(r"<<(-?)[ \t]*[\\'\"]?([A-Za-z_]\w*)['\"]?")
+
+
+def _statements(command: str) -> list[str]:
+    """The commands of a shell script: split at each line end and ``;`` that is shell syntax.
+
+    :func:`_segments` sees neither: a line end is plain whitespace to ``shlex``, and
+    ``touch a.py; python a.py`` keeps its ``;`` glued to ``a.py``. Text in quotes, in a comment
+    or in a here-document's body is data, so it never becomes a command here.
+    """
+    statements = [""]
+    bodies: list[tuple[str, str]] = []  # here-documents opened on this line: (dash, end word)
+    quote = ""
+    i = 0
+    while i < len(command):
+        char = command[i]
+        pair = command[i : i + 2]
+        if char == "\\" and quote != "'":
+            statements[-1] += " " if pair == "\\\n" else pair
+            i += 2
+            continue
+        if quote:
+            quote = "" if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char == "#" and (not statements[-1] or statements[-1][-1].isspace()):
+            end = command.find("\n", i)
+            i = len(command) if end < 0 else end
+            continue
+        elif command.startswith("<<<", i):
+            statements[-1] += "<<<"
+            i += 3
+            continue
+        elif opening := _HEREDOC_RE.match(command, i):
+            bodies.append((opening[1], opening[2]))
+            statements[-1] += opening[0]
+            i = opening.end()
+            continue
+        elif char in ";\n":
+            statements.append("")
+            i += 1
+            while char == "\n" and bodies and i < len(command):
+                line, _, _ = command[i:].partition("\n")
+                i += len(line) + 1
+                dash, word = bodies[0]
+                if (line.lstrip("\t") if dash else line) == word:
+                    bodies.pop(0)
+            continue
+        statements[-1] += char
+        i += 1
+    return [s.strip() for s in statements if s.strip()]
+
+
+def _counted_parts(statements: list[str]) -> list[str]:
+    """The parts of a successful command in which a run counts.
+
+    That is the last statement, whose exit status is the command's own, and whatever a ``&`` puts
+    in the background: the shell cannot say how that ends, and a server left running is no
+    failure. A run before the last statement may have failed unseen (ADR-0455).
+    """
+    parts: list[str] = []
+    rest: list[str] = []
+    for statement in statements:
+        rest = []
+        for token in _tokenize(statement):
+            if token == "&":
+                parts.append(" ".join(rest))
+                rest = []
+            else:
+                rest.append(token)
+    return [*parts, " ".join(rest)]
+
+
+#: Commands that only read, move or write the files they name. Any other command that names a
+#: script may run it: ``timeout 60 python3 x.py``, ``bash -c "./x.sh"``, ``nohup ./x.sh``.
+_NAMES_ONLY = {
+    "cat",
+    "cd",
+    "chmod",
+    "cp",
+    "cut",
+    "diff",
+    "dos2unix",
+    "du",
+    "echo",
+    "file",
+    "git",
+    "grep",
+    "head",
+    "less",
+    "ln",
+    "ls",
+    "md5sum",
+    "mkdir",
+    "more",
+    "mv",
+    "nl",
+    "printf",
+    "pwd",
+    "rg",
+    "rm",
+    "sed",
+    "sha256sum",
+    "sort",
+    "stat",
+    "tail",
+    "tee",
+    "test",
+    "touch",
+    "tr",
+    "wc",
+    "[",
+}
+
+
+def _may_run(statement: str, base: str) -> list[list[str]]:
+    """The segments of ``statement`` that may run ``base``: in doubt, one does (ADR-0455)."""
+    named = re.compile(rf"(?<![\w.-]){re.escape(base)}(?![\w.-])")
+    segments = [seg for seg in _segments(statement) if seg]
+    # ``cat x.sh | bash``: the shell that runs it does not name it.
+    piped = "|" in _tokenize(statement) and any(
+        _interpreter_name(seg[0]) in _INTERPRETERS for seg in segments
+    )
+    found = []
+    for seg in segments:
+        text = " ".join(seg)
+        only_named = (
+            (_interpreter_name(seg[0]) in _NAMES_ONLY or seg[0].startswith(">"))
+            and "$(" not in text
+            and "`" not in text
+            and not piped
+        )
+        if _executed_targets(text, {base}) or (named.search(text) and not only_named):
+            found.append(seg)
+    return found
+
+
+def _never_started(statements: list[str], base: str, output: str, exit_code: int | None) -> bool:
+    """Whether it is proven that a command which names a run of ``base`` did not start it.
+
+    One shape proves it: the command ended with 127, that code can only be the one attempt's own,
+    the shell says that it did not find the attempt's program, and it is not found here either. A
+    script that starts another program can print the shell's words and pass on its exit code, so
+    neither is enough alone. Whatever is less clear may have run (ADR-0455).
+    """
+    tries = [seg for statement in statements for seg in _may_run(statement, base)]
+    if exit_code != 127 or len(tries) != 1 or not _may_run(statements[-1], base):
+        return False
+    if {"|", "||", "&"} & set(_tokenize(statements[-1])):
+        return False
+    head = tries[0][0].strip("'\"")
+    if ("/" in head and not os.path.isabs(head)) or shutil.which(head) is not None:
+        return False
+    return bool(
+        re.search(
+            rf": (?:line )?\d+: {re.escape(head)}: (?:command not found|not found|No such file)",
+            output,
+        )
+    )
+
+
+#: Words of a shell or an interpreter that did not find what it should start.
+_NOT_FOUND = re.compile(
+    r"not found|: No such file or directory|can't open file|No module named|Cannot find module"
+    r"|is not recognized as",
+    re.IGNORECASE,
+)
+
+
+def _hides_a_start(command: str, output: str) -> bool:
+    """Whether a command ended without an error although its script may never have started.
+
+    Behind ``| tail`` or ``|| true`` the exit code is another command's, and the output says that
+    something was not found. It proves nothing, so the model is asked (ADR-0455).
+    """
+    statements = _statements(command)
+    last = set(_tokenize(statements[-1])) if statements else set()
+    return bool({"|", "||"} & last and _NOT_FOUND.search(output))
+
+
 #: ``import a.b`` / ``from a.b import c`` inside a ``-c`` snippet: the dotted module names.
 _IMPORTED_MODULES = re.compile(r"\b(?:import|from)\s+([\w.]+)")
 
 
-def _executed_targets(command: str, targets: set[str]) -> set[str]:
+def _unwrapped(seg: list[str]) -> list[str]:
+    """A segment without what may stand before its program, as in ``X=1 timeout 9 ./x``."""
+    while seg:
+        head = _interpreter_name(seg[0])
+        if re.match(r"\w+=", seg[0]) or head in {"env", "nohup", "time"}:
+            seg = seg[1:]
+        elif head == "timeout" and len(seg) > 1 and not seg[1].startswith("-"):
+            seg = seg[2:]
+        else:
+            break
+    return seg
+
+
+def _executed_targets(command: str, targets: set[str], *, unwrap: bool = True) -> set[str]:
     """The subset of ``targets`` (basenames) that ``command`` actually *executes*.
 
     Unlike a naive ``basename in command`` substring test, each target must appear as a
@@ -246,11 +440,12 @@ def _executed_targets(command: str, targets: set[str]) -> set[str]:
     (``./x.py`` / ``.\\x.py``) — within a single command segment. So a command that merely
     *names* the file (``echo``/``cat``/``ls``/``rm`` ``x.py``) does not count, and a longer
     unrelated filename (``aa.py`` for target ``a.py``) no longer false-positives.
+    ``unwrap=False`` reads the command as the gate did before ADR-0455.
     """
     if not command or not targets:
         return set()
     executed: set[str] = set()
-    for seg in _segments(command):
+    for seg in map(_unwrapped, _segments(command)) if unwrap else _segments(command):
         if not seg:
             continue
         head = _interpreter_name(seg[0])
@@ -753,6 +948,7 @@ class RecipeCursor:
         attempt_cap: int = 3,
         acceptance: str | None = None,
         test_file_census: Callable[[], Collection[str] | None] | None = None,
+        background_run: Callable[[str], tuple[str, int | None, str] | None] | None = None,
     ) -> None:
         self.enabled = enabled
         self.attempt_cap = max(0, attempt_cap)
@@ -760,12 +956,30 @@ class RecipeCursor:
         #: ADR-0141 (amended 2026-09-26): the test files the workspace holds, read on demand —
         #: a run "scoped" to every one of them ran the whole suite. ``None`` = no census.
         self._test_file_census = test_file_census
+        #: How a background command stands, by task id: its status, exit code and output so far
+        #: (ADR-0455). ``None`` for a task it does not know.
+        self._background_run = background_run
         self.wrote_runnable = False  # a runnable script was created/edited this turn
         self.nudges = 0  # verification attempts spent (nudges + harness runs) toward the cap
         self._targets: set[str] = set()  # basenames of runnable scripts written this turn
         self._abs_targets: list[str] = []  # their paths, in write order (for the harness run)
         self._released: list[str] = []  # paths a turn-end hook took over (ADR-0244)
         self._verified: set[str] = set()  # basenames that have been run successfully
+        #: Basenames a command may have run since their last write, however it ended, with what the
+        #: model is told of the last one: its text and how it stands.
+        self._ran: dict[str, tuple[str, str]] = {}
+        self._asked: set[str] = set()  # those of them the model has been asked about since
+        #: What the gate counted as run before ADR-0455, kept by that rule alone. It proves nothing
+        #: here. It bounds the harness: see :meth:`unrun_target`.
+        self._counted_before: set[str] = set()
+        self._suite_counted_before = False
+        #: Commands sent to the background, by task id: the command (None once a script was written
+        #: after it started, so it cannot speak for the suite), the basenames its end can prove, and
+        #: those of them that no earlier command had run.
+        self._background: dict[str, tuple[str | None, set[str], set[str]]] = {}
+        #: What those that still run hold up for now, read afresh each time the turn wants to end.
+        self._alive: set[str] = set()
+        self._suite_alive = False
         self.harness_runs = 0  # how many harness-issued verification runs were issued
         # A green run of a recognized test runner (pytest/unittest/jest/...) verifies the
         # written code THROUGH its tests — the modules are imported, never named as execution
@@ -785,10 +999,12 @@ class RecipeCursor:
         * EVERY runnable written this turn has been run successfully (per-target — so writing
           two files and running only one does not mark the whole turn verified; the gate keeps
           its 'run what you wrote' promise across multiple files).
+
+        A run that is still going in the background counts for as long as it does (ADR-0455).
         """
-        if self._suite_verified:
+        if self._suite_verified or self._suite_alive:
             return True
-        return bool(self._targets) and self._targets <= self._verified
+        return bool(self._targets) and self._targets <= self._verified | self._alive
 
     @property
     def written_paths(self) -> list[str]:
@@ -810,7 +1026,10 @@ class RecipeCursor:
             result = by_id.get(call.id)
             if result is None:
                 continue
+            command = call.arguments.get("command") if call.name in _RUN_TOOLS else None
+            statements = _statements(command) if isinstance(command, str) else []
             if result.is_error:
+                self._note_runs(statements, result)
                 # A failed run verifies nothing — EXCEPT a usage refusal: an
                 # args-required script run without arguments that prints its
                 # synopsis and exits nonzero has run and refused CORRECTLY.
@@ -827,6 +1046,9 @@ class RecipeCursor:
                     command = call.arguments.get("command")
                     if isinstance(command, str):
                         self._verified |= _executed_targets(command, self._targets)
+                        self._counted_before |= _executed_targets(
+                            command, self._targets, unwrap=False
+                        )
                 continue
             if call.name in _WRITE_TOOLS:
                 path = _runnable_path(call, result)
@@ -835,7 +1057,7 @@ class RecipeCursor:
                     base = os.path.basename(path)
                     self._targets.add(base)
                     self._abs_targets.append(path)
-                    self._verified.discard(base)  # a fresh write must be re-verified
+                    self._forget_runs(base)  # a fresh write must be re-verified
                     # ...and it invalidates a prior green test run: the new/edited code has
                     # not been exercised by the suite yet, so re-require verification.
                     self._suite_verified = False
@@ -865,7 +1087,7 @@ class RecipeCursor:
                     base = os.path.basename(written)
                     self._targets.add(base)
                     self._abs_targets.append(written)
-                    self._verified.discard(base)  # a fresh write must be re-verified
+                    self._forget_runs(base)  # a fresh write must be re-verified
                     self._suite_verified = False  # ...and a prior green suite did not see it
                     self._suite_unscoped = False  # ADR-0141: scoped or not, it predates this
                 if not self.wrote_runnable:
@@ -874,30 +1096,134 @@ class RecipeCursor:
                 # that merely names it). With an acceptance string, the run output must ALSO
                 # contain it (catches "exits 0 but prints the wrong thing"); without one,
                 # exit-0 suffices.
-                executed = _executed_targets(command, self._targets)
-                output_ok = self.acceptance is None or self.acceptance in (result.output or "")
-                if executed and output_ok:
-                    self._verified |= executed
-                # A green run of a recognized test runner (this is the success path — is_error
-                # is False here) verifies the written modules through their tests even though
-                # their filenames are imported, not named as run tokens. It satisfies the gate
-                # as a whole — but only when no exact-output literal was demanded (a suite run
-                # does not demonstrate a specific stdout string, so an acceptance check still
-                # requires a direct run that prints it).
-                # ...and only when the exit status the harness saw is the RUNNER's own. A model
-                # that writes `uv run pytest 2>&1 | tail -10` hands us TAIL's status, so a suite
-                # with failures arrived here as a SUCCESS and credited the gate GREEN (ADR-0139;
-                # measured over six probe runs in which nearly every pytest invocation was piped).
-                # Where the status is not the runner's, the verdict is read from the text instead,
-                # and a text carrying no verdict credits nothing.
-                if (
-                    self.acceptance is None
-                    and _runs_test_suite(command)
-                    and _suite_run_is_green(command, result.output or "")
-                ):
-                    self._suite_verified = True
-                    if not _suite_run_is_scoped(command) or self._selection_is_the_suite(command):
-                        self._suite_unscoped = True
+                # Only a run the exit status can speak for: see _counted_parts (ADR-0455).
+                executed: set[str] = set()
+                for part in _counted_parts(statements):
+                    executed |= _executed_targets(part, self._targets)
+                ran_before = set(self._ran)
+                executed &= self._note_runs(statements, result)
+                self._count_as_before(command, result.output or "")
+                data = result.data or {}
+                if data.get("background"):
+                    # Answered before the command ended: judged when the turn wants to (ADR-0455).
+                    first = executed - ran_before
+                    self._background[str(data.get("task_id"))] = (command, executed, first)
+                    continue
+                self._credit(command, executed, result.output or "")
+
+    def _note_runs(self, statements: list[str], result: ToolResultBlock) -> set[str]:
+        """Mark the written scripts a command may have run, however it ended; return them.
+
+        A call that was refused ran nothing: it is an error without an exit code. A command
+        stopped at its timeout has none either, but it ran, and one that broke off while it was
+        started, whose result holds only the command, may have.
+        """
+        data = result.data or {}
+        code = data.get("exit_code")
+        broke_off = data.get("timed_out") or set(data) == {"command"}
+        if result.is_error and code is None and not broke_off:
+            return set()
+        output = result.output or ""
+        if data.get("background"):
+            stands = "is in the background"
+        elif code is None:
+            stands = "was cut off" if result.is_error else "ended"
+        else:
+            stands = f"ended with exit code {code}"
+        ran: dict[str, tuple[str, str]] = {}
+        for base in self._targets:
+            shown = [statement for statement in statements if _may_run(statement, base)]
+            if shown and not _never_started(statements, base, output, code):
+                ran[base] = (shown[-1], stands)
+        self._ran |= ran
+        self._asked -= set(ran)
+        return set(ran)
+
+    def _count_as_before(self, command: str, output: str) -> None:
+        """Note what the gate would have counted before ADR-0455 for a command without an error.
+
+        That rule read the command as one line, here-document and all. So it saw runs that
+        :func:`_may_run` does not see, and the model is asked about those too.
+        """
+        if self.acceptance is None or self.acceptance in output:
+            counted = _executed_targets(command, self._targets, unwrap=False)
+            self._counted_before |= counted
+            for base in counted - set(self._ran):
+                self._ran[base] = (" ".join(command.split()), "ended without an error")
+                self._asked.discard(base)
+        self._suite_counted_before |= self._suite_is_green(command, output)
+
+    def _forget_runs(self, base: str) -> None:
+        """A script was written: what ran or runs before it says nothing about the new text."""
+        self._counted_before.discard(base)
+        self._suite_counted_before = False
+        self._verified.discard(base)
+        self._ran.pop(base, None)
+        self._asked.discard(base)
+        for task_id, (_, executed, first) in self._background.items():
+            self._background[task_id] = (None, executed - {base}, first - {base})
+
+    def _judge_background(self) -> None:
+        """Ask how each command sent to the background stands, now that the turn wants to end.
+
+        One that still runs is no failure, a server say, so it holds nothing back while it runs.
+        One that ended by itself counts by its exit code, like any other. What cannot be told (the
+        model stopped it, or the task table does not know it) counts as it did before ADR-0455.
+        """
+        self._alive = set()
+        self._suite_alive = False
+        for task_id, (command, executed, first) in list(self._background.items()):
+            seen = self._background_run(task_id) if self._background_run is not None else None
+            status, code, output = seen or ("unknown", None, "")
+            if status == "running":
+                if self.acceptance is None or self.acceptance in output:
+                    self._alive |= executed
+                self._suite_alive |= self._suite_is_green(command, output)
+                continue
+            del self._background[task_id]
+            statements = _statements(command or "")
+            never = {b for b in executed if _never_started(statements, b, output, code)}
+            for base in executed:
+                if base in never & first:
+                    self._ran.pop(base, None)
+                elif base in self._ran and code is not None:
+                    self._ran[base] = (self._ran[base][0], f"ended with exit code {code}")
+            if status != "completed" or code == 0:
+                self._credit(command, executed - never, output)
+
+    def _credit(self, command: str | None, executed: set[str], output: str) -> None:
+        """Count a command that ended without an error: ``executed`` are the scripts it proves.
+
+        ``command`` is None when it can no longer speak for the suite (see ``_background``).
+        """
+        if command is not None and _hides_a_start(command, output):
+            executed = set()
+        if self.acceptance is None or self.acceptance in output:
+            self._verified |= executed
+        # A green run of a recognized test runner (this is the success path — is_error
+        # is False here) verifies the written modules through their tests even though
+        # their filenames are imported, not named as run tokens. It satisfies the gate
+        # as a whole — but only when no exact-output literal was demanded (a suite run
+        # does not demonstrate a specific stdout string, so an acceptance check still
+        # requires a direct run that prints it).
+        # ...and only when the exit status the harness saw is the RUNNER's own. A model
+        # that writes `uv run pytest 2>&1 | tail -10` hands us TAIL's status, so a suite
+        # with failures arrived here as a SUCCESS and credited the gate GREEN (ADR-0139;
+        # measured over six probe runs in which nearly every pytest invocation was piped).
+        # Where the status is not the runner's, the verdict is read from the text instead,
+        # and a text carrying no verdict credits nothing.
+        if command is not None and self._suite_is_green(command, output):
+            self._suite_verified = True
+            if not _suite_run_is_scoped(command) or self._selection_is_the_suite(command):
+                self._suite_unscoped = True
+
+    def _suite_is_green(self, command: str | None, output: str) -> bool:
+        return (
+            self.acceptance is None
+            and command is not None
+            and _runs_test_suite(command)
+            and _suite_run_is_green(command, output)
+        )
 
     def _selection_is_the_suite(self, command: str) -> bool:
         """Whether a run that narrowed itself to test FILES named every test file the workspace
@@ -946,6 +1272,7 @@ class RecipeCursor:
         :attr:`verified` property. (``wrote_runnable`` implies ``_targets`` is non-empty, so
         this is the old ``not (_targets <= _verified)`` plus the green-suite short-circuit.)
         """
+        self._judge_background()
         return self.enabled and self.wrote_runnable and not self.verified
 
     def can_nudge(self) -> bool:
@@ -958,13 +1285,51 @@ class RecipeCursor:
         walks pending_target in reverse write order, spends its three attempts on the last three
         files, and never reaches the first-written library module. ``attempt_cap`` stays the
         floor, so the common 1-3 file case is unchanged.
+
+        Nor is there one when each script left has run and the model has been asked about it
+        since: the same question again would only spend the attempts (ADR-0455).
         """
-        return self.nudges < max(self.attempt_cap, len(self._targets))
+        return self.nudges < max(self.attempt_cap, len(self._targets)) and (
+            self._target_to_ask() is not None or not self._targets
+        )
 
     def pending_target(self) -> str | None:
         """The most-recently-written runnable script still needing verification, else None."""
         for path in reversed(self._abs_targets):
-            if os.path.basename(path) not in self._verified:
+            if os.path.basename(path) not in self._verified | self._alive:
+                return path
+        return None
+
+    def unrun_target(self) -> str | None:
+        """The script that is the harness's to run, if there is one.
+
+        It is the one that the gate would have run at this point before ADR-0455, the newest that
+        its rule did not count, and only if it is neither verified nor run yet. So whatever way a
+        command has of starting a script, the harness repeats no run that it did not repeat then.
+        """
+        if self._suite_counted_before:
+            return None
+        for path in reversed(self._abs_targets):
+            base = os.path.basename(path)
+            if base in self._counted_before:
+                continue
+            settled = base in self._verified | self._alive or self.already_ran(path)
+            return None if settled else path
+        return None
+
+    def already_ran(self, path: str) -> bool:
+        """Whether ``path`` has run since it was last written, by whoever and however it ended.
+
+        ADR-0455: a script may change files each time it runs (a one-time edit, an append), so the
+        harness does not run one a second time. The model, which knows what it does, is asked.
+        """
+        return os.path.basename(path) in self._ran
+
+    def _target_to_ask(self) -> str | None:
+        """The newest unverified script the model still has something to be told about."""
+        for path in reversed(self._abs_targets):
+            base = os.path.basename(path)
+            if base not in self._verified | self._alive | self._asked:
                 return path
         return None
 
@@ -1014,11 +1379,27 @@ class RecipeCursor:
     def nudge(self) -> str:
         """Consume one attempt and return the one-step corrective instruction to inject."""
         self.nudges += 1
-        message = (
-            "You created or edited a runnable script but have not run it successfully yet. "
-            f"{self._run_hint(self.pending_target())} to verify it works; if it errors, fix "
-            "the file and run it again. Do not finish until the program runs without error."
-        )
+        target = self._target_to_ask() or self.pending_target()
+        base = os.path.basename(target or "")
+        if target is not None and self.already_ran(target):
+            self._asked.add(base)
+            command, stands = self._ran[base]
+            if len(command) > 200:
+                command = command[:200] + "..."
+            message = (
+                f"{base} may have run, but nothing shows that it worked. The last command that "
+                f"names it was `{command}`, and it {stands}. Read what it printed and decide: the "
+                "script failed, it did not start, or the exit code is another command's. If it "
+                "failed, fix the file. Then, and only if a second run is safe, "
+                f"{self._run_hint(target)}, with nothing after it. If a second run would repeat a "
+                "change, do not run it: check its result instead."
+            )
+        else:
+            message = (
+                "You created or edited a runnable script but have not run it successfully yet. "
+                f"{self._run_hint(target)} to verify it works; if it errors, fix "
+                "the file and run it again. Do not finish until the program runs without error."
+            )
         if self.acceptance is not None:
             message += (
                 f" The program must print `{self.acceptance}`; if it ran but did not "

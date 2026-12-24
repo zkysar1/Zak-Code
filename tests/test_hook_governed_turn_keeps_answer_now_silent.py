@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_refused_stop_silences_answer_now import (
+    MODEL,
     PLAIN_REASON,
     SKILL_REASON,
     _Hook,
@@ -36,7 +37,8 @@ from tests.test_refused_stop_silences_answer_now import (
     _Scripted,
 )
 from zakcode.agent.loop import _VETO_STALL_THRESHOLD, AgentLoop, skill_reentry_in
-from zakcode.providers.base import LLMResult
+from zakcode.providers.base import LLMResult, ToolCall
+from zakcode.usage import Usage
 
 
 def _two_plans_one_refusal() -> list[LLMResult]:
@@ -152,6 +154,48 @@ async def test_a_new_turn_starts_ungoverned(tmp_path: Path, streamed: bool) -> N
     assert provider.calls == len(first) + len(second)  # the script was walked as written
     assert provider.ended_with[11] == "plan_complete"
     assert _governed_notes(loop) == []  # the trace is this turn's, and it was never governed
+
+
+# ── resting the tail ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+async def test_a_silenced_finished_plan_rests_the_tail_like_any_reminder(
+    tmp_path: Path, streamed: bool
+) -> None:
+    """A plan kept silent is owed no line, so it holds no call's tail back: a model whose cache
+    reuses only a whole previous prompt rests every other call (ADR-0193) after the plan closes,
+    and a resting call still says on the trace that the plan was kept silent."""
+    reads = []
+    for i in range(4):
+        path = tmp_path / f"a{i}.txt"
+        path.write_text(f"part {i}\n", encoding="utf-8")
+        call = ToolCall(id=f"r{i}", name="read_file", arguments={"path": str(path)})
+        reads.append(LLMResult(text="", tool_calls=[call], usage=Usage(total_tokens=1)))
+    script = [*_two_plans_one_refusal()[:7], *reads, _say("done again: the answer")]
+    provider, hook = _Scripted(script), _Hook([SKILL_REASON])
+    loop = _loop(provider, tmp_path, hook)
+    loop.session.tail_sparse_models.append(MODEL)
+    loop.hook_manager.register_context(lambda payload: "recalled context")
+
+    assert await _run(loop, "one step", streamed=streamed) == "completed"
+
+    assert provider.calls == len(script)  # the script was walked as written
+    rested = [e.data["rails_rested"] for e in loop._trace.of_kind("usage")]
+    assert rested == [False, True, False, True, False, True, False, True, False, True]
+    assert _requests(loop) == [
+        (["context"], []),
+        ([], []),
+        (["context", "plan_complete"], []),  # the line rides the first call after the close
+        ([], ["plan_complete"]),  # refused: silent, and said to be even on a resting call
+        (["context", "plan"], []),
+        ([], ["plan_complete"]),  # a new plan finished under the hook: silent from the start
+        (["context"], ["plan_complete"]),
+        ([], ["plan_complete"]),
+        (["context"], ["plan_complete"]),
+        ([], ["plan_complete"]),
+    ]
 
 
 # ── the fence still stands ───────────────────────────────────────────────────
