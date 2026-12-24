@@ -34,6 +34,7 @@ from zakcode._http import (
     host_allowed,
     install_now_fix,
     load_httpx,
+    refuse_encoded_body,
     resolve_pinned_url,
 )
 from zakcode.config import PermissionTier
@@ -356,10 +357,11 @@ class WebFetchTool(Tool):
                             f"response too large (Content-Length {declared} > {_MAX_BYTES})"
                         )
                     resp.raise_for_status()
+                    refuse_encoded_body(resp.headers)
                     content_type = resp.headers.get("content-type", "")
                     chunks: list[bytes] = []
                     total = 0
-                    async for chunk in resp.aiter_bytes(chunk_size=_CHUNK_SIZE):
+                    async for chunk in resp.aiter_raw(chunk_size=_CHUNK_SIZE):
                         chunks.append(chunk)
                         total += len(chunk)
                         if total >= _MAX_BYTES:

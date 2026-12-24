@@ -11343,6 +11343,17 @@ them.
 **Amended 2026-12-23 (ADR-0459).** Point 4 reports a task only if the model has not yet read how it
 ended in a `TaskOutput` or `TaskStop` result.
 
+**Amended 2026-12-24 (on Windows a command arrives in one piece).** Point 3's wrapper gets the command
+as an argument. On Windows a child gets one string and splits it itself. Python puts quotes around an
+argument only if it holds a space or a tab, and Git Bash also splits at a line end. So a command of
+three lines without a space arrived as three arguments, and the wrapper took the second and the third
+for the files that it writes to. Seen on the Windows CI runner: no line of `:>one`, `pwd>&2` and
+`echo>two` ran, the tool reported no error, and two files with the names of the last two lines were
+left in the workspace. `bash_argument` puts a space in front of a command that holds none, which gets
+it the quotes and means nothing to a shell. Tests:
+`test_a_command_of_several_lines_without_a_space_runs_whole` in `tests/test_background_bash.py`, and
+two in `tests/test_proc.py`.
+
 ## ADR-0192: a skill that fits is delivered whole — paging and the seeded skeleton are the shape of a body that cannot
 
 **Status:** Accepted (2026-09-18)
@@ -30089,3 +30100,51 @@ window through each door and with each clock alone; a stop without a window; no 
 second stop after each kind of first one, up to the restart; a stop asked for twice, while the turn ends and
 after it; a chat that starts while the file is meant for another turn; a chat's prompt that finds the file while
 a say turn works; and a disk that takes no file, for good and for a while.
+
+## ADR-0463: a run that is ending takes nothing more from the world
+
+Status: accepted. 2026-12-23. Amends ADR-0264 (what reaches the turn that ends a run), ADR-0271 and ADR-0454
+(when a perception and a viewer suggestion are delivered) and ADR-0270 (when the wake hook runs).
+
+Context. A served run ends by a line in the say inbox (ADR-0264), and the turn that reads it does the host's
+stop: it saves what the run learned. The vessel does not know when that turn is done, so it goes on sending
+perceptions, and the loop folded each into the turn at its next boundary. That is new input, so the model
+answered it, and the run is over only when the turn that read the line ends. Measured on development homes over
+three days: 35 stops of homes with one Mind reached the last step of their save. 143 perceptions entered these
+turns before that step. After it one came in 19 of them, and in 18 the model went on with tools: 22 s (median)
+to the end, against 11 s without one, and at most 287 s against 17 s. Homes with a Mind per character: 69 such
+stops, 4 with a perception after the save, and all 4 went on.
+
+Decision.
+
+1. From the moment any ending of the run begins, perceptions, urgent events and viewer suggestions stay in their
+   inboxes. `/run/stop`, the spend gate's soft trip, the cap and the idle bound all count, and it holds for the
+   rest of the process. The server gives each turn's loop the question (`hold_world_input_while`), and the loop
+   asks it at every boundary before it reads an inbox, and again after the wait of an urgent delivery.
+2. The server's own two uses of a suggestion follow the same rule: it opens no turn on an idle server, and it is
+   not folded in front of a turn.
+3. `POST /observe` still stages and answers `accepted`, but runs no `ObservationReceived` hook: `wake` reads
+   `not-attempted`.
+4. Nothing is deleted. What was accepted before the stop and not yet read, and what comes later, waits for the
+   next run on the workspace, under the rules each inbox has always had: a newer frame replaces an older one, the
+   parts marked `keepUntilRead` ride along, urgent events queue up to 32, one suggestion fills its slot.
+5. The run's own work is not held. A say is delivered, since the ending is one. A wake-up the session armed and
+   the note of a finished background command still open a turn inside the window, because after a turn that failed
+   they can be what finishes the save.
+
+Rejected: a hold in the environment server that sends the frames. It has several senders, a frame can be on its
+way when the stop is accepted, and it does not see the endings this process starts by itself. Here every ending
+passes one place, for a home with one Mind and for one with a Mind per character, where each has its own server.
+Rejected: refusing `POST /observe` while the run ends. A body's last report is sent once, and a refusal loses it.
+Rejected: deleting what is staged. It would lose what was accepted before the stop.
+
+Consequences. A suggestion sent while a run ends is read by the next one, and a second is refused (429) until
+then. A Mind may read in its next run what was said to it after the stop, with the time it was observed.
+
+Left open. A stop command typed as a say, with no `/run/stop`, is not an ending the server knows of, so
+perceptions still reach that turn. A say that arrives after the ending line is delivered as before.
+
+The proof. `tests/test_run_ending_holds_world_input.py`, with the real loop and routes and a scripted model that
+answers whatever reaches it: input at every model call of the ending; input staged before the stop and unread,
+and the next run that reads it; input after the run's end; two servers of which one is stopped; the cap; a stop
+during the wait of an urgent delivery; the wake hook; and a wake-up that finishes a failed save.

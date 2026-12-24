@@ -9,13 +9,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from zakcode._subprocess import new_group_kwargs, terminate_process_tree
+from zakcode._subprocess import bash_argument, new_group_kwargs, terminate_process_tree
 from zakcode.tools.builtins._proc import CommandTimeout, run_capturing
 
 
@@ -200,6 +202,29 @@ async def test_shell_commands_run_under_real_bash(tmp_path) -> None:
     )
     assert code == 0
     assert "real-bash" in out
+
+
+#: Without a space, which is all that Python looks at when it puts an argument in quotes.
+WITHOUT_A_SPACE = [":>one\n:>two", ":>'one'\n:>two", ":>one;:>two"]
+
+
+@pytest.mark.parametrize("command", WITHOUT_A_SPACE)
+async def test_a_command_without_a_space_runs_whole(command: str, tmp_path: Path) -> None:
+    out, code = await run_capturing(shell_command=command, cwd=str(tmp_path), timeout=10.0)
+    assert (out, code) == ("", 0)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["one", "two"]
+
+
+@pytest.mark.parametrize("command", [*WITHOUT_A_SPACE, "ls", "ls -l", "", "a\tb"])
+def test_a_command_is_one_argument_on_windows(
+    command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert bash_argument(command) == command
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert bash_argument(command).strip() == command.strip()  # a space in front says nothing
+    line = subprocess.list2cmdline(["bash", "-c", bash_argument(command)])
+    assert line == f'bash -c "{bash_argument(command)}"'
 
 
 async def test_workspace_env_hook_extends_path(tmp_path) -> None:
