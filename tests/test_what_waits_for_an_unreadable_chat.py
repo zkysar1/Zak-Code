@@ -213,11 +213,10 @@ def test_what_a_chat_holds_for_later_gets_its_turn(tmp_path: Path, disk: _Disk, 
                 )
             store.save(chat)
             disk.miss_after_save = True
-            await _until(lambda: bool(log))
+            await _until(lambda: bool(log) and disk.refused == 1)  # the next beat looks again
             await asyncio.sleep(0.1)  # some beats more
 
     asyncio.run(scenario())
-    assert disk.refused == 1, "premise"
     assert ["go on" in said for said in log] == [True]
 
 

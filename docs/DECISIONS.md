@@ -30053,12 +30053,13 @@ What it costs. A client that posts to `/chat` in the last seconds of a run gets 
 answer from a server that should have been gone. The request can be sent again to the next one. A stopped turn
 that does not let go moves the digest by those 5 s, and the digest has that much less time.
 
-Not covered. A `POST /say` in those seconds is still accepted. It stays in the workspace's inbox, where the next
-run finds it. A run that a stop ends with no ending configured lets the chat turn in flight finish, as before.
-The digest runs beside such a turn, and if both are on one chat, the one that ends later saves over the other;
-the digest's text is in the receipt. A buffered `POST /chat` turn keeps no result of its own for reads that run
-side by side (ADR-0456). A server that is restarted after its cap starts with the run ended (ADR-0256). It
-takes chats, as before, and no cap ends their turns.
+Not covered. A `POST /say` in those seconds is still accepted. A turn that is at work then, the digest's too, reads
+it at its next step (ADR-0051). Behind the last step it stays in the workspace's inbox, where the next run finds
+it. A run that a stop ends with no ending configured lets the chat turn in flight finish, as before. The digest
+runs beside such a turn, and if both are on one chat, the one that ends later saves over the other; the digest's
+text is in the receipt. A buffered `POST /chat` turn keeps no result of its own for reads that run side by side
+(ADR-0456). A server that is restarted after its cap starts with the run ended (ADR-0256). It takes chats, as
+before, and no cap ends their turns.
 
 The proof. `tests/test_a_run_that_is_over_starts_no_turn.py`, through both doors: a chat posted during the digest
 of a run that the cap, the idle bound or a stop ended, with and without an ending; one posted right behind the
