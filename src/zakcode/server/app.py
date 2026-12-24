@@ -179,6 +179,9 @@ _UNREADABLE_CHAT_SECONDS = 30.0
 #: costs at most this much billed time — it is not part of the cap arithmetic.
 _DEADLINE_WATCH_SECONDS = 1.0
 
+#: How long the run's digest waits for a chat turn that was stopped to save its chat (ADR-0465).
+_STOPPED_TURN_SECONDS = 5.0
+
 #: How long the lifespan shutdown waits for the loop to wind down once it had to INTERRUPT a turn
 #: that nothing else would end (`_stop_consumer`, ADR-0322). The supervisor kills a stop that
 #: outlives its timeout (120 s, then SIGKILL), and what is left
@@ -604,19 +607,22 @@ async def _requeue_held_says(
     past ``max_wait`` the remainder is dropped with a log line — same at-most-once
     delivery posture the rest of the contract has.
     """
-    from zakcode.session.say_inbox import say_pending, write_say
+    from zakcode.session.say_inbox import write_say
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max_wait
     for i, text in enumerate(held):
-        while say_pending(inbox) and loop.time() < deadline:
+        while loop.time() < deadline:
+            # A disk that takes no file just now is an inbox that is full.
+            with contextlib.suppress(OSError):
+                if write_say(inbox, text):
+                    break
             await asyncio.sleep(poll)
-        if loop.time() >= deadline:
+        else:
             logger.warning(
                 "dropping %d held say(s) — inbox stayed occupied for %ss", len(held) - i, max_wait
             )
             return
-        write_say(inbox, text)
 
 
 class SayInboxPrompter:
@@ -880,7 +886,9 @@ def create_app(
     (``"duration_cap"`` / ``"stopped"``) after the run's final digest turn. The app owns
     WHEN a run ends; the caller owns what that means — ``zakcode webapp`` uses it to bring
     the server down so the vessel stops billing. Omitted, the run is unbounded and this is
-    inert, which is the in-process/embedded default.
+    inert, which is the in-process/embedded default. The app takes it that the process ends then:
+    from the digest on, ``POST /chat`` answers 503 (ADR-0465). If it raises, the server goes on and
+    so do its chats.
 
     ``new_session`` opens the run on a new conversation, as the web page's New chat does
     (``zakcode webapp --new-session``, ADR-0319). Without it the run continues the
@@ -1014,7 +1022,14 @@ def create_app(
     # ── helpers ────────────────────────────────────────────────────────────────
 
     def _get_or_create_session(session_id: str | None, model: str | None) -> Session:
-        """Load an existing session by id (404 if unknown), or create a new one."""
+        """The session for a turn: the one with this id (404 if unknown), or a new one. 503 once the
+        run has ended and the server is about to exit: it would wait for the turn, and nothing
+        would end that (ADR-0465)."""
+        if run_exits:
+            raise HTTPException(
+                status_code=503,
+                detail="the run has ended and this server is shutting down: no new turn starts",
+            )
         if session_id is not None:
             try:
                 return resolved_store.load(session_id)
@@ -1542,9 +1557,14 @@ def create_app(
                 status_code=409,
                 detail=f"a turn is already running for session {session.id!r}",
             )
-        if say_turn is None and not busy_elsewhere(busy_path(resolved_settings.workspace_root)):
-            # An interrupt that found no turn to stop. It is older than this one, whose first
-            # permission prompt would take it as a "no" (ADR-0462).
+        if (
+            say_turn is None
+            and not approvals_waiting
+            and not busy_elsewhere(busy_path(resolved_settings.workspace_root))
+        ):
+            # An interrupt that found no turn to stop, nor a prompt to answer. It is older than this
+            # turn, whose first permission prompt would take it as a "no" (ADR-0462). Another chat's
+            # turn never looks at the file.
             take_interrupt(interrupt_path(resolved_settings.workspace_root))
         inflight.add(session.id)
         turn_ends[session.id] = None
@@ -1557,8 +1577,8 @@ def create_app(
         ``stop`` is the Stop :func:`_claim_session` handed this turn. When the registry holds a
         different one, a later turn has taken the session, and the reservation, the Stop and the
         agent in the registry are that turn's. The run's digest turn takes the current session
-        over from a chat turn the cap has stopped on it, and the chat turn lets go after that
-        (ADR-0446).
+        over from a chat turn that was stopped on it and takes long to unwind, and the chat turn
+        lets go after that (ADR-0446, ADR-0465).
         """
         if turn_stops.get(session_id) is not stop:
             return
@@ -3146,8 +3166,8 @@ def create_app(
     restart_carry: tuple[str, str] | None = None
     #: The line the process this one replaced set aside; the consumer runs it before any say.
     pending_resume = resume_turn
-    #: Since when a message waits for a chat that can't be read (monotonic); None while none does.
-    unreadable_since: float | None = None
+    #: For how many seconds of beats a message has found its chat unreadable, beat after beat.
+    unreadable_for = 0.0
 
     async def _run_turn_for_say(
         text: str,
@@ -3328,28 +3348,31 @@ def create_app(
             _make_current(session, "the chat before it can't be read")
         return session
 
-    def _chat_of_what_waits() -> Session | None:
-        """The current chat, for what waits to be said in it; None when it is gone or damaged.
+    def _chat_of_what_waits() -> Session:
+        """The chat for what waits to be said: the current one, or a new one when that is gone or
+        damaged.
 
-        Read before that is taken: when the file can't be read just now this beat fails, and the
-        next one still finds it (ADR-0457). Not for good, because while a message waits a person can
-        send no other, nor open, start or delete a chat. Then it opens a new one, as a message to a
-        damaged chat does at once.
+        Read, or saved, before that is taken: when it can't be just now this beat fails, and the
+        next one still finds what waits (ADR-0457). Not for good, because while a message waits a
+        person can send no other, nor open, start or delete a chat. Then it opens a new one, as a
+        message to a damaged chat does at once. Only the beats that look count for that, and none
+        does while another chat's turn runs.
         """
-        nonlocal unreadable_since
+        nonlocal unreadable_for
         try:
             session = _load_current_session()
         except Exception:
-            now = time.monotonic()
-            unreadable_since = now if unreadable_since is None else unreadable_since
-            if now - unreadable_since < _UNREADABLE_CHAT_SECONDS:
+            unreadable_for += _IDLE_BEAT_SECONDS
+            if unreadable_for < _UNREADABLE_CHAT_SECONDS:
                 raise
             logger.exception("say consumer: the chat stays unreadable, so a new one is opened")
+            session = None
+        if session is None:
             session = _opened_chat()
-        unreadable_since = None
+        unreadable_for = 0.0
         return session
 
-    def _take_due_wakeup() -> str | None:
+    def _take_due_wakeup(session: Session) -> str | None:
         """The current session's held wake-up prompt once it is due — the slot is consumed
         — else ``None`` (ADR-0189).
 
@@ -3360,9 +3383,6 @@ def create_app(
         still armed at 02:35Z; nothing started a turn until the say inbox did, and nothing
         ever did.
         """
-        session = _load_current_session()
-        if session is None:
-            return None
 
         def _persist() -> None:
             resolved_store.save(session)
@@ -3370,15 +3390,12 @@ def create_app(
         slot = WakeupSlot(session, on_change=_persist)
         return slot.take_due_prompt()
 
-    def _take_task_notification() -> str | None:
+    def _take_task_notification(session: Session) -> str | None:
         """Every background command of the current session that exited and was not yet
         reported, as ONE harness line — the ``<task-notification>`` Claude Code delivers —
         else ``None`` (ADR-0191). The REPL reports these at its idle prompt; a served
         session has no prompt, so this beat is where its background commands are reported.
         """
-        session = _load_current_session()
-        if session is None:
-            return None
 
         def _persist() -> None:
             resolved_store.save(session)
@@ -3430,7 +3447,7 @@ def create_app(
         real say — so the nudge never becomes the turn's message, and never becomes the
         ``user_message`` watch marker viewers see.
         """
-        nonlocal pending_resume, unreadable_since
+        nonlocal pending_resume, unreadable_for
         if inflight or busy_elsewhere(busy_path(resolved_settings.workspace_root)):
             return False
         inbox = say_path(resolved_settings.workspace_root)
@@ -3438,7 +3455,7 @@ def create_app(
         if pending_resume is not None or say_pending(inbox) or _nudge_pending():
             session = _chat_of_what_waits()
         else:
-            unreadable_since = None
+            unreadable_for = 0.0
         if pending_resume is not None:
             # ADR-0333: what the process this one replaced set aside when the loop ended its
             # last turn for the restart — the skill call it did not make, or a Stop hook's
@@ -3453,18 +3470,24 @@ def create_app(
                 text = IDLE_NUDGE_LINE
                 harness_line = True
             else:
+                # What either of the two finds leaves the chat's own file, so the turn gets the
+                # chat it was found in: one that had to be read again can be unreadable by then.
+                if session is None:
+                    session = _load_current_session()
+                if session is None:
+                    return False
                 # ADR-0191: a background command that exited is reported first, as the
                 # harness's own line (Claude Code's <task-notification>), at this door.
-                note = _take_task_notification()
+                note = _take_task_notification(session)
                 if note is not None:
-                    await _run_turn_for_say(note, verbatim=True)
+                    await _run_turn_for_say(note, verbatim=True, session=session)
                     return True
                 # ADR-0189: the third trigger. The session's own wake-up coming due
                 # starts the turn that reads it.
-                fired = _take_due_wakeup()
+                fired = _take_due_wakeup(session)
                 if fired is None:
                     return False
-                await _run_turn_for_say(fired, wakeup=True)
+                await _run_turn_for_say(fired, wakeup=True, session=session)
                 return True
         await _run_turn_for_say(text, harness_line=harness_line, session=session)
         return True
@@ -3499,6 +3522,8 @@ def create_app(
     effective_reserve = 0.0
     run_stopping = asyncio.Event()
     run_ended = asyncio.Event()
+    # Whether the run's loop has left and ``on_run_end`` ends the process behind the digest.
+    run_exits = False
     # ── the ending (run_stop_message) ───────────────────────────────────────────
     # Monotonic deadline for the message-based ending; None until the ending starts.
     run_ending_until: float | None = None
@@ -3540,6 +3565,23 @@ def create_app(
         effective_reserve = min(resolved_settings.run_consolidation_reserve, cap)
         turn_deadline = started + (cap - effective_reserve)
 
+    async def _stopped_turn_lets_go(budget: float | None) -> None:
+        """Wait until a chat turn that was stopped on the current chat has saved it (ADR-0465).
+
+        The digest runs on that chat, and each of the two saves its own copy. Started beside the
+        turn, the digest read the chat without what the turn had finished last, and its save took
+        that out again. The loop itself waits for a say turn. Not for long: a client that does not
+        read its stream holds its turn, and must not hold the run's end. The wait is part of the
+        digest's own ``budget``, and leaves it at least half.
+        """
+        most = _STOPPED_TURN_SECONDS if budget is None else min(_STOPPED_TURN_SECONDS, budget / 2)
+        chat, until = _current_session_id(), time.monotonic() + most
+        while chat is not None and time.monotonic() < until:
+            stop = turn_stops.get(chat)
+            if stop is None or not stop.is_set():
+                return
+            await asyncio.sleep(0.01)
+
     async def _consolidate_run() -> str:
         """Spend the reserved budget on one final turn, so the run ends in a digest.
 
@@ -3566,6 +3608,7 @@ def create_app(
         message = resolved_settings.run_consolidation_message
         if not message:
             return ""
+        started = time.monotonic()
         reserve = effective_reserve
         budget: float | None
         if run_deadline is None:
@@ -3577,15 +3620,19 @@ def create_app(
         else:
             # Whatever is actually left of the cap. An early stop means the reserve was
             # never the binding constraint, so the full remaining run budget is free.
-            budget = max(max(0.0, run_deadline - time.monotonic()), reserve)
+            budget = max(max(0.0, run_deadline - started), reserve)
             if budget <= 0:
                 logger.warning("consolidation skipped: no budget left (reason=%s)", run_stop_reason)
                 return ""
+        await _stopped_turn_lets_go(budget)
+        if budget is not None:
+            budget -= time.monotonic() - started
         logger.info(
             "consolidating within %s (reason=%s)",
             "unbounded" if budget is None else f"{budget:.0f}s",
             run_stop_reason,
         )
+        began = datetime.now(UTC).isoformat()  # as each message says when it was made
         try:
             # The digest prompt is the server's own line, not one a person sent (ADR-0432).
             await asyncio.wait_for(_run_turn_for_say(message, harness_line=True), timeout=budget)
@@ -3593,28 +3640,29 @@ def create_app(
             logger.warning("consolidation turn exceeded its %.0fs reserve", budget)
         except Exception as exc:  # noqa: BLE001 — fail-open; see the docstring
             logger.warning("consolidation turn failed (%s: %s)", type(exc).__name__, exc)
-        return _digest_text(message)
+        return _digest_text(message, began)
 
-    def _digest_text(prompt: str) -> str:
+    def _digest_text(prompt: str, began: str) -> str:
         """The assistant's answer to the digest prompt, read back from the session store.
 
         Scans the current session from the end: the first assistant message with text
         is the digest; reaching the digest PROMPT (the user message that started that
         turn) without one means the turn produced nothing, and an earlier answer must
-        not be passed off as the receipt.
+        not be passed off as the receipt. Nor must one from before the turn ``began``: that is
+        where the scan gets to when the turn never got its prompt into the chat, or could not be
+        saved, as on a full disk. A chat that can't be read has no digest.
         """
-        sid = _current_session_id()
-        if sid is None:
-            return ""
         try:
-            session = resolved_store.load(sid)
-        except (SessionNotFound, SessionCorruptError, SessionVersionError):
+            session = _load_current_session()
+        except Exception:  # noqa: BLE001 — fail-open; see _consolidate_run
+            logger.exception("the digest can't be read back")
             return ""
-        for message in reversed(session.messages):
+        for message in reversed(session.messages if session is not None else []):
+            its_prompt = message.role == "user" and message.text.endswith(prompt)  # behind a nudge
+            if its_prompt or message.created_at < began:
+                break
             if message.role == "assistant" and message.text.strip():
                 return message.text.strip()
-            if message.role == "user" and message.text == prompt:
-                break
         return ""
 
     async def _run_run_end_command(reason: str, digest: str) -> None:
@@ -3639,9 +3687,6 @@ def create_app(
         if why:
             logger.warning("run_end_command refused (%s): %r", why, command)
             return
-        argv = _split_command(command)
-        if not argv:
-            return
         cwd = str(resolved_settings.workspace_root)
         scrub = (
             [] if resolved_settings.subprocess_inherit_provider_keys else provider_key_env_names()
@@ -3656,6 +3701,9 @@ def create_app(
             }
         ).encode("utf-8")
         try:
+            argv = _split_command(command)  # a ValueError when a quote isn't closed
+            if not argv:
+                return
             proc = await create_group_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE,
@@ -3687,12 +3735,21 @@ def create_app(
             logger.warning("run_end_command exited %s: %s", proc.returncode, tail)
 
     async def _end_run() -> None:
-        """Digest, hand the ending to the operator's command, then to the caller. Idempotent."""
+        """Digest, hand the ending to the operator's command, then to the caller. Idempotent.
+
+        No chat turn starts from here on, for the caller ends the process (ADR-0465). If the caller
+        fails to, the server goes on, and so do its chats.
+        """
+        nonlocal run_exits
         if run_ended.is_set():
             return
         run_ended.set()
-        digest = await _consolidate_run()
-        await _run_run_end_command(run_stop_reason or "stopped", digest)
+        run_exits = on_run_end is not None
+        try:
+            digest = await _consolidate_run()
+            await _run_run_end_command(run_stop_reason or "stopped", digest)
+        except Exception:  # noqa: BLE001 — a receipt that fails must not strand the vessel
+            logger.exception("the run ends without its receipt")
         # AFTER the receipt, never before: this marker is what tells the env-server it
         # may end the environment, and a terminate landing mid-digest would cost the
         # receipt — the one part of the bounded run that already works.
@@ -3702,6 +3759,7 @@ def create_app(
                 await on_run_end(run_stop_reason or "stopped")
             # A caller's shutdown hook must not take the run down with it.
             except Exception as exc:  # noqa: BLE001
+                run_exits = False
                 logger.warning("on_run_end failed (%s: %s)", type(exc).__name__, exc)
 
     def _ending_grace() -> float:
@@ -3761,10 +3819,11 @@ def create_app(
             return
         run_ending_opened_at = time.monotonic()
         run_ending_until = run_ending_opened_at + _ending_grace()
-        if _write_own_line():
+        written = _write_own_line()
+        if written:
             run_ending_written = True
             logger.info("run ending: queued the configured line into the say inbox")
-        elif say_pending(say_path(resolved_settings.workspace_root)):
+        elif written is False:
             logger.info(
                 "run ending: say inbox occupied — will retry on the next beat "
                 "(the operator's message goes first)"
@@ -3781,15 +3840,15 @@ def create_app(
         """
         return (resolved_settings.run_stop_message or "").strip()
 
-    def _write_own_line() -> bool:
-        """Put our line into the inbox. False when the slot holds a say, and also when the disk
-        takes no file: the window is open either way, and the run ends when it closes. The caller
-        is the watcher or a ``/run/stop``, and an error would end the one and not the run
-        (ADR-0462)."""
+    def _write_own_line() -> bool | None:
+        """Put our line into the inbox. False when the slot holds a say, None when the disk
+        doesn't answer or takes no file: the window is open either way, and the run ends when it
+        closes. The caller is the watcher, the beat loop or a ``/run/stop``, and an error would
+        end that one and not the run (ADR-0462)."""
         try:
             return write_say(say_path(resolved_settings.workspace_root), _own_line())
         except OSError:
-            return False
+            return None
 
     def _retry_run_ending_write() -> None:
         """Best-effort retry of the say write when the first attempt did not get the line in.
@@ -3807,8 +3866,9 @@ def create_app(
             return
         if run_ending_until is None or time.monotonic() >= run_ending_until:
             return
-        if say_pending(say_path(resolved_settings.workspace_root)):
-            return  # the operator's say is still there — do not clobber it
+        with contextlib.suppress(OSError):  # no answer now: the write below stands the same
+            if say_pending(say_path(resolved_settings.workspace_root)):
+                return  # the operator's say is still there — do not clobber it
         if _write_own_line():
             run_ending_written = True
             logger.info("run ending: queued the configured line (retry)")
@@ -3943,15 +4003,16 @@ def create_app(
         """Whether the say consumer gets another beat.
 
         While the ending window is open we keep beating, bounded BOTH ways: the DONE check
-        (the line taken, its turn completed, nothing in flight) or a refused line, once nothing is
-        in flight, ends the wait early, and the window ends it at all. A wedged mind can never hold
-        a paid vessel open, which is why the window is checked FIRST. With no window open the
+        (the line taken and its turn completed) or a refused line ends the wait early, once
+        nothing is in flight, and the window ends it at all. A chat turn can start in the beat
+        behind the DONE check, so ``inflight`` is read here too (ADR-0465). A wedged mind can never
+        hold a paid vessel open, which is why the window is checked FIRST. With no window open the
         consumer beats until a stop is requested.
         """
         if run_ending_until is not None:
             if time.monotonic() >= run_ending_until:
                 return False
-            return not (run_ending_done or (run_ending_refused and not inflight))
+            return bool(inflight) or not (run_ending_done or run_ending_refused)
         return not run_stopping.is_set()
 
     def _set_every_turn_stop() -> None:
@@ -4187,6 +4248,8 @@ def create_app(
         # left, and a chat turn never reads the file. The first permission prompt of the next run
         # would take it as a "no" (ADR-0462).
         take_interrupt(interrupt_path(resolved_settings.workspace_root))
+        # With no await since the loop's last look at what is in flight: a chat turn is either seen
+        # there, or refused, which this begins with.
         await _end_run()
 
     consumer_tasks: list[asyncio.Task[None]] = []

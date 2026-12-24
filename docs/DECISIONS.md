@@ -28926,7 +28926,8 @@ cancelled where it waits and the chat is saved. A streamed turn ends on the `sta
 instead of being cut when the server leaves. A say turn's Stop is set too, which ends it as the file does.
 
 The run's ending can start a turn on the session of the chat turn the cap has just stopped: the digest turn
-runs on the current session at once, while the chat turn is still unwinding. A chat turn therefore lets go
+runs on the current session at once, while the chat turn is still unwinding (amended 2026-12-24: only when
+that takes the chat turn longer than 5 s, ADR-0465). A chat turn therefore lets go
 of its session only while the registry still holds its own Stop, and leaves the reservation, the Stop and
 the agent there to the turn that holds them now. Measured with a cap of 3 s, a reserve of 1.5 s, a digest
 of 0.9 s and a chat on the current session: with the chat turn letting go unconditionally, the digest turn
@@ -28962,14 +28963,14 @@ reason `duration_cap`, which `POST /run/stop` can name as well: a stop naming it
 spend gate's soft trip opens the same window), still write the file alone, so a chat turn running then goes
 on (amended 2026-12-23: they set every turn's Stop too, and the run takes the file it wrote with it when it
 ends, ADR-0462). A `POST /chat` that arrives after the Stops were set, on a session no turn holds, is accepted, and
-nothing stops its turn: measured on a loopback uvicorn server wired as `zakcode webapp` wires it, with a cap
+nothing stops its turn (amended 2026-12-24: it is refused, ADR-0465): measured on a loopback uvicorn server wired as `zakcode webapp` wires it, with a cap
 of 3.0 s, a reserve of 2 s and a digest of 1.5 s, a chat posted at 1.41 s was accepted at 1.42 s,
 `on_run_end` fired at 2.51 s, and the server was still up when the probe forced it out at 8.0 s. While that
 turn runs the server cannot leave, which is the failure this change ends for a turn already in flight. A
 chat turn the cap stopped and the digest turn on the same session each save their own copy of the
 conversation, the later save wins, and the stopped chat turn's lines can be missing from the saved
 conversation (measured with a stand-in agent: the saved conversation held the digest's line and not the
-chat's). A digest turn the run's budget cuts inside the release of its agent leaves its session reserved: the
+chat's; amended 2026-12-24: the digest waits for the chat turn, for at most 5 s, ADR-0465). A digest turn the run's budget cuts inside the release of its agent leaves its session reserved: the
 two steps that take the agent and the session out of the registry come after that release, and do not run when
 the cut lands inside it. Measured on main with no chat turn at all, a cap of 3 s, a reserve of 1.5 s and a
 digest of 1.4 s whose agent takes 1.0 s to close: the digest finished at 2.91 s, the run ended at 3.0 s with
@@ -29738,13 +29739,23 @@ Decision.
   way back, unless a turn has the line.
 - A say leaves the slot once its chat's file can be read. When it can't be, the beat fails and the next one
   finds the say. It used to be lost: no turn ran, and the turn before it completed the ending. The line
-  that a restart set aside waits the same way.
+  that a restart set aside waits the same way. So does a say whose chat is damaged, gone or not there yet,
+  until the new chat that it opens is saved, which a full disk refuses.
 - It does not wait for good. While a say or a suggestion waits, a person can send no other, nor open, start
-  or delete a chat. After 30 s it opens a new chat, and pages that show the old one follow. A file that is
+  or delete a chat. After 30 s it opens a new chat, and pages that show the old one follow. Only the time
+  in which the beats look counts, and none looks while another chat's turn runs. A file that is
   no UTF-8 is a damaged one, as one that is no JSON has always been, and needs no wait.
+- A say is read whatever its bytes are. One that was no UTF-8 stayed in the slot for good and closed it,
+  and ended a turn that looked at it while a plan step was in progress.
+  UTF-16 with its mark, as a Windows shell's `>` can write it, is read as that.
+- A wake-up that is due, and the report of a background command that ended, are taken out of the chat's
+  file. Their turn gets that chat, and does not read it once more: when that failed they were lost.
 - An inbox that can't be read just now tells nothing about the line, and breaks neither the beats, nor the
-  watcher, nor a chat turn on its way out. Whatever a chat turn's release runs into, its chat is free
-  again after it.
+  watcher, nor a chat turn on its way out, also while a person's message fills it. Whatever a chat turn's
+  release runs into, its chat is free again after it.
+- A chat that can't be read back when the run ends has no digest, and the run ends without one. Only an
+  answer from after the digest's turn began is a digest. When that turn could not be saved, had no agent or
+  ran out of time before it had asked, `run_end_command` got the answer to an earlier message.
 - A start drops a line that the process before it left. That is no longer taken for the retraction at an
   overrun, behind which an empty slot proves nothing: such a run never saw its own line taken, and waited
   for its window to close.
@@ -29771,7 +29782,11 @@ line that a permission prompt held, which gets its own turn before the run ends,
 on while such a prompt waits; a line that the process before left; a chat that can't be read just as the
 line is taken; an inbox that can't be read; and a client that leaves while its turn is released.
 `tests/test_what_waits_for_an_unreadable_chat.py`: a say, a suggestion and a restart's line, for a chat
-that can be read again and for one that can't.
+that can be read again and for one that can't; a say whose new chat can't be saved; a wake-up and an ended
+command, with one failed read behind them. `tests/test_say_inbox.py`: the encodings.
+`tests/test_loop_say.py`: a message that is no UTF-8, between two steps. `tests/test_server_consumer.py`: the
+digest of a turn that was lost, that was silent, that never began, and that can't be read, also where the
+chat still holds the digest of an earlier run.
 
 ## ADR-0458: a project check speaks for the code it has seen, once it has ended
 
@@ -30027,7 +30042,8 @@ Decision.
    work too, which the file is for. A second request that comes while the first one still ends the say turn
    goes with it: left on disk, it was the "no" of the next chat turn's first prompt, which nobody gave. One
    that comes later still finds no turn to stop. A chat turn that starts then removes the file, as a say
-   turn always did, unless a say turn or another process's turn is at work, whose stop it is.
+   turn always did, unless a say turn or another process's turn is at work, whose stop it is, or another
+   chat waits at a prompt. (Amended 2026-12-24: that prompt looks for the file every 0.3 s, and lost it.)
 2. An ending whose window closed sets the Stop of every turn in flight, from both places that can notice it,
    as the cap does since ADR-0446. A window of no length still bounds nothing: `/run/stop` with no ending
    configured, or with a zero reserve, lets the turn in flight finish.
@@ -30051,9 +30067,9 @@ Left open. The cap that lands between two beats of a window something else opene
 spent stays ended across a restart under that name. A stop of the process (ADR-0322) still does not set the
 Stop of a chat turn. Neither does the file reach a chat turn that waits on a permission: there it still
 decides that one call, as `POST /interrupt` with no chat named always has. A chat turn that is at work when
-the run wraps up holds the run until the window closes, which ends it. One that is posted only then, in the
-beat before the run leaves its loop or during the digest, is bounded by nothing: the run ends without it, and
-the server waits for it before it exits.
+the run wraps up holds the run until the window closes, which ends it. One that is posted only then was
+bounded by nothing: the run ended without it, and the server waited for it before it exited. ADR-0465 settles
+that.
 
 The proof. `tests/test_a_stop_ends_the_turn.py`: a stop at a prompt through each of its writers, with a stand-in
 for the loop that ends only when it is cancelled, and with the real one; a "no" that is only a no; the closed
@@ -30109,3 +30125,65 @@ The proof. `tests/test_run_ending_holds_world_input.py`, with the real loop and 
 answers whatever reaches it: input at every model call of the ending; input staged before the stop and unread,
 and the next run that reads it; input after the run's end; two servers of which one is stopped; the cap; a stop
 during the wait of an urgent delivery; the wake hook; and a wake-up that finishes a failed save.
+
+## ADR-0465: a run that is over starts no new chat turn
+
+Status: accepted. 2026-12-24. Closes what ADR-0446 and ADR-0462 list as not covered.
+
+Context. A run is over once the say consumer has left its loop. The server then runs the digest, hands the
+ending to `run_end_command` and exits, and before it exits it waits for the requests that are still open. A
+`POST /chat` turn that was posted meanwhile was accepted, and nothing could end it any more: the watcher of the
+cap and of the ending's window is gone by then. A turn that was posted in the beat behind the ending's own turn
+fared the same, because the loop looked once more whether the ending was done and not whether anything ran.
+
+Measured on a loopback server that exits as `zakcode webapp` does, with the real loop, a scripted model that
+works for 20 steps of 0.5 s, a digest of 1.5 s and a window of 20 s. Seconds from the server's start.
+
+| posted | before: run ended | before: answered | before: server left | after: answered | after: run ended | after: server left |
+| --- | --- | --- | --- | --- | --- | --- |
+| `/chat`, during the digest, at 1.1 | 2.2 | 11.3 | 11.4 | 1.1, refused | 2.2 | 2.4 |
+| `/chat`, right behind the ending, at 0.6 | 2.1 | 10.9 | 10.9 | 10.9 | 12.7 | 12.8 |
+| `/chat/stream`, during the digest, at 1.0 | 2.1 | 2.6, cut off | 2.6 | 1.0, refused | 2.1 | 2.3 |
+| `/chat/stream`, right behind the ending, at 0.6 | 2.1 | 0.6, cut off | 2.3 | 10.9 | 12.7 | 12.8 |
+
+Of the 20 model calls of the first turn, 17 came after the run had ended, and 16 of those of the second.
+
+The digest is itself a turn, on the workspace's current chat. A turn that the cap or the closing window had
+stopped on that chat was still unwinding while the digest read it, and each of the two saved its own copy
+(ADR-0446). Measured with the real loop and store and a scripted model that asks for two reads in one reply,
+the run's end coming while the second is at work. Behind `POST /chat/stream` the first one's result was missing
+from what the digest's model was sent, and from the chat that is kept, in 40 of 40 runs. In a say turn, which
+the loop waits for, it was there in 40 of 40.
+
+Decision.
+
+1. Once the consumer has left its loop and `on_run_end` is going to end the process, `POST /chat` and
+   `POST /chat/stream` answer 503 and start no turn, nor a new chat. Nothing is awaited between the loop's last
+   look at what is in flight and that, so a turn is either seen by the loop or refused. A server that was given
+   no `on_run_end` goes on after its run, and refuses nothing. Nor does one whose `on_run_end` fails, from then
+   on. Whatever goes wrong with the digest or `run_end_command` before it, a quote in the command that isn't
+   closed say, `on_run_end` is called.
+2. While an ending's window is open, the loop goes on for as long as any turn is in flight. A turn that starts
+   in the beat behind the ending's own turn holds the run as one that was already at work does, and the window
+   ends it when it closes (ADR-0462).
+3. The digest waits until a chat turn that was stopped on the current chat has let go of it, which a turn does
+   once it has saved what it finished. It waits for at most 5 s: a client that does not read its stream holds
+   its turn, and must not hold the run's end. It waits for at most half of the digest's time, and as a part of
+   it, so the cap is still the most that a run takes. The result above is now there in 40 of 40 runs, and the
+   runs end when they ended before, to 0.02 s.
+
+What it costs. A client that posts to `/chat` in the last seconds of a run gets an error where it used to get an
+answer from a server that should have been gone. The request can be sent again to the next one. A stopped turn
+that does not let go moves the digest by those 5 s, and the digest has that much less time.
+
+Not covered. A `POST /say` in those seconds is still accepted. It stays in the workspace's inbox, where the next
+run finds it. A run that a stop ends with no ending configured lets the chat turn in flight finish, as before.
+The digest runs beside such a turn, and if both are on one chat, the one that ends later saves over the other;
+the digest's text is in the receipt. A buffered `POST /chat` turn keeps no result of its own for reads that run
+side by side (ADR-0456).
+
+The proof. `tests/test_a_run_that_is_over_starts_no_turn.py`, through both doors: a chat posted during the digest
+of a run that the cap, the idle bound or a stop ended, with and without an ending; one posted right behind the
+ending; one that was at work; what the digest reads and what is kept of a turn that the cap or the window
+stopped, of one that does not let go, and of one in another chat; how long the digest waits; a server that goes
+on after its run, because nothing ends it or because that failed; and a receipt that fails.

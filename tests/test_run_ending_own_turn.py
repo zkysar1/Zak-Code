@@ -454,6 +454,7 @@ def test_a_completed_ending_waits_for_another_chats_turn_however_that_ends(
             gates[STOP_LINE].set()
             await asyncio.sleep(0.3)
             assert not run.beats.done()  # the other chat's reply is not cut off
+            assert "completed" not in _ending(caplog)
             gates["long"].set()
             await run.ends()
 
@@ -915,6 +916,50 @@ def test_an_inbox_that_cannot_be_read_as_a_chat_turn_ends_does_not_hold_its_chat
 
     asyncio.run(scenario())
     assert _ending(caplog).count("completed") == 1
+
+
+def test_a_message_in_an_inbox_that_cannot_be_looked_at_does_not_keep_the_run_from_ending(
+    tmp_path: Path, broken: list[bool]
+) -> None:
+    """It fills the slot as the ending opens, so each beat looks whether the line can go in."""
+    log: list[str] = []
+    app = _served(tmp_path, LONG, log)
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            broken[0] = True
+            assert write_say(say_path(tmp_path), "hello")
+            await _post_stop(app)
+            await asyncio.sleep(0.2)
+            assert log == []
+            broken[0] = False
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == ["hello", STOP_LINE]
+
+
+def test_an_inbox_that_cannot_be_looked_at_does_not_end_the_watcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, broken: list[bool]
+) -> None:
+    """While a turn is at work it looks, and it is what ends the turn as the window closes."""
+    monkeypatch.setattr("zakcode.server.app._DEADLINE_WATCH_SECONDS", 0.05)
+    log: list[str] = []
+    app = _served(tmp_path, 1.0, log, gates={"hello": asyncio.Event()})
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            assert write_say(say_path(tmp_path), "hello")
+            await _until(lambda: log == ["hello"])
+            assert write_say(say_path(tmp_path), "and then")
+            await _post_stop(app)
+            broken[0] = True
+            await asyncio.sleep(0.3)
+            broken[0] = False
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert read_say(say_path(tmp_path)) == "and then"
 
 
 def test_a_line_waits_while_the_inbox_cannot_be_read(
