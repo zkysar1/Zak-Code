@@ -506,26 +506,30 @@ def _names(words: Iterable[str]) -> set[str]:
     return {name for word in words for name in _NAMES.findall(_in_plain(word))}
 
 
-#: What a text in Python, Node or Perl holds that starts programs.
-_STARTS_PROGRAMS = re.compile(
-    r"subprocess|\bsystem\b|popen|exec|spawn|runpy|import_module", re.IGNORECASE
+#: What a text in Python, Node, Ruby, Rust and so on holds that starts programs,
+_STARTS = re.compile(
+    r"subprocess|child_process|popen|exec|spawn|\bsystem\b|\b(?:call|check_\w+|run|worker)\("
+    r"|runpy|(?:%x|\bqx)[({\[/]|command::new|processbuilder",
+    re.IGNORECASE,
 )
-#: What a line of it holds that starts one, also by a name of its own.
-_STARTS = re.compile(rf"{_STARTS_PROGRAMS.pattern}|\b(?:call|check_\w+|run)\(", re.IGNORECASE)
+#: and what stands there for an interpreter: ``[sys.executable, "a.py"]``.
+_ITS_OWN = re.compile(
+    r"sys\.executable|\bexecPath\b|\brunpy\b|(?<!\.)\bexec(?:file)?\((?![\s\"'`)])"
+    r"|\b(?:fork|Worker)\((?!\))"
+)
 #: A line in such a text that only prints.
 _PRINTS = re.compile(r"\s*(?:console\.\w+|print|puts|say)\b")
 
 
-def _started_in(text: str) -> set[str]:
-    """The names in a text in another language than the shell's that starts programs: it says how to
-    start one, and names an interpreter or ``./x``. The script's name may stand lines away from the
-    start: ``s = "a.sh"``, then ``run(["bash", s])``. A line that only prints names none."""
+def _starting(text: str) -> list[str]:
+    """The lines that tell what a text in another language than the shell's starts: it says how to
+    start a program, and names an interpreter or ``./x``. The script's name may stand lines away
+    from the start: ``s = "a.sh"``, then ``run(["bash", s])``. A line that only prints is none."""
     if not _STARTS.search(text):
-        return set()
+        return []
     lines = [line for line in text.splitlines() if _STARTS.search(line) or not _PRINTS.match(line)]
-    names = _names(lines)
-    starts = any("./" in line for line in lines) or not _INTERPRETERS.isdisjoint(names)
-    return names if starts else set()
+    starts = any("./" in line or _ITS_OWN.search(line) for line in lines)
+    return lines if starts or not _INTERPRETERS.isdisjoint(_names(lines)) else []
 
 
 def _known(line: str) -> set[str]:
@@ -561,7 +565,7 @@ def _may_run_of(words: list[str]) -> set[str]:
     named, sure = _run_by(words)
     ran = {*(named if sure else words)}
     if program not in _HANDLERS | SHELLS:  # `python3 -c "…"`
-        ran |= {name for word in words for name in _started_in(word)}
+        ran |= _names(line for word in words for line in _starting(word))
     if _can_start(words):
         ran |= {w for w in words if w.startswith(("./", ".\\")) or program in _START_IN_TEXT}
     if not _is_known(program):
@@ -643,7 +647,7 @@ def _may_have_run(found: list[Step], line: str, targets: set[str]) -> dict[str, 
     for step in found:
         ran.append(_may_run_of(step.words))
         text = printed(step) or step.reads
-        names = _names(step.words) | run_by(text) | _started_in(text)
+        names = _names([*step.words, *_starting(text)]) | run_by(text)
         if step.reads:
             ran[-1] |= _may_run_from(step.words, names)
         for words in step.into[:_PIPE_LENGTH]:
@@ -2231,8 +2235,9 @@ class RecipeCursor:
                     known = any(_same_file(script.path, place) for script in self._scripts)
                     lines.append(text)
                     inner += [(one, known) for one in run_by_a_step(step, text)]
-                elif _STARTS_PROGRAMS.search(text):
-                    step = step._replace(reads=" ".join([step.reads, *_QUOTED.findall(text)]))
+                else:
+                    in_quotes = _QUOTED.findall("\n".join(_starting(text)))
+                    step = step._replace(reads=" ".join([step.reads, *in_quotes]))
             found.append((step, ours))
             for one, known in inner:
                 add(one, known, within, rest)
@@ -2493,9 +2498,8 @@ class RecipeCursor:
             if _checks_only(program, options) or not _ASK_ABOUT_IT.isdisjoint(options):
                 return False
             is_text = options[-1:] == ["-c"] or (step.reads and not behind)
-            if program in _PYTHONS and is_text and not given.startswith("$"):
-                if not _STARTS_PROGRAMS.search(text):
-                    return False
+            if program not in SHELLS and is_text and not given.startswith("$"):
+                text = " ".join(_starting(given or step.reads))
             elif options[-1:] not in (["-c"], ["-m"]) and (
                 _is_unsaid(given, known) or not (given or step.reads)
             ):

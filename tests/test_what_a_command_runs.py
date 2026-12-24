@@ -666,7 +666,7 @@ def test_a_script_counts_if_the_shell_ran_it(command: str, ran: str, tmp_path: P
         ("perl -e 'system(\"bash *.sh\")'", True),
         ("git commit -m 'subprocess: run bash *.sh'", False),
         ("python3 - <<E\nimport subprocess\nsubprocess.run(['bash', 'a.sh'])\nE", True),
-        ("python3 - <<E\nimport subprocess\nsubprocess.run(['git', 'add', 'a.sh'])\nE", True),
+        ("python3 - <<E\nimport subprocess\nsubprocess.run(['git', 'add', 'a.sh'])\nE", False),
         ("python3 - <<E\nwith open('a.sh') as f: print(f.read())\nE", False),
         ("python3 - <<E\nimport os\nfor f in glob('*.sh'):\n  os.system('sh ' + f)\nE", True),
         ("perl <<E\nsystem('./a.sh');\nE", True),
@@ -753,6 +753,11 @@ def test_a_script_counts_if_the_shell_ran_it(command: str, ran: str, tmp_path: P
         ("cat > b.py <<E\nsubprocess.run(\n    ['bash', 'a.sh'],\n)\nE\nblack b.py", False),
         ("node - <<E\nconst s = './a.sh';\nrequire('child_process').spawnSync(s);\nE", True),
         ("perl - <<E\nmy $s = './a.sh';\nsystem($s);\nE", True),
+        ("cat > b.rb <<'E'\nputs %x(bash a.sh)\nE\nruby b.rb", True),
+        ("cat > b.pl <<'E'\nmy $x = qx(bash a.sh);\nE\nperl b.pl", True),
+        ('cat > b.go <<E\nexec.Command("bash", "a.sh").Run()\nE\ngo run b.go', True),
+        ('cat > b.rs <<E\nCommand::new("bash").arg("a.sh").status();\nE\nrust-script b.rs', True),
+        ('cat > B.java <<E\nnew ProcessBuilder("bash", "a.sh").start();\nE\njava B.java', True),
         ("bash <<'E'\ns=./a.sh\nx=$($s)\nE", True),
         ("cat > b <<'E'\nf() { x=$(bash \"$1\"); }\nf a.sh\nE\nbash b", True),
     ],
@@ -807,6 +812,34 @@ def test_where_the_files_leave_a_doubt_the_model_is_asked(command: str, tmp_path
     for result in ({}, {"is_error": True, "data": {"exit_code": 1}}):
         cursor = _after(command, root=tmp_path, **result)
         assert (cursor.already_ran("a.sh"), cursor.verified) == (True, False)
+
+
+@pytest.mark.parametrize("way", ["{0} - <<'E'\n{1}\nE", "cat > go <<'E'\n{1}\nE\n{0} go"])
+@pytest.mark.parametrize(
+    ("text", "may"),
+    [
+        ("subprocess.run([sys.executable, 'a.py'])", True),
+        ("cmd = [sys.executable, str(HERE / 'a.py')]\nsubprocess.check_call(cmd)", True),
+        ("os.system(f'{sys.executable} a.py')", True),
+        ("exec(open('a.py').read())", True),
+        ("runpy.run_path('a.py')", True),
+        ("require('child_process').spawnSync(process.execPath, ['a.js'])", True),
+        ("const { fork } = require('child_process');\nfork('a.js');", True),
+        ("new Worker('a.js');", True),
+        ("print('see a.py')\nsubprocess.run([sys.executable, 'b.py'])", False),
+        ("text = open('a.py').read()  # to make it executable\nsubprocess.run(['ls'])", False),
+        ("subprocess.run(['ls'])\npid = os.fork()\ntext = open('a.py').read()", False),
+        ("text = open('./a.py').read()\nprint('%x' % len(text))", False),
+        ("const s = readFileSync('a.js', 'utf8');\nconst found = /x+/.exec(s);", False),
+        ("const { exec } = require('child_process');\nexec('ls a.js');", False),
+    ],
+)
+def test_a_driver_may_start_a_script_without_a_word_for_the_interpreter(
+    way: str, text: str, may: bool
+) -> None:
+    script = "a.js" if "a.js" in text else "a.py"
+    command = way.format("node" if script == "a.js" else "python3", text)
+    assert _after(command, wrote=script).unrun_target() == (None if may else script)
 
 
 def _after(
