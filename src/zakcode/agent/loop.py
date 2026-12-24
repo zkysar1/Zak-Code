@@ -10665,6 +10665,7 @@ class AgentLoop:
             turn_saw_text = turn_saw_text or bool(result.text)
             if result.text or result.has_tool_calls:
                 empty_retries = 0  # visible output: the silence, if any, is over
+                self.background_tasks.note_answered()
             self._persist()
 
             # Cost/token budget stop (parity #4): the call's actuals were folded into the
@@ -12873,6 +12874,7 @@ class AgentLoop:
                 turn_saw_text = turn_saw_text or bool(assistant_text)
                 if assistant_text or tool_calls:
                     empty_retries = 0  # visible output: the silence, if any, is over
+                    self.background_tasks.note_answered()
                 # The streamed thinking as blocks: each signed block as it closed, then
                 # any text no signature closed (another backend's reasoning, or a stream
                 # cut before its signature) as one unsigned block. An unsigned block is

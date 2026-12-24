@@ -11323,6 +11323,9 @@ Windows has no zombies and is unchanged. Tests in `tests/test_background_bash.py
 `test_a_zombie_that_is_not_the_task_is_left_alone`; six single-line mutations each fail one of
 them.
 
+**Amended 2026-12-23 (ADR-0459).** Point 4 reports a task only if the model has not yet read how it
+ended in a `TaskOutput` or `TaskStop` result.
+
 ## ADR-0192: a skill that fits is delivered whole — paging and the seeded skeleton are the shape of a body that cannot
 
 **Status:** Accepted (2026-09-18)
@@ -29654,3 +29657,39 @@ The proof. `tests/test_project_check_evidence.py`: real files and a real shell, 
 fifteen turns above and those that must not pay; what the user saves meanwhile; the forms a command may and
 may not have; a check that outlasts the time limit or every wait, one that is already out of date when it
 ends, and one during which messages come. Of its 117 tests of whole turns, 85 fail without this change.
+
+## ADR-0459: the end of a background command is told to the model once
+
+Status: accepted. 2026-12-23. Amends ADR-0191, point 4.
+
+Context. An idle door (the terminal's prompt, the server's beat) reports each background command that
+exited and was not reported yet, and that report starts a turn. Only the report itself marked a command as
+reported. So when the model had waited for it with `TaskOutput` and read its exit code, or had killed it
+with `TaskStop`, the door still said that it had exited, and a whole turn ran for no news. A command that
+outlasted the shell tool's time limit always went that way, because its result tells the model to wait for
+it with `TaskOutput` (ADR-0236). Measured with a scripted model behind the real server: a message, a
+background command, a wait for it and "done" took 2 turns and 4 model calls. A real model may also take the
+notice for something left to do, and do it again.
+
+Decision. A result that says how a command ended is its report, once the model has answered it. At each reply
+that says or does something, the loop looks at the results before it. A `TaskOutput` result that says
+completed or killed, and a `TaskStop` result that says stopped, mark their command as reported. The mark is
+saved with the reply. In the measured case that leaves 1 turn and 3 model calls.
+- Until the model has answered, the end is still news. When the provider fails first, the door reports it. So
+  it does when every reply was empty or was thrown away as a repetition (ADR-0018).
+- A result whose text a compaction cut out before the model read it (ADR-0083) reports nothing. Its `data`
+  still says how the command ended, but the model never saw that.
+- `lost` is no end. Where there is no bash, the harness records the exit code itself, and a look can fall
+  between the exit and the record. The door looks again later, and has the code then.
+- A command nobody asked about, or that was still running when asked, is reported as before. "Background
+  the suite, end the turn, the harness notifies" is unchanged.
+
+What it costs. Nothing starts a turn after such a command any more. A framework that counted on that extra
+turn has to arm a wake-up.
+
+Not done. A result that a compaction folds into its summary before the model's next reply is not seen, so its
+command is reported once more. A wake-up that the model armed for the same command still fires.
+
+The proof. `tests/test_background_end_told_once.py`, with a real shell, on both turn paths and behind the
+real server. Of its 39 tests of whole turns, 24 fail without this change. The others hold what must
+still be reported.
