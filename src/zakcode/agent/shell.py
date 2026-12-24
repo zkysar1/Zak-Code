@@ -46,6 +46,8 @@ class Step(NamedTuple):
     writes: tuple[str, ...] = ()
     #: The text of its here-document or here-string.
     reads: str = ""
+    #: What stands in front of it, by name: ``env`` and ``timeout`` for ``env X=1 timeout 60 a``.
+    fronts: tuple[str, ...] = ()
 
     @property
     def proven(self) -> bool:
@@ -105,6 +107,8 @@ _SUBSTITUTIONS = ("$(", "<(", ">(")
 
 _POWERSHELLS = frozenset({"powershell", "pwsh"})
 SHELLS = _POWERSHELLS | {"bash", "dash", "ksh", "sh", "zsh"}
+#: Other programs that run what they read when they are given no script.
+_READERS = frozenset({"node", "py", "python", "python3", "ruby"})
 #: PowerShell's options whose value is the next word. ``-ep`` and ``-Exec`` are one of them.
 _POWERSHELL_VALUES = re.compile(r"-(?:config|cus|e|if|inp|o|psc|set|w)\w*|-version")
 #: Behind these the shell runs nothing more.
@@ -393,7 +397,13 @@ def _pipe(pending: _Pieces) -> list[Step]:
     while _next_is(pending, "|", "|&"):
         pending.popleft()
         pending.folder = folder  # each stage is a shell of its own
-        found = _now(found, "hidden") + _command(pending)
+        given, found = found, _command(pending)
+        if len(given) == len(found) == 1:
+            (program, *files), words = given[0].words, found[0].words
+            runs = _name(words[0]) in _READERS or _runs_what_it_reads(words)
+            if runs and _name(program) == "cat" and len(files) == 1:  # as in `bash < a.sh`
+                found = [found[0]._replace(words=words + files)]
+        found = _now(given, "hidden") + found
         pending.folder = folder
     return _open(found) if turned else found
 
@@ -427,7 +437,7 @@ def _command(pending: _Pieces) -> list[Step]:
             found = _open(_compound(pending))
             pending.folder = folder
             return found
-    words, writes = behind_the_front(given["word"]), tuple(given["output"])
+    (fronts, words), writes = _front(given["word"]), tuple(given["output"])
     if not words:  # an assignment ends as what it is assigned did, and `> file` empties the file
         return [*_open(inner), Step([":"], "proven", pending.folder, writes)] if writes else inner
     script = "".join(given["script"][-1:])
@@ -439,7 +449,7 @@ def _command(pending: _Pieces) -> list[Step]:
             if re.fullmatch(r"-\w*c", option):  # `bash -lc "a; b"`
                 found = run_by_a_shell(words[: i + 1], words[i + 1], pending.folder)
                 return _open(inner) + _writing(found, writes)
-    step = Step(words + given["input"], "proven", pending.folder, writes, script)
+    step = Step(words + given["input"], "proven", pending.folder, writes, script, tuple(fronts))
     found = [*_open(inner), step]
     if script and _runs_what_it_reads(words):
         # Nobody knows whether PowerShell reads it.
@@ -542,19 +552,26 @@ def _compound(pending: _Pieces) -> list[Step]:
 
 def behind_the_front(words: list[str]) -> list[str]:
     """The command that ``words`` run, without what stands in front of it."""
+    return _front(words)[1]
+
+
+def _front(words: list[str]) -> tuple[list[str], list[str]]:
+    """The names of what stands in front of the command that ``words`` run, and that command."""
+    fronts = []
     while words:
         names = [_name(word) for word in words[:2]]
         front = " ".join(names) if " ".join(names) in _FRONTS else names[0]
         if _ASSIGNMENT.fullmatch(words[0]):
             words = words[1:]
         elif front in _FRONTS and " ".join([front, *words[1:2]]) not in _NO_FRONTS:
+            fronts.append(front)
             words = words[len(front.split()) :]
             while words and words[0].startswith("-"):
                 words = words[2 if words[0] in _FRONTS[front] else 1 :]
             words = words[1:] if front == "timeout" else words  # how long
         else:
             break
-    return words
+    return fronts, words
 
 
 def _name(word: str) -> str:

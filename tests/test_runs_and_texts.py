@@ -70,7 +70,7 @@ class _Turn:
         self.asked: list[str] = []
 
     def good(self, mark: str = "a") -> str:
-        return f"open({str(self.log)!r}, 'a').write({mark!r})\n"
+        return f"open({self.log.as_posix()!r}, 'a').write({mark!r})\n"
 
     def quiet(self, mark: str = "a") -> str:
         """A script that fails without a word."""

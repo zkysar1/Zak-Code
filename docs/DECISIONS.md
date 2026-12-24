@@ -69,7 +69,6 @@ Format: each ADR has Context, Decision, Consequences, and Status.
 - **Consequences:** Parallelism and rigor at scale; requires disciplined scoping and
   verification so parallel work stays coherent.
 
-
 ## ADR-0007 — Reabsorb the provider package into the core (one src tree)
 
 - **Status:** Accepted (2026-06-10)
@@ -93,7 +92,6 @@ Format: each ADR has Context, Decision, Consequences, and Status.
   fully supported as `zakcode.providers.*` modules. If an external consumer ever
   materializes, re-extraction is mechanical — the modules stay pydantic-only by enforced
   contract, so the boundary survives the merge.
-
 
 ## ADR-0008 — Hierarchical task-network planning in the cognitive core
 
@@ -1604,6 +1602,7 @@ prompt only 4,096 of answer room on an alias with no declared output cap.
   shutdown stays immediate. The digest turn is visible in the transcript, deliberately — a
   receipt that appeared with no prompt anyone could point at would read as the machine
   talking to itself.
+
 ## ADR-0040: A miss is a fact about one path; a challenge is a request to re-measure; a typo is not an unknown command
 
 - **Status:** Accepted (shipped, 2026-08-27). Three field transcripts from one afternoon on
@@ -1748,6 +1747,7 @@ trade the CLI already makes, and strictly better than a conversation that can no
 be spoken to. A session already past the window is not rescued retroactively (the
 summarize call would overflow too); it needs a fresh session, which the Talk surface
 provides.
+
 ## ADR-0044: A claim about what something IS, or how many there are, needs a tool call behind it
 
 - **Status:** Accepted (shipped, 2026-08-27). Two field answers from the same afternoon, each
@@ -5409,6 +5409,7 @@ and a flag serving two semantics cannot be put in lockstep with one of them with
 silently changing the other's consumers. The fix belongs where the two diverge, which is
 the renderer. *Styling a recovery as `ok`* — that walks straight back into 2026-08-25,
 where a degraded turn was visually indistinguishable from a clean one.
+
 ## ADR-0123: A search that ran and found nothing is an empty result, not a failure
 
 **Status.** Accepted (2026-09-10).
@@ -5562,6 +5563,7 @@ ADR-0116 measured. *An entropy threshold alone* — a 22-character camelCase ide
 digit scores close to a token; the explicit shape rules are testable and their false
 positives are enumerable. *Refusing to read files named like credentials* — the model has
 legitimate reasons to check a token's expiry, and the skill in the field did exactly that.
+
 ## ADR-0126: A skill that names a host that does not exist is refused at write time
 
 **Status.** Accepted (2026-09-10).
@@ -6873,7 +6875,6 @@ WRONG box, never corroborated against the host the notes name. The worker machin
 there. A negative conclusion from one signal — asserted while writing the guardrails about exactly
 that — cost this ADR its confirming evidence for most of a campaign.
 
-
 ## ADR-0147: Three micro-tasks are the only instrument here with enough precision to see an engine change
 
 The suite's binary metric is saturated. Three model generations now pass essentially everything:
@@ -7122,7 +7123,6 @@ are **not in the bench's 25 at all** — `echo` 297, `use_skill` 208, `read` 33,
 skills are enabled there. A deny-list computed against the bench registry does not even *describe*
 the deployment's tool surface, let alone prune it correctly. The same population caveat as ADR-0146 applies:
 ~48% of the corpus is pytest residue, so these counts support the existence claims made and no rate.
-
 
 ## ADR-0150: Most of the variance this bench measures is the sampler's, not the engine's
 
@@ -7885,6 +7885,7 @@ cheaply. Recorded here so the claim is not later cited as though it were measure
 P3 (FIRST still loses to FULL, direction only — the one prediction where the magnitude was
 deliberately not predicted) is confirmed. P2 (NAMES collapses by less on the smaller catalogue) came
 in at 35.9 against 37.6, but the intervals overlap heavily and it is not claimed.
+
 ## ADR-0156: zakcode on a 35b local model matched Claude Code on Opus 5, 3/3, on the three tasks built to discriminate
 
 ADR-0151 found the suite saturated for both agents and prescribed harder tasks; its addendum records
@@ -8661,7 +8662,6 @@ Shortlisting is a cost lever within a 5-point margin at N=420 (third addendum) a
 lever. Rewriting by the model is retired. The next question for small models is end-to-end — task
 outcomes under a shortlisted catalogue — and it is pre-registered before it runs.
 
-
 ## ADR-0159
 
 **`ZAKCODE_HOME` re-roots the terminal client's session store and its transcript projection — the
@@ -9036,7 +9036,6 @@ letter is kept and the data are stated beside it.)
    file) follows as hardening; L4–L6 wait for tasks whose contract lives in tests or in other convention files.
 3. **Wall time on the shared pod is not a per-run measurement.** Report medians, and separate driver from pod
    with interleaved controls; a single slow run is a stall until proven otherwise.
-
 
 ## ADR-0164: a turn-1 workspace survey in the prompt — review lever L2, measured
 
@@ -10542,6 +10541,7 @@ costs exactly 12 calls with the elision note in the ninth slice and both ends of
 present; a fold whose join exceeds the budget runs in packed groups, pass by pass, each call under
 the budget; a never-shrinking summarizer ends in the clamped last fold after exactly `n + 2n + 1`
 calls; unit tests pin the packer and the clamp.
+
 ## ADR-0184: closed plan steps fold out of the model's working memory — a row per run, carrying its ids — and the fold is round-trip-safe under the full-replace
 
 **Status.** Accepted (2026-09-17).
@@ -10624,7 +10624,6 @@ long-running served session: 40 identical resends in 6 hours, 21% of its turns. 
 equals the last one the model sent, the hidden done steps still come back, with no event and no
 advisory: the model already had that receipt. A worked step resent that way is still advanced
 (ADR-0202). Pinned in `tests/test_plan_unchanged.py`.
-
 
 ## ADR-0185: the transcript reads at a glance — the operator's line and the tool line stay bright, every receipt opens with its outcome and names its tool, body text wraps at a reading width, and inline markdown renders what models write
 
@@ -10719,7 +10718,6 @@ bold-italic span; a longer delimiter that fails to close no longer stops a short
 from being tried at the same position. The web client's Fetch receipt says `no output`
 for an empty fetch, as the terminal does. Regression test:
 `test_code_shaped_text_survives_the_emphasis_parser`.
-
 
 ## ADR-0186: the transcript's chrome is grey by colour index, log records are transcript lines, and the operator's line is orange at the root of the turn
 
@@ -27556,7 +27554,6 @@ by one of them: each sabotage was applied to the source with the tests green bef
 red, was restored byte for byte and left them green. The stand-in agents and loop stubs of six other
 test files take the new keyword.
 
-
 ## ADR-0433: a message waiting for the loop ends a TaskOutput wait
 
 Status: accepted. 2026-12-02. Builds on ADR-0051 (a say reaches a running turn at an iteration
@@ -27635,7 +27632,6 @@ turn through the interrupt file when the ending opens: that stops the work the w
 the ending would run as a later turn, where a message read at a boundary arrives inside the
 conversation that has the context for the stop. Reading the say slot inside `TaskOutput`: a second copy
 of the question the boundary asks, which would drift from it.
-
 
 ## ADR-0434: the card-billed pool account is seated only while the month's ledger can be vouched for
 
@@ -28816,7 +28812,6 @@ reported by then. That a call that failed, stalled or was cancelled before its f
 That a session already saved with a `null` price loads: nothing here repairs one. That a price in litellm's
 own map is finite: only the reply's `response_cost` is read through `_coerce_cost`.
 
-
 ## ADR-0446: the run's cap ends a turn a client posted to /chat or /chat/stream
 
 Status: accepted. 2026-12-10. Amends ADR-0039 (the cap) and follows ADR-0327 (a chat turn's own Stop) and
@@ -29576,67 +29571,86 @@ premise now pin the answer.
 
 ## ADR-0460: a run counts if the shell made it, and a green suite if something says it was green
 
-Status: accepted. 2026-12-23. Amends ADR-0139 (whose exit status it is), ADR-0136 and ADR-0140.
+Status: accepted. 2026-12-24. Amends ADR-0455 (which runs a command proves), ADR-0139 (whose exit status it
+is), ADR-0136 and ADR-0140.
 
 Context. The gate for written scripts lets a turn end once each script, or a test suite, has run without
-an error. It read that off the command with `shlex`, which knows neither a line end, a `;` that touches a
-word, a subshell, a here-document nor what stands in front of a command. That went wrong both ways.
+an error. ADR-0455 made it read a command statement by statement, and the harness never runs a script a
+second time since. Which program a statement runs was still read off its words. That went wrong both ways.
 - What ran nothing counted as a run. `chmod +x ./a.sh`, `cat ./a.py`, `bash -n a.sh`, `python -m
   py_compile a.py` and `pytest --collect-only` each let a script that fails, or a red suite, end
   `completed`. So did writing a README that says `setup && pytest`.
 - A red suite counted as green behind `; echo done`, a new line, `|| true`, `&` and `> out.txt; tail
   out.txt`. ADR-0139 reads the text of a piped run, and took `;` for safe. But the exit status of `pytest;
   echo done` is that of `echo`.
-- What ran was not seen, so the harness ran it again: `PYTHONPATH=. python a.py`, `timeout 60 pytest`,
-  `(cd app && ./a.sh)`, `bash -c '...'`, a comment line or `set -e` above the run. `npx jest` was not seen
-  either, and `node a.test.js` cannot stand in for it: the turn ended `recipe_stalled` on a green suite.
+- What ran was not seen: `nice python a.py`, `(cd app && ./a.sh)`, `timeout 60 pytest`, `npx jest`. The model
+  was asked about a run that had worked, and the turn ended `recipe_stalled`. A suite was run again by its
+  file, and `node a.test.js` cannot stand in for `npx jest`.
 
-Measured. Of 125 commands around a script or a suite, held against a real shell, 78 ran it and 41 of those
-were not seen, while 37 of the 47 that did not run it counted. In whole turns, 13 of 23 spellings of a red
-suite ended `completed`, and 27 of 38 spellings of a good run were run twice. With the real mocha, jest,
-vitest, ava, rspec, `node --test` and `bun test`, 10 of 10 turns with a green suite ended `recipe_stalled`.
+Measured with ADR-0455 in place. Of 125 commands around a script or a suite, held against a real shell, 78 ran
+it and 31 of those were not seen, while 37 of the 47 that did not run it counted. In whole turns, 13 of 23
+spellings of a red suite ended `completed`, and 19 of 38 spellings of a good run ended `recipe_stalled`. With
+the real mocha, jest, vitest, ava, rspec, `node --test` and `bun test`, 10 of 10 turns with a green suite did.
 
 Decision. `agent/shell.py` reads a command line as the shell does: which commands it is made of, and which
 of them its exit status speaks for. One it speaks for is proven: it has run and has ended with 0 when the
 line has. `a && b` speaks for both, a list for its last entry (behind `set -e` for each), a pipe for its
 last stage, `a || b` for neither, `a &` for nothing. `a || exit 1` still speaks for `a`.
 - A script counts if a proven command runs it, whatever stands in front. One that is only named, checked,
-  or handed to a program that is known to do something else with it does not (`uv run mypy a.py`). Behind a
-  program that nobody knows, as in `strace ./a.sh`, it counts where it did before.
+  or handed to a program that is known to do something else with it does not (`uv run mypy a.py`). It counts
+  where it did before if the command hides its own exit status (`./a.sh | tail`), or behind a program or an
+  option that nobody knows (`strace ./a.sh`).
 - A suite counts if every run of it in the command is proven, and none says that it tested nothing: no test
   was found, or each was skipped. Otherwise its text decides, as ADR-0139 has it for pipes. It has to say
-  that tests passed, and must not say that one failed, that the run was stopped, or how many tests passed
-  without how many files did. The text of unittest, `node --test`, `bun test`, ava, rspec and mocha is now
-  read too.
+  that tests passed, and must not say that one failed, that the run was stopped or that its tests cover too
+  little. It is read by the whole lines that the runners print, so the name of a test is no verdict. Those of
+  unittest, `node --test`, `bun test`, ava, rspec, mocha, cargo and Go are read now too.
+- What a command cuts off such a text may be what went wrong. So it matters how much of the text is left:
+  - All of it, as in `npm test; echo done`, or behind a `| tail -20` that shows fewer lines: its summary
+    counts.
+  - Its end, as in `npx jest | tail -8`: its summary counts if the text begins above it, and for jest and
+    vitest only if the line that counts the files is there too. Those of ava, cargo and Go do not count
+    then. They speak for a part of the run, or leave what went wrong to a line far above.
+  - Anything else, as behind `| head` and `| grep passed`: a summary counts where it did before and nowhere
+    else. That holds for shorter ends too, so `npm test | tail -4` is still enough for a green suite.
+- Of an output of more than 30,000 characters the gate gets the start only. That cannot say that nothing was
+  tested: one package of several may have no tests.
 - A test file that a hidden suite run names no longer counts by itself. Nor does one whose tests the command
   left out (`jest a.test.js -t name`). One whose tests skip themselves does.
-- A command that only started, in the background, has shown nothing yet. It counts where it did before, and
-  ADR-0455 judges it by its end.
+- A suite in the background is judged once it has ended, by its exit code and by the output it has then.
+  While it runs, and if nobody saw it end, it counts where it did before. A script that still runs counts, as
+  ADR-0455 has it: it may be a server.
 - What a here-document holds writes no script, unless a shell reads it or it goes into a script.
-- The commands that a shell is given are read like the rest: with `-c`, behind `<<<` or in a
-  here-document (`bash <<'EOF'`), and behind `bash -e` as behind `set -e`. So is what PowerShell is given.
+- The commands that a shell is given are read like the rest: with `-c`, behind `<<<`, in a here-document
+  (`bash <<'EOF'`) or by `cat a.sh |`, and behind `bash -e` as behind `set -e`. So is what PowerShell is given.
+  A script that failed in there has run, so the harness does not run it again.
 
-With this, 1 of the 78 runs is not seen and none of the 47 others counts. No red suite of the 23 ends
-`completed`, and 13 of the 38 good runs are still run twice. With the real runners, the 10 green suites end
+With this, each of the 78 runs is seen and none of the 47 others counts. No red suite of the 23 ends
+`completed`, and 10 of the 38 good runs end `recipe_stalled`. With the real runners, the 10 green suites end
 `completed` at once, and none of 16 commands does that ran a red suite, tested nothing or only listed the
-tests. The gate's limits, its attempts and its permissions are as they were.
+tests. Seen through 36,660 command lines, what the runners print at a red end never counts where it did not
+before. The gate's limits, its attempts and its permissions are as they were.
 
 What it costs. Where the exit status is hidden and the text shows no verdict (`pytest > out.txt; echo
-done`, Go's summary behind a `;`, `jest | tail -4`), a green suite no longer counts and the harness runs the
-script once. The same holds for a suite that skipped each of its tests. `make setup || pytest` did count, and
-one line of a test said so. It does not any more: where `make setup` succeeds, no test has run.
+done`), a green suite no longer counts, nor does one that skipped each of its tests. The harness then runs
+the script once. That cannot work for a test file of jest or vitest: the model is asked, and the turn ends
+`recipe_stalled` if it has nothing to add. `make setup || pytest` did count, and one line of a test said so.
+It does not any more: where `make setup` succeeds, no test has run.
 
-Not done. A script that hides its own exit status, as in `python a.py | tail` or `./a.sh || true`, counts
-where it did before, also when it failed. The gate cannot ask about it yet, and running it again would
-repeat what it did. ADR-0455 brings that question. The 13 that are still run twice are such ones too, or
-hide behind a loop, a condition, a glob, a variable, `xargs python` or `eval`. A pipe can still cut off what
-tells a red run: `cargo test | head` before its last part, `pytest | tail -1` after an interrupt. An rspec
-run that `timeout` ends sums up as if it had finished.
+Not done.
+- Where a cut text counted before, it can still hide what went wrong. `| tail -1` and `| grep passed` do that
+  to a pytest run that was stopped or whose tests cover too little, `npm test | tail -4` to a jest suite with
+  a file that did not load, and `cargo test | head` to its last part.
+- A runner whose tests end the process with 0 has passed, as far as its exit status goes. So has a text in
+  which the code under test prints a runner's own summary line.
+- A script that hides its own exit status counts where it did before, also when it failed. Where it did not,
+  as in a loop, a condition, a glob, a variable, `eval` or on an earlier line, the model is asked once. Of
+  the 38 good runs, the 3 in which no word names the script (`python *.py`, `xargs python`) still run twice.
 
 The proof. `tests/test_what_a_command_runs.py`. The reading is held against bash: 120 random lines, each
-with every way its commands can end, and 66 commands around a real script. What the runners print was
-captured from them. Whole turns run on both turn paths, with real files. 277 of its 522 tests fail on the
-gate before this change.
+with every way its commands can end, and 76 commands around a real script. What the runners print was
+captured from them. Whole turns run on both turn paths, with real files. 80 of those 158 turns end
+otherwise on the gate before this change.
 
 ## ADR-0461: a run counts for one text of one script, and the files tell which
 
