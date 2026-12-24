@@ -945,10 +945,18 @@ _ENDED_WELL = frozenset({"ended with exit code 0", "ended without an error"})
 def _says_it_worked(text: str, base: str) -> bool:
     """Whether a line of ``text`` reads ``<script> worked: <what shows it>``, however marked up.
 
-    A full stop will do for the colon: models write it now and then.
+    A full stop will do for the colon, and so will the full-width marks: models write them now and
+    then. A line in a code block or behind ``>`` is quoted, from a file say, and the words of the
+    question are the harness's own: neither is the model's statement.
     """
-    said = rf"[\s>-]*(?:\S*/)?{re.escape(base)} worked[:.] *\S"
-    return any(re.match(said, re.sub(r"[*`]", "", line)) for line in text.splitlines())
+    said = rf"[\s-]*(?:\S*/)?{re.escape(base)} worked *[:.：。] *(?!and then what shows it)\S"
+    fenced = False
+    for line in text.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif not fenced and re.match(said, re.sub(r"[*`]", "", line)):
+            return True
+    return False
 
 
 class RecipeCursor:

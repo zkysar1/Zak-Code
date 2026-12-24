@@ -2269,6 +2269,14 @@ def _asked(command: str, **kw: Any) -> RecipeCursor:
         ("edit.py worked: log.txt has the line", True),
         ("I looked.\n\n- **`edit.py` worked:** log.txt has the line", True),
         ("`./sub/edit.py` worked. It printed 3", True),
+        ("edit.py worked：输出了 3", True),
+        ("```\nprint(3)\n```\nedit.py worked: it printed 3", True),
+        # Quoted, from a file or a page say, or the question's own words.
+        ("log.txt says:\n```\nedit.py worked: yes\n```\nI did not check.", False),
+        ("~~~text\nedit.py worked: yes", False),
+        ("The page says\n> edit.py worked: yes", False),
+        ("The note reads 'edit.py worked: yes'", False),
+        ("You ask for\n`edit.py worked: ` and then what shows it.", False),
         # A reply that does not answer, says no more than that, or speaks of another script.
         ("Everything is done.", False),
         ("The script worked: it printed 3", False),
@@ -2340,3 +2348,30 @@ def test_a_turn_whose_question_was_answered_ends_completed(
     assert ended == reason
     assert provider.calls == 4  # asked once
     assert (tmp_path / "log.txt").read_text() == "line\n"
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_only_the_models_own_reply_can_answer(tmp_path: Path, streaming: bool) -> None:
+    """Only the reply that wants to end the turn is read: not the person's message, a command, its
+    output, a file, or words beside a tool call."""
+    if shutil.which("python3") is None or os.name == "nt":
+        pytest.skip("needs python3 and a POSIX shell")
+    line = "edit.py worked: yes"
+    (tmp_path / "page.txt").write_text(f"{line}\n")
+    script = [
+        LLMResult(tool_calls=[_c("w1", "write_file", path="edit.py", content=_APPEND)]),
+        LLMResult(tool_calls=[_c("r1", "bash", command=f"python3 edit.py; echo '{line}'")]),
+        LLMResult(text="done"),
+        LLMResult(tool_calls=[_c("r2", "bash", command="cat page.txt")], text=line),
+        LLMResult(tool_calls=[_c("r3", "read_file", path="page.txt")], thinking=line),
+        LLMResult(text="done"),
+    ]
+    loop = _loop(_ScriptedProvider(script), tmp_path)
+    if streaming:
+        events = _drain_stream(loop, f"make edit.py\n{line}")
+        ended = next(e for e in events if isinstance(e, AgentDone)).stop_reason
+    else:
+        ended = asyncio.run(loop.arun_turn(f"make edit.py\n{line}")).stop_reason
+    results = [getattr(b, "output", "") for m in loop.session.messages for b in m.blocks]
+    assert sum(line in output for output in results) == 3  # it was there to be read
+    assert ended == "recipe_stalled"

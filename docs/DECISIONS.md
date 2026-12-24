@@ -29529,7 +29529,9 @@ a correct reply. That ending shows as "stopped", and a turn-end hook that knows 
 normal end treats the lap as a stall. So the nudge now also names the answer: a line
 `<script> worked: <what shows it>` (`take_answer`, `_says_it_worked`). It settles a script only if the model
 was asked about it since its last run, the last command that may have run it ended without an error,
-and the turn demands no exact output. Any other reply leaves the script unverified and the turn ends
+and the turn demands no exact output. Only the reply that wants to end the turn is read, never a tool's
+output, a file or a person's message; in it a code block or a `>` line is a quotation and does not
+count. Any other reply leaves the script unverified and the turn ends
 `recipe_stalled` as before, so a model that ignores the question gains nothing. A tool call alone is no
 answer: it does not say what the model saw. What it costs: a model that states the line falsely, after
 a command that hides the script's failure, ends `completed`.
