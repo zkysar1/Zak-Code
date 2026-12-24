@@ -29597,9 +29597,48 @@ before, so a model that ignores the question gains nothing. A tool call alone is
 not say what the model saw. What it costs: a model that states the line falsely, after a command that
 hides the script's failure, ends `completed`.
 
-Not done. A script run through another script that does not name it (`tool.sh` that calls `tool.py`,
-when only `tool.sh` stands in the command) is still not seen as run. The harness may then run it, once
-instead of three times.
+Amended 2026-12-24, third: a new name is no new text, and a program may be where only the command looks.
+- `mv`, `cp` and `touch` counted as a write. So a script that had run was run again by the harness under
+  its new name, or after a `touch`. What is known about a script now goes with its text (`_copies`,
+  `_take_over`): that it ran, that a run proved it, that it failed. With `mv` the old name is gone. This
+  holds only if the source is a script of this turn and the command changes neither file otherwise. If the
+  exit status does not say that the copy was made (`mv a.py b.py || true`) and the target is another
+  script of this turn, the model is asked.
+- The proof that an attempt never started looks for its program where the harness looks. It proves
+  nothing where the command sets `PATH`, or runs commands from a file or a text itself
+  (`. .venv/bin/activate`, `eval`): the program may have been found there, and the script may have ended
+  with 127 on its own. The model is asked.
+
+How often a script runs in all, by the model's command and by the harness, if the model then only says that
+it is done. Whole turns with a scripted model, a real shell and a script that marks each run, the same on
+both loops; a script that passes / one that fails.
+
+| The model's command | before this record | with the first two amendments | now, with ADR-0460 |
+| --- | --- | --- | --- |
+| `python3 a.py` | 1 / 4 | 1 / 1 | 1 / 1 |
+| `echo y\|python3 a.py`, `cd .&&python3 a.py`, `[ -f a.py ]&&python3 a.py` | 2 / 4 | 2 / 2 | 1 / 1 |
+| `cat <(python3 a.py)` | 2 / 4 | 2 / 2 | 1 / 1 |
+| `python3 a.py`, then `mv a.py b.py`, `cp a.py b.py` or `touch a.py` | 2 / 4 | 2 / 2 | 1 / 1 |
+| `python3 a.py && mv a.py b.py`, and with `cp` | 2 / 4 | 2 / 1 | 1 / 1 |
+| `export PATH=…; prog a.py`, `. .venv/bin/activate && prog a.py`; the failing script ends with 127 and prints the shell's words | 2 / 4 | 1 / 2 | 1 / 1 |
+| `bash <<E` or `sh -s <<E` that holds `python3 a.py` | 1 / 4 | 1 / 2 | 1 / 1 |
+
+These forms stay open, on both loops: the harness runs a script once more that has run.
+
+| The command, which does not name `a.sh` | passes / fails |
+| --- | --- |
+| `bash tool.sh`, an older script that calls `a.sh` | 2 / 2 |
+| the same, `tool.sh` written in the turn too: if `a.sh` fails, so does `tool.sh`, and that is asked about | 2 / 1 |
+| `make x`, with an older `Makefile` | 2 / 2 |
+| `while read f; do bash $f; done < list` and `xargs -n 1 bash < list`, with an older `list` | 2 / 2 |
+| `for f in {a,b}.sh; do bash $f; done` | 2 / 2 |
+| `bash a.sh && cat a.sh > c.sh`, and with `sed`: the copy counts as a new script | 2 / 1 |
+
+What it costs. A script that acts on its own name or folder is not run under the new one. After
+`touch`, a script that failed is still one that failed.
+
+Not done. What a file held before the command is not read, so the runs of the second table are not seen. The
+harness runs such a script once, where one that fails used to be run three times.
 
 The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last
 line and on the first; the nudge for a script that ran; attempts that provably never started and

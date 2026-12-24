@@ -27,12 +27,14 @@ from __future__ import annotations
 import fnmatch
 import importlib.util
 import os
+import posixpath
 import re
 import shlex
 import shutil
 import sys
 from collections.abc import Callable, Collection, Iterable, Iterator
 from functools import cache
+from typing import NamedTuple
 
 from zakcode.agent.shell import (
     SHELLS,
@@ -439,10 +441,12 @@ _STARTS = re.compile(
     r"|runpy|(?:%x|\bqx)[({\[/]|command::new|processbuilder",
     re.IGNORECASE,
 )
-#: and what stands there for an interpreter: ``[sys.executable, "a.py"]``.
+#: and what stands there for an interpreter: ``[sys.executable, "a.py"]``, but not where that only
+#: checks a file: ``[sys.executable, "-m", "py_compile", "a.py"]``.
 _ITS_OWN = re.compile(
-    r"sys\.executable|\bexecPath\b|\brunpy\b|(?<!\.)\bexec(?:file)?\((?![\s\"'`)])"
-    r"|\b(?:fork|Worker)\((?!\))"
+    r"sys\.executable(?!\W+m\W+(?:ast|compileall|pip|py_compile|tabnanny)\b)"
+    r"|\bexecPath\b(?!\W+(?:c|check)\b)|\brunpy\b|(?<!\.)\bexec(?:file)?\((?![\s\"'`)])"
+    r"|\bfork\((?!\))|\bnew\s+Worker\("
 )
 #: A line in such a text that only prints.
 _PRINTS = re.compile(r"\s*(?:console\.\w+|print|puts|say)\b")
@@ -596,6 +600,8 @@ def _never_started(statements: list[str], base: str, output: str, exit_code: int
         return False
     if {"|", "||", "&"} & set(_tokenize(statements[-1])):
         return False
+    if _LOOKS_ELSEWHERE.search("\n".join(statements)):
+        return False  # the program may be where the harness does not look
     head = tries[0][0].strip("'\"")
     if ("/" in head and not os.path.isabs(head)) or shutil.which(head) is not None:
         return False
@@ -607,6 +613,11 @@ def _never_started(statements: list[str], base: str, output: str, exit_code: int
     )
 
 
+#: What changes where a shell looks for programs: a ``PATH`` of its own, and a file or a text whose
+#: commands the shell runs itself, ``. .venv/bin/activate``.
+_LOOKS_ELSEWHERE = re.compile(
+    r"\bPATH\+?=|(?:^|[;&|({]|\b(?:do|else|if|then)\b)[ \t]*(?:\.|source|eval|hash)\s", re.MULTILINE
+)
 #: What :func:`zakcode.background.output_tail` puts above the end of a long output.
 _LEFT_OUT = re.compile(r"\[\.\.\. \d+ earlier chars omitted;")
 #: Words of a shell or an interpreter that did not find what it should start.
@@ -1423,6 +1434,54 @@ def _written_in(command: str) -> list[str]:
     return [t.strip().strip("'\"") for t in targets if t.strip()]
 
 
+class _Copy(NamedTuple):
+    """A file that a command makes with the text of another one: ``cp a.py b.py``, and with ``mv``
+    the other one is gone. ``touch a.py`` leaves ``a.py`` the text it has."""
+
+    source: str
+    moved: bool
+    #: Whether that has happened when the command ended without an error.
+    proven: bool
+    #: Whether the folder is known that a relative path starts in.
+    placed: bool
+
+
+def _copies(command: str, written: list[str]) -> dict[str, _Copy]:
+    """Those of the ``written`` paths (:func:`_shell_write_targets`) that only get the text of one
+    other file, which the command does not write itself."""
+    found: dict[str, _Copy] = {}
+    folder, known = "", True
+    for step in steps(command):
+        program = _program(step.words[0])
+        given = [word for word in step.words[1:] if not word.startswith("-")]
+        if program in ("cd", "pushd"):
+            known = known and len(given) == 1 and set("$`~").isdisjoint(given[0])
+            folder = posixpath.join(folder, *given) if known else ""
+        elif program == "touch":
+            found |= {
+                path: _Copy(posixpath.join(folder, path), False, step.proven, known)
+                for path in given
+            }
+        elif program in ("cp", "mv") and len(given) == 2:
+            source = posixpath.join(folder, given[0])
+            found[given[1]] = _Copy(source, program == "mv", step.proven, known)
+    once = {path for path in found if written.count(path) == 1}
+    changed = {_basename_any(path) for path in written if path not in once}
+    return {
+        path: copy
+        for path, copy in found.items()
+        if path in once and _basename_any(copy.source) not in changed
+    }
+
+
+def _same_file(one: str, other: str) -> bool:
+    """Whether two paths can name one file, where a relative one may start in any folder."""
+    one, other = (posixpath.normpath(path.replace("\\", "/")) for path in (one, other))
+    longer, shorter = sorted((one, other), key=len, reverse=True)
+    rooted = longer.startswith("/") or longer[1:2] == ":"
+    return one == other or (rooted and longer.endswith(f"/{shorter}"))
+
+
 def _is_runnable_target(path: str) -> bool:
     """The runnable test of :func:`_runnable_path`, reusable for a path with no tool result."""
     if _basename_any(path).lower() in _NOT_RUNNABLE_BASENAMES:
@@ -1750,7 +1809,10 @@ class RecipeCursor:
                 # Writes are handled BEFORE the run credit below, so a command that writes AND
                 # runs in one line (`cat > f.py <<EOF … EOF && python f.py`) arms and then
                 # verifies, in that order.
-                for written in _shell_write_targets(command):
+                targets = _shell_write_targets(command)
+                copies = _copies(command, targets)
+                copied: dict[str, _Copy] = {}
+                for written in targets:
                     if not _is_runnable_target(written):
                         continue
                     # A target that still holds a shell expansion (`"$S/x.sh"`, `$(pwd)/x.py`, a
@@ -1760,8 +1822,15 @@ class RecipeCursor:
                     # ADR-0140's own safe direction for a write it cannot follow.
                     if "$" in written or "`" in written:
                         continue
-                    self.wrote_runnable = True
                     base = os.path.basename(written)
+                    copy = copies.get(written)
+                    if copy and any(_same_file(copy.source, path) for path in self.written_paths):
+                        if _basename_any(copy.source) == base:
+                            continue  # `touch a.py`, `cp a.py old/`: the text is known
+                        # In doubt whether it was copied, a file of this turn owes its own run.
+                        proven = copy.placed and (copy.proven or base not in self._targets)
+                        copied[base] = copy._replace(proven=proven)
+                    self.wrote_runnable = True
                     self._targets.add(base)
                     self._abs_targets.append(written)
                     self._forget_runs(base)  # a fresh write must be re-verified
@@ -1785,8 +1854,27 @@ class RecipeCursor:
                     # Answered before the command ended: judged when the turn wants to (ADR-0455).
                     first = executed - ran_before
                     self._background[str(data.get("task_id"))] = (command, executed, first)
-                    continue
-                self._credit(command, executed, output, cut=cut)
+                else:
+                    self._credit(command, executed, output, cut=cut)
+                for base, copy in copied.items():
+                    self._take_over(base, copy)
+
+    def _take_over(self, base: str, copy: _Copy) -> None:
+        """A script was copied or moved to ``base``: its text is not new, so what is known about it
+        still holds. A script that ran under its old name is not run again under the new one."""
+        old = _basename_any(copy.source)
+        if old in self._verified and copy.proven:
+            self._verified.add(base)
+        if old in self._ran:
+            self._ran[base] = self._ran[old]
+        if old in self._failed:
+            self._failed.add(base)
+        for task_id, (command, executed, first) in self._background.items():
+            if old in executed:
+                self._background[task_id] = (command, executed | {base}, first)
+        if copy.moved and copy.proven:  # there is no such file any more
+            self._targets.discard(old)
+            self._abs_targets = [p for p in self._abs_targets if os.path.basename(p) != old]
 
     def _note_runs(self, command: str, result: ToolResultBlock) -> set[str]:
         """Mark the written scripts a command may have run, however it ended; return them.
