@@ -29580,6 +29580,23 @@ is one that may have run, and the model is asked about it. That costs a question
 nothing with it ends `recipe_stalled` where the turn used to end `completed`. An older script is run
 only once the older rule counts each newer one; else the model is asked to run it.
 
+Amended 2026-12-24, second: an answered question ends the turn `completed`. The nudge tells the model
+to check the result where a second run would repeat a change, but the gate could not take that for an
+answer. Played with two real models, 50 of 60 turns whose script had worked ended `recipe_stalled`
+under a correct reply. That ending shows as "stopped", and a turn-end hook that knows only `completed`
+as a normal end treats the lap as a stall. So the nudge now also names the answer: a line `<script>
+worked: yes, <what shows it>` (`take_answer`, `_says_it_worked`). It settles a script only if the
+model was asked about it since its last run, its text as it now is has not failed, the last command
+that may have run it ended without an error, and the turn demands no exact output. Only the reply that
+wants to end the turn is read, never a tool's output, a file or a person's message; in it a code
+block, a quotation, a comment or a `<think>` span does not count, and neither does a line without the
+`yes`: `worked: no, ...` is a report of a failure. A failure stands until a run proves the script or
+it is written again: a later command that ends well may only have looked at it, as a linter or a
+`find` does. Any other reply leaves the script unverified and the turn ends `recipe_stalled` as
+before, so a model that ignores the question gains nothing. A tool call alone is no answer: it does
+not say what the model saw. What it costs: a model that states the line falsely, after a command that
+hides the script's failure, ends `completed`.
+
 Not done. A script run through another script that does not name it (`tool.sh` that calls `tool.py`,
 when only `tool.sh` stands in the command) is still not seen as run. The harness may then run it, once
 instead of three times.

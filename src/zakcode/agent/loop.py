@@ -10884,6 +10884,7 @@ class AgentLoop:
                 # Recipe gate: a create-and-run turn may not end until the written file
                 # has actually been run successfully. Nudge the model to verify; give up
                 # gracefully (recipe_stalled) once the attempt cap is hit.
+                cursor.take_answer(result.text or "")
                 if cursor.needs_verification():
                     if not cursor.can_nudge():
                         # ADR-0244: the give-up is a turn end like any other, so a TURN_END hook
@@ -13107,6 +13108,7 @@ class AgentLoop:
                     # A full answer passes the floor to the loop (ADR-0421): see the buffered twin.
                     if continued_answer or len(assistant_text.strip()) > _LOOP_PROSE_CAP:
                         self._loop_floor = True
+                    cursor.take_answer(assistant_text or "")
                     if cursor.needs_verification():
                         if not cursor.can_nudge():
                             # ADR-0244 — see the buffered twin.
