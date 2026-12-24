@@ -29933,8 +29933,9 @@ last stage, `a || b` for neither, `a &` for nothing. `a || exit 1` still speaks 
   - a pipe into a shell, into `xargs` or `find -exec`, or into a loop that runs what it reads, and what runs
     only for its text (`diff <(./a.sh) want`);
   - a script, a `Makefile`, a git hook or a `package.json` that the command writes and runs, whether by a
-    here-document or by `echo`, and a text in Python, Node or Perl that starts programs and names a shell
-    or `./a.sh`. The script's name may stand lines away from the start: `s = "a.sh"`, then `run(["bash", s])`.
+    here-document or by `echo`, and a text in Python, Node, Ruby and the like that starts programs and
+    names a shell, `./a.sh` or its own interpreter (`[sys.executable, "a.py"]`). The script's name may stand
+    lines away from the start: `s = "a.sh"`, then `run(["bash", s])`. An import is no start.
   A program that is known to do something else with a script still runs none: `ls *.sh | xargs wc -l`. Nor does
   a README that names one, next to a script that is run.
 - The rule from before ADR-0455 still bounds the harness, as that record was amended: what it took for run the

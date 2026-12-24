@@ -668,6 +668,11 @@ def test_a_script_counts_if_the_shell_ran_it(command: str, ran: str, tmp_path: P
         ("cat > b.py <<E\nsubprocess.run(\n    ['bash', 'a.sh'],\n)\nE\nblack b.py", False),
         ("node - <<E\nconst s = './a.sh';\nrequire('child_process').spawnSync(s);\nE", True),
         ("perl - <<E\nmy $s = './a.sh';\nsystem($s);\nE", True),
+        ("cat > b.rb <<'E'\nputs %x(bash a.sh)\nE\nruby b.rb", True),
+        ("cat > b.pl <<'E'\nmy $x = qx(bash a.sh);\nE\nperl b.pl", True),
+        ('cat > b.go <<E\nexec.Command("bash", "a.sh").Run()\nE\ngo run b.go', True),
+        ('cat > b.rs <<E\nCommand::new("bash").arg("a.sh").status();\nE\nrust-script b.rs', True),
+        ('cat > B.java <<E\nnew ProcessBuilder("bash", "a.sh").start();\nE\njava B.java', True),
         ("bash <<'E'\ns=./a.sh\nx=$($s)\nE", True),
         ("cat > b <<'E'\nf() { x=$(bash \"$1\"); }\nf a.sh\nE\nbash b", True),
     ],
@@ -680,6 +685,34 @@ def test_a_script_may_have_run_where_no_word_says_so(command: str, may: bool) ->
     ended = _after(command)
     assert ended.verified is False
     assert ended.unrun_target() is None or not may
+
+
+@pytest.mark.parametrize("way", ["{0} - <<'E'\n{1}\nE", "cat > go <<'E'\n{1}\nE\n{0} go"])
+@pytest.mark.parametrize(
+    ("text", "may"),
+    [
+        ("subprocess.run([sys.executable, 'a.py'])", True),
+        ("cmd = [sys.executable, str(HERE / 'a.py')]\nsubprocess.check_call(cmd)", True),
+        ("os.system(f'{sys.executable} a.py')", True),
+        ("exec(open('a.py').read())", True),
+        ("runpy.run_path('a.py')", True),
+        ("require('child_process').spawnSync(process.execPath, ['a.js'])", True),
+        ("const { fork } = require('child_process');\nfork('a.js');", True),
+        ("new Worker('a.js');", True),
+        ("print('see a.py')\nsubprocess.run([sys.executable, 'b.py'])", False),
+        ("text = open('a.py').read()  # to make it executable\nsubprocess.run(['ls'])", False),
+        ("subprocess.run(['ls'])\npid = os.fork()\ntext = open('a.py').read()", False),
+        ("text = open('./a.py').read()\nprint('%x' % len(text))", False),
+        ("const s = readFileSync('a.js', 'utf8');\nconst found = /x+/.exec(s);", False),
+        ("const { exec } = require('child_process');\nexec('ls a.js');", False),
+    ],
+)
+def test_a_driver_may_start_a_script_without_a_word_for_the_interpreter(
+    way: str, text: str, may: bool
+) -> None:
+    script = "a.js" if "a.js" in text else "a.py"
+    command = way.format("node" if script == "a.js" else "python3", text)
+    assert _after(command, wrote=script).unrun_target() == (None if may else script)
 
 
 def _after(

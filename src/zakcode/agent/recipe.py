@@ -433,9 +433,16 @@ def _names(words: Iterable[str]) -> set[str]:
     return {name for word in words for name in _NAMES.findall(_IN_BRACES.sub(r"$\1", word))}
 
 
-#: What a text in Python, Node or Perl holds that starts programs.
+#: What a text in Python, Node, Ruby, Rust and so on holds that starts programs,
 _STARTS = re.compile(
-    r"subprocess|\bsystem\b|popen|exec|spawn|\b(?:call|check_\w+|run)\(", re.IGNORECASE
+    r"subprocess|child_process|popen|exec|spawn|\bsystem\b|\b(?:call|check_\w+|run|worker)\("
+    r"|runpy|(?:%x|\bqx)[({\[/]|command::new|processbuilder",
+    re.IGNORECASE,
+)
+#: and what stands there for an interpreter: ``[sys.executable, "a.py"]``.
+_ITS_OWN = re.compile(
+    r"sys\.executable|\bexecPath\b|\brunpy\b|(?<!\.)\bexec(?:file)?\((?![\s\"'`)])"
+    r"|\b(?:fork|Worker)\((?!\))"
 )
 #: A line in such a text that only prints.
 _PRINTS = re.compile(r"\s*(?:console\.\w+|print|puts|say)\b")
@@ -449,8 +456,8 @@ def _started_in(text: str) -> set[str]:
         return set()
     lines = [line for line in text.splitlines() if _STARTS.search(line) or not _PRINTS.match(line)]
     names = _names(lines)
-    starts = any("./" in line for line in lines) or not _INTERPRETERS.isdisjoint(names)
-    return names if starts else set()
+    starts = any("./" in line or _ITS_OWN.search(line) for line in lines)
+    return names if starts or not _INTERPRETERS.isdisjoint(names) else set()
 
 
 def _in_full(names: set[str]) -> set[str]:
