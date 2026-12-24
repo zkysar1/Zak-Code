@@ -87,6 +87,28 @@ _SEGMENT_SEPARATORS = {"&&", "||", ";", "|", "&", "\n"}
 #: Shells: a head that runs a script given to it as a file. ``-n`` makes it only check syntax,
 #: so the file is a target of the check, not of a run.
 _SHELL_INTERPRETERS = {"bash", "sh", "zsh", "pwsh", "powershell"}
+#: Python modules run as ``python -m <module>`` that only LOOK at a script (compile it,
+#: type-check it, syntax-check it) and never execute the file they are given. A ``-m`` whose
+#: module is NOT here (``coverage``, ``cProfile``, ``trace``, ``pdb``, ``runpy``, ...) runs
+#: the file behind it and must not blank the plain tokens.
+_LOOK_ONLY_MODULES = {
+    "py_compile",
+    "compileall",
+    "mypy",
+    "pylint",
+    "flake8",
+    "pycodestyle",
+    "pydocstyle",
+    "pyflakes",
+    "bandit",
+    "ruff",
+    "black",
+    "isort",
+    "yapf",
+    "autopep8",
+    "autoflake",
+    "pyupgrade",
+}
 #: Windows executable suffixes stripped from a command's head before the interpreter check,
 #: so a Windows invocation (``python.exe x.py``, ``node.cmd x.js``, and the very common
 #: ``sys.executable`` form) is recognized as a real run — not just the bare ``python``/``py``.
@@ -451,6 +473,78 @@ def _unwrapped(seg: list[str]) -> list[str]:
     return seg
 
 
+def _plain_tokens(body: list[str], head: str) -> list[str]:
+    """The tokens of ``body`` that a successful (exit-0) run of them EXECUTES.
+
+    Only the interpreter's OWN options — the leading run of words that begin with ``-``
+    or ``+``, before the first non-option word — can make a command a look rather than a
+    run. Behind the script's name, ``-c``/``-m``/``-n`` are the SCRIPT's arguments (a
+    config file, a mode flag), not the interpreter's, so a good run like
+    ``python3 edit.py -c config.yaml`` keeps its tokens.
+
+    * ``-m <module>``: only a module in :data:`_LOOK_ONLY_MODULES` (a checker that
+      compiles or type-checks but never runs the file) blanks the plain tokens. A module
+      that RUNS the file behind it (``coverage run``, ``cProfile``, ``trace``, ``pdb``,
+      ``runpy``) does not.
+    * ``-c <snippet>``: the snippet runs code; the tokens after it are its arguments, not
+      executed scripts — blanked.
+    * A shell given ``-n`` (in any position among its own options, including ``-nx``,
+      ``-xn``, and ``-o noexec``) only checks syntax — blanked.
+    """
+    if not body:
+        return []
+    # Split the interpreter's own options (leading run of +/- words) from the rest.
+    at = 0
+    while at < len(body) and (body[at].startswith("-") or body[at].startswith("+")):
+        at += 1
+    options, rest = body[:at], body[at:]
+    # `-m` / `-c` are interpreter options only when they stand in the option run. The
+    # module name behind `-m` is NOT an option, so it stands in ``rest`` when `-m` is the
+    # last option (``python3 -m py_compile edit.py``); a value-taking option inside the
+    # run (``python3 -W x -m mypy edit.py``) keeps its value in ``options``. A glued form
+    # (``-mpy_compile``, ``-c'print(1)'``) is one token whose remainder is the module or
+    # the snippet.
+    for i, tok in enumerate(options):
+        t = tok.strip().strip("'\"")
+        if t == "-m" or (t.startswith("-m") and len(t) > 2):
+            if t == "-m":
+                if i + 1 < len(options):
+                    module = options[i + 1].strip().strip("'\"")
+                elif rest:
+                    module = rest[0].strip().strip("'\"")
+                else:
+                    module = ""
+            else:
+                module = t[2:]
+            if module.rsplit(".", 1)[-1].lower() in _LOOK_ONLY_MODULES:
+                return []
+        elif head in {"py", "python", "python2", "python3"} and (
+            t == "-c" or (t.startswith("-c") and len(t) > 2)
+        ):
+            return []
+    # Shell `-n` (or `-o noexec`) among the interpreter's own options: a value-taking
+    # option's value does not start with `-`, so the option run is walked token by token
+    # instead of by the split above.
+    if head in _SHELL_INTERPRETERS:
+        i = 0
+        while i < len(body):
+            t = body[i].strip().strip("'\"")
+            if t == "-n" or (
+                t.startswith("-") and len(t) > 2 and re.fullmatch(r"-[A-Za-z]*n[A-Za-z]*", t)
+            ):
+                return []
+            if t == "-o":
+                value = body[i + 1].strip().strip("'\"") if i + 1 < len(body) else ""
+                if value == "noexec":
+                    return []
+                i += 2
+                continue
+            if not t.startswith("-"):
+                break  # the script's name: everything behind it is the script's business
+            i += 1
+    return body
+
+
 def _executed_targets(command: str, targets: set[str], *, unwrap: bool = True) -> set[str]:
     """The subset of ``targets`` (basenames) that ``command`` actually *executes*.
 
@@ -499,40 +593,30 @@ def _executed_targets(command: str, targets: set[str], *, unwrap: bool = True) -
             # Reading the command as the gate reads it now: a command that merely LOOKS at a
             # script (compiles it, type-checks it, syntax-checks it, or runs a snippet that
             # ignores its name) is not a run of it, so it does not settle a failed run.
-            # A `-m` tool runs a MODULE, not a file: its bare arguments are not executed
-            # scripts. A `-c` snippet runs code; trailing tokens are its arguments. A shell
-            # given `-n` only checks syntax. None of them may credit a target that stands
+            # Only the interpreter's OWN options (before the first non-option word) make a
+            # command a look: behind the script's name, `-c`/`-m`/`-n` are the script's
+            # arguments, not the interpreter's. A `-m` tool that only LOOKS (a checker) runs
+            # a MODULE, not a file; a `-m` tool that RUNS the file (coverage, cProfile,
+            # trace, pdb, runpy) does not blank the tokens. A `-c` snippet runs code;
+            # trailing tokens are its arguments. A shell given `-n` (or `-nx`, `-xn`,
+            # `-o noexec`) only checks syntax. None of them may credit a target that stands
             # beside them; the module path and the import snippet above still do.
-            plain = body
-            if "-m" in [t.strip().strip("'\"") for t in body]:
-                plain = []
-            elif "-c" in [t.strip().strip("'\"") for t in body]:
-                plain = []
-            elif head in _SHELL_INTERPRETERS:
-                plain = []
-                skip = False
-                for tok in body:
-                    t = tok.strip().strip("'\"")
-                    if skip and not t.startswith("-"):
-                        skip = False
-                        continue
-                    if t == "-n":
-                        skip = True
-                        continue
-                    if t.startswith("-n") and len(t) > 2:
-                        continue
-                    plain.append(tok)
-            executed |= {b for tok in plain if (b := _basename_any(tok)) in targets}
-            # Direct execution: a ./x.py or .\x.py token counts where it can run. A segment
-            # that stands after `||` runs only when the left side failed, and a failed run
-            # verifies nothing, so it never proves a script ran.
             behind_or = _after_or(command, idx)
-            for tok in seg:
-                stripped = tok.strip().strip("'\"")
-                if stripped.startswith(("./", ".\\")) and not behind_or and (
-                    b := _basename_any(stripped)
-                ) in targets:
-                    executed.add(b)
+            if behind_or:
+                # The whole segment stands after `||`: it runs only when the left side
+                # failed, and a failed run verifies nothing. No token in it proves a run.
+                pass
+            else:
+                plain = _plain_tokens(body, head)
+                executed |= {b for tok in plain if (b := _basename_any(tok)) in targets}
+                # Direct execution: a ./x.py or .\x.py token counts where it can run.
+                for tok in seg:
+                    stripped = tok.strip().strip("'\"")
+                    if (
+                        stripped.startswith(("./", ".\\"))
+                        and (b := _basename_any(stripped)) in targets
+                    ):
+                        executed.add(b)
         else:
             executed |= {b for tok in body if (b := _basename_any(tok)) in targets}
             # Direct execution: a ./x.py or .\x.py token anywhere in the segment.

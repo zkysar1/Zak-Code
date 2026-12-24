@@ -2345,9 +2345,28 @@ def test_an_answer_does_not_settle_what_failed_or_must_print_or_was_not_asked() 
         ("true || ./edit.py", False),
         ("python3 -m compileall edit.py", False),
         ("python3 -c 'print(1)' edit.py", False),
+        # The glued and combined forms of the same looks: `-mpy_compile` is `-m py_compile`
+        # with the module glued to the flag; `-c'print(1)'` is `-c` with its snippet glued;
+        # `-o noexec` is bash's way of saying "check only"; `-nx`/`-xn` carry `n` inside a
+        # combined short option. None of them runs the script.
+        ("python3 -mpy_compile edit.py", False),
+        ("python3 -c'print(1)' edit.py", False),
+        ("bash -nx edit.sh", False),
+        ("bash -xn edit.sh", False),
+        ("bash -o noexec edit.sh", False),
         # The first proves it; the second writes it anew before a run that may be one.
         ("python3 edit.py", True),
         ("touch edit.py\nfor i in 1; do ./edit.py; done", True),
+        # A `-c` or `-m` BEHIND the script's name is the script's own argument (a config
+        # file, a mode flag), not the interpreter's: these are good runs that the old
+        # whole-line scan wrongly blanked. A `-m` module that RUNS the file (coverage,
+        # cProfile, trace, pdb) is a run too, not a look.
+        ("python3 edit.py -c config.yaml", True),
+        ("python3 edit.py -m fast", True),
+        ("python3 -m coverage run edit.py", True),
+        ("python3 -m cProfile edit.py", True),
+        ("python3 -m trace -t edit.py", True),
+        ("python3 -m pdb -c c edit.py", True),
     ],
 )
 @pytest.mark.parametrize("background", [False, True])
