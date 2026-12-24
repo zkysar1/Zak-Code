@@ -1772,6 +1772,20 @@ def test_a_script_that_a_here_document_ran_is_asked_about(
     assert "have not run it" not in said[0]
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_script_rewritten_after_its_run_gets_a_run_from_the_harness(
+    tmp_path: Path, streaming: bool
+) -> None:
+    """What the model ran was the old text, by the rule before ADR-0455 too."""
+    run = _python_or_skip()
+    write = _c("w1", "write_file", path="edit.py", content=_APPEND)
+    ran = _c("r1", "bash", command=run)
+    rewrite = _c("w2", "write_file", path="edit.py", content=_APPEND.replace("line", "new"))
+    reason, _ = _play(tmp_path, streaming, write, ran, rewrite)
+    assert reason == "completed"
+    assert (tmp_path / "log.txt").read_text() == "line\nnew\n"
+
+
 def test_the_harness_runs_no_script_that_it_did_not_run_before_adr_0455() -> None:
     """It runs the newest script that the older rule did not count, and none behind it."""
     cursor = RecipeCursor(enabled=True)
