@@ -78,6 +78,8 @@ _SUBSTITUTIONS = ("$(", "<(", ">(")
 
 _POWERSHELLS = frozenset({"powershell", "pwsh"})
 _SHELLS = _POWERSHELLS | {"bash", "dash", "ksh", "sh", "zsh"}
+#: Other programs that run what they read when they are given no script.
+_READERS = frozenset({"node", "py", "python", "python3", "ruby"})
 #: PowerShell's options whose value is the next word. ``-ep`` and ``-Exec`` are one of them.
 _POWERSHELL_VALUES = re.compile(r"-(?:config|cus|e|if|inp|o|psc|set|w)\w*|-version")
 #: Behind these the shell runs nothing more.
@@ -289,7 +291,13 @@ def _pipe(pending: _Pieces) -> list[Step]:
     found = _command(pending)
     while _next_is(pending, "|", "|&"):
         pending.popleft()
-        found = _unproven(found) + _command(pending)
+        given, found = found, _command(pending)
+        if len(given) == len(found) == 1:
+            (program, *files), words = given[0].words, found[0].words
+            runs = _name(words[0]) in _READERS or _runs_what_it_reads(words)
+            if runs and _name(program) == "cat" and len(files) == 1:  # as in `bash < a.sh`
+                found = [found[0]._replace(words=words + files)]
+        found = _unproven(given) + found
     return _unproven(found) if turned else found
 
 

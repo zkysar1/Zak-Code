@@ -24,6 +24,7 @@ import pytest
 
 from zakcode.agent.loop import AgentLoop
 from zakcode.agent.recipe import (
+    RecipeCursor,
     _executed_targets,
     _runs_test_suite,
     _shell_write_targets,
@@ -302,6 +303,12 @@ RUNS = [
     "chmod +x a.sh && ./a.sh",
     "yes | ./a.sh",
     "python3 < a.py",
+    "cat a.py | python3 -",
+    "cat a.py | python3 -u",
+    "cat a.sh | bash",
+    "cat ./a.sh | sh -s x > out.txt",
+    "nice bash +o history a.sh",
+    "bash --rcfile x -O extglob a.sh",
     "bash -s arg < a.sh > out.txt",
     "bash <<'E'\npython3 a.py\nE",
     "cat <<'A' | sh -e - <<-'B' && echo ok\n./gone.sh\nA\n\tpython3 a.py\n\techo done\n\tB",
@@ -322,6 +329,10 @@ RUNS_NOTHING = [
     "chmod +x ./a.py",
     "ls -l ./a.sh ./a.py",
     "cat ./a.py",
+    "cat ./a.sh | bash -n",
+    "cat ./a.sh gen.py | wc -l",
+    "cat a.py | python3 gen.py",
+    "cat ./a.sh | xargs echo",
     "head -3 ./a.py | grep -c x",
     "echo ./a.py python3 a.py",
     "echo 'python3 a.py; ./a.sh'",
@@ -436,8 +447,19 @@ def test_a_script_counts_if_the_shell_ran_it(command: str, ran: str, tmp_path: P
         "node -r ./setup.js a.sh",
         "node --import ./setup.js --env-file .env a.sh",
         "node --loader x --require ./setup.js a.sh",
+        "node --experimental-loader ./x.mjs a.sh",
+        "bun --preload ./setup.ts a.sh",
+        # It runs before the script does.
+        "node -r ./a.sh b.js",
+        "node --import x --import ./a.sh b.js",
         "tsx --tsconfig x.json a.sh",
         "deno run -A a.py",
+        "bun run a.sh",
+        "py -c 'import a'",
+        "cat a.py | py",
+        "cat a.py | python",
+        "cat a.sh | node -",
+        "cat a.sh | ruby",
         "sudo -u me ./a.sh",
         "/usr/bin/time -v ./a.sh",
         "timeout.exe 5 a.sh",
@@ -445,7 +467,10 @@ def test_a_script_counts_if_the_shell_ran_it(command: str, ran: str, tmp_path: P
 )
 def test_a_run_counts_by_its_words(command: str) -> None:
     assert _counted(command)
-    assert _counted(f"X=1 {command}")  # behind a front, where the words before ADR-0460 end
+    front = command.replace("cat a.py |", "cat a.py | nice").replace(
+        "cat a.sh |", "cat a.sh | nice"
+    )
+    assert _counted(f"nice {command}" if front == command else front)  # new with ADR-0460
 
 
 @pytest.mark.parametrize(
@@ -457,6 +482,14 @@ def test_a_run_counts_by_its_words(command: str) -> None:
         "uv run strace -f ./a.sh",
         "python -m viztracer --log_async a.py",
         "docker-compose run app ./a.sh",
+        "git bisect run ./a.sh",
+        # Nor is such an option: `x` is its value, or what runs.
+        "deno run --config x a.sh",
+        "deno run -c deno.json a.sh",
+        "ts-node -P x a.sh",
+        "bash --init-file x a.sh",
+        "python -m coverage run --source x a.py",
+        "python -m pdb -c continue a.py",
     ],
 )
 def test_a_program_that_is_not_known_may_have_run_the_script(command: str) -> None:
@@ -474,7 +507,20 @@ def test_a_program_that_is_not_known_may_have_run_the_script(command: str) -> No
         "python3 -m pytest --collect-only a.py",
         "pytest --collect-only a.py",
         "node --check a.sh",
+        "node -c a.sh",
         "ruby -wc a.sh",
+        "ruby -c a.sh",
+        "git bisect start -- ./a.sh",
+        # The first script runs, and is given the second.
+        "deno run --config x b.ts a.sh",
+        "python -u -X dev b.py a.py",
+        "node server a.sh --port",
+        "python3 --x=1 y a.py",
+        "cat ./a.py | python3 b.py",
+        # What runs is not the script.
+        "cat ./a.sh | sed 1d | bash",
+        "sort ./a.sh | bash",
+        "python -c 'print(1)' -x a.py",
         "deno lint a.py",
         "bun build a.py",
         "git add ./a.py ./a.sh",
@@ -521,6 +567,8 @@ def test_a_run_that_hides_its_own_status_counts_as_before(command: str) -> None:
         "nice python3 a.py | tail",
         "(python3 a.py) || true",
         "cd sub\npython3 a.py\necho done",
+        "nice python3 --x y a.py",
+        "cat a.sh b.sh | bash",
     ],
 )
 def test_no_run_that_hides_its_own_status_is_new(command: str) -> None:
@@ -624,6 +672,7 @@ def test_the_part_of_the_suite_that_ran_is_read_behind_a_front_too() -> None:
 
 
 GREEN, RED = "3 passed in 0.10s", "1 failed, 2 passed in 0.10s"
+BUN = " 1 pass\n 1 skip\n 0 fail"
 #: A front keeps the exit status, and so do these.
 SPEAKS = ["{}", "{} && echo ok", "cd . && {}", "ls; {}", "set -e\n{}\necho ok", "{} || exit 1"]
 HIDES = [
@@ -667,34 +716,79 @@ VERDICTS = {
     "unittest": ("Ran 2 tests in 0.000s\n\nOK", "Ran 3 tests in 0.001s\n\nFAILED (failures=1)"),
     "node, tap": ("# pass 2\n# fail 0\n# cancelled 0", "# pass 1\n# fail 1\n# cancelled 0"),
     "node, spec": ("ℹ pass 2\nℹ fail 0\nℹ cancelled 0", "ℹ pass 1\nℹ fail 1\nℹ cancelled 0"),
+    # a test that never ends
+    "node, open": ("# pass 2\n# fail 0\n# cancelled 0", "# pass 1\n# fail 0\n# cancelled 1"),
     "jest": (
         "Test Suites: 1 passed, 1 total\nTests:       1 passed, 1 total\nSnapshots:   0 total",
         "Test Suites: 1 failed, 1 passed, 2 total\nTests:       2 passed, 2 total",
     ),
     "vitest": (
-        " Test Files  1 passed (1)\n      Tests  1 passed (1)",
-        " Test Files  1 failed | 1 passed (2)\n      Tests  2 passed (2)",
+        " Test Files  1 passed (1)\n      Tests  1 passed (1)\n   Start at  22:48:08",
+        " Test Files  1 failed | 1 passed (2)\n      Tests  2 passed (2)\n   Start at  22:48:08",
+    ),
+    "vitest, late": (
+        " Test Files  1 passed (1)\n      Tests  1 passed (1)\n Type Errors  no errors\n"
+        "   Start at  22:48:08",
+        " Test Files  1 passed (1)\n      Tests  1 passed (1)\n     Errors  1 error\n"
+        "   Start at  22:48:08",
     ),
     "mocha": ("  2 passing (2ms)\n", "  1 passing (4ms)\n  1 failing\n\n  1) sum\n       takes:"),
     "ava": ("  2 tests passed", "  1 test failed"),
     "ava, uncaught": ("  1 test passed", "  2 tests passed\n  1 uncaught exception"),
+    # a file that ended too early
+    "ava, exit": (
+        "  ✘ No tests found in b.test.mjs\n  ✔ a › adds\n  ─\n\n  1 test passed",
+        "  ✘ Exiting due to process.exit() when running b.test.mjs\n  ─\n\n  1 test passed",
+    ),
+    "ava, crash": ("  ─\n\n  1 test passed", "  × b.mjs exited due to SIGSEGV\n\n  1 test passed"),
+    "ava, tap": ("1..2\n# tests 2\n# pass 2\n# fail 0\n", "1..2\n# tests 2\n# pass 1\n# fail 1\n"),
     "cargo": ("test result: ok. 1 passed; 0 failed;", "test result: FAILED. 0 passed; 1 failed;"),
+    "cargo, crash": (
+        "test result: ok. 1 passed; 0 failed;\n\ntest result: ok. 0 passed; 0 failed;",
+        "test result: ok. 1 passed; 0 failed;\n\nerror: test failed, to rerun pass `--test b`",
+    ),
+    "cargo, to its end": (
+        "test result: ok. 1 passed; 0 failed;",
+        "test result: ok. 1 passed; 0 failed;\n\nerror: 2 targets failed:\n    `--test b`",
+    ),
+    "go": (
+        "ok  \tx\t0.003s\n?   \tx/c\t[no test files]",
+        "ok  \tx\t0.003s\nFAIL\tx/b\t0.002s\nFAIL",
+    ),
+    "go, broken": ("ok  \tx\t(cached)", "ok  \tx\t(cached)\nFAIL\tx/b [build failed]\nFAIL"),
     "bun": (" 1 pass\n 0 fail\n 1 expect() calls", " 2 pass\n 1 fail\n 3 expect() calls"),
     "rspec": ("2 examples, 0 failures", "4 examples, 1 failure"),
     # some were skipped
     "unittest, some": ("Ran 2 tests in 0.0s\n\nOK (skipped=1)", "Ran 2 tests\n\nFAILED (errors=1)"),
     "mocha, some": ("  1 passing (2ms)\n  1 pending\n", "  1 passing\n  1 pending\n  1 failing\n"),
     "bun, some": (" 1 pass\n 1 skip\n 1 todo\n 0 fail", " 1 pass\n 1 skip\n 1 fail"),
+    # the tests cover too little: bun does not say so
+    "bun, coverage": (" 1 pass\n 0 fail\n", "File    | % Funcs | % Lines |\n\n 1 pass\n 0 fail\n"),
+    "node, coverage": (
+        "# pass 1\n# fail 0\n# cancelled 0\n# todo 0",
+        "# pass 1\n# fail 0\n# cancelled 0\n# todo 0\n"
+        "# Error: 66.67% function coverage does not meet threshold of 100%.",
+    ),
+    "jest, coverage": (
+        "Test Suites: 1 passed, 1 total\nTests:       1 passed, 1 total",
+        'Jest: Coverage for functions (50%) does not meet "global" threshold (100%)\n'
+        "Test Suites: 1 passed, 1 total\nTests:       1 passed, 1 total",
+    ),
+    "jest 29, coverage": (
+        "Test Suites: 1 passed, 1 total\nTests:       1 passed, 1 total",
+        'Jest: "global" coverage threshold for functions (100%) not met: 50%\n'
+        "Test Suites: 1 passed, 1 total\nTests:       1 passed, 1 total",
+    ),
+    "pytest, coverage": (
+        "3 passed in 0.10s",
+        "FAIL Required test coverage of 90% not reached. Total coverage: 50.00%\n3 passed in 0.10s",
+    ),
+    "coverage": (
+        "3 passed in 0.10s\nTOTAL    4    0   100%",
+        "3 passed in 0.10s\nTOTAL    4    2    50%\nCoverage failure: total of 50 is less than 90",
+    ),
     "rspec, some": ("2 examples, 0 failures, 1 pending", "3 examples, 1 failure, 1 pending"),
 }
-
-
-@pytest.mark.parametrize("runner", VERDICTS)
-def test_a_runners_own_summary_is_read(runner: str) -> None:
-    green, red = VERDICTS[runner]
-    assert _suite_run_is_green("npm test; echo done", f"...\n{green}\ndone")
-    assert not _suite_run_is_green("npm test; echo done", f"...\n{red}\ndone")
-    assert _suite_run_is_green("npm test", f"...\n{green}")
 
 
 #: What a runner prints that ends with 0 and has tested nothing.
@@ -716,6 +810,7 @@ NOTHING = {
     "mocha": "  0 passing (0ms)\n",
     "mocha, pending": "  0 passing (2ms)\n  2 pending\n",
     "ava": "  1 test skipped\n  1 test todo",
+    "ava, skipped": "  2 tests skipped",
     "ava, to do": "  2 tests todo",
     "rspec": "0 examples, 0 failures",
     "rspec, pending": "2 examples, 0 failures, 2 pending",
@@ -724,6 +819,231 @@ NOTHING = {
     "cargo": "test a ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored;",
     "bun": " 0 pass\n 1 skip\n 0 fail",
 }
+
+
+@pytest.mark.parametrize("runner", VERDICTS)
+def test_a_runners_own_summary_is_read(runner: str) -> None:
+    green, red = VERDICTS[runner]
+    assert _suite_run_is_green("npm test; echo done", f"...\n{green}\ndone")
+    assert not _suite_run_is_green("npm test; echo done", f"...\n{red}\ndone")
+    assert _suite_run_is_green("npm test", f"...\n{green}")
+
+
+#: What a test may be called, and what the program that it tests may print.
+TALK = [
+    *("retries after 3 failures", "it may fail 3 times", "1 failing case is kept", "0 pass so far"),
+    *("cancelled 2 orders", "2 unhandled rejections were logged", "5 tests failed before", "fail"),
+    *("KeyboardInterrupt is handled", "FAIL is printed", "FAILED (as it should)", "!!! stop !!!"),
+    *("the coverage does not meet the bar", "2 skipped rows", "no tests found in the archive"),
+    *("child exiting with code 0", "2 passing trains", "5 tests passed the exam", "Test Files 3"),
+    *("fail a.py", "pass 0 times", "1 test skipped it", "it stops with KeyboardInterrupt"),
+    *("then RSpec is shutting down", f"it prints {' stop ':!^80}", "the sign ✘ marks a stop"),
+    *("0 passing cars", "see (to show a full traceback on KeyboardInterrupt use it)"),
+]
+
+
+@pytest.mark.parametrize("runner", VERDICTS)
+def test_no_name_of_a_test_is_a_verdict(runner: str) -> None:
+    green, red = VERDICTS[runner]
+    for talk in TALK:
+        for command in ("npm test; echo done", "npm test 2>&1 | tail -99", "npx jest; echo done"):
+            for text, good in ((green, True), (red, False)):
+                shown = f"  ✔ {talk}\n    {talk}\n{talk}\n{text}\ndone"
+                assert _suite_run_is_green(command, shown) is good, (command, talk)
+
+
+def _told(text: str, behind: str) -> str:
+    """As where a test prints what another run said."""
+    return "\n".join(f"it said: {line}{behind}" for line in text.splitlines())
+
+
+@pytest.mark.parametrize("behind", ["", " so far"])
+@pytest.mark.parametrize("runner", VERDICTS)
+def test_a_summary_inside_of_a_line_is_none(runner: str, behind: str) -> None:
+    """But for what was read there before ADR-0460: `2 passed`, `1 failed` and `1 error`."""
+    green, red = VERDICTS[runner]
+    hidden = "npx jest; echo done"
+    before = re.search(r"\d passed", green) and not runner.startswith("cargo")
+    assert _suite_run_is_green(hidden, _told(green, behind)) is bool(before)
+    assert _suite_run_is_green(hidden, f"{_told(green, behind)}\n{green}\n")
+    if not re.search(r"[1-9] (?:failed|error)", red):
+        assert _suite_run_is_green(hidden, f"{_told(red, behind)}\n{green}\n")
+
+
+@pytest.mark.parametrize(
+    ("command", "text"),
+    [
+        ("npx jest | grep .", "Ran 2 tests in 0.0s\n\nOK"),
+        ("npx jest | grep .", "pass 2\nfail 0\ncancelled 0"),
+        ("npx jest | grep .", "2 pass\n0 fail"),
+        ("npx jest | grep .", "2 passing (2ms)\n\n"),
+        ("npx jest; echo done", "2 tests passed"),
+        ("npx jest; echo done", "pass 2\nfail 0"),
+    ],
+)
+def test_a_summary_of_which_one_line_is_told_is_none(command: str, text: str) -> None:
+    assert _suite_run_is_green(command, text)
+    assert not _suite_run_is_green(command, f"it said: {text}")
+    if "Ran" not in text:
+        assert not _suite_run_is_green(command, f"{text.rstrip()} so far\n\n")
+
+
+@pytest.mark.parametrize("runner", NOTHING)
+def test_a_line_that_tells_of_a_run_without_tests_is_none(runner: str) -> None:
+    for behind in ("", " so far"):
+        assert _suite_run_is_green("npm test", _told(NOTHING[runner], behind))
+
+
+@pytest.mark.parametrize(
+    "talk", [*TALK, "✘ marks a stop", "RSpec is shutting down", "KeyboardInterrupt"]
+)
+def test_a_suite_that_sums_up_in_words_of_its_own_counts_by_its_status(talk: str) -> None:
+    for text in (talk, f"checks 3 parts\n{talk}\nall is well"):
+        assert _suite_run_is_green("npm test", text)
+        assert not _suite_run_is_green("npm test; echo done", text)
+
+
+#: The whole text of red runs whose tests passed, as far as the runner counts them.
+RED_ENDS = {
+    "node": "TAP version 13\nok 1 - adds\nnot ok 2 - never ends\n1..2\n# tests 2\n# suites 0\n"
+    "# pass 1\n# fail 0\n# cancelled 1\n# skipped 0\n# todo 0\n# duration_ms 64.6",
+    "node, coverage": "TAP version 13\nok 1 - adds\n1..1\n# tests 1\n# suites 0\n# pass 1\n"
+    "# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 64.6\n"
+    "# Error: 66.67% function coverage does not meet threshold of 100%.",
+    "ava": "\n  ✘ Exiting due to process.exit() when running b.test.mjs\n\n  Error: Unexpected\n"
+    "\n  ✘ No tests found in b.test.mjs\n  ✔ a › adds\n  ─\n\n  1 test passed",
+    "ava, uncaught": "  ✔ a › adds\n  ─\n\n  1 test passed\n  1 uncaught exception",
+    "ava, tap": "ok 1 - a › adds\nnot ok 2 - b.mjs exited\n\n1..2\n# tests 2\n# pass 1\n# fail 1",
+    "vitest": "\n Test Files  2 passed (2)\n      Tests  2 passed (2)\n     Errors  1 error\n"
+    "   Start at  22:48:08\n   Duration  291ms",
+    "jest": "FAIL ./b.test.js\n\nTest Suites: 1 failed, 1 passed, 2 total\n"
+    "Tests:       1 passed, 1 total\nSnapshots:   0 total\nTime:        1.239 s",
+    "mocha": "  ✔ adds\n  1) takes\n\n  1 passing (4ms)\n  1 failing\n\n  1) takes:\n     Error",
+    "bun": "(fail) takes\n\n 1 pass\n 1 fail\n 1 error\nRan 2 tests across 2 files. [86.00ms]",
+    "unittest": "FAIL: test_b\n-----\nRan 2 tests in 0.001s\n\nFAILED (failures=1)",
+    "rspec": "Failures:\n\n  1) b\n\nFinished in 0.01 seconds\n2 examples, 1 failure",
+    "cargo": "running 1 test\ntest adds ... ok\n\ntest result: ok. 1 passed; 0 failed;\n\n"
+    "running 1 test\nerror: test failed, to rerun pass `--test b`\n\nCaused by:\n"
+    "  process didn't exit successfully: `b` (signal: 6, SIGABRT: process abort signal)",
+    "go": "ok  \tx/a\t0.003s\n--- FAIL: TestB (0.00s)\n    b_test.go:3: no\nFAIL\n"
+    "FAIL\tx/b\t0.002s\n?   \tx/c\t[no test files]\nFAIL",
+}
+
+
+@pytest.mark.parametrize("runner", RED_ENDS)
+def test_no_cut_makes_a_red_suite_green(runner: str) -> None:
+    lines = RED_ENDS[runner].splitlines()
+    shown = {f"tail -{n}": lines[-n:] for n in range(1, len(lines) + 9)}
+    shown |= {f"head -{n}": lines[:n] for n in range(1, len(lines) + 9)}
+    for word in ("pass", "est", "pass|fail"):
+        shown[f"grep -E '{word}'"] = [line for line in lines if re.search(word, line)]
+    for filtered, left in shown.items():
+        text = "\n".join([*left, "[exit code: 0]"])
+        assert not _suite_run_is_green(f"npx x-test 2>&1; npx jest 2>&1 | {filtered}", text)
+        assert not _suite_run_is_green(f"timeout 60 npm test 2>&1 | {filtered}", text), filtered
+
+
+AVA = "\n  ✔ b › takes\n  ✔ a › adds\n  ─\n\n  2 tests passed\n[exit code: 0]"
+CUTS = [
+    *("| tail -6", "| tail -c 200", "| tail -n +3", "| head -6", "> x; sed 1d x"),
+    *("| grep passed", "| grep -9 passed"),
+]
+
+
+@pytest.mark.parametrize("runner", ["npx ava", "npm test", "timeout 60 npm test"])
+def test_a_summary_that_leaves_something_open_counts_if_the_text_is_whole(runner: str) -> None:
+    """Of ava, cargo and Go, what went wrong may stand far away, or be cut away."""
+    go = "?   \tx/b\t[no test files]\nok  \tx\t0.003s\n\n\n\n\n[exit code: 0]"
+    for text in (AVA, go, go.replace("0.003s", "(cached)\tcoverage: 50.0% of statements")):
+        for whole in (
+            *("; echo done", "; exit 0", "; printf ok", "|| true", "|| :"),
+            *("| tee log", "| cat", "2>&1 | tail -7", "| head -n 9"),
+        ):
+            assert _suite_run_is_green(f"git log | tail -3; {runner} {whole}", text), whole
+        for cut in CUTS:
+            assert not _suite_run_is_green(f"{runner} {cut}", text), cut
+        assert not _suite_run_is_green(f"{runner}; echo done", text, cut=True)
+
+
+def test_the_last_part_of_a_cargo_run_is_enough_where_it_was() -> None:
+    """It tests the examples of the documentation, which are often none."""
+    line = "test result: ok. {} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
+    end = f"   Doc-tests x\n\nrunning 0 tests\n\n{line.format(0)}\n\n[exit code: 0]"
+    first = f"test adds ... ok\n\n{line.format(1)}\n\n     Running tests/b.rs\n[exit code: 0]"
+    for text in (end, first):
+        assert _suite_run_is_green("cargo test 2>&1 | tail -5", text)
+        assert not _suite_run_is_green("timeout 60 cargo test 2>&1 | tail -5", text)
+        red = f"{text}\nerror: 1 target failed:\n    `--test b`"
+        assert not _suite_run_is_green("cargo test --no-fail-fast 2>&1 | tail -9", red)
+    assert not _suite_run_is_green("cargo test; echo done", end)
+    assert not _suite_run_is_green("cargo test", end)
+
+
+def test_a_summary_counts_if_the_text_goes_to_its_end() -> None:
+    """What comes after it says that a run failed: node's tests cover too little, or another
+    package has none that passes."""
+    code = "[exit code: 0]"
+    for text in ("# pass 1\n# fail 0\n# cancelled 0", GREEN, "  2 passing (2ms)\n", BUN):
+        assert _suite_run_is_green("timeout 60 npm test 2>&1 | tail -3", f"x\n{text}\n{code}")
+        assert _suite_run_is_green("timeout 60 npm test 2>&1 | head -9", f"x\n{text}\n{code}")
+        assert not _suite_run_is_green("timeout 60 npm test 2>&1 | head -2", f"x\n{text}\n{code}")
+        assert not _suite_run_is_green("timeout 60 npm test 2>&1 | head", text)
+        assert not _suite_run_is_green("timeout 60 npm test; echo done", text, cut=True)
+    assert _suite_run_is_green("npm test 2>&1 | head -2", f"x\n{GREEN}\n{code}")  # as before
+
+
+@pytest.mark.parametrize(
+    ("command", "text", "green"),
+    [
+        ("python -m unittest 2>&1 | tail -4", "Ran 2 tests in 0.000s\n\nOK", True),
+        ("python -m unittest 2>&1 | tail -4", "Ran 2 tests in 0.000s\n\nFAILED (errors=1)", False),
+        ("npm test 2>&1 | tail -4", "a.py:3: KeyboardInterrupt\n1 passed in 3.68s", False),
+        ("npx mocha | Select-Object -Last 3", "  2 passing (2ms)\n\n", True),
+        ("npx mocha | Select-Object -Last 3", "  2 passing (2ms)\n  1 failing\n\n", False),
+        ("npm test", "0 examples, 0 failures\n", False),
+        ("npm test", "it said: ok  \tx\t0.003s\n?   \tx\t[no test files]\n", False),
+    ],
+)
+def test_the_line_ends_of_windows_are_read(command: str, text: str, green: bool) -> None:
+    written = ToolCall(id="w", name="write_file", arguments={"path": "lib.py"})
+    ran = ToolCall(id="b", name="bash", arguments={"command": command})
+    for shown in (text, text.replace("\n", "\r\n")):
+        cursor = RecipeCursor(enabled=True)
+        cursor.observe([written], [ToolResultBlock(tool_use_id="w", output="Wrote lib.py")])
+        cursor.observe([ran], [ToolResultBlock(tool_use_id="b", output=shown)])
+        assert bool(cursor.verified) is green
+
+
+@pytest.mark.parametrize(
+    "line", ["Tests:       2 passed, 2 total\nSnapshots:   0 total", "      Tests  2 passed (2)"]
+)
+def test_the_count_of_the_tests_alone_is_enough_where_it_was(line: str) -> None:
+    """`| tail -4` leaves no more of jest's summary, or of vitest's. A file that failed to load is
+    not on it, but `node a.test.js`, which the harness would run instead, cannot work."""
+    for command in ("npm test 2>&1 | tail -4", "cd x && yarn test | grep Tests"):
+        assert _suite_run_is_green(command, line)
+        assert not _suite_run_is_green(command, line.replace("2 passed", "1 failed, 1 passed"))
+    for command in (
+        "npx jest 2>&1 | tail -4",
+        "timeout 60 npm test | tail -4",
+        "npm test; echo ok",
+    ):
+        assert not _suite_run_is_green(command, line)
+    files = " Test Files  2 passed (2)"
+    assert _suite_run_is_green("npm test 2>&1 | grep Files", files)
+    assert not _suite_run_is_green("npx vitest run 2>&1 | grep Files", files)
+    # One of these counts is whole, the other is not.
+    both = f"{line}\n\nTest Suites: 1 passed, 1 total\nTests:       1 passed, 1 total"
+    assert not _suite_run_is_green("npx jest 2>&1 | tail -9", both)
+
+
+def test_the_start_of_a_long_text_does_not_say_that_nothing_was_tested() -> None:
+    start = "No tests found, exiting with code 0\n\n> b@1.0.0 test\n"
+    assert _suite_run_is_green("npm test", start, cut=True)
+    assert _executed_targets("npx jest a.py -t x", {"a.py"}, start, cut=True)
+    assert not _suite_run_is_green("npm test", start)
+    assert not _suite_run_is_green("npm test | cat", start, cut=True)
+    assert not _executed_targets("npx jest a.py -t x", {"a.py"}, start)
 
 
 @pytest.mark.parametrize("runner", NOTHING)
@@ -741,6 +1061,10 @@ def test_a_run_that_tested_nothing_is_no_green_suite(runner: str) -> None:
         "test result: ok. 1 passed; 0 failed;\nDoc-tests x\ntest result: ok. 0 passed; 0 failed;",
         "No tests found, exiting with code 0\n\nTests:       2 passed, 2 total",
         "Tests:       2 skipped, 2 total\n\nTests:       1 skipped, 1 passed, 2 total",
+        "  ✘ No tests found in b.test.mjs\n  ✔ a › adds\n  ─\n\n  1 test passed",
+        "not ok 1 - No tests found in b.test.mjs\nok 2 - a › adds\n\n# pass 1\n# fail 1",
+        "0 passing (0ms)\n\n  2 passing (1ms)",
+        "1..0\n# tests 0\n# pass 0\n# fail 0\n\n1..2\n# tests 2\n# pass 2\n# fail 0",
     ],
 )
 def test_one_part_of_a_run_with_no_test_does_not_undo_the_rest(text: str) -> None:
@@ -753,27 +1077,34 @@ def test_one_part_of_a_run_with_no_test_does_not_undo_the_rest(text: str) -> Non
         "Ran 3 tests in 0.001s",
         # These say on another line what failed, which was cut off.
         "  2 passing (2ms)",
+        "  2 passing (2ms)\n[exit code: 0]",
+        "  2 passing (2ms)\n  1 pending\n[exit code: 0]",
         "# pass 2",
+        "# pass 2\n# fail 0\n[exit code: 0]\n# cancelled 1",
         " 2 pass",
         "Tests:       2 passed, 2 total\nSnapshots:   0 total\nTime:        0.421 s",
         "      Tests  2 passed (2)\n   Start at  22:48:08",
         # Stopped, and summed up all the same.
         "!!!!!!!! KeyboardInterrupt !!!!!!!!\n/x/a.py:3: KeyboardInterrupt\n1 passed in 3.68s",
         "a.py:3: KeyboardInterrupt\n1 passed in 3.68s",
-        "!!!!!!!! stopping after 1 failures !!!!!!!!\n2 passed in 3.68s",
+        f"{' stopping after 1 failures ':!^80}\n2 passed in 3.68s",
         "  × Exiting due to SIGINT\n\n  2 tests were pending in a.test.mjs\n\n  1 test passed",
         "RSpec is shutting down and will print the summary report...\n2 examples, 0 failures",
         "ok  \tx\t0.003s\n--- FAIL: TestB (0.00s)\nFAIL\tx/bad\t0.003s",
         "FAIL src/b.test.js\n3 passed",
         # Another part of it was red.
         "# pass 2\n# fail 0\n\n# pass 1\n# fail 1",
+        "# pass 2\n# fail 0\n# cancelled 0\n\n# pass 1\n# fail 1\n# cancelled 0",
+        " 2 pass\n 0 fail\n\n 1 pass\n 1 fail",
+        "  2 tests passed\n\n  1 test passed\n  1 test failed",
         "2 examples, 0 failures\n\n4 examples, 1 failure",
         "Ran 2 tests in 0.000s\n\nOK\n\nFAILED (unexpected successes=1)",
         "FAILED tests/test_a.py::test_b - assert 0\n3 passed",
         "3 passed, 1 error in 0.10s",
         "3 passed in 0.10s\nErrors during collection",
         "3 passed in 0.10s\n\nno tests ran in 0.01s",
-        "!!!!!!!! _pytest.outcomes.Exit: enough !!!!!!!!\n2 passed in 3.68s",
+        f"{' _pytest.outcomes.Exit: enough ':!^80}\n2 passed in 3.68s",
+        "(to show a full traceback on KeyboardInterrupt use --full-trace)\n1 passed in 3.68s",
         "  2 tests passed\n  1 unhandled rejection",
     ],
 )
@@ -934,6 +1265,59 @@ def test_a_test_file_that_skips_its_only_test_can_be_finished(
     assert _turn(tmp_path, streaming, write, run) == ("completed", answers)
 
 
+@BOTH
+@pytest.mark.parametrize(
+    ("runner", "command", "ended"),
+    [
+        ("node", "bin/npm test 2>&1 | tail -12", "recipe_stalled"),
+        ("node", "timeout 20 bin/npm test 2>&1 | tail -6", "recipe_stalled"),
+        ("ava", "bin/npm test 2>&1 | tail -6", "recipe_stalled"),
+        ("ava", "bin/npm test 2>&1 | tail -20", "recipe_stalled"),
+        ("vitest", "timeout 20 bin/npm test 2>&1 | grep passed", "recipe_stalled"),
+    ],
+)
+def test_a_red_suite_whose_tests_passed_does_not_pass(
+    runner: str, command: str, ended: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _project(tmp_path, good=False, says=RED_ENDS[runner], runner="npm")
+    assert _turn(tmp_path, streaming, write, _bash(command))[0] == ended
+    assert _marks(tmp_path, "suite") == 1
+
+
+@BOTH
+@pytest.mark.parametrize("command", ["bin/npm test 2>&1 | tail -4", "bin/npm test | grep Tests:"])
+def test_a_green_jest_suite_is_enough_by_its_last_lines(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    """The harness would run the test file by itself, which cannot work, until the turn stalled."""
+    says = "Test Suites: 1 passed, 1 total\nTests:       2 passed, 2 total\nSnapshots:   0 total"
+    write = _project(tmp_path, good=True, says=f"{says}\nTime:        0.4 s\nDone.", runner="npm")
+    assert _turn(tmp_path, streaming, write, _bash(command)) == ("completed", 3)
+    assert (_marks(tmp_path, "suite"), _marks(tmp_path, "core")) == (1, 0)
+
+
+@BOTH
+@pytest.mark.parametrize("good", [True, False])
+def test_a_suite_with_a_long_text_ends_as_its_status_says(
+    good: bool, streaming: bool, tmp_path: Path
+) -> None:
+    """The gate is shown the start of it only, where the first package has no test."""
+    says = "No tests found, exiting with code 0\n" + "a line of the second package\n" * 2_000
+    write = _project(tmp_path, good=good, says=says, runner="npm")
+    stop, answers = _turn(tmp_path, streaming, write, _bash("bin/npm test"))
+    assert (stop, answers == 3) == ("completed" if good else "recipe_stalled", good)
+    assert (_marks(tmp_path, "suite"), _marks(tmp_path, "core") > 0) == (1, not good)
+
+
+@BOTH
+def test_a_failing_script_in_the_background_does_not_pass(streaming: bool, tmp_path: Path) -> None:
+    """That it started behind `X=1` shows nothing: the harness runs it, and sees it fail."""
+    write = _project(tmp_path, good=False)
+    start = _bash(f'X=1 "{sys.executable}" core.py', run_in_background=True)
+    assert _turn(tmp_path, streaming, write, start, ITS_END)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "core") > 1
+
+
 #: Waits for the background command that was just started.
 ITS_END = ToolCall(id="t", name="TaskOutput", arguments={"timeout": 60_000})
 
@@ -982,6 +1366,7 @@ def test_what_ran_in_the_background_is_not_run_again(
         "(cd . && X=1 {python} -u core.py)",
         "# the change\n{python} core.py",
         "echo go; env X=1 {python} core.py",
+        "bash <<'E'\n{python} core.py\nE",
     ],
 )
 def test_a_script_that_has_run_is_not_run_again(run: str, streaming: bool, tmp_path: Path) -> None:
