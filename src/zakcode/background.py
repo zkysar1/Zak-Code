@@ -59,6 +59,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from zakcode._subprocess import (
+    bash_argument,
     create_group_subprocess_exec,
     create_group_subprocess_shell,
     find_bash,
@@ -583,7 +584,7 @@ class BackgroundTasks:
                 "-c",
                 script,
                 "zakcode-task",
-                command,
+                bash_argument(command),
                 output_file.as_posix(),
                 exit_file.as_posix(),
                 bash,

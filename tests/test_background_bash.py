@@ -116,10 +116,10 @@ async def test_run_in_background_returns_at_once_with_an_id_and_an_output_file(
 
 
 @pytest.mark.parametrize("background", [False, True])
-async def test_a_command_of_two_lines_without_a_space_runs_both(
+async def test_a_command_of_several_lines_without_a_space_runs_whole(
     background: bool, tmp_path: Path
 ) -> None:
-    """In Git Bash on Windows it arrived in pieces, so none of it ran (``bash_argument``)."""
+    """In Git Bash on Windows it arrived in pieces: none of it ran, and nothing said so."""
     session, tasks = _tasks(tmp_path)
     work = tmp_path / "work"
     work.mkdir()

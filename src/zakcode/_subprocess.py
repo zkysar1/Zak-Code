@@ -365,6 +365,19 @@ def find_bash() -> str | None:
     return None
 
 
+def bash_argument(command: str) -> str:
+    """``command`` as the one argument of ``bash -c`` that it has to be.
+
+    On Windows a child gets one string and splits it itself. Python puts quotes around an argument
+    only if it holds a space or a tab, but Git Bash also splits at a line end. ``pwd\\nls`` arrived
+    as two arguments, and nothing of it ran (ADR-0191). A space in front gets the quotes, and means
+    nothing to a shell.
+    """
+    if sys.platform == "win32" and not {" ", "\t"} & set(command):
+        return f" {command}"
+    return command
+
+
 def resolve_executable(name: str) -> str:
     """Resolve a bare command name to a real absolute path, dodging the Windows app-exec stubs.
 

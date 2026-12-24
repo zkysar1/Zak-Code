@@ -11343,6 +11343,17 @@ them.
 **Amended 2026-12-23 (ADR-0459).** Point 4 reports a task only if the model has not yet read how it
 ended in a `TaskOutput` or `TaskStop` result.
 
+**Amended 2026-12-24 (on Windows a command arrives in one piece).** Point 3's wrapper gets the command
+as an argument. On Windows a child gets one string and splits it itself. Python puts quotes around an
+argument only if it holds a space or a tab, and Git Bash also splits at a line end. So a command of
+three lines without a space arrived as three arguments, and the wrapper took the second and the third
+for the files that it writes to. Seen on the Windows CI runner: no line of `:>one`, `pwd>&2` and
+`echo>two` ran, the tool reported no error, and two files with the names of the last two lines were
+left in the workspace. `bash_argument` puts a space in front of a command that holds none, which gets
+it the quotes and means nothing to a shell. Tests:
+`test_a_command_of_several_lines_without_a_space_runs_whole` in `tests/test_background_bash.py`, and
+two in `tests/test_proc.py`.
+
 ## ADR-0192: a skill that fits is delivered whole — paging and the seeded skeleton are the shape of a body that cannot
 
 **Status:** Accepted (2026-09-18)
