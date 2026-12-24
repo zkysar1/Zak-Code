@@ -450,7 +450,7 @@ def _executed_targets(
     What counts is a run that the exit status speaks for (:mod:`zakcode.agent.shell`) or that has
     lost its own, as in ``python x.py | tail``, whatever stands in front of it: ``PYTHONPATH=.
     timeout 60 python x.py``. A run that a later command follows does not: ``python x.py; ls``. For
-    the rest see :func:`_counts`.
+    the rest see :func:`_counts`. The gate asks this of each step; the tests ask it of a command.
     """
     return {
         base
@@ -1048,7 +1048,8 @@ def _shell_write_targets(command: str) -> list[str]:
     looked at on disk as well (ADR-0461).
 
     Returns raw tokens; the caller applies the SAME runnable test as :func:`_runnable_path`, so
-    ``pytest > out.log`` and ``echo x >> notes.md`` arm nothing.
+    ``pytest > out.log`` and ``echo x >> notes.md`` arm nothing. The gate asks this of each step;
+    the tests ask it of a command.
     """
     return [path for step in steps(command) for path, _ in _writes(step)]
 
@@ -1118,6 +1119,16 @@ def _may_be(name: str, path: str) -> bool:
     while any(re.search(r"^\.{0,2}$|[$`{*?~]", part) for part in parts[:-1]):
         parts = parts[1:]
     return known[-len(parts) :] == parts[-len(known) :]
+
+
+def _names_in(text: str, base: str) -> tuple[set[str], bool]:
+    """The names in ``text`` that end in the file name ``base``, and whether it fits a pattern
+    there. ``text`` may be long, and so may a word in it: a picture in base64."""
+    name = re.compile(rf".*{re.escape(base)}(?![\w.-])")
+    words = [word for word in re.split(r"[\s'\"=,;()<>|&]+", text) if base in word]
+    named = {m[0] for m in map(name.match, words) if m and _basename_any(m[0]) == base}
+    patterns = {_basename_any(word) for word in text.split() if "*" in word}
+    return named, any(fnmatch.fnmatch(base, pattern) for pattern in patterns)
 
 
 def _writes(step: Step) -> Iterator[tuple[str, str | None]]:
@@ -1522,6 +1533,7 @@ class RecipeCursor:
         words = [step.words for step, _ in found]
         folders = {folder for step, _ in found for folder in (step.folder, folder_behind(step))}
         before = self._now
+        in_line = functools.cache(functools.partial(_names_in, line))  # once for all its steps
         for step, ours in found:
             self._now += 1
             for path, source in _writes(step):
@@ -1529,7 +1541,7 @@ class RecipeCursor:
                 if folder is None and over:
                     folder = self._written_in(folders, path, text)
                 self._write(path, folder, source, text, sure=sure, ours=ours, over=over)
-            self._note_a_run(step, line, not over or _counts(step, output, cut=cut))
+            self._note_a_run(step, in_line)
         self._now += 1  # when it was over, or left to itself
         if not over:
             stands = "is in the background"
@@ -1567,9 +1579,9 @@ class RecipeCursor:
         for script in self._replaced:
             self._share(script)
 
-    def _note_a_run(self, step: Step, line: str, counts: bool) -> None:
-        """Mark the scripts that ``step`` runs or may run, and whether that ``counts``, or may do so
-        when it has ended. ``line`` is its command, with the text of the scripts that it runs."""
+    def _note_a_run(self, step: Step, in_line: Callable[[str], tuple[set[str], bool]]) -> None:
+        """Mark the scripts that ``step`` runs or may run. ``in_line`` asks :func:`_names_in` of its
+        command, with the text of the scripts that it runs."""
         tool = _tool(step.words)
         if _is_a_suite(step.words):
             self._tested_at = self._now
@@ -1588,13 +1600,13 @@ class RecipeCursor:
             )
             for script in meant:
                 script.ran_at = self._now
-                if len(meant) == 1 and counts and seen:
+                if len(meant) == 1 and seen:
                     script.runs.append(step)
                     script.surely_at = self._now
                 else:
                     script.doubt = True
         for script in self._scripts:
-            if script.ran_at != self._now and self._may_run(step, script, line):
+            if script.ran_at != self._now and self._may_run(step, script, in_line):
                 script.ran_at, script.doubt = self._now, True
 
     def _steps(
@@ -1904,21 +1916,22 @@ class RecipeCursor:
         another text and is older than the turn: ``[ -f a.py ] || cat > a.py <<E``."""
         return now is not None and says not in (None, now) and not self._is_new(path)
 
-    def _may_run(self, step: Step, script: _Script, line: str) -> bool:
+    def _may_run(
+        self, step: Step, script: _Script, in_line: Callable[[str], tuple[set[str], bool]]
+    ) -> bool:
         """Whether ``step`` may run ``script`` although it does not say so: in doubt, it does
         (ADR-0455).
 
         Any program that names it may, unless it is known to run nothing that it names. So may one
         that is named by a variable, and one that is given what it runs by a variable, a pipe or
-        ``xargs``. ``line`` is the whole command, as in :meth:`_note_a_run`.
+        ``xargs``: then the name may stand anywhere in the command (:meth:`_note_a_run`).
         """
         words = _handed_on(step.words)
         text = " ".join([*step.words, step.reads])
         if not words or (_only_handles(_tool(words)) and not _AWK_RUNS.match(text)):
             return False
         program = _program(words[0])
-        if _program(step.words[0]) == "xargs" or re.search(r"[$`{]", program):
-            text = f"{line} {step.reads}"
+        anywhere = _program(step.words[0]) == "xargs" or re.search(r"[$`{]", program) is not None
         if program in _INTERPRETERS:
             options, behind = _behind_options(words[1:], program)
             named = "".join(behind[:1])
@@ -1927,15 +1940,14 @@ class RecipeCursor:
             if options[-1:] not in (["-c"], ["-m"]) and (
                 re.search(r"[$`{]", named) or not (named or step.reads)
             ):
-                text = line
+                anywhere = True
                 if program in _INTERPRETER_BY_EXT[os.path.splitext(script.path)[1].lower()]:
                     return True
         base = _basename_any(script.path)
-        names = re.findall(rf"[^\s'\"=,;()<>|&]*{re.escape(base)}(?![\w.-])", text)
-        return any(
-            _basename_any(name) == base and script in self._meant(name, step.folder, sure=True)
-            for name in names
-        ) or any(fnmatch.fnmatch(base, _basename_any(w)) for w in text.split() if "*" in w)
+        for names, fits in [_names_in(text, base), *([in_line(base)] if anywhere else [])]:
+            if fits or any(script in self._meant(name, step.folder, sure=True) for name in names):
+                return True
+        return False
 
     def _judge_background(self) -> list[_Sent]:
         """Ask how each command sent to the background stands, and return those that have ended.
