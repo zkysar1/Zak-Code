@@ -134,12 +134,12 @@ def _commands_match(ran: str, verify: str) -> bool:
 
 
 #: A shell command's words, redirects (a here-document is an operator) and operators. A line end is
-#: an operator too, unless the line is continued.
+#: an operator too, unless the line is continued. ``$((1 << 4))`` is part of a word.
 _SHELL_TOKEN = re.compile(
     r"""(?P<skip>[ \t\r]+|\\\n|(?<![^\s;&|()])\#[^\n]*)
     |(?P<op>\d*<<(?!<)-?|\|\||\|&?|&&|&(?!>)|;+|[()\n])
     |(?P<redirect>\d*(?:<<<|>>|>\||[<>]&?)|&>>?)
-    |(?P<word>(?:[^\s;&|()<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)""",
+    |(?P<word>(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|[^\s;&|()<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)""",
     re.VERBOSE | re.DOTALL,
 )
 #: What may stand before the check in its own command and still run it as it is.

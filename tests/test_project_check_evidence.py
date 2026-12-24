@@ -449,6 +449,7 @@ def test_a_run_that_hides_the_result_does_not_pass(
         "pytest -q >> log.txt",
         "pytest -q 2>| log.txt",
         'echo it\\\'s "a \\" b"; pytest -q',
+        "echo $((1<<4)) $(( (2 << 1) * 3 ))\npytest -q",
     ],
 )
 def test_a_run_that_speaks_for_the_check(tmp_path: Path, ran: str) -> None:
@@ -571,6 +572,18 @@ def test_a_check_in_the_workspace_by_its_full_path(tmp_path: Path) -> None:
     ran = f'cd "{tmp_path.as_posix()}" && pytest -q'
     assert _behind_the_check(ran, "pytest -q", tmp_path) is not None
     assert _behind_the_check(ran, "pytest -q", tmp_path / "app") is None
+
+
+def test_a_check_in_the_workspace_by_a_link_to_it(tmp_path: Path) -> None:
+    root, link = tmp_path / "app", tmp_path / "link"
+    root.mkdir()
+    try:
+        link.symlink_to(root, target_is_directory=True)
+    except OSError:
+        pytest.skip("this user may make no links")
+    for here, there in ((root, link), (link, root)):
+        ran = f'cd "{there.as_posix()}" && pytest -q'
+        assert _behind_the_check(ran, "pytest -q", here) is not None
 
 
 @pytest.mark.parametrize("verify", ["a && b", "a; b", "a | tee log", "a || b", "echo 'x"])

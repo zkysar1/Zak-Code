@@ -29824,7 +29824,8 @@ Not done.
 - Code that some other background command writes counts only if a later command or wait is running at that
   moment, also if that command then runs the check itself.
 - `set -e`, `pipefail`, `|| exit 1`, `sh -c "check"` and an option with a value of its own (`pytest -n 4`)
-  are not read. They cost one more check.
+  are not read. They cost one more check. So does `eval "$(direnv export bash)" && check`, because nobody can
+  tell that it stays in the folder, and `cd` into a folder that the same command removes later.
 - The gate is still one turn's. A new turn does not know that the last one ended unchecked.
 
 The proof. `tests/test_project_check_evidence.py`: real files and a real shell, on both turn paths. The
