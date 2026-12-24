@@ -259,7 +259,9 @@ write code, and capable cloud models are unaffected:
 - **Harness-issued run.** When the model writes a file but doesn't run it, the harness runs
   it *itself* (picking the interpreter from the extension) to verify — but **only when that
   run would auto-allow without a prompt** (allow mode or a prior `bash` grant); otherwise it
-  falls back to nudging the model. It never auto-runs shell behind an uninitiated prompt.
+  falls back to nudging the model. It never auto-runs shell behind an uninitiated prompt, and
+  it never runs a script that has already run since it was written: the script may change files,
+  so the model is asked instead.
 - **Acceptance compare.** When the request clearly states an expected output literal, the
   run's output must also contain it (catches "runs but prints the wrong thing"). Extraction
   is high-precision — any ambiguity falls back to exit-0-only, so it can never over-gate.

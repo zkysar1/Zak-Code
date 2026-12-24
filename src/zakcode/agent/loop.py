@@ -8015,24 +8015,33 @@ class AgentLoop:
                 return ToolCall(id=call_id, name=tool.spec.name, arguments=arguments)
         return None
 
+    def _background_run(self, task_id: str) -> tuple[str, int | None, str] | None:
+        """How a background command stands: status, exit code, output so far (ADR-0455)."""
+        task = self.background_tasks.get(task_id)
+        if task is None:
+            return None
+        status, code = self.background_tasks.status(task)
+        return status, code, self.background_tasks.output(task)
+
     async def _try_harness_verify(
         self, cursor: RecipeCursor, ctx: ToolContext
     ) -> tuple[ToolCall, ToolResultBlock] | None:
         """Issue a harness-side verification run of the pending file.
 
-        Always attempted when a target is pending and an interpreter resolves, but ONLY
-        when a harness shell (``bash``, else ``powershell`` — see :meth:`_harness_shell_call`)
-        would auto-allow WITHOUT a prompt (allow-mode or a prior grant) — otherwise returns
-        ``None`` so the caller falls back to nudging the model (never an uninitiated prompt).
+        Always attempted when a target is pending that has not run since it was written and an
+        interpreter resolves, but ONLY when a harness shell (``bash``, else ``powershell`` —
+        see :meth:`_harness_shell_call`) would auto-allow WITHOUT a prompt (allow-mode or a prior
+        grant) — otherwise returns ``None`` so the caller falls back to nudging the model (never
+        an uninitiated prompt).
         No feature flag: this is the one way the harness
         verifies, gated purely by what can run without prompting. The synthetic call funnels
         through the SAME ``_execute_tool_call`` gate; the real output is fed to the cursor and
         injected as a user message. Returns the ``(call, block)`` it ran (so the streaming
         path can surface it as AgentToolCall/AgentToolResult), else ``None``.
         """
-        target = cursor.pending_target()
+        target = cursor.unrun_target()
         if target is None:
-            return None
+            return None  # never run a script a second time (ADR-0455): the nudge asks the model
         command = resolve_run_command(target)
         if command is None:
             return None
@@ -10177,6 +10186,7 @@ class AgentLoop:
             # ADR-0141 (amended): a run "scoped" to every test file the workspace holds ran
             # the whole suite. Read on demand, only when a scoped green run is recorded.
             test_file_census=lambda: workspace_test_files(self.workspace_root),
+            background_run=self._background_run,
         )
         # Project-verifier gate (R1): inert unless a verify command is configured; arms only when
         # this turn actually changes code, then requires the project's checks to pass before
@@ -12016,6 +12026,7 @@ class AgentLoop:
                 # ADR-0141 (amended): a run "scoped" to every test file the workspace holds ran
                 # the whole suite. Read on demand, only when a scoped green run is recorded.
                 test_file_census=lambda: workspace_test_files(self.workspace_root),
+                background_run=self._background_run,
             )
             # Project-verifier gate (R1): inert unless a verify command is configured; arms only
             # when this turn actually changes code, then requires the project's checks to pass

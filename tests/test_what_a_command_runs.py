@@ -24,6 +24,7 @@ import pytest
 
 from zakcode.agent.loop import AgentLoop
 from zakcode.agent.recipe import (
+    _LEFT_OUT,
     RecipeCursor,
     _executed_targets,
     _runs_test_suite,
@@ -32,6 +33,7 @@ from zakcode.agent.recipe import (
     _suite_run_is_scoped,
 )
 from zakcode.agent.shell import steps, without_texts
+from zakcode.background import output_tail
 from zakcode.config import Settings
 from zakcode.events import AgentDone
 from zakcode.messages import Message, ToolResultBlock
@@ -552,7 +554,6 @@ def test_what_only_reads_a_script_does_not_count(command: str) -> None:
         "python3 a.py 2>&1 | tee log",
         "./a.sh || true",
         "python3 a.py & sleep 1",
-        "python3 a.py\necho done",
     ],
 )
 def test_a_run_that_hides_its_own_status_counts_as_before(command: str) -> None:
@@ -564,6 +565,7 @@ def test_a_run_that_hides_its_own_status_counts_as_before(command: str) -> None:
     "command",
     [
         "python3 a.py; echo done",
+        "python3 a.py\necho done",  # no more, since ADR-0455
         "nice python3 a.py | tail",
         "(python3 a.py) || true",
         "cd sub\npython3 a.py\necho done",
@@ -1311,11 +1313,61 @@ def test_a_suite_with_a_long_text_ends_as_its_status_says(
 
 @BOTH
 def test_a_failing_script_in_the_background_does_not_pass(streaming: bool, tmp_path: Path) -> None:
-    """That it started behind `X=1` shows nothing: the harness runs it, and sees it fail."""
+    """That it started behind `X=1` shows nothing. The harness does not run it again (ADR-0455)."""
     write = _project(tmp_path, good=False)
     start = _bash(f'X=1 "{sys.executable}" core.py', run_in_background=True)
     assert _turn(tmp_path, streaming, write, start, ITS_END)[0] == "recipe_stalled"
-    assert _marks(tmp_path, "core") > 1
+    assert _marks(tmp_path, "core") == 1
+
+
+@BOTH
+def test_a_script_that_failed_in_a_shells_here_document_is_not_run_again(
+    streaming: bool, tmp_path: Path
+) -> None:
+    write = _project(tmp_path, good=False)
+    ran = _bash(f"bash <<'E'\n\"{sys.executable}\" core.py\nE")
+    assert _turn(tmp_path, streaming, write, ran)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "core") == 1
+
+
+_NOTHING = "No tests found, exiting with code 0"
+
+
+@pytest.mark.parametrize(
+    ("command", "stands", "enough"),
+    [
+        # Nobody has seen it end: it counts where it did before ADR-0460.
+        ("npm test -s; echo done", ("running", None, ""), True),
+        ("npm test -s; echo done", ("killed", 143, ""), True),
+        ("npm test -s; echo done", None, True),
+        ("npx jest; echo done", ("running", None, ""), False),
+        ("npx jest", ("running", None, ""), True),
+        # It has ended.
+        ("npm test -s; echo done", ("completed", 0, ""), False),
+        ("npm test -s; echo done", ("completed", 0, "Tests:       2 passed, 2 total"), True),
+        ("npx jest a.js -t x", ("completed", 0, "Tests:       2 skipped, 2 total"), False),
+        ("npx jest a.js -t x", ("completed", 0, "Tests:       1 skipped, 1 passed, 2 total"), True),
+        ("npx mocha; echo", ("completed", 0, "  2 passing (2ms)\r\n\r\n"), True),
+        ("npm test", ("completed", 0, _NOTHING), False),
+        ("npm test", ("completed", 0, f"[... 9 earlier chars omitted; ...]\n{_NOTHING}"), True),
+    ],
+)
+def test_a_suite_in_the_background_is_judged_by_its_end(
+    command: str, stands: tuple[str, int | None, str] | None, enough: bool
+) -> None:
+    cursor = RecipeCursor(enabled=True, background_run=lambda _: stands)
+    written = ToolCall(id="w", name="write_file", arguments={"path": "a.js"})
+    cursor.observe([written], [ToolResultBlock(tool_use_id="w", output="Wrote a.js")])
+    started = {"background": True, "task_id": "1"}
+    ran = ToolResultBlock(tool_use_id="b", output="Started.", data=started)
+    cursor.observe([ToolCall(id="b", name="bash", arguments={"command": command})], [ran])
+    assert cursor.needs_verification() is not enough
+
+
+def test_a_long_output_of_a_command_in_the_background_is_known_as_such(tmp_path: Path) -> None:
+    (tmp_path / "out").write_text("x" * 20, encoding="utf-8")
+    for most, cut in ((19, True), (20, False)):
+        assert bool(_LEFT_OUT.match(output_tail(str(tmp_path / "out"), max_chars=most))) is cut
 
 
 #: Waits for the background command that was just started.

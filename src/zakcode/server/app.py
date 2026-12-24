@@ -3729,20 +3729,23 @@ def create_app(
 
         DONE needs three conditions simultaneously:
         1. The line was TAKEN by some turn.
-        2. The last turn's ``stop_reason`` is ``completed``.
+        2. The model ended the last turn itself: its ``stop_reason`` is ``completed``, or
+           ``recipe_stalled``, where only the check of a script it wrote was not met (ADR-0455).
         3. Nothing is in flight.
         """
         nonlocal run_ending_done
         if run_ending_done or not run_ending_taken:
             return
-        if last_stop_reason != "completed":
+        if last_stop_reason not in ("completed", "recipe_stalled"):
             return
         if inflight:
             return
         run_ending_done = True
         # The only trace a completed ending leaves. Without it a count of completed endings was
         # the endings that began minus the overruns, which a restart or a torn-down host corrupts.
-        logger.info("run ending: completed after %.1fs", _run_ending_age())
+        # A turn that ended otherwise says so, or an unmet script check would read as a clean end.
+        why = "" if last_stop_reason == "completed" else f" (its turn ended {last_stop_reason})"
+        logger.info("run ending: completed after %.1fs%s", _run_ending_age(), why)
 
     def _retract_own_line() -> bool:
         """Delete the pending say only when it holds exactly our line; True when it did.
