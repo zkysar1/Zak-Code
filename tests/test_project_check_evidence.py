@@ -32,7 +32,9 @@ from zakcode.hooks import (
 from zakcode.messages import Message, ToolResultBlock
 from zakcode.permissions import PermissionMode, PermissionPolicy
 from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
+from zakcode.session.say_inbox import say_path
 from zakcode.session.store import Session
+from zakcode.tasks import Task
 from zakcode.tools import (
     Tool,
     ToolContext,
@@ -415,9 +417,42 @@ def test_a_run_that_hides_the_result_does_not_pass(
         "echo go | pytest -q",
         "pytest \\\n  -q",
         "pytest -q -vv -rA -x --tb=short",
+        "pytest -q -s -l -q --quiet --verbose --no-header --color=no --maxfail=1 --durations=5",
+        *(f"{front} pytest -q" for front in ("nohup", "nice", "command", "exec", "sudo")),
+        *(f"{front} pytest -q" for front in ("npx", "bunx", "bundle exec", "py -m")),
+        *(f"{front} run pytest -q" for front in ("pdm", "hatch", "pipenv", "rye")),
+        "uv run --with rich --python=3.12 --all-extras --locked --no-sync --quiet pytest -q",
+        "cat > src/a.py <<'E'\nimport sys\nsys.exit(main())\nE\npytest -q",
+        "cat > src/a.c <<'E'\n// don't\nE\npytest -q",
+        "cat > src/a.sh <<-E\n\tcd app\n\tE\npytest -q",
+        "cat > a <<E 3<<'F G'\nexit\nE\ncd app\nF G\npytest -q",
+        "cat > a <<E\ncd app\nE\ncd . 2> log.txt\npytest -q",
+        "python -c 'import sys; sys.exit()'; pytest -q",
+        "pytest -q &&\n\n  echo ok",
+        "ls ||\n# or else\nls app; pytest -q",
+        "cd app && cd .. && pytest -q",
+        "cd app; ls; cd .. || exit 1; pytest -q",
+        "cd app && ls & pytest -q",
+        'cd "$PWD" && cd ${PWD}; pytest -q',
+        "if [ -d app ]; then (cd app && ls); fi\npytest -q",
+        *(
+            f"{block}; cd app; cd ..; pytest -q"
+            for block in (
+                "for a in app; do ls; done",
+                "if ls; then ls; fi",
+                "case x in x) ls;; esac",
+                "{ ls; }",
+            )
+        ),
+        "ls & cd app\nls\ncd ..\npytest -q",
+        "(cd app; cd ..; pytest -q)",
+        "pytest -q >> log.txt",
+        "pytest -q 2>| log.txt",
+        'echo it\\\'s "a \\" b"; pytest -q',
     ],
 )
 def test_a_run_that_speaks_for_the_check(tmp_path: Path, ran: str) -> None:
+    (tmp_path / "app").mkdir()
     assert _behind_the_check(ran, "pytest -q", tmp_path) is not None
 
 
@@ -471,9 +506,57 @@ def test_a_run_that_speaks_for_the_check(tmp_path: Path, ran: str) -> None:
         "cat > run.sh <<'EOF'\npytest -q\nEOF",
         "pytest -q <<'EOF'\nx\nEOF",
         "pytest 'unfinished",
+        "cat > src/a.c <<'E'\nint a;\npytest -q",
+        "cat > a <<E\nTHE\npytest -q",
+        "cat > a <<E\n\tE\npytest -q",
+        "true ||\npytest -q",
+        "ls |\npytest -q || true",
+        "cd nowhere; cd ..; pytest -q",
+        "cd app; ls && cd ..; pytest -q",
+        "cd app; cd .. | cat; pytest -q",
+        "cd app; ls | cd .. && pytest -q",
+        "cd app; cd .. & pytest -q",
+        "cd app; (cd ..; ls) & pytest -q",
+        "A=1 cd app; pytest -q",
+        "! cd app; pytest -q",
+        "cd app; ! cd ..; pytest -q",
+        "{ cd app; }; pytest -q",
+        "go() { cd app; }; go; pytest -q",
+        "function go { cd app; }; go; pytest -q",
+        "if [ -d app ]; then cd app; fi; pytest -q",
+        "cd app; if false; then\ncd ..\nfi; pytest -q",
+        "cd app; while false; do\ncd ..\ndone; pytest -q",
+        "cd app; until true; do\ncd ..\ndone; pytest -q",
+        "cd app; for a in $NONE; do\ncd ..\ndone; pytest -q",
+        "cd app; select a in; do\ncd ..\ndone; pytest -q",
+        "cd app; case x in\ny)\ncd ..\nesac; pytest -q",
+        "cd app; false && {\ncd ..\n}; pytest -q",
+        *(
+            f"cd app; {front} if ls; then ls; fi\ncd ..\n{end}; pytest -q"
+            for front, end in (
+                ("if false; then", "fi"),
+                ("if false; then ls; elif", "fi"),
+                ("if true; then ls; else", "fi"),
+                ("while false; do", "done"),
+                ("if false; then !", "fi"),
+                ("if false; then time", "fi"),
+            )
+        ),
+        "command cd app; pytest -q",
+        "true || ls |\npytest -q",
+        "true || ls |&\npytest -q",
+        "eval 'cd app'; pytest -q",
+        *(f"{cd}; pytest -q" for cd in ("popd", "chdir app", "sl app", "Push-Location app")),
+        "Pop-Location; pytest -q",
+        *(
+            f"cd {to} && cd .. && pytest -q"
+            for to in ("-", "~", "'$X'", "a*", "a?", "[a]pp", "{app,b}", "`x`")
+        ),
+        "cd . app; pytest -q",
     ],
 )
 def test_a_run_that_does_not_speak_for_the_check(tmp_path: Path, ran: str) -> None:
+    (tmp_path / "app").mkdir()
     assert _behind_the_check(ran, "pytest -q", tmp_path) is None
 
 
@@ -562,6 +645,71 @@ def test_a_background_check_does_not_speak_for_a_later_edit(
         meanwhile=it_got_that_far,
     )
     assert _turn(tmp_path, streaming, provider) == "verification_failed"
+
+
+#: Like CHECK_SH. While it first runs, somebody sends these messages, each once the last is taken.
+CHECK_WITH_MESSAGES = """\
+bad=$(grep -rl bad src)
+[ -e .checks ] || for i in {messages}; do
+  echo "message $i" > .say.new
+  mv .say.new .say
+  while [ -e .say ]; do sleep 0.05; done
+done
+echo ran >> .checks
+if [ -n "$bad" ]; then echo "1 failed: $bad"; exit 1; fi
+echo "all passed"
+"""
+
+
+@BOTH
+@GOOD_OR_BAD
+@pytest.mark.parametrize("messages", [1, 5])
+@pytest.mark.parametrize("plan", [False, True], ids=["no plan", "amid a step"])
+def test_messages_that_arrive_during_the_check_do_not_fail_the_turn(
+    tmp_path: Path, content: str, end: str, messages: int, plan: bool, streaming: bool
+) -> None:
+    """Each ends the wait for the check (ADR-0433). None may use up an attempt."""
+    numbers = " ".join(str(i + 1) for i in range(messages))
+    _project(tmp_path, check=CHECK_WITH_MESSAGES.replace("{messages}", numbers))
+    provider = _Provider([_write(content)], [_bash(CHECK, run_in_background=True)])
+    session = Session(cwd=str(tmp_path), model="test")
+    if plan:
+        step = Task(title="the work", status="in_progress")
+        session.task_network.replace_from_author([step])
+    ended = _turn(tmp_path, streaming, provider, session=session, consume_say_inbox=True)
+    assert ended == end
+    said = [m.text for m in session.messages if m.role != "assistant" or m.text]
+    for i in range(messages):
+        assert sum(f"message {i + 1}" in text for text in said) == 1
+    if end == "completed":
+        assert _checks(tmp_path) == 1
+    if plan:  # told at once, though a step is open: the model has ended its reply
+        cut = next(i for i, text in enumerate(said) if "the wait ended early" in text)
+        assert "done" not in said[cut : next(i for i, t in enumerate(said) if "message 1" in t)]
+
+
+@BOTH
+def test_a_message_that_nobody_can_read_does_not_keep_the_turn_going(
+    tmp_path: Path, streaming: bool
+) -> None:
+    """It ends every wait and never reaches the model. The attempts bound that, as before."""
+    _project(tmp_path, seconds=30)
+    say_path(tmp_path).mkdir()
+    provider = _Provider([_write(FINE)], [_bash(CHECK, run_in_background=True)])
+    ended = _turn(tmp_path, streaming, provider, consume_say_inbox=True)
+    assert (ended, provider.calls) == ("verification_failed", 6)
+
+
+def test_a_message_gives_back_only_the_attempt_whose_wait_it_ended() -> None:
+    gate = VerificationGate(command=CHECK, attempt_cap=3)
+    gate.consume_attempt()
+    gate.note_message_taken()
+    assert gate.attempts == 1  # the check itself had failed
+    gate.consume_attempt()
+    gate.cut_short = True
+    gate.note_message_taken()
+    gate.note_message_taken()
+    assert gate.attempts == 1
 
 
 def test_the_stream_shows_the_check_and_each_wait_for_it(
@@ -730,7 +878,11 @@ def test_the_code_is_read_only_where_it_can_matter(
 
 
 def test_what_counts_as_code(tmp_path: Path) -> None:
-    code = ["a.py", "web/b.TSX", "Makefile", "pyproject.toml", "package.json"]
+    ends = """bash bat c cc cfg cjs cpp cs css cxx dart ex exs fs go gradle h hpp hs ini java jl js
+        jsx kt kts lua m mjs mm php pl proto ps1 py pyi pyx r rb rs scala scss sh sql svelte swift
+        toml ts tsx vb vue zig"""
+    code = ["web/b.TSX", "Makefile", "package.json", "Dockerfile", "CMakeLists.txt"]
+    code += [f"a.{end}" for end in ends.split()]
     other = ["notes.md", "log.txt", "out.json", ".venv/a.py", "node_modules/b.js", "build/c.py"]
     for name in code + other:
         (tmp_path / name).parent.mkdir(exist_ok=True)

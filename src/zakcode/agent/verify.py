@@ -137,8 +137,8 @@ def _commands_match(ran: str, verify: str) -> bool:
 #: an operator too, unless the line is continued.
 _SHELL_TOKEN = re.compile(
     r"""(?P<skip>[ \t\r]+|\\\n|(?<![^\s;&|()])\#[^\n]*)
-    |(?P<op><<(?!<)-?|\|\||\|&?|&&|&(?!>)|;+|[()\n])
-    |(?P<redirect>\d*(?:<<<|<>|>>|>\||[<>]&?)|&>>?)
+    |(?P<op>\d*<<(?!<)-?|\|\||\|&?|&&|&(?!>)|;+|[()\n])
+    |(?P<redirect>\d*(?:<<<|>>|>\||[<>]&?)|&>>?)
     |(?P<word>(?:[^\s;&|()<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)""",
     re.VERBOSE | re.DOTALL,
 )
@@ -155,35 +155,50 @@ _LEAD = re.compile(
 _PYTEST_OPTION = re.compile(
     r"-v+|-q+|-r\w+|-[xsl]|--(?:verbose|quiet|no-header|(?:tb|color|maxfail|durations)=\w+)"
 )
-#: Ways to change folder that :func:`~zakcode.tools.builtins.bash._cwd_following_cds` leaves out.
-_OTHER_CD = re.compile(
-    r"\b(?:(?:pushd|popd|chdir|sl|(?:set|push|pop)-location)\b|cd[ \t]*(?=$|[;&|)\n]))",
-    re.IGNORECASE,
-)
+#: Words that open or close an `if`, a loop or a group, and what else may stand before a command.
+_OPENS = frozenset({"if", "for", "while", "until", "case", "select", "{"})
+_CLOSES = frozenset({"fi", "done", "esac", "}"})
+_BETWEEN = frozenset({"then", "elif", "else", "do", "!", "time"})
+#: Behind these a new statement begins.
+_NEW = (";", "\n", "&", "(")
+#: Ways to change folder that :func:`_is_back_in` does not follow.
+_OTHER_CD = re.compile(r"pushd|popd|chdir|sl|(?:set|push|pop)-location|eval", re.IGNORECASE)
 #: What can end the shell before it gets to the check, with an exit status that says all is well.
-_OTHER_END = re.compile(r"(?<![\w-])(?:exec|exit(?!\s+[1-9]))(?![\w-])")
+_OTHER_END = re.compile(r"(?<![\w.-])(?:exec|exit(?!\s+[1-9]))(?![\w-])")
 
 
 class _Token(NamedTuple):
     kind: str  # "word", "redirect" or "op"
     text: str  # a word without its quotes
-    at: int  # where it starts
+
+
+_GOES_ON = (_Token("op", "&&"), _Token("op", "||"), _Token("op", "|"), _Token("op", "|&"))
 
 
 def _shell_tokens(command: str) -> list[_Token]:
-    """The words and operators of ``command``. Empty if it does not parse."""
+    """The words and operators of ``command``, without what its here-documents hold: the text of a
+    program that it writes is no command. Empty if it does not parse."""
     tokens: list[_Token] = []
+    texts: list[tuple[str, str]] = []  # the here-documents that begin on the next line
     at = 0
     while at < len(command):
         match = _SHELL_TOKEN.match(command, at)
         if match is None:
             return []  # an unfinished quote
-        kind, text = match.lastgroup or "", match[0]
+        kind, text, at = match.lastgroup or "", match[0], match.end()
         if kind == "word":
             text = "".join(shlex.split(text))
+            if tokens and tokens[-1].kind == "op" and "<<" in tokens[-1].text:
+                texts.append(("\t*" if tokens[-1].text.endswith("-") else "", text))
+        elif text == "\n":
+            for tabs, end in texts:
+                last = re.compile(f"^{tabs}{re.escape(end)}$\n?", re.MULTILINE).search(command, at)
+                at = last.end() if last else len(command)
+            texts = []
+            if tokens and tokens[-1] in _GOES_ON:
+                continue  # the list goes on in the next line
         if kind != "skip":
-            tokens.append(_Token(kind, text, at))
-        at = match.end()
+            tokens.append(_Token(kind, text))
     return tokens
 
 
@@ -200,7 +215,7 @@ def _always_runs(before: list[_Token]) -> bool:
     depth = 0  # of the subshells passed on the way back
     listed = True  # whether what is passed is in one and-or list with the command
     for i in range(len(before) - 1, -1, -1):
-        kind, text, _ = before[i]
+        kind, text = before[i]
         if kind != "op":
             continue
         if text == ")":
@@ -224,7 +239,7 @@ def _keeps_the_status(after: list[_Token], *, pytest: bool) -> bool:
         after = after[:-1]
     needed = False  # behind an `&&`, which needs the command to have passed
     tokens = iter(after)
-    for kind, text, _ in tokens:
+    for kind, text in tokens:
         if kind == "redirect":
             next(tokens, None)  # where to
         elif kind == "word":
@@ -237,15 +252,54 @@ def _keeps_the_status(after: list[_Token], *, pytest: bool) -> bool:
     return True
 
 
-def _leads_to(prefix: str, root: str | os.PathLike[str]) -> bool:
-    """Whether the shell, which starts in ``root``, is there again once ``prefix`` has run."""
-    # Imported here: the tools import the agent package.
-    from zakcode.tools.builtins.bash import _cwd_following_cds
+def _cd(folder: str, to: list[str]) -> str | None:
+    """Where ``cd`` leads from ``folder``. ``None`` if only the shell knows."""
+    if to in (["$PWD"], ["${PWD}"]):
+        return folder
+    if len(to) != 1 or to[0].startswith(("-", "~")) or re.search(r"[$`*?\[{]", to[0]):
+        return None
+    return os.path.normpath(os.path.join(folder, to[0]))
 
-    folder = _cwd_following_cds(prefix, Path(root))
-    if folder is None or _OTHER_CD.search(prefix):
-        return False
-    return os.path.realpath(folder) == os.path.realpath(root)
+
+def _is_back_in(root: str | os.PathLike[str], before: list[_Token]) -> bool:
+    """Whether the shell, which starts in ``root``, is there for sure once it gets behind
+    ``before``."""
+    here: str | None = os.path.realpath(root)
+    began = here  # where it was as the statement began
+    outer: list[tuple[str | None, str | None]] = []  # both, at each `(` that is open
+    blocks = 0  # the ifs, loops and groups that are open
+    front, words = ";", list[str]()  # a command, and the operator before it
+    #: Behind this one, each command had to work for the shell to get here.
+    last = max((i for i, t in enumerate(before) if t.kind == "op" and t.text != "&&"), default=-1)
+    for i, (kind, text) in enumerate(before):
+        if kind != "op":
+            if kind == "word" and (not i or before[i - 1].kind != "redirect"):
+                words.append(text)
+            continue
+        plain = True
+        while words and words[0] in _OPENS | _CLOSES | _BETWEEN:
+            blocks += (words[0] in _OPENS) - (words[0] in _CLOSES)
+            plain = False
+            words = words[1:]
+        there = here
+        if words[:1] == ["cd"] and here is not None:
+            there = _cd(here, words[1:])
+        elif "cd" in words or any(map(_OTHER_CD.fullmatch, words)):
+            there = None
+        if there is not None and there != here:
+            surely = i > last or (front != "&&" and not blocks and os.path.isdir(there))
+            if not (plain and surely and front in ("&&", *_NEW) and text not in ("|", "|&")):
+                there = None  # it may not have run, or not have worked
+        here, front, words = there, text, []
+        if text == "(":
+            outer.append((here, began))
+        elif text == ")" and outer:
+            here, began = outer.pop()
+        elif text == "&":
+            here = began  # the whole statement ran beside the shell
+        if text in _NEW:
+            began = here
+    return here is not None and os.path.realpath(here) == os.path.realpath(root)
 
 
 def _behind_the_check(
@@ -267,14 +321,14 @@ def _behind_the_check(
     """
     if ran.strip().removeprefix("& ") == verify.strip():
         return []  # what the operator configured, or its run by the harness
-    tokens, check = _shell_tokens(ran), [t[:2] for t in _shell_tokens(verify.strip())]
+    tokens, check = _shell_tokens(ran), _shell_tokens(verify.strip())
     n, pytest = len(check), ("word", "pytest") in check
     for i in range(len(tokens) - n + 1 if n else 0):
         if (
-            [t[:2] for t in tokens[i : i + n]] == check
+            tokens[i : i + n] == check
             and _always_runs(tokens[:i])
             and _keeps_the_status(tokens[i + n :], pytest=pytest)
-            and (root is None or _leads_to(ran[: tokens[i].at], root))
+            and (root is None or _is_back_in(root, tokens[:i]))
         ):
             return list(itertools.dropwhile(lambda t: t.text != "&&", tokens[i + n :]))
     return None
@@ -336,6 +390,7 @@ class VerificationGate:
         self._code_then: _Code | None = None
         self.attempts = 0  # attempts spent (harness runs + nudges) since the check last passed
         self.harness_runs = 0  # how many harness-issued verification runs were issued
+        self.cut_short = False  # a message ended the wait that the last attempt was (ADR-0433)
         self.last_output = ""  # output of the most recent FAILED verify run (for the nudge)
         #: The code right before and right after each watched call that is not observed yet.
         self._read: dict[str, tuple[_Code, _Code | None]] = {}
@@ -446,6 +501,12 @@ class VerificationGate:
     def consume_attempt(self) -> None:
         """Count one verification attempt (a harness-issued run or a nudge) toward the cap."""
         self.attempts += 1
+
+    def note_message_taken(self) -> None:
+        """A message has reached the model. A wait that it cut short was no attempt."""
+        if self.cut_short:
+            self.cut_short = False
+            self.attempts -= 1
 
     def nudge(self) -> str:
         """The one-step corrective instruction to inject when the model must verify itself."""

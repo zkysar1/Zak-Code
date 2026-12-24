@@ -8137,6 +8137,11 @@ class AgentLoop:
         task = self.background_tasks.get(str(data.get("task_id")))
         if task is not None and verify.running is None:
             task.notified = True  # the model is told below, so no idle door reports it once more
+        verify.cut_short = "wait_cut_short" in data
+        if verify.cut_short:
+            # The next boundary takes the message, also amid a plan step (ADR-0052): the model has
+            # ended its reply, so there is nothing to finish first.
+            self._say_waited = _SAY_PATIENCE
         self._note(
             "intervention",
             "harness ran the project checks to verify the turn",
@@ -9742,6 +9747,7 @@ class AgentLoop:
         self._say_waited = 0
         if text is None:
             return None
+        self._turn_checks.note_message_taken()
         self._loop_floor = False  # a person has spoken (ADR-0421)
         if text.startswith("/") and self._compose_skill is not None:
             return await self._deliver_midturn_skill(text, source=source)

@@ -29522,30 +29522,37 @@ it. What cannot be told counts as not passed, and the harness runs the check its
   those two moments leaves out what the user saves while the model thinks. Code is what has a source or
   build file's name: programs write logs, data and prose all the time. The folders and the size limit are
   those of the test-file census (ADR-0141). In a larger tree only the edit tools are seen, as before.
-- **By itself.** The configured command always counts. Anything else around it is read. Assignments and
-  known wrappers (`uv run`, `python -m`, `timeout 600`) may stand right before it; redirects, pytest's
-  options for what it prints, and `&&` right behind it. Commands before it must leave the shell in the
-  workspace root, and may not skip it (`cd app || check`) or end the shell first (`exit 0; check`).
+- **By itself.** The configured command always counts. Anything else around it is read, but not the text
+  of a here-document. Assignments and known wrappers (`uv run`, `python -m`, `timeout 600`) may stand right
+  before it; redirects, pytest's options for what it prints, and `&&` right behind it. Commands before it
+  may not skip it (`cd app || check`) or end the shell first (`exit 0; check`), and must leave the shell in
+  the workspace root for certain. A `cd` in an `if`, or behind `&&` in an earlier statement, may not have
+  run, and one into a folder that is not there has not worked.
 - **To its end.** A check in the background is remembered by its task. When the turn wants to end, the
   harness waits for it with `TaskOutput`, for as long as one such call may wait, and starts no second one.
   Both limits stay as they were. An agent that may not call `TaskOutput` checks again instead. The model is
   told how the check ended, so no idle door reports it once more (ADR-0191).
+- **A message that comes meanwhile** ends the wait (ADR-0433). The model gets it at the next boundary, also
+  amid a plan step (ADR-0052), because it has ended its reply and is in the middle of nothing. Then the wait
+  goes on. That is no failed attempt, or three messages in a row would fail a turn whose check is fine.
 - The cap on attempts counts failures in a row: a pass gives the next change its own.
 
 What it costs. One more check and one more model call in a turn that hid the result, ran only a part, or
 edited through the shell and never checked. A turn whose model runs the whole check last pays nothing. With
 a check configured, each command that may change files is read around: 8 ms a reading in this repository, 40
-ms at the size limit. Code that somebody else saves while a command runs is taken for the turn's.
+ms at the size limit. Code that somebody else saves while a command runs is taken for the turn's. A check
+that never ends holds the turn for 32 minutes: the shell tool's two, and three waits of ten.
 
 Not done.
 - What a sub-agent changes does not hold its parent's turn. The sub-agent's own turn runs the check, and
   its report says how it ended.
 - Code that some other background command writes counts only if a later command or wait is running at that
-  moment.
-- `set -e`, `pipefail`, `|| exit 1` and `sh -c "check"` are not read. They cost one more check.
+  moment, also if that command then runs the check itself.
+- `set -e`, `pipefail`, `|| exit 1`, `sh -c "check"` and an option with a value of its own (`pytest -n 4`)
+  are not read. They cost one more check.
 - The gate is still one turn's. A new turn does not know that the last one ended unchecked.
 
 The proof. `tests/test_project_check_evidence.py`: real files and a real shell, on both turn paths. The
 fifteen turns above and those that must not pay; what the user saves meanwhile; the forms a command may and
-may not have; a check that outlasts the time limit or every wait, and one that is already out of date when
-it ends. Of its 99 tests of whole turns, 67 fail without this change.
+may not have; a check that outlasts the time limit or every wait, one that is already out of date when it
+ends, and one during which messages come. Of its 117 tests of whole turns, 85 fail without this change.
