@@ -584,7 +584,7 @@ def _run_by_reading(words: list[str], text: str, folder: str | None) -> list[Ste
     """The commands of ``text``, which the shell ``words`` reads. PowerShell may do so or not."""
     status: Status = "open" if _name(words[0]) in _POWERSHELLS else "proven"
     text = _with_arguments(text, _arguments(words))
-    return run_by_a_shell(words, text, folder, status)
+    return inside(run_by_a_shell(words, text, folder, status))
 
 
 def _filled_in(word: str, folder: str | None) -> list[Step]:

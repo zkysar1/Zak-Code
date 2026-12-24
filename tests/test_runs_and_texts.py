@@ -219,6 +219,22 @@ def test_a_script_written_again_as_it_was_is_not_run_again(turn: _Turn) -> None:
     assert turn.play(write, turn.sh("python a.py"), again) == ("completed", "a")
 
 
+@pytest.mark.parametrize(
+    "command", ["touch a.py", "sed -i 's/@@/x/' a.py", "cp a.py b; mv b a.py", None]
+)
+def test_nor_is_it_done_if_nobody_saw_how_the_run_ended(turn: _Turn, command: str | None) -> None:
+    """Before ADR-0461 the harness ran it again. Here the model is asked."""
+    write, again = (turn.write("a.py", turn.quiet()) for _ in range(2))
+    calls = write, turn.sh("python a.py | tail -3"), again if command is None else turn.sh(command)
+    assert turn.play(*calls) == ("recipe_stalled", "a")
+    assert "a.py may have run, but" in turn.asked[0]
+
+
+def test_a_write_that_failed_takes_nothing_back(turn: _Turn) -> None:
+    calls = turn.write("a.py", turn.good()), turn.sh("python a.py | tail -3")
+    assert turn.play(*calls, turn.sh("cp a.py a.py")) == ("completed", "a")
+
+
 def test_a_script_that_was_run_and_moved_in_one_command_is_done(turn: _Turn) -> None:
     move = turn.sh("mkdir -p sub && python a.py && mv a.py sub/b.py")
     assert turn.play(turn.write("a.py", turn.good()), move) == ("completed", "a")
@@ -560,6 +576,20 @@ def test_a_failure_that_nobody_saw_is_asked_about(turn: _Turn, command: str) -> 
 
 
 @pytest.mark.parametrize(
+    "command", ["bash <<< ./a.sh &", "echo ./a.sh | bash -s x &", "(./a.sh) &", "bash ./go &"]
+)
+def test_nor_does_one_count_that_another_shell_ran_in_the_background(
+    cursor: RecipeCursor, tmp_path: Path, command: str
+) -> None:
+    for name, text in ("a.sh", "exit 2\n"), ("go", "./a.sh\n"):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    _observe(cursor, "echo 'exit 2' > a.sh; chmod +x a.sh")
+    _observe(cursor, command)
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is None
+
+
+@pytest.mark.parametrize(
     "front",
     [
         *("mkdir made", "chmod +x gone", "cp gone kept", "ls gone"),
@@ -580,9 +610,11 @@ def test_a_script_that_says_it_found_something_missing_is_asked_about(turn: _Tur
     assert turn.play(*calls) == ("recipe_stalled", "a")
 
 
-def test_nor_does_the_copy_of_a_later_answer_count(turn: _Turn) -> None:
-    calls = turn.write("a.py", turn.quiet()), turn.sh("python a.py | tail -3")
-    assert turn.play(*calls, turn.sh("cp a.py b.py")) == ("recipe_stalled", "a")
+@pytest.mark.parametrize("runs", ["python a.py | tail -3", "python a.py; python a.py | tail -3"])
+def test_nor_does_the_copy_of_a_later_answer_count(turn: _Turn, runs: str) -> None:
+    calls = turn.write("a.py", turn.quiet()), turn.sh(runs)
+    marks = "a" * runs.count("python")
+    assert turn.play(*calls, turn.sh("cp a.py b.py")) == ("recipe_stalled", marks)
     assert "b.py may have run, but" in turn.asked[0]
 
 
@@ -592,8 +624,9 @@ def test_nor_does_the_copy_of_an_earlier_one(turn: _Turn) -> None:
     assert "b.py may have run, but" in turn.asked[0]
 
 
-def test_the_copy_counts_if_one_of_the_runs_was_seen(turn: _Turn) -> None:
-    calls = turn.write("a.py", turn.good()), turn.sh("python a.py | tail -3; python a.py")
+@pytest.mark.parametrize("last", ["&& python a.py", '; python a.py; echo "exit=$?"'])
+def test_the_copy_counts_if_one_of_the_runs_was_seen(turn: _Turn, last: str) -> None:
+    calls = turn.write("a.py", turn.good()), turn.sh(f"python a.py | tail -3 {last}")
     assert turn.play(*calls, turn.sh("cp a.py b.py")) == ("completed", "aa")
 
 
@@ -623,6 +656,21 @@ def test_nor_does_an_old_file_with_the_same_text(turn: _Turn) -> None:
 def test_an_attempt_that_found_no_interpreter_is_no_run(turn: _Turn) -> None:
     calls = turn.write("a.py", turn.good()), turn.sh("nosuchpython a.py || ls")
     assert turn.play(*calls) == ("recipe_stalled", "")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "nosuchrunner run a.py",
+        "cd . && X=1 nosuchrunner --quiet $PWD/a.py",
+        "nosuchrunner a.py; nosuchrunner b.py a.py",
+        "nosuchrunner <<'E'\npython a.py\nE",
+    ],
+)
+def test_a_program_that_is_not_there_has_run_nothing(turn: _Turn, command: str) -> None:
+    calls = turn.write("a.py", turn.good()), turn.sh(command)
+    assert turn.play(*calls) == ("completed", "a")
+    assert turn.asked == []
 
 
 def test_an_error_that_a_script_logs_and_goes_on_from_is_none(turn: _Turn) -> None:
@@ -952,9 +1000,9 @@ def test_a_failure_is_over_once_the_script_has_worked(turn: _Turn) -> None:
 def test_a_question_names_the_last_command_that_may_have_run_the_script(turn: _Turn) -> None:
     """Also if another script with the same text is known to have run before."""
     writes = turn.write("a.py", turn.good()), turn.write("b.py", turn.good())
-    calls = "python a.py; ls", LOOP.format("b.py") + "; ls"
-    assert turn.play(*writes, *map(turn.sh, calls)) == ("recipe_stalled", "aa")
-    assert "The last command that names it was `for f in b.py" in turn.asked[0]
+    calls = "python a.py; ls", "./each b.py; ls", "ls"
+    assert turn.play(*writes, *map(turn.sh, calls)) == ("recipe_stalled", "a")
+    assert "The last command that names it was `./each b.py; ls`" in turn.asked[0]
 
 
 def test_an_answer_about_a_copy_goes_for_the_next_one(cursor: RecipeCursor, tmp_path: Path) -> None:
@@ -1019,6 +1067,17 @@ def test_what_the_background_left_as_it_was_costs_no_second_run(turn: _Turn, com
 def test_what_the_background_wrote_and_ran_may_be_written_again_as_it_was(turn: _Turn) -> None:
     both = turn.sh(turn.here("a.py", turn.good()) + "python a.py", run_in_background=True)
     assert turn.play(both, turn.write("a.py", turn.good())) == ("completed", "a")
+
+
+@pytest.mark.parametrize("command", ["cp a.py b.py", "mv a.py b.py", "cat a.py > b.py"])
+@pytest.mark.parametrize(("text", "ends"), [("good", "completed"), ("quiet", "recipe_stalled")])
+def test_what_ran_in_the_background_ran_for_its_copy_too(
+    turn: _Turn, text: str, ends: str, command: str
+) -> None:
+    run = turn.sh("python a.py", run_in_background=True)
+    calls = turn.write("a.py", getattr(turn, text)()), run, turn.sh(command)
+    assert turn.play(*calls) == (ends, "a")
+    assert all("b.py may have run, but" in question for question in turn.asked)
 
 
 def test_what_the_background_changed_is_run_again(turn: _Turn) -> None:
@@ -1401,6 +1460,41 @@ def test_a_file_that_a_foreign_script_writes_arms_nothing_new(
     assert not cursor.needs_verification()
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "./tool a.py; nosuchrunner a.py",  # this one may have
+        "nosuchrunner a.py; ./tool a.py",
+        "./tool a.py; /nosuch/python3 a.py",
+        "cp a.py b; ./b; nosuchrunner",
+        "nosuchrunner a.py | ./tool",  # the exit code may be the other's
+        "ls a.py | xargs nosuchrunner",
+        ". ./activate; nosuchrunner a.py",  # it may be there for the command
+        "hash -p ./tool nosuchrunner && nosuchrunner a.py",
+    ],
+)
+@pytest.mark.parametrize("background", [False, True])
+def test_what_may_have_run_is_not_run_again_for_a_program_that_is_not_there(
+    tmp_path: Path, background: bool, command: str
+) -> None:
+    says = "".join(
+        f"bash: line 1: {program}: No such file or directory\n"
+        for program in ("nosuchrunner", "/nosuch/python3")
+    )
+    cursor = RecipeCursor(
+        enabled=True, workspace_root=tmp_path, background_run=lambda _: ("completed", 127, says)
+    )
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "cat > a.py <<'E'\nx = 1\nE")
+    assert cursor.unrun_target() is not None
+    if background:
+        _observe(cursor, command, background=True, task_id="t", exit_code=None)
+    else:
+        _observe(cursor, command, says, exit_code=127)
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is None
+
+
 @pytest.mark.parametrize("over", [False, True])
 def test_a_write_in_the_background_is_looked_at_when_it_is_over(tmp_path: Path, over: bool) -> None:
     stands = [("running", None, "")]
@@ -1418,6 +1512,33 @@ def test_a_write_in_the_background_is_looked_at_when_it_is_over(tmp_path: Path, 
         _observe(cursor, command)
         assert not cursor.needs_verification()
         assert cursor.already_ran("a.py")
+
+
+@pytest.mark.parametrize("command", ["cp a.py b.py", "mv a.py b.py", "cat a.py > b.py"])
+@pytest.mark.parametrize(("run", "counts"), [("python3 a.py", True), ("python3 a.py | cat", False)])
+def test_a_copy_of_a_server_holds_nothing_back_as_long_as_that_runs(
+    tmp_path: Path, run: str, counts: bool, command: str
+) -> None:
+    stands: list[tuple[str, int | None, str]] = [("running", None, "")]
+    cursor = RecipeCursor(
+        enabled=True, workspace_root=tmp_path, background_run=lambda _: stands[-1]
+    )
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "cat > a.py <<'E'\nx = 1\nE")
+    _observe(cursor, run, background=True, task_id="t", exit_code=None)
+    assert not cursor.needs_verification()
+    (tmp_path / "a.py").replace(tmp_path / "b.py")
+    if not command.startswith("mv"):
+        (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, command)
+    for _ in range(2):  # it is looked at anew each time
+        assert cursor.needs_verification() is not counts
+    (tmp_path / "c.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "cp b.py c.py")
+    assert cursor.needs_verification() is not counts
+    stands.append(("completed", 1, ""))
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is None
 
 
 def test_an_older_suite_that_ends_later_takes_nothing_back(tmp_path: Path) -> None:
