@@ -42,7 +42,13 @@ from zakcode.config import Settings
 from zakcode.events import AgentDone, AgentEvent, AgentTextDelta
 from zakcode.messages import Message
 from zakcode.server.app import IDLE_NUDGE_LINE, NUDGE_FRAME, create_app
-from zakcode.session.say_inbox import interrupt_path, say_path, write_say
+from zakcode.session.say_inbox import (
+    interrupt_path,
+    nudge_path,
+    say_path,
+    write_nudge,
+    write_say,
+)
 from zakcode.session.store import Session, SessionStore
 from zakcode.usage import Usage
 from zakcode.wakeup import LOOP_SENTINEL, LOOP_WAKE_NOTE, Wakeup, fired_line
@@ -1051,6 +1057,83 @@ def test_run_end_command_runs_without_a_digest_turn(tmp_path: Path) -> None:
     assert ending["reason"] == "duration_cap" and ending["digest"] == ""
     assert seen == []
     assert endings == ["duration_cap"]
+
+
+def test_a_chat_that_cannot_be_read_does_not_keep_the_run_from_ending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The digest is read back from it. The ending is reported without one."""
+    command, out = _sink_command(tmp_path)
+    app, seen, endings, _t0 = _build_bounded(
+        tmp_path, max_duration=0.4, reserve=0.2, message="wrap up", run_end_command=command
+    )
+    load = SessionStore.load
+
+    def loads(store: SessionStore, session_id: str) -> Session:
+        if seen:
+            raise PermissionError("another program holds the file")
+        return load(store, session_id)
+
+    monkeypatch.setattr(SessionStore, "load", loads)
+    asyncio.run(app.state.consume_say_loop())
+
+    assert [text for text, _ in seen] == ["wrap up"]
+    assert json.loads(out.read_text(encoding="utf-8"))["digest"] == ""
+    assert endings == ["duration_cap"]
+
+
+@pytest.mark.parametrize("nudged", [False, True], ids=["alone", "behind a nudge"])
+@pytest.mark.parametrize(
+    ("how", "digest"),
+    [
+        ("lost", ""),
+        ("written all the same", "ok"),
+        ("written all the same, in two steps", "ok"),
+        ("silent", ""),
+        ("its prompt summarised away", "ok"),
+    ],
+)
+def test_an_answer_from_before_the_digest_is_no_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str, digest: str, nudged: bool
+) -> None:
+    """The last answer in the chat's file is the one that "hello" got, when the digest's turn
+    can't be saved, as on a full disk, or has nothing to say."""
+    command, out = _sink_command(tmp_path)
+    app, seen, endings, _t0 = _build_bounded(tmp_path, message="wrap up", run_end_command=command)
+    save = SessionStore.save
+
+    def saves(store: SessionStore, session: Session) -> Path:
+        if not any(text.endswith("wrap up") for text, _ in seen):
+            return save(store, session)
+        if how == "silent":
+            del session.messages[-1]
+        elif how == "its prompt summarised away":
+            session.messages[:] = session.messages[-1:]
+        elif how.endswith("in two steps"):
+            session.messages.insert(-1, Message.assistant_text("Let me look back."))
+        path = save(store, session) if how != "lost" else tmp_path
+        if how.startswith(("lost", "written")):
+            raise OSError("no space left on device")
+        return path
+
+    monkeypatch.setattr(SessionStore, "save", saves)
+    assert write_say(say_path(tmp_path), "hello")
+
+    async def scenario() -> None:
+        beats = asyncio.create_task(app.state.consume_say_loop())
+        while not seen:
+            await asyncio.sleep(0.01)
+        if nudged:  # a viewer's suggestion goes in front of the digest's own line
+            assert write_nudge(nudge_path(tmp_path), "the sea")
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            await client.post("/run/stop")
+        await beats
+
+    asyncio.run(scenario())
+    assert seen[-1][0].endswith("wrap up")
+    assert json.loads(out.read_text(encoding="utf-8"))["digest"] == digest
+    assert endings == ["stopped"]
 
 
 # ── POST /run/stop: a bound outside the process ends the run WITH its receipt (ADR-0047) ──

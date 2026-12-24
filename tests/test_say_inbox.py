@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import codecs
 from pathlib import Path
+
+import pytest
 
 from zakcode.session.say_inbox import read_say, requeue_say, say_path, say_pending, write_say
 
@@ -47,6 +50,33 @@ def test_empty_file_reads_as_no_say(tmp_path: Path) -> None:
     inbox = say_path(tmp_path)
     inbox.write_text("\n", encoding="utf-8")
     assert read_say(inbox) is None
+    assert not inbox.exists()
+
+
+@pytest.mark.parametrize(
+    ("mark", "encoding"),
+    [
+        (b"", "utf-8"),
+        (codecs.BOM_UTF8, "utf-8"),
+        (codecs.BOM_UTF16_LE, "utf-16-le"),
+        (codecs.BOM_UTF16_BE, "utf-16-be"),
+    ],
+)
+def test_a_message_is_read_as_a_shell_on_windows_writes_it(
+    tmp_path: Path, mark: bytes, encoding: str
+) -> None:
+    inbox = say_path(tmp_path)
+    inbox.write_bytes(mark + "grüße\r\nzwei Zeilen\r\n".encode(encoding))
+    assert read_say(inbox) == "grüße\nzwei Zeilen"
+    assert not inbox.exists()
+
+
+@pytest.mark.parametrize("raw", [b"\xffhello", b"\xff\xfeh\x00\x00\xd8", b"\xc3"])
+def test_no_file_stays_in_the_slot_because_it_is_no_text(tmp_path: Path, raw: bytes) -> None:
+    """One that did would close the slot for good: nobody could send another message."""
+    inbox = say_path(tmp_path)
+    inbox.write_bytes(raw)
+    assert read_say(inbox)
     assert not inbox.exists()
 
 
