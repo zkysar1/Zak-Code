@@ -1366,6 +1366,7 @@ _NOTHING = "No tests found, exiting with code 0"
         ("PYTHONPATH=. pytest", ("killed", 143, ""), False),
         ("PYTHONPATH=. pytest", None, False),
         ("PYTHONPATH=. pytest", ("running", None, "1 passed in 0.1s"), False),
+        ("uv run timeout 60 pytest", ("running", None, ""), False),
         ("pytest | cat", ("running", None, ""), False),
         ("pytest | cat", ("running", None, "1 passed in 0.1s"), True),
         ("pytest | cat", ("running", None, "1 failed, 1 passed in 0.1s"), False),
