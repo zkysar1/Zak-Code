@@ -8,7 +8,9 @@ content handling are exercised without a real request.
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -243,20 +245,37 @@ def test_pip_install_hint_is_actionable() -> None:
     assert "uv pip install" in hint and "-m pip install" in hint  # both managers offered
 
 
-def _stub_ddgs(monkeypatch: pytest.MonkeyPatch, raises: Exception) -> None:
+#: The services the default backend may send a query to. Written out here rather than read from
+#: the backend, so a name added, removed or swapped there fails the tests that use it.
+_NAMED_SERVICES = frozenset(
+    {"brave", "duckduckgo", "google", "mojeek", "startpage", "wikipedia", "yahoo"}
+)
+
+
+def _stub_ddgs(
+    monkeypatch: pytest.MonkeyPatch,
+    raises: Exception | None = None,
+    *,
+    engines: frozenset[str] = _NAMED_SERVICES,
+    version: str = "9.14.4",
+) -> list[dict[str, object]]:
     """Stand in for the optional ``[web]`` dep so this runs where it is not installed.
 
-    Faithful to the shape the discriminator reads: the same three exception classes in the
-    same hierarchy (rate limit and timeout SUBCLASS the base), and a ``text()`` that raises
-    rather than returning, which is the library behaviour being handled.
+    Faithful to the shape the backend reads: the same three exception classes in the same
+    hierarchy (rate limit and timeout SUBCLASS the base), the engine registry, and a ``text()``
+    that raises on an empty search rather than returning an empty list, which is the library
+    behaviour being handled. Returns the keyword arguments of every ``text()`` call.
     """
     import sys
     import types
 
+    calls: list[dict[str, object]] = []
     exceptions = types.ModuleType("ddgs.exceptions")
     exceptions.DDGSException = _DDGSException
     exceptions.RatelimitException = _RatelimitException
     exceptions.TimeoutException = _TimeoutException
+    registry = types.ModuleType("ddgs.engines")
+    registry.ENGINES = {"text": dict.fromkeys(engines)}
 
     class _DDGS:
         def __enter__(self) -> _DDGS:
@@ -265,14 +284,21 @@ def _stub_ddgs(monkeypatch: pytest.MonkeyPatch, raises: Exception) -> None:
         def __exit__(self, *exc: object) -> None:
             return None
 
-        def text(self, query: str, max_results: int = 5) -> list[dict]:
-            raise raises
+        def text(self, query: str, **kwargs: object) -> list[dict]:
+            calls.append(kwargs)
+            if raises is not None:
+                raise raises
+            return []
 
     module = types.ModuleType("ddgs")
     module.DDGS = _DDGS
     module.exceptions = exceptions
+    module.engines = registry
+    module.__version__ = version
     monkeypatch.setitem(sys.modules, "ddgs", module)
     monkeypatch.setitem(sys.modules, "ddgs.exceptions", exceptions)
+    monkeypatch.setitem(sys.modules, "ddgs.engines", registry)
+    return calls
 
 
 class _DDGSException(Exception):
@@ -335,6 +361,90 @@ async def test_the_no_results_path_reaches_the_model_as_advice_not_an_error(
     assert not result.is_error
     assert "no results" in result.output.lower()
     assert result.data is not None and result.data["count"] == 0
+
+
+async def test_a_search_names_the_services_it_may_ask(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``ddgs`` picks among every engine it ships when a call names none."""
+    from zakcode.search.ddgs_backend import DuckDuckGoBackend
+
+    calls = _stub_ddgs(monkeypatch)
+    await DuckDuckGoBackend().search("python")
+    [call] = calls
+    assert sorted(str(call.get("backend")).split(",")) == sorted(_NAMED_SERVICES)
+
+
+async def test_a_named_service_ddgs_does_not_know_is_left_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Some releases ask every engine when one name is unknown, so only known names are passed."""
+    from zakcode.search.ddgs_backend import DuckDuckGoBackend
+
+    calls = _stub_ddgs(monkeypatch, engines=frozenset({"brave", "mojeek", "yandex"}))
+    await DuckDuckGoBackend().search("python")
+    [call] = calls
+    assert sorted(str(call.get("backend")).split(",")) == ["brave", "mojeek"]
+
+
+async def test_no_search_is_made_when_ddgs_knows_none_of_the_named_services(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no known name ``ddgs`` asks every engine it has, so nothing is sent at all."""
+    from zakcode.search.ddgs_backend import DuckDuckGoBackend
+
+    calls = _stub_ddgs(monkeypatch, engines=frozenset({"grokipedia", "yandex"}))
+    with pytest.raises(BackendUnavailable) as ei:
+        await DuckDuckGoBackend().search("python")
+    assert calls == []
+    assert ei.value.fix and "-U" in ei.value.fix and "ddgs" in ei.value.fix
+
+
+async def test_no_search_is_made_with_a_ddgs_older_than_the_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An older release can send a search elsewhere even when the services are named."""
+    from zakcode.search.ddgs_backend import DuckDuckGoBackend
+
+    calls = _stub_ddgs(monkeypatch, version="9.14.1")
+    with pytest.raises(BackendUnavailable):
+        await DuckDuckGoBackend().search("python")
+    assert calls == []
+
+
+def test_the_installed_ddgs_knows_every_named_service() -> None:
+    """A release that drops or disables one of the names fails here."""
+    from ddgs.engines import ENGINES
+
+    assert sorted(_NAMED_SERVICES - set(ENGINES["text"])) == []
+
+
+async def test_a_search_reaches_only_the_named_services(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The installed ``ddgs`` runs the search; only its HTTP requests are stubbed."""
+    from ddgs.http_client import HttpClient
+
+    from zakcode.search.ddgs_backend import DuckDuckGoBackend
+
+    reached: set[str] = set()
+
+    def _offline(self: object, method: str, url: str, *args: object, **kwargs: object) -> None:
+        reached.add(".".join((urlsplit(url).hostname or "").split(".")[-2:]))
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(HttpClient, "request", _offline)
+    with contextlib.suppress(ImportError):  # 9.14.4's DuckDuckGo engine has a client of its own
+        from ddgs.http_client2 import HttpClient2
+
+        monkeypatch.setattr(HttpClient2, "request", _offline)
+    with pytest.raises(SearchError):
+        await DuckDuckGoBackend().search("python")
+    assert reached == {
+        "brave.com",
+        "duckduckgo.com",
+        "google.com",
+        "mojeek.com",
+        "startpage.com",
+        "wikipedia.org",
+        "yahoo.com",
+    }
 
 
 async def test_tavily_backend_requires_key(monkeypatch: pytest.MonkeyPatch) -> None:

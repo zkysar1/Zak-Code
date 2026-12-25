@@ -2487,6 +2487,17 @@ def test_a_script_named_into_a_while_read_loop_runs_once(
 
 
 @BOTH
+@pytest.mark.parametrize("loop", ["for f in ; do bash $f; done", "for f in; do\n  bash $f\ndone"])
+def test_a_loop_over_nothing_does_not_end_the_turn_with_an_error(
+    loop: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _project(tmp_path, good=True)
+    run = _bash(f'"{sys.executable}" core.py')
+    assert _turn(tmp_path, streaming, write, run, _bash(loop))[0] == "completed"
+    assert _marks(tmp_path, "core") == 1
+
+
+@BOTH
 @pytest.mark.parametrize(
     "command",
     [
