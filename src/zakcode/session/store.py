@@ -49,7 +49,7 @@ from zakcode.artifacts import ArtifactRef
 from zakcode.background import BackgroundTask
 from zakcode.config import zakcode_home
 from zakcode.messages import Message, ToolResultBlock
-from zakcode.session.atomic_write import replace_retrying
+from zakcode.session.atomic_write import read_text_retrying, replace_retrying
 from zakcode.tasks import TaskNetwork
 from zakcode.usage import Usage
 from zakcode.wakeup import Wakeup
@@ -591,6 +591,9 @@ class SessionStore:
     def load(self, session_id: str) -> Session:
         """Load and return the session stored under ``session_id``.
 
+        On Windows the file refuses to open in the moment another thread saves the session, so
+        the read is retried (``read_text_retrying``, ADR-0326).
+
         Raises:
             SessionNotFound: no file exists for ``session_id``.
             SessionVersionError: the document declares a newer schema version
@@ -604,7 +607,7 @@ class SessionStore:
             raise SessionNotFound(session_id)
         path = self._path_for(session_id)
         try:
-            payload = path.read_text(encoding="utf-8")
+            payload = read_text_retrying(path)
         except FileNotFoundError as exc:
             raise SessionNotFound(session_id) from exc
         except UnicodeDecodeError as exc:
