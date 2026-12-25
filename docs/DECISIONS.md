@@ -30082,8 +30082,9 @@ a say turn works; and a disk that takes no file, for good and for a while.
 
 ## ADR-0463: a run that is ending takes nothing more from the world
 
-Status: accepted. 2026-12-23. Amends ADR-0264 (what reaches the turn that ends a run), ADR-0271 and ADR-0454
-(when a perception and a viewer suggestion are delivered) and ADR-0270 (when the wake hook runs).
+Status: accepted. 2026-12-23, amended 2026-12-25. Amends ADR-0264 (what reaches the turn that ends a run),
+ADR-0271 and ADR-0454 (when a perception and a viewer suggestion are delivered), ADR-0270 (when the wake hook
+runs), and ADR-0319 and ADR-0457 (what keeps a person from changing chats).
 
 Context. A served run ends by a line in the say inbox (ADR-0264), and the turn that reads it does the host's
 stop: it saves what the run learned. The vessel does not know when that turn is done, so it goes on sending
@@ -30100,8 +30101,10 @@ Decision.
    inboxes. `/run/stop`, the spend gate's soft trip, the cap and the idle bound all count, and it holds for the
    rest of the process. The server gives each turn's loop the question (`hold_world_input_while`), and the loop
    asks it at every boundary before it reads an inbox, and again after the wait of an urgent delivery.
-2. The server's own two uses of a suggestion follow the same rule: it opens no turn on an idle server, and it is
-   not folded in front of a turn.
+2. The server's own uses of a suggestion follow the same rule: it opens no turn on an idle server, it is not
+   folded in front of a turn, and it does not hold the chats. While a run is ending, a person can open, start
+   or delete a chat with a suggestion waiting, which ADR-0319 and ADR-0457 otherwise refuse. The suggestion
+   names no chat, so the next run reads it in the chat that is current then.
 3. `POST /observe` still stages and answers `accepted`, but runs no `ObservationReceived` hook: `wake` reads
    `not-attempted`.
 4. Nothing is deleted. What was accepted before the stop and not yet read, and what comes later, waits for the
@@ -30116,6 +30119,9 @@ way when the stop is accepted, and it does not see the endings this process star
 passes one place, for a home with one Mind and for one with a Mind per character, where each has its own server.
 Rejected: refusing `POST /observe` while the run ends. A body's last report is sent once, and a refusal loses it.
 Rejected: deleting what is staged. It would lose what was accepted before the stop.
+Rejected: keeping the chats still for a waiting suggestion, by reading its inbox itself. A run that ended on
+its duration cap and is started again on the same boot starts ended (ADR-0256): it reads no suggestion and
+takes no other, and no route withdraws one, so a person could not change chats while it stays ended.
 
 Consequences. A suggestion sent while a run ends is read by the next one, and a second is refused (429) until
 then. A Mind may read in its next run what was said to it after the stop, with the time it was observed.
