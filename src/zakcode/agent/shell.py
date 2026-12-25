@@ -590,7 +590,7 @@ def _command(pending: _Pieces) -> list[Step]:
         if "c" in letters and "n" not in letters and at < len(words):  # `bash -lc "a; b"`
             line = _with_arguments(words[at], words[at + 2 :])  # `bash -c 'a $1' name b`
             found = run_by_a_shell(words[:at], line, pending.folder, failed=pending.failed)
-            return _open(inner) + _writing(found, writes)
+            return _open(inner) + _writing(_as_given(found), writes)
     words = _fed(words, given["input"])
     found = [Step(words, "proven", pending.folder, (), script)]
     if script and _runs_what_it_reads(words):
@@ -619,7 +619,14 @@ def _run_by_reading(words: list[str], text: str, pending: _Pieces) -> list[Step]
     """The commands of ``text``, which the shell ``words`` reads. PowerShell may do so or not."""
     status: Status = "open" if _name(words[0]) in _POWERSHELLS else "proven"
     text = _with_arguments(text, _arguments(words))
-    return inside(run_by_a_shell(words, text, pending.folder, status, pending.failed))
+    found = run_by_a_shell(words, text, pending.folder, status, pending.failed)
+    return inside(_as_given(found))
+
+
+def _as_given(found: list[Step]) -> list[Step]:
+    """The commands of a text that the command line itself gives to a shell. The shell around it
+    fills in the ``$?`` of ``bash -c "a; echo $?"``, before ``a`` has run."""
+    return _untold(found) if "$?" in _echoed(found[-1:]) else found
 
 
 def _filled_in(word: str, pending: _Pieces) -> list[Step]:
@@ -734,7 +741,7 @@ def _run_by_powershell(words: list[str], pending: _Pieces) -> list[Step]:
     at = 0
     while at < len(words) and words[at].startswith("-"):
         at += 2 if _POWERSHELL_VALUES.fullmatch(words[at].lower()) else 1
-    return steps(" ".join(words[at:]), pending.folder, pending.failed)
+    return _as_given(steps(" ".join(words[at:]), pending.folder, pending.failed))
 
 
 def _stops(words: list[str]) -> bool:
