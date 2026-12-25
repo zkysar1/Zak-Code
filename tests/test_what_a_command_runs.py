@@ -2609,6 +2609,11 @@ _IN_ANOTHER = (
         ("python a.py | cat; python b.py | tail -5", _IN_ANOTHER.split("\n", 1)[1], {"b.py"}),
         ("python b.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], set()),
         # What is left begins in a function. It is the last script's own, or one that it imported.
+        (
+            "python a.py | tail -4",
+            '  File "/w/json.py", line 1, in load\n' + _IN_ANOTHER.split("\n", 3)[3],
+            {"a.py"},
+        ),
         ("python b.py | cat; python a.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], {"a.py"}),
         ("python a.py | tail -3; true", _IN_ANOTHER.split("\n", 3)[3], {"a.py"}),
         ("python a.py | tail -3; python b.py", _IN_ANOTHER.split("\n", 3)[3], {"a.py"}),
@@ -2624,8 +2629,20 @@ _IN_ANOTHER = (
             '  File "C:\\w\\b.py", line 1\n    x = (\n        ^\nSyntaxError: invalid syntax\n',
             {"b.py"},
         ),
-        # An error that a function caught, and one that has ended a thread: both ended with 0.
-        ("python a.py | tail -20", _FRAMES.replace("<module>", "main") + "ValueError: x\n", set()),
+        # A function caught the error and printed it. Such a script often ends with 1.
+        (
+            "python a.py | tail -20",
+            _FRAMES.replace("<module>", "main") + "ValueError: x\n",
+            {"a.py"},
+        ),
+        # The same, and `b.py` has called that function.
+        (
+            "python a.py | cat; python b.py | tail -20",
+            _FRAMES.replace("<module>", "main") + "ValueError: x\n",
+            set(),
+        ),
+        ("python a.py | tail -20", "Traceback (most recent call last):\nValueError: x\n", set()),
+        # An error that has ended a thread: Python itself ends with 0.
         (
             "python a.py 2>&1 | tail -20",
             "Exception in thread Thread-1 (go):\nTraceback (most recent call last):\n"

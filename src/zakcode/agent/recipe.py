@@ -720,8 +720,9 @@ def _shown_to_fail(command: str, targets: set[str], output: str) -> dict[str, st
 
     An uncaught error's traceback begins in the module's own code of the script that was started, or
     in that of ``python -c``, and goes on in what that has imported. One that begins in a function
-    was caught there, or it has ended a thread, unless its start is cut off. Then it is held against
-    the last script whose end nobody knows, for what that one printed ends the output."""
+    has lost its start, or that function caught the error and printed it, which rarely ends well.
+    It is held against the last script whose end nobody knows, for what that one printed ends the
+    output. If something else stands above the function, it is another script's or a thread's."""
     if _is_usage_refusal(output):
         return {}
     found = steps(command)
@@ -730,11 +731,11 @@ def _shown_to_fail(command: str, targets: set[str], output: str) -> dict[str, st
     failed = {b: f"ended with exit code {status}" for b, status in ended.items() if status}
     error = _uncaught(command, output)
     if error and not error.splitlines()[-1].startswith((" ", "\t")):
-        frames = _FRAME.findall(error)
+        frames = _FRAME.findall(error) or [("", "")]
         base, function = next((frame for frame in frames if frame[0] in ended), ("", ""))
-        last = [b for b, status in ran if status is None][-1:]
-        cut = not error.startswith("Traceback") and last == [base]
-        if ended.get(base, 0) is None and (not function or cut or frames[0] == ("<string>", "")):
+        first = not error.startswith("Traceback") or frames[0][0] == base
+        last = first and [b for b, status in ran if status is None][-1:] == [base]
+        if ended.get(base, 0) is None and (not function or last or frames[0] == ("<string>", "")):
             failed[base] = "broke off with an uncaught error"
     return {base: how for base, how in failed.items() if base in targets}
 

@@ -30137,9 +30137,10 @@ Amended 2026-12-25: what the output tells where a command hides how its script e
 - If that traceback also says what the error was, a script has failed, and the model's word cannot settle it.
   Python begins it in the module's own code of the script that was started (`in <module>`), and goes on in
   what that one has imported. So the first name counts, and none below it: `a.py` may have worked before
-  `b.py`, which imports it, broke off. A traceback that begins in a function was caught there, or it has ended
-  a thread, and then the model's word counts. With its start cut off (`| tail -3`) it is held against the last
-  script whose end the command hides, if it names that one first, and else against none.
+  `b.py`, which imports it, broke off. A traceback that begins in a function has lost its start (`| tail -3`),
+  or that function caught the error and printed it, and such a script often ends with 1. It is held against
+  the last script whose end the command hides, if it names that one first, and else against none. An error
+  that has ended a thread is no failure: its traceback begins in `threading.py`, and Python ends with 0.
 - Behind such an error a line that only gives an exit code, `python3 a.py 2>&1 | tail -20; echo RC=$?`, changes
   nothing: it is the code of `tail`. Where it may be the script's (`PIPESTATUS`, `pipefail`, `rc=$?` in a
   variable), it is not passed over. Nor is one that the command does not print in these words: the script went
