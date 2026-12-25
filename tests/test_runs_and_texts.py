@@ -35,6 +35,8 @@ from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
 from zakcode.session.store import Session
 from zakcode.tools import default_registry
 
+posix = pytest.mark.skipif(os.name == "nt", reason="Windows keeps the folder that a shell is in")
+
 PYTHON = f'"{sys.executable}"'
 
 
@@ -955,6 +957,35 @@ def test_a_run_behind_a_cd_that_failed_is_known(turn: _Turn) -> None:
     run = turn.sh("cd nosuch && cp b.py a.py\npython a.py")
     assert turn.play(write, run, write) == ("completed", "a")
     assert not turn.asked
+
+
+@pytest.mark.parametrize(
+    ("line", "ends", "ran"),
+    [
+        ("mkdir -p sub && cd sub; python a.py", "completed", "ar"),
+        ("cd no/sub; cd sub; python a.py", "completed", "ar"),
+        # The folder is gone again. The shell complained about `bc`, not about `b`.
+        pytest.param(
+            "mkdir b; cd bc; cd b; rmdir ../b; python ../sub/a.py", "completed", "ar", marks=posix
+        ),
+        pytest.param(  # ...nor did `cat`
+            "mkdir b; cd b; cat b; rmdir ../b; python ../sub/a.py", "completed", "ar", marks=posix
+        ),
+        # Nobody knows to which of the two it could not go.
+        pytest.param(
+            "mkdir -p b/x; cp old.py b/x/a.py; cd no/x; cd b/x; python a.py && rm -r ../../b",
+            "recipe_stalled",
+            "o",
+            marks=posix,
+        ),
+    ],
+)
+def test_of_two_scripts_of_one_name_the_folder_tells_which_one_ran(
+    turn: _Turn, line: str, ends: str, ran: str
+) -> None:
+    turn.old("old.py", turn.good("o"))
+    first = turn.write("a.py", turn.good("r")), turn.write("sub/a.py", turn.good())
+    assert turn.play(*first, turn.sh(line)) == (ends, ran)
 
 
 def test_an_old_file_is_not_run_in_its_place(turn: _Turn) -> None:
@@ -2056,6 +2087,28 @@ def test_what_the_shell_says_of_a_command_in_front_is_no_error_of_the_script(
     cursor.nudge()
     cursor.take_answer("a.sh worked: yes, it prints nothing")
     assert cursor.needs_verification() is failed
+
+
+@pytest.mark.parametrize(
+    ("output", "counts"),
+    [
+        ("bash: line 1: cd: no: No such file or directory\n", True),
+        ("sh: 1: cd: can't cd to no\n", True),
+        ("cd : Cannot find path 'C:\\w\\no' because it does not exist.\n", True),
+        ("Set-Location: Cannot find path '/w/no' because it does not exist.\n", True),
+        ("", False),
+        ("bash: line 1: cd: nor: No such file or directory\n", False),
+        ("cat: no: No such file or directory\n", False),
+        ("no: 3\n", False),
+    ],
+)
+def test_the_run_behind_a_cd_counts_if_the_shell_says_that_it_went_nowhere(
+    cursor: RecipeCursor, tmp_path: Path, output: str, counts: bool
+) -> None:
+    (tmp_path / "a.sh").write_text("true\n", encoding="utf-8")
+    _observe(cursor, "tee a.sh")
+    _observe(cursor, "cd no; ./a.sh", output)
+    assert cursor.needs_verification() is not counts
 
 
 @pytest.mark.parametrize(

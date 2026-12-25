@@ -415,6 +415,7 @@ def test_a_command_runs_where_each_cd_before_it_leads(line: str, folders: list[s
         ("{ cd no; cd a; }; t", ["a"]),  # that they ended well says nothing of the first
         ("{ cd a; cd no; } || t", [None]),
         ("cd no 2> /dev/null; t", ["no"]),  # what it complains about is another one's
+        ("pwsh -Command 'cd no; t'; bash -e -c 'cd no || true; t'", [""] * 2),
     ],
 )
 def test_behind_a_cd_that_is_known_to_have_failed_the_shell_is_where_it_was(
