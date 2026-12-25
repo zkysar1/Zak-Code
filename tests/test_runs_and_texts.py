@@ -507,6 +507,52 @@ def test_what_git_puts_back_behind_a_copy_is_not_run(
     assert turn.play(*calls) == (ends, ran)
 
 
+@one_way
+@pytest.mark.parametrize(
+    ("behind", "ends", "ran"),
+    [
+        (
+            "python - <<'E'\nopen('a.py', 'a').write('raise SystemExit(2)')\nE",
+            "recipe_stalled",
+            "ao",
+        ),
+        ("python -c \"open('a.py', 'a').write('raise SystemExit(2)')\"", "recipe_stalled", "ao"),
+        ("python bad.py", "recipe_stalled", "ao"),
+        ("python a.py && python bad.py", "recipe_stalled", "ao"),
+        ("python fix.py && python a.py", "completed", "ao"),
+        ("python bad.py && git checkout -q a.py", "completed", "a"),
+        # These write nothing there.
+        ("python -m py_compile a.py", "completed", "a"),
+        ("bash -n a.py; ls a.py", "completed", "a"),
+        ("python other.py '*.py'", "completed", "a"),
+        ("python a.py | cat", "completed", "ao"),
+        (SUITE, "completed", "a"),
+    ],
+)
+def test_what_a_program_makes_of_a_text_from_git_is_another_one(
+    turn: _Turn, behind: str, ends: str, ran: str
+) -> None:
+    """The model puts its script back as it was, and edits it with a program."""
+    turn.old("a.py", turn.good("o"))
+    turn.old("test_a.py", "def test_it():\n    pass\n")
+    turn.old("bad.py", "open('a.py', 'a').write('raise SystemExit(2)')\n")
+    turn.old("fix.py", "open('a.py', 'a').write('# better')\n")
+    turn.old("other.py", "print('hi')\n")
+    turn.commit()
+    calls = turn.write("a.py", turn.good()), turn.sh("python a.py")
+    assert turn.play(*calls, turn.sh(f"git checkout -q a.py && {behind}")) == (ends, ran)
+
+
+@one_way
+@pytest.mark.parametrize("commands", [["git stash && python a.py"], ["git stash", "python a.py"]])
+def test_an_older_script_that_git_puts_back_may_fail(turn: _Turn, commands: list[str]) -> None:
+    """The turn's own has run well, and an older one is not its work."""
+    turn.old("a.py", turn.loud("o"))
+    turn.commit()
+    calls = turn.write("a.py", turn.good()), turn.sh("python a.py"), *map(turn.sh, commands)
+    assert turn.play(*calls) == ("completed", "ao")
+
+
 @pytest.mark.parametrize("ends", [0, 1])
 def test_a_script_that_the_hook_of_a_commit_lays_out_anew_keeps_its_run(
     turn: _Turn, ends: int
