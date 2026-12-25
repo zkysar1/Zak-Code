@@ -24,7 +24,7 @@ These mirror [`CLAUDE.md`](CLAUDE.md) / [`docs/GUARDRAILS.md`](docs/GUARDRAILS.m
 Requires [`uv`](https://docs.astral.sh/uv/) (manages the Python toolchain for you).
 
 ```bash
-uv sync --extra dev
+uv sync --extra dev --extra server
 uv run zakcode info        # sanity check
 ```
 
@@ -36,7 +36,7 @@ CI runs these on Python 3.11–3.13; run them locally first:
 uv run ruff check .          # lint
 uv run ruff format .         # format (CI checks formatting)
 uv run mypy                  # type check
-uv run pytest                # tests
+uv run poe test              # tests, in eight workers as in CI
 ```
 
 New behavior ships with tests. Prefer small, reviewable changes with clear names.
