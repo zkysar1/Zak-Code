@@ -30161,7 +30161,9 @@ Decision.
    Two files may not: `docs/TESTING.md` says what that rules out.
 3. `--max-worker-restart=0` lets a test that hangs end the run, as it did before. pytest-timeout ends such a
    test by ending its process, which is now a worker. By default xdist starts another worker and hands it the
-   same file, so the test hangs again: 33 times 120 s with eight workers.
+   same file, so the test hangs again: 33 times 120 s with eight workers. A worker that dies while it still
+   reads the test files takes no test with it, so nothing has failed, and pytest would end the run it broke off
+   with 0. `tests/conftest.py` turns every run red that lost a worker.
 4. `faulthandler_timeout = 100`: pytest itself writes the stack of every thread to the log 20 s before the
    limit. pytest-timeout's own dump goes to the worker's output, which nobody sees.
 5. A plain `pytest` still runs in one process. That is quicker for one file, and `--pdb` and `-s` need it.
@@ -30175,8 +30177,8 @@ Considered and not done.
 - One worker for each CPU (`-n auto`). It takes 30 % longer on Linux and 60 % longer on Windows.
 
 The proof. On a scratch branch, one test that fails and one that hangs turned all four jobs red, in 5 to 7
-minutes. Each log names both tests and shows where the second one hung. The suite had 9,502 tests and now has
-9,504: `tests/test_suite_runs_side_by_side.py` adds two, and both fail without this change.
+minutes. Each log names both tests and shows where the second one hung. `tests/test_suite_runs_side_by_side.py`
+adds three tests, and each fails without this change; no other test was added or taken out.
 
 One test needed a repair: `test_an_old_chat_opened_from_the_list_is_drawn_and_the_next_message_continues_it`
 failed in one of the first six jobs with eight workers. The page asks for its chat list when the end of a turn
