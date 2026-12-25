@@ -1870,6 +1870,26 @@ def test_a_script_that_never_failed_may_go(turn: _Turn, ran: str, line: str) -> 
     assert turn.asked == []
 
 
+@pytest.mark.parametrize("bad", ["loud", "quiet"])
+def test_nor_by_a_move_to_a_folder_that_nobody_knows(turn: _Turn, bad: str) -> None:
+    (turn.root / "sub").mkdir()
+    reason, ran = turn.play(
+        turn.write("a.py", getattr(turn, bad)()),
+        turn.sh("python a.py"),
+        turn.sh("X=sub; cd $X; mv ../a.py b.py"),
+    )
+    assert (reason, ran, len(turn.asked)) == ("recipe_stalled", "a", 1)
+
+
+@pytest.mark.parametrize("line", ["mv a.py b.py; python a.py", "mv a.py b.py; python a.py; true"])
+def test_a_script_that_was_never_run_but_by_its_old_name_gets_its_run(
+    turn: _Turn, line: str
+) -> None:
+    """Nothing stands there any more, so nothing ran."""
+    reason, ran = turn.play(turn.write("a.py", turn.good()), turn.sh(line))
+    assert (reason, ran, turn.asked) == ("completed", "a", [])
+
+
 def test_nor_by_another_script_whose_text_nobody_has_seen_either(turn: _Turn) -> None:
     """The first is written where only the shell knows. The second one is gone again."""
     turn.old("one.py", f"print({turn.good('b')!r})\n")
