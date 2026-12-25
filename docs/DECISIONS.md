@@ -30256,9 +30256,10 @@ Not done.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
 background processes, each rule by itself. The rows of its longest tables, which differ in the commands only,
-go one of the two paths by turns. Of its 812 whole turns 445 fail with ADR-0455, and 442 with ADR-0460.
+go one of the two paths by turns. Of its 824 whole turns 451 fail with ADR-0455, and 448 with ADR-0460.
 `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random lines with
-every way their commands can end.
+every way their commands can end. What `bash` runs with its options is measured in the same way: 3,090 command
+lines that end with 0. In 897 of them a script counted with ADR-0460 that had not run, and in none now.
 
 ## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
 
