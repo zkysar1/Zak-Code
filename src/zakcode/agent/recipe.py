@@ -461,7 +461,7 @@ def _tool(words: list[str]) -> str:
     ``python -m black``."""
     words = _handed_on(words)
     program = _program(words[0]) if words else ""
-    options, behind = _behind_options(words[1:])
+    options, behind = _behind_options(words[1:], program)
     first = "".join(behind[:1]).lower()
     if program in _INTERPRETERS and options[-1:] == ["-m"]:
         return first
@@ -951,7 +951,8 @@ def _executed_targets(
 _VALUE_OPTIONS = frozenset(
     {
         *("+o", "-I", "-W", "-X", "-o", "-p", "-s", "--directory", "--env-file", "--extra"),
-        *("--group", "--package", "--project", "--python", "--tsconfig", "--with"),
+        *("--group", "--init-file", "--package", "--project", "--python", "--rcfile"),
+        *("--tsconfig", "--with"),
     }
 )
 #: Options that run a script before the one that is named.
@@ -988,11 +989,18 @@ def _ends_well(step: Step, starters: Collection[str] = _END_WELL) -> bool:
     return _program(step.words[0]) in starters or _tool(step.words) in starters
 
 
+#: Python's ``-m`` and ``-c`` behind other flags or with the value in the same word: ``-Bmpdb``.
+_GLUED = re.compile(r"-[bBdEhiIOPqRsSuvVx]*([mc])(.*)", re.DOTALL)
+
+
 def _behind_options(words: list[str], program: str = "") -> tuple[list[str], list[str]]:
     """``words`` behind ``program`` up to where a script, a program or the value of ``-m`` or ``-c``
-    stands, and from there on."""
+    stands, and from there on. ``-mx`` is ``-m x``."""
     at = 0
     while at < len(words) and words[at].startswith(("-", "+")):
+        if program in _PYTHONS and (glued := _GLUED.fullmatch(words[at])):
+            given = [f"-{glued[1]}", *filter(None, [glued[2]])]
+            words = [*words[:at], *given, *words[at + 1 :]]
         option, value = words[at], "".join(words[at + 1 : at + 2])
         at += 1
         if _is_given_code(program, [option]):
@@ -1006,9 +1014,9 @@ def _behind_options(words: list[str], program: str = "") -> tuple[list[str], lis
     return words[:at], words[at:]
 
 
-#: Options that give an interpreter its code as the next word: ``python -uc``, ``ruby -pi -e``.
+#: Options that give an interpreter its code as the next word: ``python -c``, ``ruby -pi -e``.
 _GIVE_CODE = {
-    **dict.fromkeys(_PYTHONS, re.compile(r"-[bBdEiIOPqsSuvx]*c")),
+    **dict.fromkeys(_PYTHONS, re.compile(r"-c")),
     **dict.fromkeys(("bun", "node", "ts-node", "tsx"), re.compile(r"-p|-p?e|--eval|--print")),
     "perl": re.compile(r"-\w*[eE]"),
     "php": re.compile(r"-r|--run"),
@@ -1112,7 +1120,7 @@ def _run_by(words: list[str], reads: str = "") -> tuple[list[str], bool]:
     if program in _RUNNERS and rest[:1] == ["run"]:
         options, inner = _behind_options(rest[1:])
         inner = ["python", "-m", *inner] if options[-1:] == ["-m"] else behind_the_front(inner)
-        known = inner and _is_known(_program(inner[0]))
+        known = inner and (_is_known(_program(inner[0])) or _is_runnable_target(inner[0]))
         return _run_by(inner, reads) if known else (inner, True)
     if program in _RUN_SCRIPTS and rest[:1] == ["run"]:
         rest = rest[1:]
@@ -1122,7 +1130,7 @@ def _run_by(words: list[str], reads: str = "") -> tuple[list[str], bool]:
         inner = _handed_on(words)
         if inner != words:  # `xargs python ./x.py`
             rest = _run_by(inner)[0] if inner else []
-        elif _is_known(program):
+        elif _is_known(program) or _is_runnable_target(words[0]):  # `./lint.py ./x.py`
             rest = []
         return words[:1] + [word for word in rest if word.startswith(("./", ".\\"))], True
     options, behind = _behind_options(rest, program)
@@ -1131,7 +1139,7 @@ def _run_by(words: list[str], reads: str = "") -> tuple[list[str], bool]:
     loaded = [value for option, value in pairs if option in _PRELOAD_OPTIONS]
     if _checks_only(program, options):
         return loaded, True
-    if last == "-m":
+    if last == "-m" and program not in SHELLS:
         if named in _TEST_RUNNER_MODULES and not _runs_no_test(behind):
             return behind[1:], True
         if named.lower() in _SCRIPT_MODULES:

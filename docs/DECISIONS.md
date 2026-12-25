@@ -30149,9 +30149,13 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   more than 50 names), it may be each that the rest of the name fits. The model is asked. Such a run is no
   proof, for nobody saw how each of them ended.
 - **No doubt behind what is known to run nothing**: a linter, `find`, `tar`, `[ -f a.py ]`, a Python text that
-  starts no program. The harness gives the script its run, as before ADR-0455, which names this as a price.
+  starts no program. The harness gives the script its run, as before ADR-0455, which names this as a price. Python
+  may have the value of `-m` and `-c` in the same word: `python -mpy_compile a.py` used to count as a run.
 - **What a program is given is not what it runs.** `python - a.py`, `bash -s a.sh` and `perl -i -pe '…' a.py`
-  run a text. A script that the text loads counts as run, as `python -c "import a"` always did. But a text can
+  run a text, and `./lint.sh ./a.sh`, `uv run check.py a.py` and `bash b.sh -c ./a.sh` run another script. The
+  last three used to count for the one that is given. A shell's options are read as it does: `bash -ce '…'` runs
+  the text, `bash -nc '…'` nothing.
+  A script that the text loads counts as run, as `python -c "import a"` always did. But a text can
   run what it is given. So a shell text is read with its arguments, `bash go.sh a.py` with `python "$1"` in it,
   unless it changes them itself. What a text that starts programs gets may be what it starts, `python drive.py
   *.py`, and what a function runs that the command calls is not proven: the model is asked. Not where the text
