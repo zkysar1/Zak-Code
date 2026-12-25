@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
 from zakcode.session.store import Session
 from zakcode.tools import default_registry
 
+SAID: list[str] = []  # scratch only: what the last turn's messages were
 BOTH = pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streamed"])
 posix = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
 
@@ -1808,7 +1810,10 @@ def _turn(root: Path, streaming: bool, *calls: ToolCall) -> tuple[str, int]:
         assert isinstance(done[-1], AgentDone)
         return done[-1].stop_reason
 
-    return asyncio.run(turn()), model.answers
+    began = time.monotonic()
+    stopped = asyncio.run(turn())
+    SAID[:] = [f"took {time.monotonic() - began:.1f}s", *(repr(m)[:3000] for m in loop.session.messages)]
+    return stopped, model.answers
 
 
 def _project(root: Path, *, good: bool, says: str = "", runner: str = "pytest") -> ToolCall:

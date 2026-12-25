@@ -1262,6 +1262,7 @@ def create_app(
             if resolved is None:
                 raise HTTPException(status_code=404, detail="no current session")
             session_id = resolved
+        was_running = session_id in inflight
         session = _load_session_or_404(session_id)
 
         def epoch(stamp: str) -> float | None:
@@ -1293,6 +1294,10 @@ def create_app(
         # after it, in the replay.
         bus = event_bus_registry.get(session.id)
         running = session.id in inflight
+        if was_running and not running:
+            # The turn ended while its chat was being read. It saved the chat just before, so what
+            # was read can lack its reply: read it again.
+            return session_transcript(session_id, limit)
         bus_from: float | None = None
         bus_since: int | None = None
         partial: str | None = None
@@ -1313,6 +1318,8 @@ def create_app(
                 # draws those, and the replay goes on after the cursor read with them (ADR-0363).
                 messages, turn_ends, written, bus_since = held
                 partial = safe_projection.redact(written) if written else None
+            elif running and session.id not in inflight:
+                return session_transcript(session_id, limit)  # it ended just now: as above
             elif running:
                 bus_from = bus.oldest_at  # the call in progress is in the bus alone: replay it
             elif latest:

@@ -234,3 +234,13 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     """
     if _lost_workers and session.exitstatus == 0:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):  # type: ignore[no-untyped-def]
+    outcome = yield
+    report = outcome.get_result()
+    if report.when == "call" and report.failed and "test_what_a_command_runs" in item.nodeid:
+        from tests.test_what_a_command_runs import SAID
+
+        report.sections.append(("SAID", "\n".join(SAID)))
