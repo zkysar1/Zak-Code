@@ -5,7 +5,7 @@ sessions' documents read with an ad-hoc script, paired with the router's ``/v1/m
 listing. The answer (four engine slots, seven to eight requests in flight, a p50 turn of
 ~55 s of which ~10 s was decode) drove a hardware decision. Nothing in the CLI could show
 it, so the next person would reconstruct it — or guess. This command reads the same two
-sources every persisted session already carries and prints the table.
+sources and prints the table.
 
 Per session, over the window: assistant turns, p50/p90 turn latency, median output and
 prompt tokens, the prefix-cache hit share, and effective output tokens per second. A

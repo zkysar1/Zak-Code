@@ -4,10 +4,16 @@
 out of logs, and out of long-lived state. :func:`redact_secrets` is the small,
 dependency-free guard applied where untrusted-or-derived text crosses such a
 boundary — e.g. a provider error message before it reaches the user/logs
-(:mod:`zakcode.providers.litellm_provider`), or any host-supplied context a hook
-folds into the prompt. It is intentionally conservative — it targets credential
-*shapes* (API keys, AWS/GitHub/Slack tokens, PEM private keys, ``key = value``
-secret assignments), not arbitrary prose — so ordinary text passes through untouched.
+(:mod:`zakcode.providers.litellm_provider`), a log line (:mod:`zakcode.cli.logsink`) or
+text sent to a browser (:mod:`zakcode.server.safe_projection`). It is intentionally
+conservative — it targets credential *shapes* (API keys, AWS/GitHub/Slack tokens, PEM
+private keys, ``key = value`` secret assignments), not arbitrary prose — so ordinary
+text passes through untouched.
+
+The other functions cover one boundary each: :func:`redact_credential_tokens` the tool
+output a model is about to read, :func:`redact_url_credentials` and
+:func:`strip_url_credentials` a URL that is shown or logged, and
+:func:`provider_key_env_names` the variables left out of a child process's environment.
 
 This is a defense-in-depth heuristic, not a vault: it reduces the chance a secret is
 accidentally echoed or persisted, but the primary rule remains "never put a secret
@@ -263,7 +269,7 @@ __all__ = [
 #: Exact provider/service key variable names scrubbed from subprocess environments,
 #: in addition to the ``*_API_KEY`` suffix rule in :func:`provider_key_env_names`.
 #:
-#: GROQ_API_KEY IS RETAINED DELIBERATELY even though Groq was retired as a provider
+#: GROQ_API_KEY IS RETAINED DELIBERATELY even though Groq was retired as a provider.
 #: This list is protective, not advertising: an operator whose environment
 #: still holds a stale ``gsk_`` key should still have it scrubbed from subprocess envs, and
 #: the ``gsk_`` redaction pattern above is kept for the same reason. Removing it would make

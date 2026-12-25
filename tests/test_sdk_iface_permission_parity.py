@@ -143,7 +143,7 @@ class _ScriptedPrompter:
     """A direct in-process prompter: records each request, returns a fixed outcome.
 
     Structurally a :class:`~zakcode.permissions.PermissionPrompter` (runtime-checkable
-    Protocol) — the ``sdk`` layer's stand-in for the WS bridge.
+    Protocol) — the ``sdk`` layer's stand-in for the say bridge.
     """
 
     def __init__(self, outcome: PermissionOutcome) -> None:
@@ -163,7 +163,7 @@ def _build_escalation_agent(
 ) -> Agent:
     """The SAME agent both layers use. ASK mode makes ``write_file`` escalate to
     ``prompter`` — an injected policy is the agent's full permission authority, so
-    the policy's prompter (direct or WS bridge) is exactly what the SDK consults.
+    the policy's prompter (direct or say bridge) is exactly what the SDK consults.
     """
     return Agent(
         provider=ScriptedProvider(list(_SCRIPT)),

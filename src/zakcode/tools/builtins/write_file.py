@@ -1,4 +1,9 @@
-"""Atomically write a text file within the workspace."""
+"""The ``Write`` tool: write a whole text file in the workspace, atomically.
+
+Before any bytes land it refuses the mistakes models make: a shell command given as the content,
+Python that does not compile, a ``SKILL.md`` that no session could load or that names a host
+which does not exist, and a note filed outside the host framework's knowledge tree.
+"""
 
 from __future__ import annotations
 

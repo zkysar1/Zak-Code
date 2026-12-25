@@ -1,4 +1,8 @@
-"""Tests for the /plugins CLI command renderer (M6-5)."""
+"""Tests for the /plugins CLI command renderer (M6-5).
+
+``_render_plugins`` lists what each loaded plugin added to the agent, and names a plugin that was
+found but not loaded because it is not trusted.
+"""
 
 from __future__ import annotations
 

@@ -8,12 +8,17 @@ and bounded so a small-model context is never crowded.
 
 Resolution order (first hit wins; project beats user):
 
-1. ``<workspace>/.zakcode/self.md``
-2. ``<workspace>/self.md``
-3. ``~/.config/zakcode/self.md``
+1. ``<agent_identity_dir>/self.md``, when the caller of :class:`~zakcode.Agent` names one
+2. ``<workspace>/.zakcode/self.md``
+3. ``<workspace>/self.md``
+4. ``~/.config/zakcode/self.md``
 
 ``.claude/`` is intentionally NOT scanned — ``self.md`` is a zakcode-native concept, distinct
 from the ``ZAK.md`` memory the dynamic prompt tier already discovers.
+
+Cross-repo: the env-server's ``ops/mind-sidecar/provision-env.sh`` copies a Mind's finished
+sections into the workspace-root ``self.md``, whole sections only and within
+:data:`MAX_IDENTITY_CHARS`. A lower cap or another order would drop them from the prompt.
 """
 
 from __future__ import annotations

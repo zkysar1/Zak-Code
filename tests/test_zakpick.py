@@ -1,7 +1,7 @@
 """zakpick task-category model routing (the general form of per-role routing).
 
 Hermetic and offline — zakpick assigns a concrete model per category, so there is no
-availability probing to mock. Covers the (model, source)→litellm mapping, the built-in Groq
+availability probing to mock. Covers the (model, source)→litellm mapping, the built-in
 defaults + user overrides, the fail-UP main-turn classifier, the config validator, and the
 Agent + loop wiring (startup model, per-category routing, model overrides, sub-agent categories,
 the soft quick→deep latch that only ever switches between the user's two coder models).

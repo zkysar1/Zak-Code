@@ -2,11 +2,11 @@
 
 Common building blocks so every surface presents one consistent look: the
 hanging-indent :func:`block` (the column grid's single primitive), the :func:`rail`
-that binds result bodies to their tool block, the ceremonial :func:`panel` (welcome
-box, permission panel — the only two boxes that ever exist), borderless aligned
-key/value tables, headings, the input prompt, and the standard notice lines
-(info / warn / error). Pure presentation over a rich Console — no agent logic
-lives here.
+that binds result bodies to their tool block, the ceremonial :func:`panel` (the
+welcome box, the permission panel and the cockpit's header — nothing else gets a
+box), borderless aligned key/value tables, headings, the input prompt, and the
+standard notice lines (info / warn / error). Pure presentation over a rich
+Console — no agent logic lives here.
 
 Column grid: the operator's own line is the root of the turn — its ``›`` sits at col 0
 with the message at col 2 (ADR-0186); everything the agent does nests under it: block
@@ -61,8 +61,7 @@ def block(
 
     An empty ``marker`` renders an empty gutter — continuation lines of a prose
     group keep identical column math without repeating the group's marker.
-    ``console`` is part of the shared primitive signature (its glyph-resolving
-    siblings need it); the grid itself is console-independent.
+    ``console`` sets how wide the body cell may get (:func:`body_width`).
     """
     grid = Table.grid(padding=0)
     grid.add_column(width=2)
@@ -126,7 +125,7 @@ def panel(
     *,
     border_style: str,
 ) -> Padding:
-    """One of the two ceremonial boxes (welcome, permission), indented to col 2.
+    """A ceremonial box (welcome, permission, cockpit header), indented to col 2.
 
     Width floor 24 keeps degenerate consoles renderable; cap 60 keeps the box an
     object, not a region.
@@ -160,12 +159,6 @@ def heading(text: str) -> Text:
     return Text(text, style="banner.title")
 
 
-def prompt_str(console: Console) -> str:
-    """The input-prompt string: 2-col margin + accent chevron + trailing space."""
-    g = resolve_glyphs(console)
-    return f"  [prompt.marker]{g['prompt']}[/prompt.marker] "
-
-
 def _frame_width(console: Console) -> int:
     """Input-frame width: console width minus the 2-col margin, capped for readability."""
     return max(24, min(console.width - 4, 100))
@@ -175,15 +168,14 @@ _FRAME_OFF = {"0", "false", "off", "no", "hidden"}
 
 
 def input_frame_enabled() -> bool:
-    """Whether :func:`read_prompt` draws its labeled frame (default: yes).
+    """Whether the labeled input frame is drawn (default: yes).
 
-    An embedding cockpit that provides its own input affordance — e.g. a tmux
-    pane feeding this session via ``send-keys`` — sets ``ZAKCODE_INPUT_FRAME=off``
-    so the screen offers exactly ONE labeled place to type (2026-08-22 operator
-    feedback: zakcode's frame plus the cockpit's input box read as two competing
-    message boxes). Only the chrome is suppressed; the read is unchanged, so
-    typed or injected text still echoes on the tty. Any value outside the off
-    set (unset included) keeps the frame.
+    A cockpit that provides its own input affordance sets ``ZAKCODE_INPUT_FRAME=off``
+    (``cockpit_main`` does, for the chat pane above its say box) so the screen offers
+    exactly ONE labeled place to type (2026-08-22 operator feedback: zakcode's frame
+    plus the cockpit's input box read as two competing message boxes). Only the chrome
+    is suppressed; how input is read is unchanged, so text typed at the tty still
+    echoes. Any value outside the off set (unset included) keeps the frame.
     """
     return os.environ.get("ZAKCODE_INPUT_FRAME", "").strip().lower() not in _FRAME_OFF
 

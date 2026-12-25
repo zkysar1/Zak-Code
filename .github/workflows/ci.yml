@@ -213,8 +213,9 @@ jobs:
   # tests/test_ci_dev_channel_lane.py scans EVERY workflow file for these shapes and fails on a
   # writer its allowlist lacks, so a new writer is added there, with its reason, before it is added
   # here. That allowlist also holds the other workflow files' writers, which are not repeated here.
-  #   verify, update-e2e, cockpit-e2e, "Install uv" (enable-cache) .. the uv cache: GitHub's cache
-  #                                             store, scoped to the ref that saved it; not a channel
+  #   verify, update-e2e, cockpit-e2e, pool-parity, "Install uv" (enable-cache) .. the uv cache:
+  #                                             GitHub's cache store, scoped to the ref that saved it;
+  #                                             not a channel
   #   verify, "Upload coverage report" ........ GitHub's artifact store, this run only; not a channel
   #   publish-sidecar, sha-keyed copy ......... a sha is unique per commit, lane-safe by construction;
   #                                             the job runs on a push to main only

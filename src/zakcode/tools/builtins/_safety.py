@@ -9,6 +9,10 @@ allowed roots. A path is accepted if it resolves under ANY of them; the first
 matching root wins for relative-path interpretation. This enables cross-repo skill
 execution (e.g. a host-framework skill reading files from the framework repo, an external
 world directory, and an external meta directory — all separate filesystem roots).
+
+The module also holds the checks ``Write`` and ``Edit`` run before any bytes land:
+:func:`check_literal_content`, :func:`diagnose_python_syntax`, :func:`check_skill_format`,
+:func:`check_skill_claims` and :func:`check_tree_note_layout`.
 """
 
 from __future__ import annotations
@@ -313,8 +317,8 @@ _RESERVED_HOST_RE = re.compile(
 )
 #: A line carrying this word is the author saying "I have not verified this" — exempt.
 _UNVERIFIED_RE = re.compile(r"unverified", re.IGNORECASE)
-#: Bound the cost: a skill rarely names more distinct hosts than this, and each lookup is
-#: bounded separately, so the gate can never hold a write for long.
+#: Bound the cost: a skill rarely names more distinct hosts than this. The timeout is when a
+#: lookup counts as unknown, not when it stops (see :func:`resolve_host`).
 _MAX_HOST_LOOKUPS = 12
 _LOOKUP_TIMEOUT_S = 2.5
 _SKILL_CLAIMS_FIX = (
@@ -326,11 +330,12 @@ _SKILL_CLAIMS_FIX = (
 
 
 def resolve_host(host: str) -> str:
-    """``"ok"`` / ``"nxdomain"`` / ``"unknown"`` for a hostname, bounded to a few seconds.
+    """``"ok"`` / ``"nxdomain"`` / ``"unknown"`` for a hostname.
 
     Only a DEFINITIVE "no such name" counts against the author. A timeout, an unreachable
     resolver or any other failure is ``"unknown"`` — the gate must never refuse a write
-    because the box is offline.
+    because the box is offline. A lookup past the timeout is ``"unknown"`` too, but the call
+    returns only once it has ended: leaving the pool waits for its thread.
     """
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(socket.getaddrinfo, host, None)

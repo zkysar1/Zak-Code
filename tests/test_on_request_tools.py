@@ -1,4 +1,9 @@
-"""Rarely-used built-ins start hidden, and tool_search loads them on request (ADR-0228)."""
+"""Rarely-used built-ins start hidden, and tool_search loads them on request (ADR-0228).
+
+Hidden means left out of the list the model sees: the tool stays registered and still runs when it
+is named. A document reader is put back when the workspace holds a file of its type, and a
+sub-agent starts from the same list.
+"""
 
 from __future__ import annotations
 

@@ -61,7 +61,7 @@ def _cost_ceiling(spec: dict) -> float | None:
     dead instrument for this one. Measured 2026-09-25 on the ZDS pod (nine ``zds-qwen3.8-27b``
     engines): every run of a five-lane campaign ended after ONE turn at $0.00, ``turns=1``,
     ``stop_reason=budget_unpriced``, across every cell — the campaign was aborted, not scored.
-    A pod run costs nothing, so it runs with no ceiling; ``max_iterations`` still bounds it.
+    A pod run costs nothing, so it runs with no ceiling.
     The pod wrapper sets the variable empty; a hosted-provider run never sets it and keeps the
     task's ceiling byte-for-byte.
     """
@@ -199,11 +199,12 @@ def _build_agent(workspace: Path, spec: dict):
     # Make `python`/`pytest` resolve to this runner's (pytest-capable) interpreter for the
     # agent's subprocess verification, mirroring an activated project venv (see the helper).
     _ensure_interpreter_on_path()
-    # load_settings() (cwd = repo root) loads the repo .env -> OPENAI_API_KEY into os.environ,
-    # which litellm reads directly for openai/ models. api_base stays None (commented out in .env).
+    # load_settings() (cwd = repo root) loads the repo .env into os.environ, where litellm reads
+    # the provider keys. zakpick's built-in defaults are Anthropic models: they need
+    # ANTHROPIC_API_KEY, unless ZAKCODE_ZAKPICK_MODELS assigns others.
     base = load_settings()
     update = {
-        # A Path, NOT str(workspace): `base.model_copy(update=...)` on line ~120 does NOT
+        # A Path, NOT str(workspace): the `base.model_copy(update=...)` below does NOT
         # re-validate, so a str here defeats the `workspace_root: Path` annotation on
         # Settings and survives all the way to load_settings_permissions(), which does
         # `workspace_root / ".claude"` and dies with TypeError: unsupported operand
@@ -213,12 +214,14 @@ def _build_agent(workspace: Path, spec: dict):
         "default_model": "zakpick",        # per-category routing
         "permission_mode": "autonomous",   # headless: never prompts, dangerous=hard-DENY
         "max_cost_usd": _cost_ceiling(spec),   # None = uncapped (self-hosted, unpriced models)
+        # Settings has no such field, so this value reaches the preflight report and nothing
+        # else. The loop's own cap is the Agent(max_iterations=...) argument, not passed below.
         "max_iterations": spec.get("max_iterations", 50),
         "api_base": None,                  # belt-and-suspenders: never a local base
     }
     # Model-comparison override (Lane D): ZBENCH_DEEP_MODEL swaps the deep_code category's
-    # model so the same tasks can be benchmarked across candidates (e.g. llama-3.3-70b-versatile
-    # vs the default openai/gpt-oss-120b). tool_calling_mode flows from ZAKCODE_TOOL_CALLING_MODE
+    # model so the same tasks can be benchmarked across candidates (against the category's default
+    # in routing.DEFAULT_CATEGORY_MODELS). tool_calling_mode flows from ZAKCODE_TOOL_CALLING_MODE
     # via base settings (text|native|auto) — no override needed here.
     deep_model = os.environ.get("ZBENCH_DEEP_MODEL")
     if deep_model:
@@ -696,8 +699,8 @@ def _instrument_compaction() -> dict:
 
     Calls the ORIGINAL for the verdict rather than re-deriving ``n > threshold`` here -- a
     duplicated predicate would drift from the engine's and report a confident wrong "never
-    fired". ``count_tokens`` is chars/4 (a local string op, no API call), so counting a second
-    time for the peak costs nothing measurable.
+    fired". ``count_tokens`` is litellm's local token counter (no API call), so counting a second
+    time for the peak costs only time.
     """
     from zakcode.agent.compact import Compactor
 

@@ -114,7 +114,7 @@ def _isolated_config_home(
 ) -> None:
     """Give every test its own config home, so the suite cannot read the machine's.
 
-    ``config.config_home()`` resolves ``~/.zakcode`` unless ``ZAKCODE_HOME`` is set --
+    ``config.zakcode_home()`` resolves ``~/.zakcode`` unless ``ZAKCODE_HOME`` is set --
     an override that exists, in its own words, for "tests / portable installs".
     Nothing was setting it, so the suite inherited whatever Zak Code config the box
     running it happened to have: on a machine where Zak Code is INSTALLED the tests

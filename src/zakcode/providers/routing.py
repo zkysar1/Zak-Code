@@ -286,7 +286,7 @@ _SONNET_CONVERSATION_WINDOW = 163_840
 #:     — the same tool-unreliability signature as the other Groq open models above.
 #: CONCLUSION: the binding constraint was never per-turn token cost, so shrinking the prompt
 #: cannot fix it. Cost came out within 0.6% of each other; reliability did not move. Keep
-#: gpt-4o-mini — which is why it is now the default for every category. The hand-maintained
+#: gpt-4o-mini — which is why it was then the default for every category. The hand-maintained
 #: Groq rate table these comments cite (``providers/pricing.py``, ``GROQ_RATES_PER_M``) was
 #: DELETED with the provider; litellm prices every surviving model itself.
 #: CAVEAT — this tested qwen3.6-27b NATIVE only; the ``llama-3.3-70b-versatile``

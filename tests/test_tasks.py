@@ -1,4 +1,8 @@
-"""Tests for the hierarchical task-network substrate (``zakcode.agent.tasks``)."""
+"""Tests for the hierarchical task-network substrate (``zakcode.tasks``).
+
+``TaskNetwork`` is the plan behind ``update_plan``: step ids, the one step in progress, a parent's
+status derived from its children, dependencies, and the score of a plan's structure.
+"""
 
 from __future__ import annotations
 

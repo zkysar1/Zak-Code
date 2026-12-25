@@ -5,10 +5,9 @@ This is the retrieval half of ``lean_rules``. Chunk 1 (commit 5e9e98f) added
 path* in the cached prefix instead of every rule's full *body*. On a rules-heavy "mind" that
 is both far smaller and strictly more complete — the full render is bounded by
 ``MAX_RULES_TOTAL_CHARS`` and silently drops rules past the budget, while the index lists all
-of them. But an index is only worth having if fetching a body is cheap and unambiguous, and
-until now retrieval fell back to the generic ``read_file`` tool with the path from the index.
+of them. But an index is only worth having if fetching a body is cheap and unambiguous.
 
-A named ``read_rule(name)`` removes the path-resolution step and, more importantly, makes the
+A named ``read_rule(name)`` needs no path from the index and, more importantly, makes the
 affordance explicit *in the tool schema itself* — an expressive signature guides correct use
 without needing examples. It also decouples retrieval from the on-disk layout: the model asks
 for a rule by the name it was shown, and the registry resolves it.
@@ -41,13 +40,15 @@ from zakcode.tools.base import (
     _match_skill_name,
 )
 
-#: Cap on a single returned body. Rules are already bounded per-file at discovery
-#: (``MAX_RULE_FILE_CHARS``); this is a second belt so one pathological rule cannot dominate a
-#: turn's context. Truncation is announced in the output rather than silent.
+#: Cap on a single returned body, so one pathological rule cannot dominate a turn's context.
+#: Nothing earlier bounds it: ``MAX_RULE_FILE_CHARS`` cuts what the PROMPT shows of a rule and
+#: what ``save_rule`` accepts, and a rule written by hand can be any size. Truncation is
+#: announced in the output rather than silent.
 MAX_RULE_BODY_CHARS = 16000
 
-#: The answer to EVERY repeat of a rule whose text is still in the conversation (ADR-0372,
-#: ADR-0379). Numbered, so the model sees how often it has asked for the same text; it names the
+#: The answer to a repeat of a rule whose text is still in the conversation (ADR-0372, ADR-0379),
+#: once the window has been sent that text again :data:`_MAX_RESENDS` times (ADR-0450).
+#: Numbered, so the model sees how often it has asked for the same text; it names the
 #: plan's current step and restates the rule's summary. The text comes back with ``refresh=true``;
 #: an ask right after this line gets :data:`JUST_ASKED` (ADR-0387). ADR-0372 gave this line once
 #: and then the body, and the body was asked for again within minutes: measured 2026-11-10 on ten
@@ -82,7 +83,8 @@ JUST_ASKED = (
 )
 
 #: The answer to a plain ask for a rule pinned whole in the system prompt (``alwaysApply``,
-#: ADR-0105, ADR-0387). Before, the first ask in each window sent the text the prompt already
+#: ADR-0105, ADR-0387), past the same :data:`_MAX_RESENDS` copies. Before ADR-0387, the first ask
+#: in each window sent the text the prompt already
 #: held, and later ones alternated pointer and text: measured 2026-11-17 on one worker session,
 #: three pinned rules sent 13,834 such characters, and the rule its host pinned for being read
 #: most was asked seven times in three minutes. Opens like the pointer, so the count goes on.

@@ -8,7 +8,7 @@ trace (which files Read/Edited/Grepped), and the output-tree digest. --surf prep
 CONTRIBUTING.md (if present) to the prompt to mimic zakcode's CONVENTION_FILENAMES fold.
 
 Usage:
-  python3 cc-qwen-task-census.py --task /opt/zak-code-bench/bench/tasks/06-plugin-conventions \
+  python3 bench/cc_on_pod_census.py --task /opt/zak-code-bench/bench/tasks/06-plugin-conventions \
       --n 6 --out /root/cc-qwen-06-census.json [--surf]
 """
 import argparse, os, json, subprocess, tempfile, shutil, time, hashlib

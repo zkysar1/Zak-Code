@@ -1,9 +1,10 @@
 """Token/cost accounting value objects.
 
-``Usage`` is a neutral value object produced by the provider layer and stored inline on
-each persisted message, so cumulative cost is reconstructable on resume without a side
-file (see ``docs/ARCHITECTURE.md`` — Sessions & persistence). Kept in its own module so
-both ``providers`` and ``session`` can import it without a circular dependency.
+``Usage`` is a neutral value object produced by the provider layer. A session keeps one record
+per model call in ``Session.usages``, so cumulative cost is reconstructable on resume without a
+side file. Kept in its own module so both ``providers`` and ``session`` can import it without a
+circular dependency. Another repo reads the stored records: see the cross-repo note in
+:mod:`zakcode.session.store` before renaming a field.
 """
 
 from __future__ import annotations
