@@ -638,10 +638,25 @@ _ENDS_IN_AN_ERROR = re.compile(
 )
 
 
-def _uncaught(output: str) -> str:
-    """The uncaught error that ``output`` ends in, with its frames, or nothing."""
-    error = _ENDS_IN_AN_ERROR.search(_EXIT_CODE_LINE.sub("", output).rstrip() + "\n")
-    return error[0] if error else ""
+#: A line that only gives an exit code: ``RC=0``, ``== exit code: 1 ==``.
+_ONLY_A_CODE = re.compile(
+    r"[^\w:]*[\w =-]{0,60}?(?:rc|exit|code|status)\w{0,20}\s*[=: ]\s*-?\d+[^\w:]*", re.IGNORECASE
+)
+#: What hands on the exit code of a script that is not the last of its line.
+_KEEPS_A_CODE = re.compile(r"(?i:pipestatus|pipefail)|(?:^|[;&|\n({])\s*\w+=\$\?")
+
+
+def _uncaught(command: str, output: str) -> str:
+    """The uncaught error that the ``output`` of a command ends in, with its frames, or nothing.
+
+    A line behind it that only gives an exit code is passed over, unless that may be the script's.
+    A pipe that its reader has closed is no error of the script: ``python a.py | head -3``.
+    """
+    lines = _EXIT_CODE_LINE.sub("", output).rstrip().splitlines()
+    while lines and not _KEEPS_A_CODE.search(command) and _ONLY_A_CODE.fullmatch(lines[-1]):
+        lines = "\n".join(lines[:-1]).rstrip().splitlines()
+    error = _ENDS_IN_AN_ERROR.search("\n".join(lines) + "\n")
+    return error[0] if error and not lines[-1].startswith("BrokenPipeError") else ""
 
 
 def _status(step: Step, last: Step, output: str) -> int | None:
@@ -670,7 +685,7 @@ def _shown_to_fail(command: str, targets: set[str], output: str) -> dict[str, st
         return {}
     found = steps(command)
     ended = {b: _status(s, found[-1], output) for s in found for b in _run_by(s.words, targets)[0]}
-    error = _uncaught(output)
+    error = _uncaught(command, output)
     whole = error != "" and not error.splitlines()[-1].startswith((" ", "\t"))
     broken = set(re.findall(r'([^"/\\\n]+)", line \d', error)) if whole else set()
     failed: dict[str, str] = {}
@@ -2245,7 +2260,7 @@ class RecipeCursor:
             seen = _executed_targets(
                 command or "", self._targets, output, cut=cut, over=over, seen=True
             )
-            if command is not None and over and _uncaught(output):
+            if command is not None and over and _uncaught(command, output):
                 executed = executed & seen  # `python a.py | tail` that shows how it broke off
             self._unseen = (self._unseen | (executed - self._verified)) - (executed & seen)
             self._verified |= executed

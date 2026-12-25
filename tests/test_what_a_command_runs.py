@@ -2344,6 +2344,58 @@ def _ended_behind(
     return cursor
 
 
+@BOTH
+@pytest.mark.parametrize("command", ["{} | head -3", "{} 2>&1 | head -3", "{} | true"])
+@pytest.mark.parametrize("way", ["print(row)", "print(row, flush=True)"])
+def test_a_script_works_whose_reader_closed_the_pipe(
+    way: str, command: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _core(f"{_MARK}for row in range(200_000):\n    {way}\n")
+    run = _bash(command.replace("{}", f'"{sys.executable}" core.py'))
+    assert _turn(tmp_path, streaming, write, run) == ("completed", 3)
+    assert _marks(tmp_path, "core") == 1
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "{} 2>&1 | tail -20; echo RC=$?",
+        '{} 2>&1 | head -40; echo; echo "== exit code: $? =="',
+        "{} 2>&1 | tail -5; echo exit $?",
+        "{} 2>&1 | cat; echo REMOTE_RC=$?",
+    ],
+)
+def test_the_exit_code_of_the_pipe_hides_no_error(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    run = _bash(command.replace("{}", f'"{sys.executable}" core.py'))
+    write = _core(f"{_MARK}raise ValueError('here')\n")
+    assert _turn(tmp_path, streaming, write, run)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "core") == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "last"),
+    [
+        ("python a.py 2>&1 | tail -5; echo rc=${PIPESTATUS[0]}", "rc=0"),
+        ("set -o pipefail; python a.py 2>&1 | tail -5; echo rc=$?", "rc=0"),
+        ("python a.py > log 2>&1; rc=$?; tail -5 log; echo rc=$rc", "rc=0"),
+        ("python a.py 2>&1 | tail -5; echo done", "done"),
+        ("python a.py | head -3", "BrokenPipeError: [Errno 32] Broken pipe"),
+    ],
+)
+def test_what_stands_behind_an_error_may_tell_that_the_script_worked(
+    command: str, last: str
+) -> None:
+    assert _shown_to_fail(command, {"a.py"}, f"{_FRAMES}ValueError: x\n{last}\n") == {}
+
+
+def test_a_code_in_the_text_of_an_error_belongs_to_it() -> None:
+    error = f"{_FRAMES}ValueError: rc=3\n"
+    assert _shown_to_fail("python a.py | tail -9", {"a.py"}, error)
+
+
 def test_the_text_of_an_error_is_no_failure_where_the_exit_status_is_known() -> None:
     error = f"{_FRAMES}ValueError: x\n"
     assert not _ended_behind("python a.py", error).needs_verification()

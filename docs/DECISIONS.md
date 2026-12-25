@@ -30130,6 +30130,10 @@ Amended 2026-12-25: what the output tells where a command hides how its script e
   The run counted, as before this record, and the turn ended `completed`. It does not count any more
   (`_uncaught`), and the model is asked. If a whole traceback names the script, the script has failed. Only
   what comes last says so. A script that prints an error which it caught, and goes on, counts as before.
+- Behind such an error a line that only gives an exit code, `python3 a.py 2>&1 | tail -20; echo RC=$?`, changes
+  nothing: it is the code of `tail`. Where it may be the script's (`PIPESTATUS`, `pipefail`, `rc=$?` in a
+  variable), it is not passed over. `BrokenPipeError` is no failure: `python3 a.py | head -3` ends so when
+  `head` has read enough.
 - A command in the background that hid how its script ended, `python3 a.py; echo finished`. Once it had ended,
   the question still said that it was in the background, and so it took no answer. The turn could only end
   `recipe_stalled`, or run the script a second time. Now the question says how the command ended, and the
