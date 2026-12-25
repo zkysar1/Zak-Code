@@ -2383,6 +2383,7 @@ def test_the_exit_code_of_the_pipe_hides_no_error(
         ("python a.py > log 2>&1; rc=$?; tail -5 log; echo rc=$rc", "rc=0"),
         ("python a.py 2>&1 | tail -5; echo done", "done"),
         ("python a.py | head -3", "BrokenPipeError: [Errno 32] Broken pipe"),
+        ("python a.py | head -3", "OSError: [Errno 22] Invalid argument"),  # on Windows
     ],
 )
 def test_what_stands_behind_an_error_may_tell_that_the_script_worked(
@@ -2391,9 +2392,9 @@ def test_what_stands_behind_an_error_may_tell_that_the_script_worked(
     assert _shown_to_fail(command, {"a.py"}, f"{_FRAMES}ValueError: x\n{last}\n") == {}
 
 
-def test_a_code_in_the_text_of_an_error_belongs_to_it() -> None:
-    error = f"{_FRAMES}ValueError: rc=3\n"
-    assert _shown_to_fail("python a.py | tail -9", {"a.py"}, error)
+@pytest.mark.parametrize("last", ["ValueError: rc=3", "OSError: [Errno 22] Invalid argument: 'a?'"])
+def test_an_error_is_read_as_a_whole(last: str) -> None:
+    assert _shown_to_fail("python a.py | tail -9", {"a.py"}, f"{_FRAMES}{last}\n")
 
 
 def test_the_text_of_an_error_is_no_failure_where_the_exit_status_is_known() -> None:

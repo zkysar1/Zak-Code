@@ -642,6 +642,8 @@ _ENDS_IN_AN_ERROR = re.compile(
 _ONLY_A_CODE = re.compile(
     r"[^\w:]*[\w =-]{0,60}?(?:rc|exit|code|status)\w{0,20}\s*[=: ]\s*-?\d+[^\w:]*", re.IGNORECASE
 )
+#: The error of a script whose reader has closed the pipe, on Linux and on Windows.
+_PIPE_CLOSED = re.compile(r"BrokenPipeError\b.*|OSError: \[Errno 22\] Invalid argument")
 #: What hands on the exit code of a script that is not the last of its line.
 _KEEPS_A_CODE = re.compile(r"(?i:pipestatus|pipefail)|(?:^|[;&|\n({])\s*\w+=\$\?")
 
@@ -656,7 +658,7 @@ def _uncaught(command: str, output: str) -> str:
     while lines and not _KEEPS_A_CODE.search(command) and _ONLY_A_CODE.fullmatch(lines[-1]):
         lines = "\n".join(lines[:-1]).rstrip().splitlines()
     error = _ENDS_IN_AN_ERROR.search("\n".join(lines) + "\n")
-    return error[0] if error and not lines[-1].startswith("BrokenPipeError") else ""
+    return error[0] if error and not _PIPE_CLOSED.fullmatch(lines[-1]) else ""
 
 
 def _status(step: Step, last: Step, output: str) -> int | None:
