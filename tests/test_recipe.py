@@ -1826,7 +1826,7 @@ def test_a_suite_in_the_background_leaves_the_harness_no_run(command: str) -> No
     cursor = _in_background(command, [("completed", 1, "1 failed")])
     assert cursor.needs_verification() is True  # it is red
     assert cursor.unrun_target() is None  # but it may have run the script
-    _observe(cursor, "touch edit.py")
+    _observe(cursor, "echo > edit.py")
     assert cursor.unrun_target() == "edit.py"  # a new text has not run
 
 
@@ -2133,7 +2133,7 @@ def test_a_timed_out_run_is_a_run_and_a_refused_call_is_not() -> None:
     broke_off.data = {"command": "python3 edit.py"}
     cursor.observe([call], [broke_off])
     assert cursor.already_ran("edit.py") is True
-    _observe(cursor, "touch edit.py")
+    _observe(cursor, "echo > edit.py")
     timed_out = _r("x", is_error=True, output="Command timed out after 120s")
     timed_out.data = {"command": "python3 edit.py", "timed_out": True}
     cursor.observe([call], [timed_out])
@@ -2150,7 +2150,7 @@ def test_a_script_that_ran_is_asked_about_once_until_it_runs_again() -> None:
     _observe(cursor, "python3 edit.py\necho done")
     assert cursor.can_nudge() is True
     cursor.nudge()
-    _observe(cursor, "touch edit.py")
+    _observe(cursor, "echo > edit.py")
     assert cursor.can_nudge() is True  # a new text has a question of its own
     _observe(cursor, "touch other.py")
     assert cursor.can_nudge() is True
@@ -2367,7 +2367,7 @@ def test_an_answer_does_not_settle_what_failed_or_must_print_or_was_not_asked() 
     _observe(unasked, "touch edit.py")
     _observe(unasked, "python3 edit.py; echo done", exit_code=0)
     rewritten = _asked("python3 edit.py; echo done", exit_code=0)
-    _observe(rewritten, "touch edit.py")
+    _observe(rewritten, "echo > edit.py")
     for cursor in (failed, must_print, unasked, rewritten):
         cursor.take_answer(answer)
         assert cursor.needs_verification() is True
@@ -2385,7 +2385,7 @@ def test_an_answer_does_not_settle_what_failed_or_must_print_or_was_not_asked() 
         ("python3 edit.py; echo done", False),
         # The first proves it; the second writes it anew before a run that may be one.
         ("python3 edit.py", True),
-        ("touch edit.py\nfor i in 1; do ./edit.py; done", True),
+        ("echo > edit.py\nfor i in 1; do ./edit.py; done", True),
     ],
 )
 @pytest.mark.parametrize("background", [False, True])
