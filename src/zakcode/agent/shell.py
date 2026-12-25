@@ -585,12 +585,12 @@ def _command(pending: _Pieces) -> list[Step]:
         found = _writing(_run_by_powershell(words[1:], pending), writes)
         return [*_open(inner), *found, *_open(steps(script, pending.folder, pending.failed))]
     if _name(words[0]) in SHELLS:
-        for i, option in enumerate(words[:-1]):
-            if re.fullmatch(r"-\w*c", option):  # `bash -lc "a; b"`
-                line = _with_arguments(words[i + 1], words[i + 3 :])  # `bash -c 'a $1' name b`
-                shell = words[: i + 1]
-                found = run_by_a_shell(shell, line, pending.folder, failed=pending.failed)
-                return _open(inner) + _writing(found, writes)
+        at = _behind_its_options(words)
+        letters = _letters(words[1:at])
+        if "c" in letters and "n" not in letters and at < len(words):  # `bash -lc "a; b"`
+            line = _with_arguments(words[at], words[at + 2 :])  # `bash -c 'a $1' name b`
+            found = run_by_a_shell(words[:at], line, pending.folder, failed=pending.failed)
+            return _open(inner) + _writing(found, writes)
     words = _fed(words, given["input"])
     found = [Step(words, "proven", pending.folder, (), script)]
     if script and _runs_what_it_reads(words):
@@ -742,12 +742,22 @@ def _stops(words: list[str]) -> bool:
     return bool(re.search(r" -\w*e| -o errexit", " ".join(words)))
 
 
+#: A shell's options whose value is the next word: ``-eo pipefail``.
+_TAKES_A_VALUE = re.compile(r"[-+]\w*[oO]|--(?:emulate|init-file|rcfile)")
+
+
 def _behind_its_options(words: list[str]) -> int:
-    """Where the script stands in ``words`` for a shell, or what follows ``-s``."""
+    """Where the script stands in ``words`` for a shell, or what follows ``-s`` or ``-c``."""
     at = 1
     while at < len(words) and re.match(r"[-+]\w|--\w", words[at]):
-        at += 2 if re.fullmatch(r"[-+]\w*[oO]", words[at]) else 1  # `-eo pipefail`
+        at += 2 if _TAKES_A_VALUE.fullmatch(words[at]) else 1
     return at
+
+
+def _letters(options: list[str]) -> str:
+    """The letters among a shell's ``options``: ``eux`` for ``-eu -x``, ``n`` for ``-o noexec``."""
+    given = "\n".join(options).replace("o\nnoexec", "n")
+    return "".join(re.findall(r"(?m)^-(\w+)$", given))
 
 
 def _runs_what_it_reads(words: list[str]) -> bool:
@@ -755,7 +765,7 @@ def _runs_what_it_reads(words: list[str]) -> bool:
     if not words or _name(words[0]) not in SHELLS:
         return False
     at = _behind_its_options(words)
-    options = "".join(re.findall(r"(?m)^-(\w+)$", "\n".join(words[1:at])))
+    options = _letters(words[1:at])
     if "n" in options:  # `bash -n` runs nothing
         return False
     return "s" in options or words[at:] in ([], ["-"], ["/dev/stdin"])
