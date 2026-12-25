@@ -16,9 +16,10 @@ from typing import Any
 
 import pytest
 
+from zakcode import background
 from zakcode.agent.loop import AgentLoop
 from zakcode.agent.verify import VerificationGate, _behind_the_check, code_snapshot
-from zakcode.background import BackgroundTasks
+from zakcode.background import BackgroundTask, BackgroundTasks
 from zakcode.config import PermissionTier, Settings
 from zakcode.events import AgentDone, AgentEvent, AgentToolCall
 from zakcode.hooks import (
@@ -343,6 +344,27 @@ def test_a_check_that_changes_code_itself_is_not_run_in_circles(
     provider = _Provider([_write(FINE)], *moves)
     assert _turn(tmp_path, streaming, provider) == "completed"
     assert _checks(tmp_path) == 1
+
+
+@BOTH
+def test_a_check_that_ends_while_its_status_is_read_is_not_run_again(
+    tmp_path: Path, streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its exit code comes right after the look for it. Then its process is gone."""
+
+    def ends(task: BackgroundTask) -> bool:
+        code = Path(task.exit_file)
+        for _ in range(1000):
+            if code.exists() and code.read_text(encoding="utf-8").strip():
+                return False
+            time.sleep(0.01)
+        return True
+
+    monkeypatch.setattr(background, "task_is_live", ends)
+    _project(tmp_path)
+    provider = _Provider([_write(FINE)], [_bash(CHECK, run_in_background=True)], [_WAIT])
+    assert _turn(tmp_path, streaming, provider) == "completed"
+    assert (_checks(tmp_path), provider.calls) == (1, 4)
 
 
 @BOTH
