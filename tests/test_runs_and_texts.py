@@ -1800,6 +1800,18 @@ def test_but_nobody_gets_rid_of_a_failure_by_removing_the_script(turn: _Turn, ke
     assert (reason, ran) == ("recipe_stalled", "a")
 
 
+def test_nor_by_another_script_whose_text_nobody_has_seen_either(turn: _Turn) -> None:
+    """The first is written where only the shell knows. The second one is gone again."""
+    turn.old("one.py", f"print({turn.good('b')!r})\n")
+    turn.old("two.py", f"print({turn.loud()!r})\n")
+    (turn.root / "sub").mkdir()
+    reason, ran = turn.play(
+        turn.sh("D=sub; cd $D; python ../one.py > b.py; python b.py"),
+        turn.sh("mkdir t; python two.py > t/a.py; python t/a.py; rm -r t"),
+    )
+    assert (reason, ran) == ("recipe_stalled", "ba")
+
+
 @pytest.mark.parametrize("awaited", [True, False])
 @pytest.mark.parametrize(
     "line", ["cp a.py b.py", "mv a.py b.py", "install a.py b.py", "cp a.py out/"]

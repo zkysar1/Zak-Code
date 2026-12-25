@@ -2975,8 +2975,8 @@ class RecipeCursor:
         path = script.path
         if self._root is None or not os.path.isabs(path) or os.path.exists(path):
             return False
-        if script.text is None and script.ran_at <= script.born:
-            return True
+        if script.text is None:
+            return script.ran_at <= script.born or not script.refuted
         held = {other.path for other in self._scripts if other is not script}
         alike = [s for s in (*self._past, *self._scripts) if s.text == script.text]
         return not script.refuted or any(other.path in held for other in alike)
