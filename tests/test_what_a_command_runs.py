@@ -2828,3 +2828,78 @@ def test_the_harness_runs_the_file_in_the_folder_where_it_was_written(
 def test_a_file_that_a_command_wrote_in_a_folder_is_known_by_its_path() -> None:
     assert _seen("python a.py", "cd other && cp a.py b.py").unrun_target() == "other/b.py"
     assert _seen("python a.py", "cd /x && echo > b.py").unrun_target() == "/x/b.py"
+
+
+_BROKEN = "raise ValueError('no such row')"
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "run",
+    [
+        "python3 x/run.py 2>&1 | head -40",
+        "python3 x/run.py 2>&1 | tail -5",
+        "cd x && python3 run.py 2>&1 | tail -20; echo RC=$?",
+    ],
+)
+def test_a_script_that_broke_off_behind_a_pipe_is_not_proven(
+    run: str, streaming: bool, tmp_path: Path
+) -> None:
+    (write,) = _namesakes(tmp_path, x=_BROKEN)
+    assert _turn(tmp_path, streaming, write, _bash(run))[0] == "recipe_stalled"
+    assert _marks(tmp_path, "x") == 1
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "end",
+    [
+        "import traceback\ntry:\n    1 / 0\nexcept ZeroDivisionError:\n"
+        "    traceback.print_exc()\nprint('went on')",
+        "print('ValueError: is what a bad row gives')",
+        "print('File \"other.py\", line 3, in f')\nprint('ValueError: of another script')",
+    ],
+)
+def test_a_script_that_only_shows_an_error_is_proven(
+    end: str, streaming: bool, tmp_path: Path
+) -> None:
+    (write,) = _namesakes(tmp_path, x=end)
+    run = _bash("python3 -u x/run.py 2>&1 | tail -40")
+    assert _turn(tmp_path, streaming, write, run)[0] == "completed"
+    assert _marks(tmp_path, "x") == 1
+
+
+_TRACE = 'Traceback (most recent call last):\n  File "/w/a.py", line 3, in <module>\n    f()\n'
+
+
+@pytest.mark.parametrize(
+    ("last", "counts"),
+    [
+        ("ValueError: no such row", False),
+        ("json.decoder.JSONDecodeError: Expecting value", False),
+        ("KeyboardInterrupt", False),
+        ("ValueError: no such row\nexit code: 0", False),
+        ("ValueError: no such row\nRC=0", False),
+        ("BrokenPipeError: [Errno 32] Broken pipe", True),
+        ("ValueError: no such row\n12 rows read", True),
+    ],
+)
+def test_the_last_line_tells_whether_a_script_broke_off(last: str, counts: bool) -> None:
+    hidden = _after("python3 a.py 2>&1 | head -40", _TRACE + last, wrote="a.py")
+    assert hidden.needs_verification() is not counts
+    # Where the exit code is the script's own, it alone decides.
+    assert not _after("python3 a.py", _TRACE + last, wrote="a.py").needs_verification()
+
+
+def test_the_model_may_say_that_a_script_did_not_break_off() -> None:
+    cursor = _after(
+        "python3 a.py 2>&1 | tail -5",
+        _TRACE + "ValueError: wanted",
+        wrote="a.py",
+        data={"exit_code": 0},
+    )
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is None
+    assert "a.py worked: yes, " in cursor.nudge()
+    cursor.take_answer("a.py worked: yes, the error is the one that it tests for.")
+    assert not cursor.needs_verification()

@@ -640,6 +640,25 @@ def _hides_a_start(command: str, output: str) -> bool:
     return bool({"|", "||"} & last and _NOT_FOUND.search(output))
 
 
+#: The line that Python ends a traceback with, and a line that only gives an exit code.
+_EXCEPTION = re.compile(
+    r"(?!BrokenPipeError)(?:\w+\.)*\w*(?:Error|Exception|Interrupt|Exit)\b(?::.*)?"
+)
+_ONLY_A_CODE = re.compile(r"\W*(?:[\w ]*\W)?(?:rc|exit|exit[ _]code)\W+\d+\W*", re.IGNORECASE)
+
+
+def _broke_off(output: str, base: str) -> bool:
+    """Whether the last thing a command shows is a traceback of the Python script ``base``.
+
+    One that a script prints and goes on after says nothing, nor does a pipe that was closed.
+    """
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    while lines and _ONLY_A_CODE.fullmatch(lines[-1]):
+        lines.pop()
+    frame = re.compile(rf'File "(?:[^"]*[\\/])?{re.escape(base)}", line \d+.*')
+    return bool(lines and _EXCEPTION.fullmatch(lines[-1])) and any(map(frame.fullmatch, lines))
+
+
 #: ``import a.b`` / ``from a.b import c`` inside a ``-c`` snippet: the dotted module names.
 _IMPORTED_MODULES = re.compile(r"\b(?:import|from)\s+([\w.]+)")
 
@@ -2311,6 +2330,8 @@ class RecipeCursor:
             seen = _executed_targets(
                 command or "", self._targets, output, cut=cut, over=over, seen=True
             )
+            # Behind ``| head`` the exit code is not the script's, but its traceback is.
+            executed = {b for b in executed if b in seen or not _broke_off(output, b)}
             self._unseen = (self._unseen | (executed - self._verified)) - (executed & seen)
             self._verified |= executed
             self._close(command, executed, seen=seen)

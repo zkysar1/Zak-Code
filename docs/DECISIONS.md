@@ -29696,6 +29696,16 @@ Amended 2026-12-25: a run of one script says nothing about another one of the sa
 - The harness runs a file that a command wrote behind a `cd` where it is. It used to look for it in the
   folder that every command starts in.
 
+Amended 2026-12-25: a Python script that broke off behind a pipe is not proven.
+- `python3 a.py 2>&1 | head -40` ends with the exit code of `head`, so a script that raised an error counted
+  as one that worked. Where the exit code is not the script's own, and the last thing the command shows is a
+  traceback that names the script (`_broke_off`), the run proves nothing now. The model is asked, and its
+  answer can still settle it. The harness does not run the script again.
+- Measured on real sessions: of 4,500 runs with an exit code hidden like that, 73 end in such a traceback.
+  Read one by one, 72 of the scripts had failed and one case is unclear.
+- Not seen: a script that prints that it failed and ends without an error, a traceback that something else
+  was printed after, other languages.
+
 How often a script runs in all, by the model's command and by the harness, if the model then only says that
 it is done. Whole turns with a scripted model, a real shell and a script that marks each run, the same on
 both loops; a script that passes / one that fails.
