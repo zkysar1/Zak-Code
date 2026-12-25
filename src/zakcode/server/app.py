@@ -1165,8 +1165,9 @@ def create_app(
         marker names. Every page watching the conversation it replaces gets a
         ``session_rotated`` frame and follows. 404 for an unknown id. 409 while a turn runs or a
         say or a suggestion is queued: a turn reads the marker as it starts, and a queued message
-        was written for the conversation on screen. Async on purpose: the say consumer runs on
-        the event loop, so no turn can start between the check and the change.
+        was written for the conversation on screen. A suggestion held for the next run is not
+        queued for this one (ADR-0463). Async on purpose: the say consumer runs on the event loop,
+        so no turn can start between the check and the change.
         """
         with current_lock:
             refusal = _switch_refusal()
@@ -2095,8 +2096,9 @@ def create_app(
     def _switch_refusal(then: str = "switch") -> str | None:
         """Why the current conversation cannot change now, or None when it can (ADR-0319): a
         turn running here or in another process on this workspace, or a say or a suggestion
-        queued for the conversation on screen. ``then`` names what to do once it can: deleting
-        the current chat changes it too (ADR-0358)."""
+        queued for the conversation on screen. A suggestion that waits for the next run, because
+        this one is ending, does not count (ADR-0463). ``then`` names what to do once it can:
+        deleting the current chat changes it too (ADR-0358)."""
         workspace = resolved_settings.workspace_root
         if inflight:
             # The chat the turn runs in, not "this chat": the page asks from whichever chat it
