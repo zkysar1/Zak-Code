@@ -1757,9 +1757,12 @@ def _when(path: str | None) -> float:
 
 
 def _digest_of(text: str) -> str:
-    """The same for two texts that differ in their line ends and trailing blanks only."""
-    lines = "\n".join(line.rstrip() for line in text.splitlines()).rstrip()
-    return hashlib.sha256(lines.encode(errors="replace")).hexdigest()
+    """The same for two texts that differ in the empty lines at their end only, on Windows in any
+    line end too: git writes its own there. Elsewhere a ``\\r`` breaks a shell script, and a blank
+    behind a ``\\`` breaks any script."""
+    if os.name == "nt":
+        text = text.replace("\r\n", "\n")
+    return hashlib.sha256(text.rstrip("\n").encode(errors="replace")).hexdigest()
 
 
 def _native(path: str) -> str:

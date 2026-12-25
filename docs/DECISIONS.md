@@ -30076,10 +30076,11 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   in each folder that the command may have been in.
 - **The files decide.** After each answer's calls, and when a background command has ended, the gate
   compares the scripts with their files. It reads them and changes nothing. The same text is no change,
-  whatever wrote it. Another text needs a run of its own, also when no command names the change. A
-  formatter is trusted to leave what a script does, and so are the hooks of a commit. What a command says it
-  writes counts as far as the file bears it out, because the shell may not have got that far:
-  `[ -f a.py ] || cat > a.py`, `cp -n a.py old.py`.
+  whatever wrote it, and neither are empty lines at its end. A blank or a `\r` elsewhere is one, for behind a
+  `\` it breaks a script. On Windows, where git writes its own line ends, a `\r\n` is none. Another text needs
+  a run of its own, also when no command names the change. A formatter is trusted to leave what a script does,
+  and so are the hooks of a commit. What a command says it writes counts as far as the file bears it out,
+  because the shell may not have got that far: `[ -f a.py ] || cat > a.py`, `cp -n a.py old.py`.
 - **What git puts there.** A text that the turn had there before comes back with all that is known of it:
   `git stash pop`, `git checkout`, `git merge`. What ran or was tested in between says nothing of it. Any other
   text that these bring leaves what is known of the script as it was, for the turn did not write it. A patch

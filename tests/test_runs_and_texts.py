@@ -1007,7 +1007,8 @@ def test_a_script_written_behind_a_cd_that_failed_is_held_where_it_is(
         ("cat nosuch && cd sub\n{good}mv a.py b.py", "completed", "ra"),
         ("cat nosuch && cd sub\necho '# more' >> a.py", "completed", "rr"),
         ("cat nosuch || cd sub\necho '# more' >> a.py", "completed", "ro"),
-        ("cat nosuch && cd sub\nsed -i 's/$/ /' a.py", "completed", "r"),  # it does the same
+        ("cat nosuch && cd sub\nsed -i 's/$/ /' a.py", "completed", "rr"),
+        ("cat nosuch && cd sub\necho >> a.py", "completed", "r"),  # it does the same
         ("for d in nosuch sub; do cd $d; {good}done", "completed", "ra"),
         ('D=$(echo sub); cd "$D"; {good}', "recipe_stalled", "r"),
         # These wrote nothing.
@@ -2725,14 +2726,37 @@ def test_a_formatter_leaves_what_a_script_does(
     assert cursor.unrun_target() == str(script)
 
 
-def test_line_ends_and_blanks_at_the_end_are_no_other_text(
-    cursor: RecipeCursor, tmp_path: Path
+@pytest.mark.parametrize(
+    ("command", "ends", "ran"),
+    [
+        ("echo >> {}", "completed", "a"),
+        ("sed -i 's/$/ /' {}", "recipe_stalled", "a"),
+        ("cp {0} b{0}; sed -i 's/$/ /' b{0}", "recipe_stalled", "a"),
+        pytest.param("sed -i 's/$/\\r/' {}", "recipe_stalled", "a", marks=posix),
+    ],
+)
+def test_a_blank_or_a_line_end_can_make_another_text(
+    turn: _Turn, command: str, ends: str, ran: str
 ) -> None:
-    (tmp_path / "a.py").write_bytes(b"x = 1\r\ny = 2\r\n\r\n")
+    """Behind a ``\\`` it breaks the script, and a run of the text before says nothing of that."""
+    text = f"for x in \\\n  a\ndo\n  printf $x >> '{turn.log.as_posix()}'\ndone\n"
+    calls = turn.write("a.sh", text), turn.sh("bash a.sh"), turn.sh(command.format("a.sh"))
+    assert turn.play(*calls) == (ends, ran)
+
+
+def test_line_ends_are_windows_own_there(
+    cursor: RecipeCursor, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``core.autocrlf`` is on there as a rule: ``git stash pop`` brings a text back with others."""
+    script = tmp_path / "a.py"
+    script.write_bytes(b"x = 1\ny = 2\n")
     _observe(cursor, "cat > a.py <<'E'\nx = 1\ny = 2\nE\npython3 a.py")
-    (tmp_path / "a.py").write_bytes(b"x = 1\ny = 2\n")
-    _observe(cursor, "git add a.py")
-    assert not cursor.needs_verification()
+    script.write_bytes(b"x = 1\r\ny = 2\r\n\r\n")
+    with monkeypatch.context() as there:
+        there.setattr(recipe.os, "name", "nt")
+        _observe(cursor, "git add a.py")
+        due = cursor.needs_verification()
+    assert not due
 
 
 @pytest.mark.parametrize("behind", [False, True], ids=["alone", "with a command behind it"])
