@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from zakcode.agent.recipe import (
     _shown_to_fail,
     _suite_run_is_green,
     _suite_run_is_scoped,
+    _uncaught,
 )
 from zakcode.agent.shell import steps, without_texts
 from zakcode.background import output_tail
@@ -2303,11 +2305,12 @@ def test_a_script_does_not_count_that_shows_how_it_broke_off(
 
 
 @BOTH
+@pytest.mark.parametrize("last", ["3 rows", "exit code: 0", "status 200"])
 @pytest.mark.parametrize("command", [_HIDES_AN_ERROR[0], *_HIDES_AN_ERROR[-2:]])
 def test_a_script_counts_that_goes_on_behind_an_error(
-    command: str, streaming: bool, tmp_path: Path
+    command: str, last: str, streaming: bool, tmp_path: Path
 ) -> None:
-    write = _core(f"{_MARK}{_CAUGHT}print('3 rows')\n")
+    write = _core(f"{_MARK}{_CAUGHT}print('{last}')\n")
     run = _bash(command.replace("{}", f'"{sys.executable}" core.py'))
     assert _turn(tmp_path, streaming, write, run) == ("completed", 3)
     assert _marks(tmp_path, "core") == 1
@@ -2419,6 +2422,8 @@ def test_the_exit_code_of_the_pipe_hides_no_error(
         ("set -o pipefail; python a.py 2>&1 | tail -5; echo rc=$?", "rc=0"),
         ("python a.py > log 2>&1; rc=$?; tail -5 log; echo rc=$rc", "rc=0"),
         ("python a.py 2>&1 | tail -5; echo done", "done"),
+        ("python a.py 2>&1 | tail -5", "status 200"),  # the script says so
+        ("python a.py 2>&1 | tail -5; echo rc=$?", "exit code: 3\n\nrc=0"),
         ("python a.py | head -3", "BrokenPipeError: [Errno 32] Broken pipe"),
         ("python a.py | head -3", "OSError: [Errno 22] Invalid argument"),  # on Windows
     ],
@@ -2432,6 +2437,26 @@ def test_what_stands_behind_an_error_may_tell_that_the_script_worked(
 @pytest.mark.parametrize("last", ["ValueError: rc=3", "OSError: [Errno 22] Invalid argument: 'a?'"])
 def test_an_error_is_read_as_a_whole(last: str) -> None:
     assert _shown_to_fail("python a.py | tail -9", {"a.py"}, f"{_FRAMES}{last}\n")
+
+
+def test_each_exit_code_that_a_command_prints_is_passed_over() -> None:
+    line = "python a.py 2>&1 | tail -9; echo rc=$?; python b.py | tail -1; echo; echo rc=$?"
+    assert _shown_to_fail(line, {"a.py"}, f"{_FRAMES}ValueError: x\nrc=0\n\nrc=0 \n") != {}
+
+
+@pytest.mark.parametrize(
+    ("behind", "output"),
+    [
+        ("; echo rc=$?", "rc" + " " * 100_000 + "x"),
+        ("; echo rc=$?" * 5_000, "status 200\n" * 9_000),
+        ("\n" * 100_000 + "echo rc=$?", "rc=0"),
+    ],
+)
+def test_the_end_of_a_long_output_is_read_at_once(behind: str, output: str) -> None:
+    """Each took seconds to minutes, in which the server answers nobody."""
+    start = time.perf_counter()
+    assert _uncaught("python a.py | tail" + behind, output) == ""
+    assert time.perf_counter() - start < 2
 
 
 def test_the_text_of_an_error_is_no_failure_where_the_exit_status_is_known() -> None:

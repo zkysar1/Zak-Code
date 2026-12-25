@@ -30124,7 +30124,8 @@ Amended 2026-12-25: what the output tells where a command hides how its script e
   script ended with. With 0 the run is proven (`Step.told`, `_status`). With any other the script has failed,
   and the model's word cannot settle it. This holds for an `echo` that ends the line, and for what stands
   right in front of it. It does not hold in `bash -c "python3 a.py; echo $?"`: there the shell around it fills
-  in the number before the script runs.
+  in the number before the script runs. Nor behind `python3 -m cProfile a.py` or `python3 -i a.py`, which end
+  with 0 whatever became of the script.
 - An uncaught error at the end of the output, behind `| tail -5`, `| head -5`, `| cat` or `|| true`: a
   traceback, whole or cut off, the one line that `| tail -1` leaves of it, or the line that Node ends with.
   The run counted, as before this record, and the turn ended `completed`. It does not count any more
@@ -30132,7 +30133,9 @@ Amended 2026-12-25: what the output tells where a command hides how its script e
   what comes last says so. A script that prints an error which it caught, and goes on, counts as before.
 - Behind such an error a line that only gives an exit code, `python3 a.py 2>&1 | tail -20; echo RC=$?`, changes
   nothing: it is the code of `tail`. Where it may be the script's (`PIPESTATUS`, `pipefail`, `rc=$?` in a
-  variable), it is not passed over. `BrokenPipeError`, on Windows `OSError: [Errno 22]`, is no failure: `python3 a.py | head -3` ends so when
+  variable), it is not passed over. Nor is one that the command did not print: the script went on, and says so
+  itself (`status 200`).
+- `BrokenPipeError`, on Windows `OSError: [Errno 22]`, is no failure: `python3 a.py | head -3` ends so when
   `head` has read enough.
 - A command in the background that hid how its script ended, `python3 a.py; echo finished`. Once it had ended,
   the question still said that it was in the background, and so it took no answer. The turn could only end

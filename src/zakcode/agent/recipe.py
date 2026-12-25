@@ -645,20 +645,24 @@ _ONLY_A_CODE = re.compile(
 #: The error of a script whose reader has closed the pipe, on Linux and on Windows.
 _PIPE_CLOSED = re.compile(r"BrokenPipeError\b.*|OSError: \[Errno 22\] Invalid argument")
 #: What hands on the exit code of a script that is not the last of its line.
-_KEEPS_A_CODE = re.compile(r"(?i:pipestatus|pipefail)|(?:^|[;&|\n({])\s*\w+=\$\?")
+_KEEPS_A_CODE = re.compile(r"(?i:pipestatus|pipefail)|(?:^|[;&|\n({])[ \t]*\w+=\$\?")
 
 
 def _uncaught(command: str, output: str) -> str:
     """The uncaught error that the ``output`` of a command ends in, with its frames, or nothing.
 
-    A line behind it that only gives an exit code is passed over, unless that may be the script's.
+    Lines behind it that only give an exit code are passed over, as many as the command prints and
+    unless one may be the script's. Another such line is the script's own, which then went on.
     A pipe that its reader has closed is no error of the script: ``python a.py | head -3``.
     """
     lines = _EXIT_CODE_LINE.sub("", output).rstrip().splitlines()
-    while lines and not _KEEPS_A_CODE.search(command) and _ONLY_A_CODE.fullmatch(lines[-1]):
-        lines = "\n".join(lines[:-1]).rstrip().splitlines()
-    error = _ENDS_IN_AN_ERROR.search("\n".join(lines) + "\n")
-    return error[0] if error and not _PIPE_CLOSED.fullmatch(lines[-1]) else ""
+    for _ in range(0 if _KEEPS_A_CODE.search(command) else command.count("$?")):
+        if lines and len(lines[-1]) < 200 and _ONLY_A_CODE.fullmatch(lines[-1]):
+            lines.pop()
+            while lines and not lines[-1].strip():
+                lines.pop()
+    error = _ENDS_IN_AN_ERROR.search("\n".join(lines).rstrip() + "\n")
+    return error[0] if error and not _PIPE_CLOSED.fullmatch(lines[-1].rstrip()) else ""
 
 
 #: A Python that ends well whatever became of the script it is given: a profiler, or one that goes
