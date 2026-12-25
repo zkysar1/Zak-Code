@@ -30243,12 +30243,15 @@ Decision. The gate reads the file that names the task, and what the runner print
   stands in the output, whatever its variables hold, has run. `shell.steps()` reads it like any other, so a
   suite, a shell script or another task inside it counts as well.
 - **What is not printed** has run too if nothing can have kept it from that: `@python3 a.py`, `make -s gen`,
-  `make gen > log`. `make` leaves out what is up to date. So the task must be `.PHONY`, or no file of its name
-  is there, or its whole output is known and does not say so. What stands between `ifeq` and `endif` may be
+  `make gen > log`. `make` leaves out what is up to date. It says so of the goal that it was given, but not
+  with `-s`. So the task must be `.PHONY`, or no file of its name is there, or it is the goal, and all of the
+  output is known and does not say so. What stands between `ifeq` and `endif`, or is needed only there, may be
   left out.
-- **If the exit status of the runner is lost**, `make gen | tail -5` or `npm run gen || true`, its commands count
-  only if it would have said that one failed, all that it printed is there, and that says nothing of it. `make`,
-  `just`, `pnpm`, `bun` and yarn 1 say so, `npm`, `deno` and `poe` do not. Else the model is asked.
+- **Who only says that there is nothing to do has run nothing**: "'gen' is up to date", "No rule to make target
+  'gen'", or just's "does not contain recipe". The harness gives the script its run.
+- **If the exit status of the runner is lost**, `make gen | tail -5` or `npm run gen || true`, its commands
+  count only if it would have said that one failed, all that it printed is there, and that says nothing of it.
+  `make`, `just`, `pnpm`, `bun` and yarn 1 say so, `npm`, `deno` and `poe` do not. Else the model is asked.
 - **In doubt, ask.** The model gets ADR-0455's question, and nothing is run a second time, where a task is
   only named by a command (`concurrently`, `for t in gen; do $(MAKE) $$t; done`), where no rule of the file has
   the goal, and where the runner may have gone on behind a failure: `-python3 a.py`, `make -i`, `.IGNORE`.
@@ -30258,12 +30261,26 @@ Decision. The gate reads the file that names the task, and what the runner print
 `make`, `just`, `npm`, `pnpm`, `yarn`, `bun`, `deno task` and `poe` are known. What differs between them is a
 row in a table: the file, what stands in front of a printed command, the options that run or print nothing.
 
-@@MEASURED@@
+Measured with the real runners (GNU make, just, npm, pnpm, yarn 1, bun, deno and poe) and a scripted provider:
+
+| 41 turns that start a script by a task, the same on both turn paths | ADR-0461 | this one |
+|---|---|---|
+| The script works: the harness ran it again | 29 | 0 |
+| The turn is `completed` | 40 | 35 |
+| The model is asked | 1 | 6 |
+| Model calls | 160 | 136 |
+| The script fails: the harness ran it again | 29 | 0 |
+| Model calls | 197 | 168 |
+
+And of 3,400 random files with tasks, each run by its real runner: no script counted that had failed or
+never run, and none that had run is run again, but for the lines that "Not done" names.
 
 What it costs. One or a few more files are read for a command that starts a task. A Makefile of 3,000 rules
 takes about half a second.
 
 Not done.
+- A line marked `+`, or with `$(MAKE)` in it, is run by `make -n`, `-t` and `-q` too. These count as running
+  nothing, so the harness runs its script once more.
 - `task` is not known: its file is YAML, for which the project has no reader. Neither is a goal that stands in
   a Makefile that another one includes (the model is asked), nor a task of another package
   (`npm run gen -w web`).
