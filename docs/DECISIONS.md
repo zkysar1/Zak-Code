@@ -29612,9 +29612,13 @@ Amended 2026-12-24, third: a new name is no new text, and a program may be where
 - `mv`, `cp` and `touch` counted as a write. So a script that had run was run again by the harness under
   its new name, or after a `touch`. What is known about a script now goes with its text (`_copies`,
   `_take_over`): that it ran, that a run proved it, that it failed. With `mv` the old name is gone. This
-  holds only if the source is a script of this turn and the command changes neither file otherwise. If the
-  exit status does not say that the copy was made (`mv a.py b.py || true`) and the target is another
-  script of this turn, the model is asked.
+  holds only if the source is a script of this turn. If the command also writes one of the two files,
+  under any spelling of its path, the copy is a new text and gets its own run.
+- A copy counts as proven only while its text is known to be the one that ran (`_is_changed`). Once a
+  command names either file and is not known to leave files as they are (`cat`, `git add`, `mypy`), that
+  is in doubt: `perl -pi`, `python -c "open('b.py', 'w')…"`, a formatter, `sed -i … *.py`, in the same
+  command or a later one. So it is if the copy may not have been made: `cp -n`, `mv a.py b.py || true`.
+  The model is then asked. A run of the copy settles it.
 - The proof that an attempt never started looks for its program where the harness looks. It proves
   nothing where the command sets `PATH`, or runs commands from a file or a text itself
   (`. .venv/bin/activate`, `eval`): the program may have been found there, and the script may have ended
@@ -29646,9 +29650,12 @@ These forms stay open, on both loops: the harness runs a script once more that h
 | `bash a.sh && cat a.sh > c.sh`, and with `sed`: the copy counts as a new script | 2 / 1 |
 
 What it costs. A script that acts on its own name or folder is not run under the new one. After
-`touch`, a script that failed is still one that failed.
+`touch`, a script that failed is still one that failed. The model is asked about a copy that a formatter
+left as it was.
 
-Not done. What a file held before the command is not read, so the runs of the second table are not seen. The
+Not done. A program that changes a copy without naming it (`black .`, `python fix_all.py`) is not seen, and
+two scripts with one name in two folders are one to this gate, as before. What a file held before the
+command is not read, so the runs of the second table are not seen. The
 harness runs such a script once, where one that fails used to be run three times.
 
 The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last

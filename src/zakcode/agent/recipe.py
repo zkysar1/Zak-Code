@@ -1464,14 +1464,104 @@ def _copies(command: str, written: list[str]) -> dict[str, _Copy]:
             }
         elif program in ("cp", "mv") and len(given) == 2:
             source = posixpath.join(folder, given[0])
+            for path, copy in found.items():  # `mv b.py a.py && cp c.py b.py`: b.py is there again
+                if _basename_any(copy.source) == _basename_any(given[1]):
+                    found[path] = copy._replace(moved=False)
             found[given[1]] = _Copy(source, program == "mv", step.proven, known)
     once = {path for path in found if written.count(path) == 1}
     changed = {_basename_any(path) for path in written if path not in once}
     return {
         path: copy
         for path, copy in found.items()
-        if path in once and _basename_any(copy.source) not in changed
+        if changed.isdisjoint(map(_basename_any, (path, copy.source)))
     }
+
+
+#: Programs that leave the text of a file they are given as it is, or no file at all. One that may
+#: change it in place, such as a formatter, is not among them.
+_LEAVES_THE_TEXT = frozenset(
+    {
+        *(":", "[", "[[", "ast", "bandit", "basename", "cat", "cd", "chmod", "chown", "cksum"),
+        *(
+            "cmp",
+            "compileall",
+            "cut",
+            "diff",
+            "dir",
+            "dirname",
+            "dis",
+            "du",
+            "echo",
+            "egrep",
+            "false",
+        ),
+        *("fgrep", "file", "flake8", "grep", "head", "hexdump", "less", "ls", "md5sum", "mkdir"),
+        *("more", "mypy", "nl", "od", "printf", "pushd", "pwd", "py_compile", "pycodestyle"),
+        *("pydocstyle", "pyflakes", "pylint", "pyright", "readlink", "realpath", "rg", "rm"),
+        *("sha1sum", "sha256sum", "shasum", "shellcheck", "stat", "strings", "tabnanny", "tac"),
+        *("tail", "test", "touch", "tr", "true", "type", "uniq", "wc", "which"),
+    }
+)
+#: And these with one of these words behind them.
+_LEAVES_IF = {"git": {"add", "blame", "commit", "diff", "log", "ls-files", "show", "status"}}
+#: The options with which cp and mv still copy or move whatever is there.
+_PLAIN_COPY = re.compile(r"-[Rafprv]+|--(?:archive|force|preserve(?:=.*)?|recursive|verbose)")
+#: ``{a,b}.py``: what stands in front of the braces, in them and behind them.
+_ALTERNATIVES = re.compile(r"([^\s{}]*)\{([^\s{}]*,[^\s{}]*)\}([^\s{}]*)")
+
+
+def _mentions(text: str, base: str) -> int:
+    """How often a text names ``base``, in any folder, also as ``*.py`` or ``{a,b}.py``."""
+
+    def each(match: re.Match[str]) -> str:
+        return " ".join(match[1] + part + match[3] for part in match[2].split(","))
+
+    names = _NAMES.findall(_ALTERNATIVES.sub(each, _IN_BRACES.sub(r"$\1", text)))
+    return sum(bool(_matching(name, {base})) for name in names)
+
+
+def _leaves_the_text(words: list[str]) -> bool:
+    """Whether a command changes no file that it is given, or only as a write that is seen."""
+    words = _behind_xargs(words)
+    if not words:
+        return True  # `xargs` alone prints
+    program, given = _tool(words), [word for word in words[1:] if not word.startswith("-")]
+    options = [word for word in words[1:] if word.startswith("-")]
+    if program in ("cp", "mv"):
+        # Into a folder, the new file has a name that no word tells.
+        plain = all(map(_PLAIN_COPY.fullmatch, options))
+        return plain and len(given) == 2 and _is_runnable_target(given[1])
+    if program == "sed":
+        return not any(re.match(r"-\w*i|--in-place", option) for option in options)
+    if check := _CHECK_OPTIONS.get(program):
+        return any(map(check.fullmatch, _behind_options(words[1:])[0]))
+    return program in _LEAVES_THE_TEXT or "".join(given[:1]) in _LEAVES_IF.get(program, ())
+
+
+def _is_changed(command: str, base: str, before: bool, *, well: bool) -> bool:
+    """Whether ``base`` may hold another text behind a command than the one that ran, if that was
+    so ``before`` it. What names the file may have changed it, unless it is known not to. A run of
+    it, or a copy to it, that has ended ``well`` makes it known again."""
+    changed, named = before, 0
+    for step in steps(command) + in_substitutions(command):
+        fills = set(map(_basename_any, step.writes)) - {"null"}
+        inside = _mentions(" ".join([*step.words, step.reads]), base)
+        named += inside + _mentions(" ".join(step.writes), base)
+        once = inside == (base in map(_basename_any, step.words))
+        if once and base in _run_by(step.words, {base})[0]:
+            changed = changed and not (well and step.proven)
+        elif inside:
+            through = [step.words, *map(list, step.into)]
+            # Its name, or a text with it, goes to a file or a variable that is used here again.
+            used = any(_mentions(command, name) > (name[:1] != "$") for name in fills - {base})
+            if used or not all(map(_leaves_the_text, through)):
+                changed = True
+            elif _program(step.words[0]) in ("cp", "mv"):
+                source, target = map(_basename_any, step.words[-2:])
+                if source != base == target:
+                    changed = not (well and step.proven)
+        changed = changed or base in fills
+    return changed or _mentions(command, base) > named
 
 
 def _same_file(one: str, other: str) -> bool:
@@ -1704,6 +1794,10 @@ class RecipeCursor:
         #: model is told of the last one: its text and how it stands.
         self._ran: dict[str, tuple[str, str]] = {}
         self._asked: set[str] = set()  # those of them the model has been asked about since
+        #: Those that may hold another text than the one that ran: a command named them that is not
+        #: known to leave it. And those that count as a copy only, which they then do no more.
+        self._changed: set[str] = set()
+        self._as_a_copy: set[str] = set()
         #: Those that failed as they now are. Only a run that proves them or a new text ends that.
         self._failed: set[str] = set()
         #: What the gate counted as run before ADR-0455, kept by that rule alone, and what the last
@@ -1767,6 +1861,7 @@ class RecipeCursor:
             if result.is_error:
                 command = call.arguments.get("command") if call.name in _RUN_TOOLS else None
                 if isinstance(command, str):
+                    self._note_changes(command, well=False)
                     self._note_runs(command, result)
                 # A failed run verifies nothing — EXCEPT a usage refusal: an
                 # args-required script run without arguments that prints its
@@ -1826,10 +1921,11 @@ class RecipeCursor:
                     copy = copies.get(written)
                     if copy and any(_same_file(copy.source, path) for path in self.written_paths):
                         if _basename_any(copy.source) == base:
-                            continue  # `touch a.py`, `cp a.py old/`: the text is known
-                        # In doubt whether it was copied, a file of this turn owes its own run.
-                        proven = copy.placed and (copy.proven or base not in self._targets)
-                        copied[base] = copy._replace(proven=proven)
+                            self._as_a_copy.add(base)
+                            continue  # `touch a.py`, `cp a.py old/a.py`: the text is known
+                        copied[base] = copy
+                    else:
+                        copied.pop(base, None)
                     self.wrote_runnable = True
                     self._targets.add(base)
                     self._abs_targets.append(written)
@@ -1838,6 +1934,7 @@ class RecipeCursor:
                     self._suite_unscoped = False  # ADR-0141: scoped or not, it predates this
                 if not self.wrote_runnable:
                     continue
+                self._note_changes(command, well=True)
                 # Only a command that actually EXECUTES a written file verifies it (not one
                 # that merely names it). With an acceptance string, the run output must ALSO
                 # contain it (catches "exits 0 but prints the wrong thing"); without one,
@@ -1863,8 +1960,10 @@ class RecipeCursor:
         """A script was copied or moved to ``base``: its text is not new, so what is known about it
         still holds. A script that ran under its old name is not run again under the new one."""
         old = _basename_any(copy.source)
-        if old in self._verified and copy.proven:
+        sure = copy.placed and self._changed.isdisjoint((old, base))
+        if old in self._verified and sure:
             self._verified.add(base)
+            self._as_a_copy.add(base)
         if old in self._ran:
             self._ran[base] = self._ran[old]
         if old in self._failed:
@@ -1875,6 +1974,15 @@ class RecipeCursor:
         if copy.moved and copy.proven:  # there is no such file any more
             self._targets.discard(old)
             self._abs_targets = [p for p in self._abs_targets if os.path.basename(p) != old]
+
+    def _note_changes(self, command: str, *, well: bool) -> None:
+        """Note which scripts hold another text than the one that ran, or may, behind a command."""
+        for base in self._targets:
+            if _is_changed(command, base, base in self._changed, well=well):
+                self._changed.add(base)
+            else:
+                self._changed.discard(base)
+        self._verified -= self._changed & self._as_a_copy
 
     def _note_runs(self, command: str, result: ToolResultBlock) -> set[str]:
         """Mark the written scripts a command may have run, however it ended; return them.
@@ -2007,6 +2115,7 @@ class RecipeCursor:
             executed = set()
         if self.acceptance is None or self.acceptance in output:
             self._verified |= executed
+            self._as_a_copy -= executed
         # A green run of a recognized test runner (this is the success path — is_error
         # is False here) verifies the written modules through their tests even though
         # their filenames are imported, not named as run tokens. It satisfies the gate
