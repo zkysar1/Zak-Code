@@ -1815,6 +1815,7 @@ class RecipeCursor:
         #: The texts that ran, as :func:`_digest` has them: the last command of each and how it
         #: stands, or None if a run has shown that it works.
         self._texts: dict[str, tuple[str, str] | None] = {}
+        self._later: list[ToolCall] = []  # what the same answer calls behind the one we look at
         self.attempt_cap = max(0, attempt_cap)
         self.acceptance = acceptance  # required substring in the run output, or None
         #: ADR-0141 (amended 2026-09-26): the test files the workspace holds, read on demand —
@@ -1896,10 +1897,11 @@ class RecipeCursor:
         if not self.enabled:
             return
         by_id = {r.tool_use_id: r for r in results}
-        for call in calls:
+        for at_call, call in enumerate(calls, 1):
             result = by_id.get(call.id)
             if result is None:
                 continue
+            self._later = calls[at_call:]
             if result.is_error:
                 command = call.arguments.get("command") if call.name in _RUN_TOOLS else None
                 if isinstance(command, str):
@@ -2017,6 +2019,7 @@ class RecipeCursor:
                 self._verified -= kept & self._unseen
                 for base, copy in copied.items():
                     self._take_over(base, copy, command)
+        self._later = []
 
     def _place(self, path: str) -> str:
         """The whole path of a file, whose folder may be a link."""
@@ -2072,12 +2075,19 @@ class RecipeCursor:
                 if base in seen and (text := self._ran_text(command, path)):
                     self._texts[text] = None
 
-    @staticmethod
-    def _ran_text(command: str | None, path: str) -> str | None:
-        """The text that a command has run at ``path``, unless it may have changed it as well."""
+    def _ran_text(self, command: str | None, path: str) -> str | None:
+        """The text that a command has run at ``path``, unless it may have changed it as well, or
+        a later call of the same answer: the file is read when all of them have ended."""
         base = os.path.basename(path)
         if command is None or _is_changed(command, base, False, well=True):
             return None
+        for call in self._later:
+            to = call.arguments.get("path") or call.arguments.get("file_path")
+            if call.name in _WRITE_TOOLS and _basename_any(str(to)) == base:
+                return None
+            line = call.arguments.get("command") if call.name in _RUN_TOOLS else None
+            if isinstance(line, str) and _is_changed(line, base, False, well=True):
+                return None
         return _digest(path)
 
     def _settled(self) -> set[str]:

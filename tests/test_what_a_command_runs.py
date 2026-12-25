@@ -1768,9 +1768,9 @@ def test_a_line_in_a_document_writes_no_script() -> None:
 
 
 class _Model(Provider):
-    """Makes one call per answer, then only says that it is done."""
+    """Makes one call per answer, or a list of them at once, then only says that it is done."""
 
-    def __init__(self, *calls: ToolCall) -> None:
+    def __init__(self, *calls: ToolCall | list[ToolCall]) -> None:
         self._calls = list(calls)
         self.answers = 0
 
@@ -1779,6 +1779,8 @@ class _Model(Provider):
         if not self._calls:
             return LLMResult(text="Everything works.")
         call = self._calls.pop(0)
+        if isinstance(call, list):
+            return LLMResult(tool_calls=call)
         if call.name == "TaskOutput":  # about the command that was started last
             (last,) = (b for b in messages[-1].blocks if isinstance(b, ToolResultBlock))
             arguments = {**call.arguments, "task_id": (last.data or {})["task_id"]}
@@ -1792,7 +1794,7 @@ class _Model(Provider):
         return Capabilities(supports_tools=True, context_window=8192)
 
 
-def _turn(root: Path, streaming: bool, *calls: ToolCall) -> tuple[str, int]:
+def _turn(root: Path, streaming: bool, *calls: ToolCall | list[ToolCall]) -> tuple[str, int]:
     """Why a turn that makes these calls ended, and how often the model answered."""
     model = _Model(*calls)
     loop = AgentLoop(
@@ -2828,3 +2830,54 @@ def test_the_harness_runs_the_file_in_the_folder_where_it_was_written(
 def test_a_file_that_a_command_wrote_in_a_folder_is_known_by_its_path() -> None:
     assert _seen("python a.py", "cd other && cp a.py b.py").unrun_target() == "other/b.py"
     assert _seen("python a.py", "cd /x && echo > b.py").unrun_target() == "/x/b.py"
+
+
+@BOTH
+@pytest.mark.parametrize("ends_well", [True, False])
+@pytest.mark.parametrize("way", ["Edit", "Write", "shell"])
+@pytest.mark.parametrize("run", ["python3 x/run.py", "cd x && python3 run.py 2>&1 | tail -5"])
+def test_a_change_in_the_answer_of_the_run_is_a_new_text(
+    run: str, way: str, ends_well: bool, streaming: bool, tmp_path: Path
+) -> None:
+    """All calls of an answer have ended when the gate looks at the file."""
+    (write,) = _namesakes(tmp_path, x="pass")
+    end = "pass  # new" if ends_well else "raise SystemExit(3)"
+    if way == "Edit":
+        change = {"file_path": "x/run.py", "old_string": "pass", "new_string": end}
+        later = ToolCall(id="e", name="Edit", arguments=change)
+    elif way == "Write":
+        (later,) = _namesakes(tmp_path, x=end)
+        later = later.model_copy(update={"id": "e"})
+    else:
+        later = _bash(f"sed -i 's/^pass/{end}/' x/run.py").model_copy(update={"id": "e"})
+    stopped = _turn(tmp_path, streaming, write, [_bash(run), later])[0]
+    assert (stopped, _marks(tmp_path, "x")) == ("completed" if ends_well else "recipe_stalled", 2)
+
+
+@BOTH
+def test_other_calls_in_the_answer_of_the_run_start_nothing_again(
+    streaming: bool, tmp_path: Path
+) -> None:
+    x, y = _namesakes(tmp_path, x="", y="")
+    look = _bash("cat x/run.py; ls y").model_copy(update={"id": "l"})
+    copy = _bash("mkdir z && cp x/run.py z/run.py")
+    answer = [_bash("python3 x/run.py && python3 y/run.py"), look]
+    assert _turn(tmp_path, streaming, x, y, answer, copy)[0] == "completed"
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "y")) == (1, 1)
+
+
+@BOTH
+@pytest.mark.parametrize("at_once", [True, False])
+def test_a_change_behind_a_run_in_the_background_is_a_new_text(
+    at_once: bool, streaming: bool, tmp_path: Path
+) -> None:
+    (write,) = _namesakes(tmp_path, x="pass")
+    run = _bash("python3 x/run.py", run_in_background=True)
+    look = ToolCall(id="t", name="TaskOutput", arguments={"block": True})
+    (later,) = _namesakes(tmp_path, x="raise SystemExit(3)")
+    later = later.model_copy(update={"id": "e"})
+    calls = [[run, _bash("sleep 1").model_copy(update={"id": "s"}), later]]
+    if not at_once:
+        calls = [run, look, later]
+    assert _turn(tmp_path, streaming, write, *calls)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "x") == 2

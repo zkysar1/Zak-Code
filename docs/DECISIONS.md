@@ -29690,9 +29690,10 @@ Amended 2026-12-25: a run of one script says nothing about another one of the sa
 - In doubt a run still counts for both: a loop, a variable, `python -m run`, a `cd` that may have failed
   unseen, a link.
 - So that this starts no text a second time, the gate remembers which texts ran, each by a hash of the file
-  (`_texts`), and does not take one that the same command may have changed. A script whose text is known to
-  work is not run, in any turn. Where scripts share a name, the model is asked about a text that ran without a
-  proof, and a script that is gone holds no turn (`_match_texts`).
+  (`_texts`), and does not take one that the same command, or a later call of the same answer, may have
+  changed. A script whose text is known to work is not run, in any turn, nor in another folder with other
+  files beside it. Where scripts share a name, the model is asked about a text that ran without a proof, and
+  a script that is gone holds no turn (`_match_texts`).
 - The harness runs a file that a command wrote behind a `cd` where it is. It used to look for it in the
   folder that every command starts in.
 
