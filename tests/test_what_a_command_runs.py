@@ -2428,14 +2428,20 @@ def test_the_exit_code_of_the_pipe_hides_no_error(
         ("python a.py 2>&1 | tail -5; echo done", "done"),
         ("python a.py 2>&1 | tail -5", "status 200"),  # the script says so
         ("python a.py 2>&1 | tail -5; echo rc=$?", "exit code: 3\n\nrc=0"),
-        ("python a.py | head -3", "BrokenPipeError: [Errno 32] Broken pipe"),
-        ("python a.py | head -3", "OSError: [Errno 22] Invalid argument"),  # on Windows
+        ("python a.py 2>&1 | tail -5; test $? = 0", "3 rows"),
     ],
 )
 def test_what_stands_behind_an_error_may_tell_that_the_script_worked(
     command: str, last: str
 ) -> None:
     assert _shown_to_fail(command, {"a.py"}, f"{_FRAMES}ValueError: x\n{last}\n") == {}
+
+
+@pytest.mark.parametrize(
+    "last", ["BrokenPipeError: [Errno 32] Broken pipe", "OSError: [Errno 22] Invalid argument"]
+)
+def test_a_closed_pipe_is_no_failure_on_either_system(last: str) -> None:
+    assert _shown_to_fail("python a.py | head -3", {"a.py"}, f"{_FRAMES}{last}\n") == {}
 
 
 @pytest.mark.parametrize("last", ["ValueError: rc=3", "OSError: [Errno 22] Invalid argument: 'a?'"])
@@ -2455,6 +2461,7 @@ def test_each_exit_code_that_a_command_prints_is_passed_over() -> None:
         ("; echo rc=$?" * 5_000, "status 200\n" * 9_000),
         ("\n" * 100_000 + "echo rc=$?", "rc=0"),
     ],
+    ids=["blanks", "exit codes", "empty lines"],
 )
 def test_the_end_of_a_long_output_is_read_at_once(behind: str, output: str) -> None:
     """Each took seconds to minutes, in which the server answers nobody."""
