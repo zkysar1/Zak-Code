@@ -393,7 +393,9 @@ def test_the_run_of_a_copy_counts_for_each_script_with_its_text(turn: _Turn) -> 
         (["python old.py && cp old.py c.py", "echo '# more' >> c.py"], "oo"),
         (["python old.py && mv old.py c.py && echo '# more' >> c.py"], "oo"),
         (["python old.py", "echo '# more' >> old.py && mv old.py c.py"], "oo"),
+        (["python old.py && echo '# more' >> old.py && cp old.py c.py && rm old.py"], "oo"),
         (["python old.py", "python -c \"open('old.py', 'a').write('#')\" && cp old.py c.py"], "oo"),
+        (["python old.py && python -c \"open('old.py', 'a').write('#')\" && cp old.py c.py"], "oo"),
         (["python3.99 old.py", "cp old.py c.py"], "o"),
         (["cat old.py", "cp old.py c.py"], "o"),
     ],
@@ -403,6 +405,23 @@ def test_the_run_of_a_script_from_before_the_turn_counts_for_its_copy(
 ) -> None:
     turn.old("old.py", turn.good("o"))
     assert turn.play(*map(turn.sh, commands)) == ("completed", ran)
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ["python old.py && cp old.py c.py && rm old.py"],
+        ["python old.py", "cp old.py c.py && rm old.py"],
+        ["python old.py | tail -3", "mkdir sub && cp old.py sub/c.py && rm old.py"],
+    ],
+)
+def test_the_model_is_asked_about_the_copy_of_a_script_that_ran_and_is_gone(
+    turn: _Turn, commands: list[str]
+) -> None:
+    """All in one answer: by the time that the gate looks, nobody can read what ran."""
+    turn.old("old.py", turn.good("o"))
+    assert turn.play([turn.sh(command) for command in commands]) == ("recipe_stalled", "o")
+    assert "c.py may have run, but" in turn.asked[0]
 
 
 @pytest.mark.parametrize(

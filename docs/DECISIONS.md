@@ -30146,8 +30146,9 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   model gets ADR-0455's question instead of a second run. So it does where a program loads a script and names it
   again behind that, `import a; open("a.py", "w")`, and the text is another one afterwards. So it does where a
   script from before the turn ran and a `sed -i` behind it may have changed nothing, and where the command does
-  not say what it runs: `bash $x`, `ls | xargs bash`. ADR-0460 follows a script's name through copies, patterns, variables and texts.
-  Here the files tell which script such a name means, and only what ran behind the script's last write counts.
+  not say what it runs: `bash $x`, `ls | xargs bash`. ADR-0460 follows a script's name through copies, patterns,
+  variables and texts. Here the files tell which script such a name means, and only what ran behind the
+  script's last write counts.
   "command not found" proves that nothing started, for `uv run a.py` too where there is no `uv`, and the
   harness gives the script its run. It proves nothing behind a file that the shell sources, for the file can
   change where a program is found, nor where another command of the line may have run the script:
@@ -30173,7 +30174,8 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   its place: it asks where it is, imports from beside it, or is a test and the original is not. In the same way
   the run of another file with the script's text counts for the script, and so does that of a script from before
   the turn for its copy and its new name. If nobody saw how any of its runs ended, the model is asked. So it is
-  about a script that is written again as it was behind such a run.
+  about a script that is written again as it was behind such a run, and about the copy of one that is gone by
+  the time that the gate looks, for then nobody can read what ran: `python old.py && cp old.py c.py && rm old.py`.
 - **A script that is not there** holds no turn, unless a run of it failed and none since shows that it works.
   The same text in another place, or what came of it there, answers for it: `cp a.py old.py`, and `rm old.py`
   once `a.py` is mended. A failure is not made good by a move to where nobody sees the script any more, in one
@@ -30267,7 +30269,7 @@ Not done.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
 background processes, each rule by itself. The rows of its longest tables, which differ in the commands only,
-go one of the two paths by turns. Of its 944 whole turns 525 fail with ADR-0455, 520 with ADR-0460, and 466
+go one of the two paths by turns. Of its 1,062 whole turns 589 fail with ADR-0455, 587 with ADR-0460, and 533
 with the third amendment of ADR-0455, which came into `dev` before this record.
 `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random lines with
 every way their commands can end. What `bash` runs with its options is measured in the same way: 3,090 command

@@ -2975,6 +2975,12 @@ class RecipeCursor:
         new.renamed = bool(origin)
         if by == "sed" and not before:  # it may have changed nothing: then this text has run
             new.doubts = [s for old in self._past for s in old.runs if old.path == place]
+        elif source is not None and source != path and not origin:
+            was = self._at(source, folder)
+            for old in self._past:  # `cp old.py a.py && rm old.py`: nobody can read now what ran
+                again = any(at > old.ran_at and p == was for at, _, p in self._writers)
+                if old.path == was and old.text is None and not (again or os.path.exists(was)):
+                    new.doubts, new.ran, new.ran_at = [*old.runs], old.ran, old.ran_at
         if not (sure or before or origin) and (by == "sed" or source is not None):
             self._lost.append(new)
         self._take(new, before)
