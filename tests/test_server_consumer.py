@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -42,7 +43,13 @@ from zakcode.config import Settings
 from zakcode.events import AgentDone, AgentEvent, AgentTextDelta
 from zakcode.messages import Message
 from zakcode.server.app import IDLE_NUDGE_LINE, NUDGE_FRAME, create_app
-from zakcode.session.say_inbox import interrupt_path, say_path, write_say
+from zakcode.session.say_inbox import (
+    interrupt_path,
+    nudge_path,
+    say_path,
+    write_nudge,
+    write_say,
+)
 from zakcode.session.store import Session, SessionStore
 from zakcode.usage import Usage
 from zakcode.wakeup import LOOP_SENTINEL, LOOP_WAKE_NOTE, Wakeup, fired_line
@@ -1050,6 +1057,196 @@ def test_run_end_command_runs_without_a_digest_turn(tmp_path: Path) -> None:
     ending = json.loads(out.read_text(encoding="utf-8"))
     assert ending["reason"] == "duration_cap" and ending["digest"] == ""
     assert seen == []
+    assert endings == ["duration_cap"]
+
+
+def test_a_chat_that_cannot_be_read_does_not_keep_the_run_from_ending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The digest is read back from it. The ending is reported without one."""
+    command, out = _sink_command(tmp_path)
+    app, seen, endings, _t0 = _build_bounded(
+        tmp_path, max_duration=0.4, reserve=0.2, message="wrap up", run_end_command=command
+    )
+    load = SessionStore.load
+
+    def loads(store: SessionStore, session_id: str) -> Session:
+        if seen:
+            raise PermissionError("another program holds the file")
+        return load(store, session_id)
+
+    monkeypatch.setattr(SessionStore, "load", loads)
+    asyncio.run(app.state.consume_say_loop())
+
+    assert [text for text, _ in seen] == ["wrap up"]
+    assert json.loads(out.read_text(encoding="utf-8"))["digest"] == ""
+    assert endings == ["duration_cap"]
+
+
+@pytest.mark.parametrize("nudged", [False, True], ids=["alone", "behind a nudge"])
+@pytest.mark.parametrize(
+    ("how", "digest"),
+    [
+        ("lost", ""),
+        ("written all the same", "ok"),
+        ("written all the same, in two steps", "ok"),
+        ("silent", ""),
+        ("its prompt summarised away", "ok"),
+        ("followed by a line that nobody answers", "ok"),
+    ],
+)
+def test_an_answer_from_before_the_digest_is_no_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str, digest: str, nudged: bool
+) -> None:
+    """The last answer in the chat's file is the one that "hello" got, when the digest's turn
+    can't be saved, as on a full disk, or has nothing to say."""
+    command, out = _sink_command(tmp_path)
+    app, seen, endings, _t0 = _build_bounded(tmp_path, message="wrap up", run_end_command=command)
+    save = SessionStore.save
+
+    def saves(store: SessionStore, session: Session) -> Path:
+        if not any(text.endswith("wrap up") for text, _ in seen):
+            return save(store, session)
+        if how == "silent":
+            del session.messages[-1]
+            # As late as the answer to a chat that ends while the digest's turn is being set up.
+            session.messages[-2].created_at = session.messages[-1].created_at
+        elif how == "its prompt summarised away":
+            session.messages[:] = session.messages[-1:]
+        elif how.startswith("followed"):
+            session.add_message(Message.user("One more thing."))
+        elif how.endswith("in two steps"):
+            session.messages.insert(-1, Message.assistant_text("Let me look back."))
+        path = save(store, session) if how != "lost" else tmp_path
+        if how.startswith(("lost", "written")):
+            raise OSError("no space left on device")
+        return path
+
+    monkeypatch.setattr(SessionStore, "save", saves)
+    assert write_say(say_path(tmp_path), "hello")
+
+    async def scenario() -> None:
+        beats = asyncio.create_task(app.state.consume_say_loop())
+        while not seen:
+            await asyncio.sleep(0.01)
+        if nudged:  # a viewer's suggestion goes in front of the digest's own line
+            assert write_nudge(nudge_path(tmp_path), "the sea")
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            await client.post("/run/stop")
+        await beats
+
+    asyncio.run(scenario())
+    assert seen[-1][0].endswith("wrap up")
+    assert json.loads(out.read_text(encoding="utf-8"))["digest"] == digest
+    assert endings == ["stopped"]
+
+
+@pytest.mark.parametrize("step", [0.0, 0.25], ids=["clocks that flow", "clocks that jump"])
+def test_a_clock_that_is_set_back_does_not_lose_the_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: float
+) -> None:
+    """Where clocks move in steps, each may be behind by nearly one: here the one that stamps the
+    answer, and the one that says how long the digest took."""
+
+    class Clock(datetime):
+        back = timedelta(0)
+
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Any:
+            return datetime.now(tz) - cls.back
+
+    class Stamp(Clock):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Any:
+            return Clock.now(tz) - timedelta(seconds=step * 0.9)
+
+    def monotonic() -> float:
+        return time.monotonic() - (step * 0.9 if Clock.back else 0)
+
+    clocks = {**vars(time), "monotonic": monotonic}
+    if step:
+        clocks["get_clock_info"] = lambda _: SimpleNamespace(resolution=step)
+    answers = _TimingAgent.astream_turn
+
+    def set_back(self: _TimingAgent, text: str, **said: Any) -> AsyncIterator[AgentEvent]:
+        Clock.back = timedelta(hours=1)
+        return answers(self, text, **said)
+
+    monkeypatch.setattr("zakcode.messages.datetime", Stamp)
+    monkeypatch.setattr("zakcode.server.app.datetime", Clock)
+    monkeypatch.setattr("zakcode.server.app.time", SimpleNamespace(**clocks))
+    monkeypatch.setattr(_TimingAgent, "astream_turn", set_back)
+    command, out = _sink_command(tmp_path)
+    app, _, endings, _t0 = _build_bounded(
+        tmp_path, max_duration=0.4, reserve=0.2, message="wrap up", run_end_command=command
+    )
+    asyncio.run(app.state.consume_say_loop())
+
+    assert json.loads(out.read_text(encoding="utf-8"))["digest"] == "ok"
+    assert endings == ["duration_cap"]
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        "well",
+        "its chat can't be saved",
+        "its chat can't be saved in time",
+        "its agent can't be made",
+        "its chat can't be read just then",
+        "its time is up before it has asked",
+    ],
+)
+def test_the_answer_to_something_else_is_no_digest_where_an_older_digest_is_in_the_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """A workspace that keeps its chat from run to run holds the digest's line from the run before.
+    The last answer behind that one is not the digest of this run."""
+    command, out = _sink_command(tmp_path)
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    chat = Session(cwd=str(tmp_path), model="scripted/test")
+    for user, answer in (("wrap up", "the older digest"), ("hello", "good morning")):
+        chat.add_message(Message.user(user))
+        chat.add_message(Message.assistant_text(answer))
+    for message in chat.messages:
+        message.created_at = "2026-01-01T00:00:00+00:00"
+    store.save(chat)
+    (tmp_path / ".current-session").write_text(chat.id, encoding="utf-8")
+
+    def once(real: Any, error: Exception) -> Any:
+        failed: list[bool] = []
+
+        def call(*args: Any) -> Any:
+            if failed:
+                return real(*args)
+            failed.append(True)
+            raise error
+
+        return call
+
+    async def takes_too_long(self: Any, text: str, **_: Any) -> AsyncIterator[AgentEvent]:
+        await asyncio.sleep(60)
+        yield AgentTextDelta(text="never")
+
+    if how.startswith("its chat can't be saved"):
+        error = TimeoutError() if how.endswith("in time") else OSError("no space left on device")
+        monkeypatch.setattr(SessionStore, "save", once(SessionStore.save, error))
+    elif how == "its chat can't be read just then":
+        held = PermissionError("another program holds the file")
+        monkeypatch.setattr(SessionStore, "load", once(SessionStore.load, held))
+    elif how == "its agent can't be made":
+        monkeypatch.setattr(_TimingAgent, "__init__", once(None, RuntimeError("no such model")))
+    elif how == "its time is up before it has asked":
+        monkeypatch.setattr(_TimingAgent, "astream_turn", takes_too_long)
+    # All of the run's time is the digest's, so its turn is the first to read the chat.
+    lasts = 0.3 if how.startswith("its time") else 10.0
+    app, _, endings, _t0 = _build_bounded(
+        tmp_path, max_duration=lasts, reserve=lasts, message="wrap up", run_end_command=command
+    )
+    asyncio.run(app.state.consume_say_loop())
+
+    assert json.loads(out.read_text(encoding="utf-8"))["digest"] == ("ok" if how == "well" else "")
     assert endings == ["duration_cap"]
 
 
