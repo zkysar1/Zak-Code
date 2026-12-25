@@ -11354,6 +11354,24 @@ it the quotes and means nothing to a shell. Tests:
 `test_a_command_of_several_lines_without_a_space_runs_whole` in `tests/test_background_bash.py`, and
 two in `tests/test_proc.py`.
 
+**Amended 2026-12-24 (on Windows a command arrives as it was written).** Git Bash does more to a
+command than to split it. Its runtime takes each argument that another Windows program gives it for a
+pattern of file names. So two backslashes in a row arrived as one, and only about the first 8,190
+characters of an argument arrived at all. Seen on the Windows CI runner: a here-document of 2,000
+lines left a file that ends in the middle of line 920, nothing behind it ran, and the tool reported no
+error. And where the path of a task's output file held an apostrophe and no space, that took the next
+argument with it. `bash_call`, which replaces `bash_argument`, doubles backslashes in a row and hands
+a command of more than 4,000 characters over in pieces, which a line of bash puts together. The two
+paths get the space in front as well. A bash that does not stand on that runtime, a port of busybox
+say, reads a command line as Python writes it, so it gets the space and no more.
+
+Checked with the runtime's public source: of 40,000 random commands 32,984 arrived whole before, and
+all do now. One limit stays: Windows starts no program with a command line of more than 32,767
+characters. That is an error which the model sees. Tests:
+`test_a_text_in_a_command_arrives_as_it_was_written` and
+`test_a_command_runs_where_the_path_holds_an_apostrophe` in `tests/test_background_bash.py`, and six
+in `tests/test_proc.py`.
+
 ## ADR-0192: a skill that fits is delivered whole — paging and the seeded skeleton are the shape of a body that cannot
 
 **Status:** Accepted (2026-09-18)
@@ -30013,27 +30031,48 @@ real files with a scripted provider. ADR-0455 bounds the second runs since, and 
   `sed` that changed nothing was run again. So was one that a shell script runs, by its name, in a loop or
   through a variable, and each script whose name a command puts together: `for i in 1 2; do python step$i.py;
   done`.
-- A probe that a command wrote, ran and removed held the turn, and so did a script that was never written.
+- What ran or was tested while `git stash` held the turn's change away counted for the change. So a change
+  that fails, and that nobody had tried, ended `completed`. So did a script that a command wrote, moved and
+  then ran without success.
+- A probe that a command wrote, ran and removed held the turn, and so did a script that was never written, or a
+  backup of one that had failed, long after it was removed and the script was mended.
 - `python a.py | tail` and `python a.py || true` counted with a traceback in the output, and `python a.py;
   echo "exit=$?"` did not count with `exit=0` in it.
 - A script counted that was only given to what ran: `python3 - a.py <<E`, `perl -i -pe 's/x/y/' ./a.py`.
+- Of a script that a command in the background may have run, `for f in *.py; do python $f; done`, the question
+  said "it is in the background" long after that had ended, and no answer settled the script.
 
 Decision. What is known of a run belongs to one text of one script: a file, and what it held.
 - **Order.** `RecipeCursor` goes through the commands of a line, and the calls of an answer, in their order.
   A run counts for the text that the script had then. A script's file is its folder and its name, and
-  `shell.steps()` now says in which folder each command runs, as far as each `cd` before it surely ran.
+  `shell.steps()` now says in which folder each command runs, as far as each `cd` before it surely ran. A `cd`
+  is taken to work, unless its folder is not there and the output says so: `cd: sub: No such file or directory`.
+  Then what stands behind it ran where the shell was. Where nobody can tell, the gate looks for a script that a
+  command writes in each folder that the command may have been in.
 - **The files decide.** After each answer's calls, and when a background command has ended, the gate
   compares the scripts with their files. It reads them and changes nothing. The same text is no change,
   whatever wrote it. Another text needs a run of its own, also when no command names the change. A
-  formatter is trusted to leave what a script does. What a command says it writes counts as far as the
-  file bears it out, because the shell may not have got that far: `[ -f a.py ] || cat > a.py`.
+  formatter is trusted to leave what a script does, and so are the hooks of a commit. What a command says it
+  writes counts as far as the file bears it out, because the shell may not have got that far:
+  `[ -f a.py ] || cat > a.py`.
+- **What git puts there.** A text that the turn had there before comes back with all that is known of it:
+  `git stash pop`, `git checkout`, `git merge`. What ran or was tested in between says nothing of it. Any other
+  text that these bring leaves what is known of the script as it was, for the turn did not write it. A patch
+  (`git apply`) is a new text, and where an exact output is asked for, so is any that git brings.
+- **What arms the gate.** Not a script from before the turn that is only touched, or that `git mv` moves (both
+  amend ADR-0140). Nor one that a command copied, moved or gave to `sed -i` before it failed, for nothing says
+  that its text is another now. If the command also ran it after that, the gate holds it. A script of the turn
+  is followed wherever a command moves it, also into a folder that the same command makes, and out of a
+  command that failed.
 - **In doubt, ask.** Where a script ran and was changed in one answer and nobody knows in which order, the
-  model gets ADR-0455's question instead of a second run. So it does where the command does not say what it
-  runs: `bash $x`, `ls | xargs bash`. ADR-0460 follows a script's name through copies, patterns, variables
-  and texts. Here the files tell which script such a name means, and only what ran behind the script's last
-  write counts. "command not found" proves that nothing started, for `uv run a.py` too where there is no `uv`,
-  and the harness gives the script its run. Behind a file that the shell sources it proves nothing: the file can
-  change where a program is found.
+  model gets ADR-0455's question instead of a second run. So it does where a script from before the turn ran
+  and a `sed -i` behind it may have changed nothing, and where the command does not say what it runs:
+  `bash $x`, `ls | xargs bash`. ADR-0460 follows a script's name through copies, patterns, variables and texts.
+  Here the files tell which script such a name means, and only what ran behind the script's last write counts.
+  "command not found" proves that nothing started, for `uv run a.py` too where there is no `uv`, and the
+  harness gives the script its run. It proves nothing behind a file that the shell sources, for the file can
+  change where a program is found, nor where another command of the line may have run the script:
+  `python a*.py; python9 a.py`.
 - **A name that is put together** may be a script's too: `python step$i.py`, `xargs -I{} sh step{}.sh`,
   `f"step{i}.py"` in a text that starts programs. Where the command says what its variables hold, it means these
   scripts and no other: `step1.py` and `step2.py` for `for i in 1 2`. Where it does not (`step$(cat n).py`, `i++`,
@@ -30049,22 +30088,32 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   only checks a file, `[sys.executable, "-m", "py_compile", path]`.
 - **A copy** goes on from the original's run, one in the background too, unless it may do something else in
   its place: it asks where it is, imports from beside it, or is a test and the original is not. In the same way
-  the run of another file with the script's text counts for the script. If nobody saw how that run ended, the
-  model is asked. So it is about a script that is written again as it was behind such a run.
-- **A script that is not there** holds no turn, unless its last run is known to have failed.
+  the run of another file with the script's text counts for the script, and so does that of a script from before
+  the turn for its copy and its new name. If nobody saw how any of its runs ended, the model is asked. So it is
+  about a script that is written again as it was behind such a run.
+- **A script that is not there** holds no turn, unless a run of it failed and none since shows that it works.
+  The same text in another place, or what came of it there, answers for it: `cp a.py old.py`, and `rm old.py`
+  once `a.py` is mended. A copy that a failed command never came to make is no script, and nor is one that is in
+  none of the folders that the command may have been in, if the gate knows them all.
+- **In the background** a command proves nothing until it has ended. Then the gate looks for what it wrote, and
+  the question says how it ended, also of a script that it only may have run. A program that was not found
+  there has run nothing.
 - **A green suite** covers what was written before it ran and is still there as it was then.
 - **A shell script** is read when it runs, whatever it is called and however a shell gets it: `bash go`,
   `. ./env`, `bash < go`, `cat go | bash`. What it runs counts as if it stood in the command. That holds for a
   test suite too: `pytest -q || true` in a script hides the suite's exit status, so its text decides
   (ADR-0460). What the turn did not write itself arms nothing new.
-- **A lost exit status.** What the command prints of it counts: `echo "exit=$?"`, `|| echo failed`. That tells
-  nothing behind a program that ends well whatever happened: `python -m cProfile`, `find -exec`, `coproc`. An
-  uncaught error at the end of the output is a failure. One further up leaves a doubt if something else
-  printed behind it, else the script went on from it. If nothing says how a run ended, it counts where
-  ADR-0455 counted it: for a script that the command itself names, `python a.py | tail`. A command in front of
-  it, `chmod +x a.sh && ./a.sh || true`, has to be one that says why it fails, and the output must not say it.
-  About a script by a new name, what a group or another script ran, and an output that says that something was
-  not found, the model is asked.
+- **A lost exit status.** What the command prints of it counts: `echo "exit=$?"`, `|| echo failed`. So does its
+  own ending if that is the ending of one of the runs, whichever it was: `python9 a.py || python a.py`. Neither
+  tells anything behind a program that ends well whatever happened, `coproc`, `find -exec` and `script`, or
+  that loses what `sys.exit` is given, `python -m cProfile`. An uncaught error at the end of the output is a
+  failure of the script that it names, or of this one if no other command can end like that. One further up
+  leaves a doubt if something else printed behind it, else the script went on from it. If nothing says how a
+  run ended, it counts where ADR-0455 counted it: for a script that the command itself names,
+  `python a.py | tail`. A command in front of it, `chmod +x a.sh && ./a.sh || true`, has to be one that says
+  why it fails, and the output must not say it. About a script by a new name, what a group or another script
+  ran, and an output that says that something was not found, the model is asked. A usage text in the output of
+  a failed command settles the script whose exit status it explains, and no other one of the command.
 - **An answer** (ADR-0455) settles the script that it names. One question covers all the scripts that one
   command ran, and each needs its own line. The folder tells two scripts of one name apart. No answer settles a
   script whose output shows that it failed. It goes for the text that ran, so for a later copy too.
@@ -30101,17 +30150,28 @@ one twice, there is no end. Behind that, the model is asked.
 Not done.
 - A script that the command names and that fails without a word behind `| tail`, `|| true` or `&`, or with its
   words thrown away, counts, as before (ADR-0455).
+- A text that has worked once counts, as before, also where a later run of it fails: a script that makes a
+  folder can do so only once. The same now holds for its copy.
+- A change that the turn leaves in `git stash` or on another branch counts as if it was still there, as before.
 - `make x` and `npm run x` are not read, so what they run is not seen. (Since ADR-0467 they are.)
 - A script that a Python program starts is seen where the program names it or is given it. The model is asked
   then. A module that a script imports is run once more by the harness, as before.
 - What a script runs that is started by a pattern or a pipe itself, `ls *.sh | xargs bash`, is run once more,
   as before. So is a test file that a command hands to a test runner in a loop: it is made to be run again.
-- Of a folder that nobody can know (`cd "$X"`), the gate goes by the names, as it did everywhere.
+- `cp`, `mv` and `install` of a script from before the turn arm the gate where ADR-0140 saw them, and so does a
+  `sed -i` that changes nothing. If the turn has not run that script, the harness does, as before.
+- A green suite speaks for all or for none: also for a test file that it did not run, and for no script any more
+  once another one is written. The harness then runs each that has no run of its own, as before.
+- Of a folder that nobody can know (`cd "$X"`), the gate goes by the names, as it did everywhere. About a script
+  that is written there and has the name of another one, the model is asked.
+- A `cd` that fails without a word (`2> /dev/null`), or in a script that a command runs, is taken to have worked.
+  About what ran behind it the model is asked, and so it is about a run in the background behind any `cd` that
+  failed.
 - A change that no command names is not noticed where the same answer writes the script as well. Nor is one
   background command that writes what another one is running.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
-background processes, each rule by itself. Of its 464 whole turns 296 fail with ADR-0455, and 294 with
+background processes, each rule by itself. Of its 476 whole turns 306 fail with ADR-0455, and 300 with
 ADR-0460. `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random
 lines with every way their commands can end.
 
@@ -30181,8 +30241,9 @@ a say turn works; and a disk that takes no file, for good and for a while.
 
 ## ADR-0463: a run that is ending takes nothing more from the world
 
-Status: accepted. 2026-12-23. Amends ADR-0264 (what reaches the turn that ends a run), ADR-0271 and ADR-0454
-(when a perception and a viewer suggestion are delivered) and ADR-0270 (when the wake hook runs).
+Status: accepted. 2026-12-23, amended 2026-12-25. Amends ADR-0264 (what reaches the turn that ends a run),
+ADR-0271 and ADR-0454 (when a perception and a viewer suggestion are delivered), ADR-0270 (when the wake hook
+runs), and ADR-0319 and ADR-0457 (what keeps a person from changing chats).
 
 Context. A served run ends by a line in the say inbox (ADR-0264), and the turn that reads it does the host's
 stop: it saves what the run learned. The vessel does not know when that turn is done, so it goes on sending
@@ -30199,8 +30260,10 @@ Decision.
    inboxes. `/run/stop`, the spend gate's soft trip, the cap and the idle bound all count, and it holds for the
    rest of the process. The server gives each turn's loop the question (`hold_world_input_while`), and the loop
    asks it at every boundary before it reads an inbox, and again after the wait of an urgent delivery.
-2. The server's own two uses of a suggestion follow the same rule: it opens no turn on an idle server, and it is
-   not folded in front of a turn.
+2. The server's own uses of a suggestion follow the same rule: it opens no turn on an idle server, it is not
+   folded in front of a turn, and it does not hold the chats. While a run is ending, a person can open, start
+   or delete a chat with a suggestion waiting, which ADR-0319 and ADR-0457 otherwise refuse. The suggestion
+   names no chat, so the next run reads it in the chat that is current then.
 3. `POST /observe` still stages and answers `accepted`, but runs no `ObservationReceived` hook: `wake` reads
    `not-attempted`.
 4. Nothing is deleted. What was accepted before the stop and not yet read, and what comes later, waits for the
@@ -30215,6 +30278,9 @@ way when the stop is accepted, and it does not see the endings this process star
 passes one place, for a home with one Mind and for one with a Mind per character, where each has its own server.
 Rejected: refusing `POST /observe` while the run ends. A body's last report is sent once, and a refusal loses it.
 Rejected: deleting what is staged. It would lose what was accepted before the stop.
+Rejected: keeping the chats still for a waiting suggestion, by reading its inbox itself. A run that ended on
+its duration cap and is started again on the same boot starts ended (ADR-0256): it reads no suggestion and
+takes no other, and no route withdraws one, so a person could not change chats while it stays ended.
 
 Consequences. A suggestion sent while a run ends is read by the next one, and a second is refused (429) until
 then. A Mind may read in its next run what was said to it after the stop, with the time it was observed.

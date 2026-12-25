@@ -401,6 +401,24 @@ def test_a_suggestion_opens_no_turn_after_a_cap_with_no_ending_line(tmp_path: Pa
     assert home.endings == ["duration_cap"]
 
 
+def test_a_suggestion_held_for_the_next_run_does_not_hold_the_chats(tmp_path: Path) -> None:
+    home = _Home(tmp_path / "one")
+
+    async def scenario() -> int:
+        task = home.run()
+        await _until(lambda: "work" in home.log)
+        await home.stop()
+        await asyncio.wait_for(task, timeout=20)
+        await home.suggest("LATE-SUGGESTION")
+        transport = httpx.ASGITransport(app=home.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.put("/sessions/current", json={"session_id": None})
+        return response.status_code
+
+    assert asyncio.run(scenario()) == 200
+    assert "LATE-SUGGESTION" in _on_disk(nudge_path(home.root))
+
+
 def test_a_stop_during_the_wait_of_an_urgent_delivery_holds_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
