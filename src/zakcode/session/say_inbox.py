@@ -34,6 +34,7 @@ see the served marker below (ADR-0320).
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import json
 import os
@@ -68,13 +69,28 @@ def write_say(path: Path, text: str) -> bool:
 
 def read_say(path: Path) -> str | None:
     """Consume the pending say, if any: read then DELETE (exactly-once). Fail-open."""
+    text = peek_say(path)
+    if text is not None:
+        with contextlib.suppress(OSError):
+            path.unlink()
+    return text or None
+
+
+def peek_say(path: Path) -> str | None:
+    """The text of the pending say, which stays in the slot. None if there is none, "" if it is
+    blank.
+
+    Any file is read, whatever wrote it: one that raised here would never leave the slot, and
+    nobody could send another message. A Windows shell's ``>`` can write UTF-16, which its first
+    two bytes tell.
+    """
     try:
-        text = path.read_text(encoding="utf-8").strip()
+        raw = path.read_bytes()
     except OSError:  # includes FileNotFoundError — no say pending
         return None
-    with contextlib.suppress(OSError):
-        path.unlink()
-    return text or None
+    wide = raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    text = raw.decode("utf-16" if wide else "utf-8-sig", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 def requeue_say(path: Path, text: str) -> None:
