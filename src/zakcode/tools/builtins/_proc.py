@@ -1,7 +1,7 @@
 """Shared subprocess runner for the shell tools (bash / powershell).
 
-Spawns a child via :mod:`asyncio` so that BOTH a cancelled turn (a WebSocket interrupt or
-client disconnect that cancels ``astream_turn``) and a timeout tear down the **whole
+Spawns a child via :mod:`asyncio` so that BOTH a cancelled turn (an interrupt or a client
+disconnect that cancels ``astream_turn``) and a timeout tear down the **whole
 process tree** instead of orphaning grandchildren that hold ports / file locks. The
 previous ``subprocess.run``-via-``asyncio.to_thread`` approach kept no process handle: a
 ``to_thread`` worker can't be interrupted (so a cancel just abandons the thread while the

@@ -1,4 +1,8 @@
-"""Tests for the canonical conversation model (messages module)."""
+"""Tests for the canonical conversation model (``zakcode.messages``).
+
+The ``Message`` constructors, its text and tool-use accessors, and each kind of content block read
+back from JSON as its own class.
+"""
 
 from __future__ import annotations
 

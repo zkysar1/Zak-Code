@@ -7,6 +7,9 @@ there is no fragile per-id patching — and lets the harness re-number ids and r
 invariants (derived parent status, single focus) from scratch on every edit (see
 :mod:`zakcode.tasks`).
 
+Two short forms close the current step without resending the plan: ``advance`` here (ADR-0388),
+and :data:`STEP_DONE_ARG` on the next step's first call of any other tool (ADR-0416).
+
 The tool only mutates the in-memory :class:`~zakcode.tasks.TaskNetwork` on the
 :class:`~zakcode.tools.base.ToolContext`; the loop persists it and re-injects the rendered plan
 into context each iteration. Decomposition *discipline* (decompose a goal to primitive steps,
@@ -677,7 +680,7 @@ class UpdatePlanTool(Tool):
 
     @staticmethod
     def _autoadvance(network: TaskNetwork, step: Task, complete_hint: str) -> ToolResult:
-        """Lever N (ADR-0168): mark a worked step done for the model and name the next (opt-in)."""
+        """Lever N (ADR-0168): mark a worked step done for the model and name the next."""
         advanced_id, advanced_title = step.id, step.title
         new_current = network.harness_advance(step)
         finished, total = network.progress()

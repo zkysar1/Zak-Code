@@ -148,7 +148,7 @@ async def test_trace_dumps_are_per_session_so_a_restart_keeps_the_previous_turns
 async def test_a_new_loop_on_the_same_session_numbers_on_from_the_traces_on_disk(
     tmp_path: Path,
 ) -> None:
-    # `zakcode serve` builds a fresh Agent (so a fresh loop) for every served turn, and a
+    # `zakcode webapp` builds a fresh Agent (so a fresh loop) for every served turn, and a
     # --resume is a new process: each counted its turns from 1 and wrote turn_1 over the
     # last one. Measured 2026-09-18: a five-turn served run left ONE trace file.
     trace_dir = tmp_path / "traces"

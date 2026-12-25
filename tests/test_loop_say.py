@@ -1,7 +1,7 @@
 """Mid-turn say delivery (ADR-0051): the workspace say inbox reaches a RUNNING turn.
 
-Every original consumer of the say contract sits BETWEEN turns (the REPL's idle wait,
-the serve driver's consumer beat) — but a perpetual-loop deployment's whole session is
+Every other consumer of the say contract sits BETWEEN turns (the REPL's idle wait, the
+server's say consumer) — but a perpetual-loop deployment's whole session is
 ONE turn (one /start, then Stop-hook vetoes without end), so a message written mid-turn
 starved forever (measured on a live workspace: an operator directive sat unconsumed for 3
 days). The main loop now polls the inbox at every iteration boundary and folds a

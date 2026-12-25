@@ -1,4 +1,7 @@
-"""Small image-format helpers for artifact-producing tools."""
+"""The raster image formats the image and document tools accept.
+
+PNG, JPEG, GIF, WebP and BMP, recognised by file suffix, MIME type or first bytes.
+"""
 
 from __future__ import annotations
 

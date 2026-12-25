@@ -1,4 +1,9 @@
-"""Replace an exact string within a file inside the workspace."""
+"""The ``Edit`` tool: replace an exact string in a file inside the workspace.
+
+The write is atomic. An edit that would break a Python file or a skill that is sound is refused;
+one that is already broken may still be edited, so it can be repaired. An edit that is already
+in place reports success and changes nothing.
+"""
 
 from __future__ import annotations
 

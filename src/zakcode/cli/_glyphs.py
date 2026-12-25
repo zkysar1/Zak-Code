@@ -3,9 +3,10 @@
 A Windows console on the legacy cp1252 code page cannot encode many glyphs a modern
 TUI wants (``✦ ● └ │ ✓ ✗ …``); printing them raises ``UnicodeEncodeError`` or shows
 mojibake. This module (a) best-effort upgrades the streams to UTF-8, (b) probes
-whether the console can actually encode our glyph set, and (c) exposes one frozen
-table resolved to unicode or ASCII accordingly. It is the single place a non-ASCII
-glyph literal may appear — every other module pulls from :func:`resolve_glyphs`.
+whether the console can actually encode our glyph set, and (c) exposes one table
+resolved to unicode or ASCII accordingly. The transcript's marks come from here:
+a module that draws one takes it from :func:`resolve_glyphs`, never from a literal.
+The cockpit's say box, which runs inside tmux, writes its own.
 
 Every gutter-cell glyph (markers, ``elbow``, ``bar``, state marks) is exactly one
 character in BOTH modes, so the col 2/4/6 column grid is identical under

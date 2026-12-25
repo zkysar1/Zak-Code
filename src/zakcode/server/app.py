@@ -3,7 +3,9 @@
 ``create_app()`` builds an app that wraps the **same** core the CLI uses in-process:
 a turn is run by an :class:`~zakcode.Agent` (or any object with the same surface),
 and the server only serializes the result / event stream to HTTP. There is **no new
-agent logic here** — this is a transport.
+agent logic here**. What the server adds is when turns run: its say consumer starts the next
+one when something waits for the agent (a say, a suggestion, a due wake-up, a finished
+background command), and it ends a bounded run at its time cap or idle limit.
 
 Testability: ``create_app(agent_factory=...)`` injects how an agent is built for a
 session, so tests pass a factory backed by a scripted provider and never touch a
@@ -11,24 +13,46 @@ network or a model. The default factory builds a real :class:`~zakcode.Agent`.
 
 Endpoints (see ``docs/ARCHITECTURE.md`` — Server API surface):
 
-* ``GET  /health``            — liveness + version
+* ``GET  /health``            — liveness + version; the one route that needs no token
 * ``GET  /config``            — resolved non-secret settings (never API keys)
 * ``GET  /tools``             — registered tool definitions
-* ``GET  /sessions``          — list stored sessions
+* ``GET  /sessions``          — list stored sessions (``/sessions/recent``: the page's chat list)
 * ``POST /sessions``          — create a session
+* ``GET|PUT /sessions/current``     — the workspace's current chat; open another, or a new one
 * ``GET  /sessions/{id}``     — fetch one session's summary
-* ``GET  /sessions/{id}/artifacts`` — list downloadable artifacts
+* ``GET  /sessions/{id}/transcript`` — what was said in it, redacted
+* ``GET  /sessions/{id}/artifacts`` — list downloadable artifacts (``…/download``: one of them)
 * ``POST /sessions/{id}/uploads``   — attach a user file to the session
-* ``DELETE /sessions/{id}``   — delete a session
+* ``PUT  /sessions/{id}/title``     — name it
+* ``DELETE /sessions/{id}``   — move it to the workspace's trash
 * ``POST /chat``              — run one buffered turn → :class:`ChatResponse`
 * ``POST /chat/stream``       — run one turn, streaming ``AgentEvent``s as SSE
 * ``POST /complete``          — raw schema-valid completion (no tools / loop / session)
-* ``POST /interrupt``         — stop the current turn (writes the ``.interrupt`` file)
+* ``POST /interrupt``         — stop one chat's turn, or ask through the ``.interrupt`` file
+* ``GET  /watch/{id}``        — read-only SSE tail of a session (``POST …/marker``: a notice on it)
+* ``POST /say``, ``/nudge``, ``/observe`` — queue a message, a suggestion, a perception frame
+* ``GET  /workspace/summary``, ``/workspace/agents``, ``/sidecar/health`` — workspace state
+* ``GET  /knowledge/*``       — the workspace's projected knowledge bundle
+* ``POST /run/stop``, ``/budget``   — end the run gracefully; set its spend limit
+* ``GET  /schema/events``     — the event JSON Schema (``GET /`` is the bundled web page)
 
-``/chat`` and ``/chat/stream`` refuse a second turn on a session that already has
-one in flight (HTTP 409); the say inbox's single slot enforces the same rule
-per connection. Secrets never leave the process: ``GET /config`` dumps settings
-with the only secret-bearing field (``api_key``) excluded at the model level.
+A session runs one turn at a time: ``/chat`` and ``/chat/stream`` refuse a second one (HTTP 409)
+and the say consumer waits. Secrets never leave the process: ``GET /config`` dumps settings with
+the secret-bearing fields (``api_key``, ``auth_token``) excluded at the model level.
+
+Past the constants, the helpers and :class:`SayInboxPrompter`, everything is inside
+``create_app()``, in this order: auth; registries and helpers; meta, session, chat and watch
+routes; the sidecar surface with the ``.current-session`` and ``.run-stop-reason`` markers;
+``/nudge``, ``/say``, ``/observe``; the knowledge routes; the web page; the say consumer
+(``_run_turn_for_say``, ``_consume_one_say``); bounded runs and their ending
+(``_consolidate_run``, ``_watch_turn_deadline``, ``_consume_say_loop``); start and stop
+(``_start_consumer``, ``_stop_consumer``); ``/run/stop`` and ``/budget``.
+
+Cross-repo: the env-server (the Java server that runs the world a Mind lives in) calls this
+server on the same machine, through its ``SidecarProxyVerticle`` (sessions, chat, watch, say,
+nudge, knowledge, summary, health, ``/run/stop``), ``BudgetMeterVerticle`` (``/sidecar/health``,
+``/sessions/{id}``, ``/run/stop``, ``/budget``) and ``PerceptionBridgeVerticle`` (``/observe``).
+Change a path, a field or a status code there too.
 """
 
 from __future__ import annotations
@@ -513,8 +537,8 @@ def refusal_events(slash: SlashDispatch) -> list[AgentEvent]:
 
 
 #: How the server builds an agent for a given session, optional model override, and
-#: an optional permission prompter (the WebSocket channel supplies one so escalations
-#: can be approved interactively; REST/SSE pass ``None`` and ``ask`` fails closed).
+#: an optional permission prompter. Every turn the server runs gets a
+#: :class:`SayInboxPrompter`; with ``None``, ``ask`` mode fails closed.
 AgentFactory = Callable[[Session, str | None, PermissionPrompter | None], AgentLike]
 
 
@@ -562,9 +586,9 @@ def _default_agent_factory(settings: Settings, store: SessionStore) -> AgentFact
     A per-request ``model`` override swaps **only** the model via :meth:`Settings.model_copy`,
     preserving the rest of the posture; rebuilding ``Settings`` from the environment would
     silently drop ``permission_mode`` / ``workspace_root`` and change the security stance of
-    the turn. The ``prompter`` makes ``ask`` mode interactive: WebSocket turns get the WS
-    bridge, REST/driver turns get the :class:`SayInboxPrompter` (answers ride the say
-    contract); with none at all, ``ask`` fails closed (writes/shell denied).
+    the turn. The ``prompter`` makes ``ask`` mode interactive: every turn the server runs gets
+    the :class:`SayInboxPrompter` (answers ride the say contract); with none at all, ``ask``
+    fails closed (writes/shell denied).
 
     Cross-session memory is NOT a harness concern (see docs/PERSISTENCE-BOUNDARY.md): a served
     host framework attaches its own recall via the generic hook/tool seams; the factory wires none.
@@ -629,10 +653,10 @@ class SayInboxPrompter:
     """Answers permission escalations from the workspace say inbox — the ONE contract.
 
     Server-run turns (REST ``/chat`` and ``/chat/stream``, which is every turn the
-    autonomous serve driver runs) used to get NO prompter, so ``ask`` mode failed
-    closed with nobody ever asked. Now the escalation is announced on the session's
+    client asks for, and the say consumer's) all get this prompter: with none, ``ask`` mode
+    fails closed with nobody asked. The escalation is announced on the session's
     watch bus as an ``action_required`` frame (visible on ``?full=1`` watches; the
-    kid-facing safe projection still drops it by whitelist) and the workspace say
+    kid-facing safe projection drops it by whitelist) and the workspace say
     inbox is polled for a parseable y/a/n answer — the same file ``zakcode say``,
     ``POST /say`` and the cockpit box write, and the same answer grammar
     (:func:`zakcode.permissions.parse_permission_answer`) the terminal uses.
@@ -641,8 +665,7 @@ class SayInboxPrompter:
     re-queued after the prompt resolves (a real message sent mid-prompt is delivered
     as input, never burned on the prompt); a pending interrupt file denies. No
     answer within ``timeout`` denies — fail toward safe — so an unattended
-    ask-mode deployment degrades to exactly the old behavior, just ``timeout``
-    later.
+    ask-mode deployment still refuses every such call, just ``timeout`` later.
 
     ``interrupted`` is called when a prompt takes the interrupt file, which asks the say
     turn to end, and not only this one call. That turn's own watcher looks for the file too,
@@ -754,6 +777,9 @@ OBSERVATION_MAX_CHARS = 16384
 #: The envelope version this receiver understands. A different major version is REFUSED
 #: rather than best-effort parsed: the mind acting on a frame it has mis-read is worse than
 #: the mind acting on no frame at all, which P4 already makes safe.
+#: Cross-repo: the env-server's ``PerceptionBridgeVerticle`` sends the frames. Its
+#: ``ENVELOPE_VERSION`` must equal this one (and the copy in ``session/observation_inbox.py``),
+#: or every frame is refused; its ``DEFAULT_MAX_BYTES`` must stay within the size cap above.
 OBSERVATION_ENVELOPE_VERSION = 1
 
 #: Framing for a perception frame handed to the mind. Same job as ``NUDGE_FRAME`` and a
@@ -933,9 +959,10 @@ def create_app(
     # When an auth token is set, EVERY HTTP request (except /health) must carry a matching
     # ``Authorization: Bearer`` header. The middleware is only registered when a token
     # exists, so the unauthenticated loopback-dev path is byte-for-byte unchanged. NOTE:
-    # http middleware never sees the ``websocket`` ASGI scope, so the WS route authenticates
-    # itself in-handler (below). The bundled web client at ``/`` is NOT exempt: enabling auth
-    # means an external front-end (holding the token) is the intended interface.
+    # http middleware never sees the ``websocket`` ASGI scope. This server has no WebSocket
+    # route; one added here would have to check the token itself. The bundled web client at
+    # ``/`` is NOT exempt: enabling auth means an external front-end (holding the token) is the
+    # intended interface.
     auth_token = resolved_settings.auth_token
     if auth_token:
 
@@ -961,9 +988,9 @@ def create_app(
     # session would both mutate Session.messages and race on store.save (the store
     # is last-writer-wins, with no cross-request lock), corrupting the transcript —
     # so REST/SSE refuse a second turn with 409 while one is running. In asyncio the
-    # check-then-add in each endpoint is atomic (no await between them). The WS channel
-    # honors the SAME per-session reservation (in addition to its per-connection guard),
-    # so a WS turn cannot overlap another WS client's or a REST turn on one session.
+    # check-then-add in each endpoint is atomic (no await between them). The say consumer
+    # honors the same set: it starts no turn while any session is in it, and its own turn's
+    # session is in it too, so a chat turn on that session is refused.
     inflight: set[str] = set()
     # How each chat's newest turn here ended, whichever door it came by; None from its start until
     # it says. One that ends without saying (a crash, a refused command, a client that went away)
@@ -973,9 +1000,9 @@ def create_app(
     # process on this workspace read it, or an agent that keeps no account), the current chat stands
     # in. The ending's DONE check reads how that chat's newest turn ended (ADR-0457).
     run_ending_chat: str | None = None
-    # The Stop of each turn POST /chat and POST /chat/stream run, by session: POST /interrupt
-    # naming the session sets it (ADR-0327). The say consumer's turns watch the workspace's
-    # `.interrupt` file instead, as they always have.
+    # The Stop of each turn in flight, by session: POST /interrupt naming the session sets it
+    # (ADR-0327, ADR-0336). The say consumer's turns also watch the workspace's `.interrupt`
+    # file; a POST /chat or POST /chat/stream turn waits on its Stop alone.
     turn_stops: dict[str, asyncio.Event] = {}
     # The session whose turn the say consumer runs now, if it runs one.
     say_turn: str | None = None
@@ -1095,9 +1122,9 @@ def create_app(
 
     @app.get("/config")
     def get_config() -> dict[str, Any]:
-        # Provider keys live in env (read by litellm), never in Settings. The only
-        # secret-bearing field, ``api_key``, is marked ``exclude=True`` in
-        # ``Settings`` so ``model_dump`` already omits it; the explicit pop is
+        # Provider keys live in env (read by litellm), never in Settings. The
+        # secret-bearing fields, ``api_key`` and ``auth_token``, are marked ``exclude=True`` in
+        # ``Settings`` so ``model_dump`` already omits them; the explicit pop is
         # belt-and-suspenders in case that field convention is ever changed.
         data = resolved_settings.model_dump(mode="json")
         data.pop("api_key", None)
@@ -1939,7 +1966,7 @@ def create_app(
             repaired=result.repaired,
         )
 
-    # ── WebSocket: bidirectional input + interrupt + permission approval ────────
+    # ── interrupt ───────────────────────────────────────────────────────────────
 
     @app.post("/interrupt")
     async def interrupt(request: InterruptRequest | None = None) -> dict[str, Any]:
@@ -1997,8 +2024,8 @@ def create_app(
         """
         if session_id == "current":
             # Resolve the alias BEFORE the existence check so the default watch URL works
-            # without the caller knowing the concrete session id. The marker is written by
-            # the sidecar-driver each iteration; absent only before the first loop turn.
+            # without the caller knowing the concrete session id. The marker is absent only
+            # until the workspace has a chat.
             resolved = _current_session_id()
             if resolved is None:
                 raise HTTPException(status_code=404, detail="no active session to watch")
@@ -2090,17 +2117,17 @@ def create_app(
     # /sidecar/summary → /workspace/summary and /sidecar/health → this /sidecar/health.
     # Both are auth-required: _AUTH_EXEMPT_PATHS is the EXACT string "/health", so
     # "/sidecar/health" still carries the bearer token (it is NOT the liveness probe).
-    # Both READ artifacts a SEPARATE component writes (the agent loop / sidecar-driver:
-    # research/journal.md, research/findings*, .current-session) and MUST degrade
+    # Both READ files that other parts write (the agent's own research/journal.md and
+    # research/findings*; .current-session, by whatever makes a chat current) and MUST degrade
     # gracefully when those are absent — this surface is safe to poll before the loop
     # has written anything. Read-only: never spawns an agent or turn.
     _workspace_root = resolved_settings.workspace_root
 
     def _current_session_id() -> str | None:
-        """Active loop session id from the ``.current-session`` marker, or None if absent.
+        """The workspace's current chat, from the ``.current-session`` marker, or None if absent.
 
-        Written by the sidecar-driver (spec P0-8) each iteration; absent before the first
-        loop turn. Never raises — a missing/empty/unreadable marker reads as None.
+        :func:`_make_current` and ``POST /sessions`` write it; it is absent until the workspace
+        has a chat. Never raises — a missing/empty/unreadable marker reads as None.
         """
         try:
             value = (
@@ -2226,12 +2253,12 @@ def create_app(
 
         That conclusion was wrong, and it cost a production workspace (env
         debc47de, 2026-09-01). The fence compares the marker's session against
-        ``.current-session`` — which is PERSISTENT, and is only advanced by the driver
-        at its next iteration. A reboot of the same workspace therefore resurrects BOTH
+        ``.current-session`` — which is PERSISTENT, and changes only when another chat
+        becomes current. A reboot of the same workspace therefore resurrects BOTH
         halves in matching state; the fence passes on a stale-to-stale comparison, and
         the first ``/sidecar/health`` poll of a brand-new run reports ``duration_cap``.
         The env-server ended that fresh run 5.1 minutes after boot, on a day whose cap
-        was 7080s. The health surface goes live before the driver's first iteration, so
+        was 7080s. The health surface goes live before the first turn runs, so
         this window is open on EVERY boot — it is not a rare interleaving.
 
         Hence ``_clear_run_stop_reason`` below, called at process start. A process start
@@ -2241,6 +2268,10 @@ def create_app(
         env-server could poll it, and the environment idled on to its own session cap.
         The start now keeps a ``duration_cap`` ending that THIS boot recorded, which is
         why the boot id is the marker's third line (ADR-0256).
+
+        Cross-repo: the framework's ``core/scripts/stranded-claim-sweep.py`` reads the session id
+        and the reason by line, and the env-server's ``ops/mind-sidecar/provision-env.sh`` moves
+        the file aside before a fresh run.
 
         Never raises — an unwritable marker must not break a run that has ALREADY ended.
         """
@@ -2369,12 +2400,11 @@ def create_app(
         visible. Delivery time is the only moment both halves are known, so the age is
         computed here and never reconstructed later.
 
-        TWO SHAPES REACH THIS, AND BOTH ARE REAL. This receiver's own tests and
-        the receiver's own tests speak ISO-8601; the vessel's ``PerceptionBridgeVerticle``
-        puts ``System.currentTimeMillis()`` — a NUMBER — into the same field, which
-        ``ObserveRequest`` declares ``str``. Parsing one shape and guessing at the other
-        would make the age silently wrong for whichever side lost, so both are handled
-        and anything else is None rather than a fabricated number.
+        TWO SHAPES ARE READ. The vessel's ``PerceptionBridgeVerticle`` sends an ISO-8601
+        string; a string of digits is taken as epoch milliseconds. A JSON number never gets
+        here: ``ObserveRequest`` declares the field ``str`` and refuses one. Guessing at any
+        other shape would make the age silently wrong, so it is None rather than a fabricated
+        number.
 
         NOT CLAMPED AT ZERO: a negative age means the vessel's clock is ahead of the
         mind's, and that skew is a real diagnostic worth seeing rather than rounding away.
@@ -2385,12 +2415,12 @@ def create_app(
         if not raw:
             return None
         now = time.time()
-        if raw.isdigit():  # epoch millis — the vessel's shape
+        if raw.isdigit():  # epoch millis
             try:
                 return round(now - (int(raw) / 1000.0), 3)
             except (ValueError, OverflowError):
                 return None
-        try:  # ISO-8601 — this receiver's tests
+        try:  # ISO-8601 — the vessel's shape
             parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             return None
@@ -2580,7 +2610,7 @@ def create_app(
         }
 
     # ── viewer nudge ─────────────────────────────────────────────────────────────
-    # Backs the env-server /sidecar/nudge proxy → gateway /nudge → Vinheim NudgeInput.
+    # Backs the env-server /sidecar/nudge proxy → gateway /nudge → Vinheim nudgeAgentAction.
     @app.post("/nudge")
     def nudge(request: NudgeRequest) -> dict[str, Any]:
         """Queue a viewer suggestion for the driver to fold into the next turn's

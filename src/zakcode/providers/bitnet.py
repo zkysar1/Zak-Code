@@ -8,6 +8,8 @@ Speaks ``POST /v1/chat/completions`` over HTTP (e.g. a llama.cpp / BitNet server
     raw = BitNetProvider(base_url="http://localhost:8081", model="bitnet")
     provider = TextToolCallingProvider(raw, mode="auto")
 
+No setting selects it: pass the instance as ``Agent(provider=...)``.
+
 ``httpx`` is an optional dependency (it ships with the ``zakcode[web]`` extra). The
 module imports it under a guard so this module stays importable without it; the
 constructor raises a helpful :class:`ImportError` only when no client is supplied AND
@@ -156,7 +158,7 @@ class BitNetProvider(Provider):
         """Translate messages, POST to ``/v1/chat/completions``, normalize the response.
 
         Backend transport and HTTP errors are mapped onto the provider error taxonomy
-        (see the class docstring); vendor exceptions never leak to the agent loop. A
+        (see :meth:`_raise_for_status`); vendor exceptions never leak to the agent loop. A
         ``response_format`` is forwarded verbatim (OpenAI-compatible); a server that does not
         support it ignores it, so callers still validate the returned text.
         """

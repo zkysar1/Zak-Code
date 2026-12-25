@@ -1,4 +1,8 @@
-"""Create user-facing Word and Excel artifacts."""
+"""The Word and Excel tools: ``read_docx``, ``read_xlsx``, ``create_docx`` and ``create_xlsx``.
+
+The readers return a capped text preview. The creators write the file atomically and return it
+as a downloadable artifact.
+"""
 
 from __future__ import annotations
 

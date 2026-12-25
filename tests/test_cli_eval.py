@@ -1,4 +1,8 @@
-"""Tests for the `zakcode eval` CLI command (M9-3)."""
+"""Tests for the `zakcode eval` CLI command (M9-3).
+
+It runs the built-in probe suite (``zakcode.evals.probes``) against a scripted model, so it needs
+no key and no network, and it exits 1 when a probe fails.
+"""
 
 from __future__ import annotations
 

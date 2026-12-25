@@ -18,7 +18,7 @@ Discovery mirrors skills, with one shape difference: rules are **flat ``*.md``
 files** in a rules directory (not one subdirectory per rule). Roots, in increasing
 precedence (later overrides earlier by rule name):
 
-* bundled (``zakcode/rules/bundled``),
+* bundled (``zakcode/rules/bundled``; the package ships none, and a missing root is skipped),
 * user (``~/.config/zakcode/rules``),
 * project (``<workspace>/.zakcode/rules`` then ``<workspace>/.claude/rules`` — the
   latter for Claude Code compatibility).
@@ -28,17 +28,17 @@ is never displaced by a project rule of the same name (ADR-0394). The project ro
 ones the model's own file tools write into, so text an operator pinned outside the workspace
 must not be replaceable from inside it.
 
-A rule file may carry an optional ``---`` frontmatter block (``name`` / ``description``
-are recognized; anything else is ignored); without one, the file *stem* is the rule
-name and the whole file is the body. Parsing is defensive — an unreadable file is
+A rule file may carry an optional ``---`` frontmatter block (``name`` / ``description`` /
+``alwaysApply`` are recognized; anything else is ignored); without one, the file *stem* is
+the rule name and the whole file is the body. Parsing is defensive — an unreadable file is
 recorded and skipped, never raised.
 
 Because the rendered block sits in the cached prefix, it must be bounded: each rule
 is capped at :data:`MAX_RULE_FILE_CHARS` and the combined render at
 :data:`MAX_RULES_TOTAL_CHARS`, so a large ``.claude/rules`` directory can never blow
-the context window (a learning framework that keeps many rules for *on-demand* use
-should let its skills read them via the file tools rather than relying on always-on
-injection).
+the context window. A workspace that keeps many rules for *on-demand* use turns on
+``lean_rules``: the prompt then holds one line per rule (:meth:`RuleRegistry.render_index`)
+and the model fetches a body with the ``read_rule`` tool.
 """
 
 from __future__ import annotations
@@ -67,8 +67,11 @@ def _split_frontmatter(text: str) -> tuple[dict[str, str], str]:
     """Split an optional ``---`` frontmatter block off the front of ``text``.
 
     Returns ``(meta, body)``. With no leading ``---`` fence (or an unterminated
-    one), ``meta`` is empty and ``body`` is the whole text. Only simple ``key:
-    value`` lines are read; ``name`` and ``description`` are the recognized keys.
+    one), ``meta`` is empty and ``body`` is the whole text. Only simple ``key: value``
+    lines are read; ``name``, ``description`` and ``alwaysApply`` are the recognized keys.
+
+    Cross-repo: ``_front_matter`` in the framework's ``core/scripts/character-loop.py`` parses the
+    same way. Change both together.
     """
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
@@ -236,15 +239,15 @@ class RuleRegistry:
         The lean alternative to :meth:`render`. Where :meth:`render` folds every rule's
         full body into the cached prefix on *every* turn — fine for a handful of rules, a
         per-turn cost multiplier for a rules-heavy workspace carrying dozens — this emits one
-        line per rule (``- name: summary [path]``) and tells the model to READ the full
-        rule file on demand (via its file-read tool) when a rule looks relevant to the
+        line per rule (``- name: summary [path]``) and tells the model to fetch the full
+        rule on demand with ``read_rule`` when it looks relevant to the
         current step. This is exactly the on-demand model this module's docstring
-        recommends for a learning framework that keeps many rules.
+        recommends for a workspace that keeps many rules.
 
         The summary is the rule's frontmatter ``description`` when present, else the first
         non-empty body line (with any leading Markdown heading marker stripped), capped at
-        :data:`_INDEX_SUMMARY_CHARS`. The on-disk ``path`` lets the model fetch the body
-        with its file-read tool (directly usable for workspace-local rules such as
+        :data:`_INDEX_SUMMARY_CHARS`. The on-disk ``path`` lets the model open the file
+        with its file-read tool as well (directly usable for workspace-local rules such as
         ``.claude/rules/*.md`` — the dominant case). With ``relative_to`` (the workspace root)
         a rule inside it prints its path relative to that root, which the file-read tool takes
         (its ``path`` parameter in ``tools/builtins/read_file.py`` reads "absolute or relative to

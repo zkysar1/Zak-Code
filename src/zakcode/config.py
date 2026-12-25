@@ -1,7 +1,8 @@
 """Runtime configuration for Zak Code.
 
 Values are resolved (highest precedence first) from explicit overrides, environment
-variables prefixed ``ZAKCODE_``, a local ``.env`` file, then defaults.
+variables prefixed ``ZAKCODE_``, the workspace ``.env`` file, the per-user
+``~/.zakcode/.env``, then defaults.
 
 Provider API keys are intentionally **not** modeled here: litellm reads them from their
 standard environment variables (e.g. ``OPENAI_API_KEY``, ``GROQ_API_KEY``). This keeps
@@ -38,8 +39,8 @@ class PermissionTier(IntEnum):
     """Ordered privilege levels a tool can require.
 
     Higher value = more dangerous. Ordering matters: a tool is authorized when the active
-    permission level satisfies (>=) the tool's required tier. M0 only *records* each
-    tool's required tier; the enforcing policy lands in M2 (see ``docs/ROADMAP.md``).
+    permission level satisfies (>=) the tool's required tier. A tool only states its tier
+    here; :class:`zakcode.permissions.PermissionPolicy` enforces it.
     """
 
     READ_ONLY = 0
@@ -60,8 +61,7 @@ class Settings(BaseSettings):
     # ── Model / provider (vendor-agnostic via litellm) ──────────────────────
     # ``"auto"`` engages the availability resolver (PKG-AUTO): local Ollama if up,
     # else the first viable external per ``auto_model_preference`` — see
-    # ``zakcode.providers.resolve``. The default stays an explicit model for now;
-    # flipping the out-of-the-box default to ``auto`` is a one-line decision later.
+    # ``zakcode.providers.resolve``. The out-of-the-box default is an explicit local model.
     default_model: str = Field(
         default="ollama_chat/llama3.1",
         description=(
@@ -102,18 +102,21 @@ class Settings(BaseSettings):
     )
     # Optional per-ROLE model overrides so a mind can route cheap/local models to cheap roles
     # and reserve the capable model for generation (the "three specialized models" pattern).
-    # Recognized keys: 'planner' (the plan sub-agent), 'subagent' (other sub-agents),
-    # 'summarizer' (compaction), 'judge' (the quality engine's judges/scorers). The main agent
-    # loop (the generator) always uses default_model.
+    # Recognized keys: 'planner' (the plan sub-agent), 'subagent' (other sub-agents) and
+    # 'summarizer' (compaction). 'judge' is accepted too, and the start-up checks look at the model
+    # it names, but no call goes to it: the quality engine's judges run on the loop's own model
+    # (``AgentLoop._judge_provider``). The main agent loop (the generator) always uses
+    # default_model.
     # Empty (default) = every role uses default_model. From an env var: a JSON object, e.g.
     # ZAKCODE_MODEL_ROLES={"planner":"ollama_chat/qwen2.5:3b"} (JSON is the only env form).
     model_roles: dict[str, str] = Field(
         default_factory=dict,
         description="Per-role model overrides (keys: planner | subagent | summarizer | judge).",
     )
-    # ── Quality engine (increment 6) — wire the small-model fan-out engine into the loop. All OFF
-    # by default, so the default path is byte-identical; each seam is bounded (best_of_attempts and
-    # the per-turn budget), fail-safe, and uses model_roles['judge'] for judging.
+    # ── Quality engine (increment 6) — wire the small-model fan-out engine into the loop. The
+    # quality gate and best-of-N are off by default; the finished-plan review below is on. Each
+    # seam is bounded (best_of_attempts and the per-turn budget), fail-safe, and judges on the
+    # loop's own model.
     # ADR-0117: fresh eyes on a finished plan. When the plan the model authored completes and the
     # turn tries to finish, the independent critic reads the request against the answer and the
     # plan record; a flagged gap is seeded as a plan step the plan gate then holds the turn for.
@@ -144,7 +147,7 @@ class Settings(BaseSettings):
     # Per-CATEGORY model assignments for ``default_model="zakpick"`` (inert otherwise) — the
     # zakpick interface. Each value is a {model, source} pair (source defaults to "openai"); the
     # user parks a model on each task category (keys: quick_code | deep_code | summarize | plan |
-    # delegate | classify). Unset categories use the built-in Groq defaults (see
+    # delegate | classify). Unset categories use the built-in Anthropic defaults (see
     # ``zakcode.providers.routing.DEFAULT_CATEGORY_MODELS``), so zakpick works out of the box.
     # Zak Code never picks a model the user didn't assign and owns no local/cloud tradeoff — a
     # slow local model is slow; a failing cloud model uses ``fallback_model`` like any other.
@@ -557,7 +560,7 @@ class Settings(BaseSettings):
     # path) instead of the full concatenated bodies — the "Vinheim Lever A" lean path. The index is
     # ~8x smaller (~1.35k vs ~8.2k tokens for 30 rules) AND more complete (the full render drops
     # rules past a size cap; the index lists every rule). The agent reads a rule's full text on
-    # demand via read_file when a summary is relevant. Default off (full render) for parity; set
+    # demand with read_rule when a summary is relevant. Default off (full render) for parity; set
     # ZAKCODE_LEAN_RULES=true for token-constrained deployments (e.g. the Vinheim research runtime).
     # Only takes effect when the agent is constructed with enable_rules=True.
     lean_rules: bool = Field(
@@ -635,7 +638,7 @@ class Settings(BaseSettings):
     )
     # ── bounded runs (a run is one `zakcode webapp` process; ADR-0039) ─────────────
     # A hosted vessel bills for wall-clock, so an unbounded run is a bill-shock machine:
-    # the customer only learns the cap did not hold when the invoice arrives. These three
+    # the customer only learns the cap did not hold when the invoice arrives. These settings
     # bound the WHOLE run, not a turn — `request_timeout` above caps one model call and
     # `max_cost_usd` caps spend; neither can end a run that is simply idling.
     #
@@ -647,6 +650,12 @@ class Settings(BaseSettings):
     # There is deliberately NO auto-extend knob (the no-knobs ruling above): a bounded
     # run is a PRICE the customer agreed to up front. A disabled
     # knob is still a knob, and the failure it invites is silent.
+    #
+    # Cross-repo: the env-server's ``ops/mind-sidecar/provision-env.sh`` writes
+    # ZAKCODE_RUN_MAX_DURATION, ZAKCODE_RUN_CONSOLIDATION_RESERVE and ZAKCODE_RUN_STOP_MESSAGE
+    # into the workspace's ``.env.local``, and takes ZAKCODE_RUN_CONSOLIDATION_MESSAGE and
+    # ZAKCODE_RUN_END_COMMAND out of it. Rename one of these five fields and that script has to
+    # change too: a name no field reads is ignored without an error (``extra="ignore"``).
     run_max_duration: float | None = Field(
         default=None,
         gt=0,
@@ -672,6 +681,9 @@ class Settings(BaseSettings):
     # roughly 33 minutes (idle cutoff + the streaming reaper). Nothing here publishes on
     # that channel or touches that dial — this fires first, or not at all, and the host
     # bound remains the backstop it always was.
+    #
+    # Cross-repo: that dial is the env-server's ``FileWorldAdapter.IDLE_CUTOFF_MS``. A run
+    # launched with a stated length has no idle cutoff there, only its age limit.
     run_idle_timeout: float | None = Field(
         default=None,
         gt=0,
@@ -800,8 +812,9 @@ class Settings(BaseSettings):
     # itself when it would auto-allow (allow/autonomous modes or a prior grant), else it nudges the
     # model to run it; after a bounded number of attempts a still-failing turn ends
     # ``verification_failed`` (degraded). Deliberately domain-AGNOSTIC: the engine never guesses
-    # the command — an operator/mind/skill provides it. Unset (default) = no project gate (the
-    # always-on recipe gate that verifies a freshly written script still applies).
+    # the command — an operator/mind/skill provides it. Unset (default) = no project gate, unless
+    # ``verify_auto`` below reads the command from what the workspace declares (the always-on
+    # recipe gate that verifies a freshly written script still applies).
     verify_command: str | None = Field(
         default=None,
         description=(
@@ -815,12 +828,13 @@ class Settings(BaseSettings):
             "Makefile's lint/check/test targets, else a pyproject ruff config (review lever L4)."
         ),
     )
-    # Plan-first gate (R5, opt-in, OFF by default). When true, the harness will not run a MUTATING
-    # tool (write/edit/shell) until the model has laid out a plan with update_plan — "plan before
-    # you act", the harness-enforced-planning pole. Read-only investigation is never gated, and the
-    # gate is bounded (after a few nudges it lets the action through, fail-open) so it can never
-    # deadlock. Off by default because forcing a plan on trivial turns is counterproductive; an
-    # operator/mind that wants the discipline opts in.
+    # Plan-first gate (R5) on EVERY turn. The gate: the harness will not run a MUTATING tool
+    # (write/edit/shell) until the model has laid out a plan with update_plan — "plan before you
+    # act", the harness-enforced-planning pole. Deep work is always gated
+    # (``AgentLoop._turn_is_deep``); this setting extends the gate to quick turns. Read-only
+    # investigation is never gated, and the gate is bounded (after a few nudges it lets the action
+    # through, fail-open) so it can never deadlock. Off by default because forcing a plan on
+    # trivial turns is counterproductive; an operator/mind that wants the discipline opts in.
     require_plan: bool = Field(
         default=False,
         description="Require a plan (update_plan) before the first mutating tool runs in a turn.",
@@ -848,15 +862,11 @@ class Settings(BaseSettings):
 
     # ── Server (HTTP) auth + multi-tenant hardening ──────────────────────────
     # When set, the FastAPI server (``zakcode webapp``) requires every request to carry
-    # ``Authorization: Bearer <auth_token>``; ``GET /health`` is the only exemption. Browsers
-    # (which cannot set a handshake Authorization header) authenticate the WebSocket via the
-    # ``Sec-WebSocket-Protocol: bearer, <token>`` subprotocol — NOT a ``?token=`` query param,
-    # which would land in access logs. When unset, the server is unauthenticated and ``webapp``
-    # refuses to bind a non-loopback host without an explicit ``--insecure`` opt-in.
+    # ``Authorization: Bearer <auth_token>``; ``GET /health`` is the only exemption. There is no
+    # ``?token=`` query param, which would land in access logs. When unset, the server is
+    # unauthenticated and ``webapp`` refuses to bind a non-loopback host without an explicit
+    # ``--insecure`` opt-in.
     # ``exclude=True`` keeps the token out of every ``model_dump()`` (e.g. ``GET /config``).
-    # NOTE: a token used for browser WebSocket auth must contain NO commas or whitespace — the
-    # ``Sec-WebSocket-Protocol`` header is a comma-separated list, so an embedded comma is
-    # ambiguous and the handshake is rejected (the HTTP ``Authorization`` path is unaffected).
     # Generate one with e.g. ``secrets.token_urlsafe()``.
     auth_token: str | None = Field(
         default=None,
@@ -935,9 +945,10 @@ class Settings(BaseSettings):
 
         ``NoDecode`` hands us the raw env string (pydantic would otherwise require JSON and
         crash on a plain value). A list passes through unchanged (programmatic construction).
-        ``denied_commands`` holds regexes that may contain commas/spaces, so it splits on
-        NEWLINES only; ``allowed_models`` holds simple ids, so it splits on commas/whitespace.
-        A value that looks like a JSON array is parsed as one for either field.
+        ``denied_commands`` and ``protected_paths`` hold regexes that may contain commas/spaces,
+        so they split on NEWLINES only; the other fields hold simple ids, names or domains, so
+        they split on commas/whitespace. A value that looks like a JSON array is parsed as one
+        for every field.
         """
         if not isinstance(value, str):
             return value
@@ -1034,19 +1045,18 @@ class Settings(BaseSettings):
     # and danger-scanned like every settings.json shell command). A stale ZAKCODE_STATUS_LINE
     # is inert via extra="ignore". See zakcode.status_line.
 
-    # ── Workspace settings.json permission-rule ingestion (Phase 3; opt-in) ──
-    # Read Claude Code's ``permissions.{allow,deny,ask}`` Tool(pattern) gestures from
-    # <workspace>/.claude/settings.json + settings.local.json and TRANSLATE them into this
+    # ── Workspace settings.json permission-rule ingestion (Phase 3) ──────────
     # Claude Code permissions.{allow,deny,ask} ingestion is UNCONDITIONAL since ADR-0029 — no
     # setting exists (a stale ZAKCODE_SETTINGS_PERMISSIONS env var is ignored via extra="ignore",
-    # the same retirement shape as ZAKCODE_SETTINGS_HOOKS / ADR-0025). The workspace's
-    # ``permissions`` block IS the authorization posture: a deny Bash-glob → a command deny
-    # pattern; a deny Read/Edit/Write path-glob → a protected path (binds reads AND writes); a
-    # bare-tool deny/allow → a per-tool mode override. Tighten-only: the always-on catastrophic +
-    # protected-path floor runs BEFORE any ingested allow, so a CC ``allow: ["Bash(*)"]`` can
-    # never auto-run ``rm -rf /`` or write ``.env``. With the built-in agent-config class removed
-    # (same ADR), these rules are the ONLY authority over ``.claude/``. See
-    # zakcode.permissions_settings.
+    # the same retirement shape as ZAKCODE_SETTINGS_HOOKS / ADR-0025). The ``permissions`` block
+    # of <workspace>/.claude/settings.json + settings.local.json IS the authorization posture: a
+    # deny Bash-glob → a command deny pattern; a deny Read path-glob → a protected path (binds
+    # reads AND writes); a deny Edit/Write path-glob → a protected path for writes only; a
+    # bare-tool deny → an unconditional deny; a bare-tool allow → a per-tool mode override. The
+    # always-on catastrophic + protected-path floor runs BEFORE any ingested allow, so a CC
+    # ``allow: ["Bash(*)"]`` can never auto-run ``rm -rf /`` or write ``.env``. With the built-in
+    # agent-config class removed (same ADR), these rules are the ONLY authority over ``.claude/``.
+    # See zakcode.permissions_settings.
 
     # ── Claude Code output-style support (opt-in) ────────────────────────────
     # Read the active ``outputStyle`` name from <workspace>/.claude/settings.json (+

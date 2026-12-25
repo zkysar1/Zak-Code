@@ -1,4 +1,9 @@
-"""Tests for session-lifecycle hooks (SessionStart / SessionEnd / PreCompact)."""
+"""Tests for session-lifecycle hooks (SessionStart / SessionEnd / PreCompact).
+
+First ``HookManager.fire`` on its own, with Python and shell hooks; then the moments an agent fires
+each event. ``test_session_start_hook_reaches_the_model.py`` covers what a SessionStart hook's
+output does.
+"""
 
 from __future__ import annotations
 

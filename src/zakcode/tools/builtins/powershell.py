@@ -1,17 +1,18 @@
 """Run a PowerShell command within the workspace (DANGER_FULL_ACCESS).
 
 A first-class sibling of :mod:`~zakcode.tools.builtins.bash` for Windows-centric
-workflows. ``bash`` runs through the platform shell (``cmd.exe`` on Windows), so it
+workflows. ``Bash`` runs its commands under bash (Git Bash on Windows), so it
 cannot run PowerShell cmdlets; this tool invokes PowerShell directly. It prefers
 PowerShell 7+ (``pwsh``, cross-platform) and falls back to Windows PowerShell
 (``powershell.exe``); on a host with neither it returns a recoverable error rather
 than raising, so the agent can adapt (e.g. fall back to ``bash``).
 
-Safety mirrors the bash tool: the same workspace cwd, the same output cap and
-timeout, combined stdout+stderr, and — because its argument key is ``command`` — the
-same deny-first permission gate and catastrophic-command blocklist
-(:data:`~zakcode.permissions.DANGEROUS_PATTERNS`, which includes PowerShell idioms
-like ``Remove-Item -Recurse -Force`` and ``Format-Volume``).
+Safety mirrors the bash tool: the same workspace cwd, combined stdout+stderr, and —
+because its argument key is ``command`` — the same deny-first permission gate and
+catastrophic-command blocklist (:data:`~zakcode.permissions.DANGEROUS_PATTERNS`, which
+includes PowerShell idioms like ``Remove-Item -Recurse -Force`` and ``Format-Volume``).
+Its limits are its own: a shorter default timeout, a command stopped at its timeout rather
+than moved to the background, and one cap on the output.
 """
 
 from __future__ import annotations
@@ -28,8 +29,8 @@ from zakcode.tools.base import (
 )
 from zakcode.tools.builtins._proc import CommandTimeout, run_capturing
 
-# Default and hard-cap timeouts, in seconds (kept in step with the bash tool): short default,
-# generous cap so a long build/test run can finish with an explicit ``timeout``.
+# Default and hard-cap timeouts, in seconds: short default, generous cap (the bash tool's own)
+# so a long build/test run can finish with an explicit ``timeout``.
 _DEFAULT_TIMEOUT = 60
 _MAX_TIMEOUT = 600
 # Maximum number of characters of combined output to return.
