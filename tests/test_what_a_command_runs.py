@@ -2177,6 +2177,18 @@ def test_the_model_is_asked_about_a_run_that_no_word_shows(
 
 
 @BOTH
+@pytest.mark.parametrize("status", [0, 3], ids=["passes", "fails"])
+def test_a_script_named_into_a_while_read_loop_runs_once(
+    status: int, streaming: bool, tmp_path: Path
+) -> None:
+    content = f"echo x >> a.log\nexit {status}\n"
+    write = ToolCall(id="w", name="Write", arguments={"file_path": "a.sh", "content": content})
+    loop = _bash("echo ./a.sh | while read f; do bash $f; done")
+    assert _turn(tmp_path, streaming, write, loop)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "a") == 1
+
+
+@BOTH
 @pytest.mark.parametrize(
     "command",
     [
