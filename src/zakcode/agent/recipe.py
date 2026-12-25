@@ -361,8 +361,8 @@ _READERS = frozenset(
 #: these lay a file out anew and leave what it does,
 _FORMATTERS = frozenset(
     {
-        *("autoflake", "autopep8", "black", "eslint", "gofmt", "isort", "prettier", "pyupgrade"),
-        *("ruff", "shfmt", "yapf"),
+        *("autoflake", "autopep8", "black", "eslint", "gofmt", "isort", "pre-commit", "prettier"),
+        *("pyupgrade", "ruff", "shfmt", "yapf"),
     }
 )
 #: these name the files that they change (:func:`_writes`),
@@ -434,6 +434,26 @@ def _in_braces(words: list[str]) -> list[str]:
     return [*own, *(word.replace(named[1], "{}") for word in given)] if named else words
 
 
+#: What git is told where it puts a text into a file that it holds itself, or a mix of such texts.
+_PUTS_BACK = frozenset(
+    {
+        *("bisect", "checkout", "cherry-pick", "merge", "pull", "rebase", "reset", "restore"),
+        *("revert", "stash", "switch"),
+    }
+)
+
+
+def _git_does(words: list[str]) -> str:
+    """What git is told: ``stash`` for ``git -C a stash pop``. Nothing for any other program."""
+    rest = iter(words[1:] if _program(words[0]) == "git" else ())
+    for word in rest:
+        if word in ("-C", "-c"):
+            next(rest, None)
+        elif not word.startswith("-"):
+            return word.lower()
+    return ""
+
+
 def _tool(words: list[str]) -> str:
     """The program that does the work of a command: ``ruff`` for ``uv run ruff``, ``black`` for
     ``python -m black``."""
@@ -443,7 +463,8 @@ def _tool(words: list[str]) -> str:
     first = "".join(behind[:1]).lower()
     if program in _INTERPRETERS and options[-1:] == ["-m"]:
         return first
-    return f"git {first}" if program == "git" and f"git {first}" in _READERS else program
+    does = f"git {_git_does(words)}" if words else ""
+    return does if does in _READERS else program
 
 
 def _can_start(words: list[str]) -> bool:
@@ -461,6 +482,11 @@ _FINDS_ELSEWHERE = re.compile(
 )
 
 
+def _is_missing(program: str) -> bool:
+    """Whether no such program is found here. One that is named from another folder may be there."""
+    return ("/" not in program or os.path.isabs(program)) and shutil.which(program) is None
+
+
 def _never_started(tried: list[Step], command: str, output: str, exit_code: int | None) -> bool:
     """Whether it is proven that none of the steps which may have run a script did start it.
 
@@ -475,7 +501,7 @@ def _never_started(tried: list[Step], command: str, output: str, exit_code: int 
     if _FINDS_ELSEWHERE.search(command):
         return False
     (head,) = programs
-    if ("/" in head and not os.path.isabs(head)) or shutil.which(head) is not None:
+    if not _is_missing(head):
         return False
     return bool(
         re.search(
@@ -795,42 +821,47 @@ _TIMES = re.compile(r"\s*|(?:real|user|sys)\s+[\dhm.,]+s?|[\d.,]+user .*|\d+inpu
 
 
 def _worked(
-    run: _Run, last: Step, output: str, *, cut: bool = False, over: bool = True
+    run: _Run, steps: list[Step], output: str, *, cut: bool = False, over: bool = True
 ) -> bool | None:
     """Whether ``run``, in a command that ended without an error, shows that the script worked.
-    ``last`` is the command's last step. None if nothing shows it. For ``cut`` and ``over`` see
+    ``steps`` are all of the command. None if nothing shows it. For ``cut`` and ``over`` see
     :func:`_counts`.
 
     What an exit status is not known of counts if it has run, unless the output says otherwise
-    (ADR-0455): an uncaught error at its end. One further up may be that of a script that another
-    script went on without, but not if nothing else prints there: then it went on itself.
-    ``python3 a.py || python a.py`` may say "not found" of the first one only.
+    (ADR-0455): an uncaught error at its end, which is its own if it names it or if nothing behind
+    it can end like that. One further up may be that of a script that another script went on
+    without, but not if nothing else prints there: then it went on itself.
     """
     runs = [step for step in run.steps if _counts(step, output, run.before, cut=cut, over=over)]
     if not runs:
         return None
-    statuses = {step.status for step in runs}
-    if "proven" in statuses:
+    tell = [step for step in runs if not _ends_well(step)]
+    statuses = {step.status for step in tell}
+    if "proven" in statuses or (over and _ends_with_one_of(tell, steps)):
         return True
     if "told" in statuses:
-        return _told(last, output)
+        return _told(steps[-1], output)
     lines = output.splitlines()
     while lines and _TIMES.fullmatch(lines[-1]):
         lines.pop()
-    if len(runs) > 1:
-        heads = {step.words[0] for step in runs}
-        lines = [
-            line
-            for line in lines
-            if not _NOT_STARTED.search(line) or heads.isdisjoint(re.split(r"[\s:'\"]+", line))
-        ]
+    behind = steps[run.at :]
     if _ENDS_IN_AN_ERROR.search("\n".join(lines)):
-        return False
+        place = rf'(?<![\w.-]){re.escape(_basename_any(run.script.path))}(?:", line |: line |: ?)\d'
+        return False if _only_handles(behind) or re.search(place, output) else None
     if any(_NOT_STARTED.search(line) for line in lines):
         return None
-    if not run.alone and any(map(_UNCAUGHT.match, lines)):
+    alone = all(_tool(step.words) in _PASSES_ON for step in behind)
+    if not alone and any(map(_UNCAUGHT.match, lines)):
         return None
-    return True if any(step.lost for step in runs) else None
+    return True if any(step.lost or step not in tell for step in runs) else None
+
+
+def _ends_with_one_of(runs: list[Step], steps: list[Step]) -> bool:
+    """Whether the command ended with one of ``runs``, whichever that was, and so as it did:
+    ``python3 a.py || python a.py``."""
+    last = itertools.takewhile(lambda step: step in runs, reversed(steps))
+    hidden = any(step.status == "hidden" and not step.into for step in last)
+    return steps[-1].status == "else" and hidden
 
 
 def _told(last: Step, output: str) -> bool | None:
@@ -887,7 +918,7 @@ def _executed_targets(
     return {
         base
         for step in steps(command)
-        if step.status != "open"
+        if step.sure
         for name in _run_by(step.words, step.reads)[0]
         if (base := _basename_any(name)) in targets
         and _counts(step, output, base in before, cut=cut, over=over)
@@ -916,8 +947,10 @@ _CHECK_OPTIONS = {
 _RUN_SCRIPTS = frozenset({"bun", "coverage", "deno"})
 #: Python modules that run the script they are given.
 _SCRIPT_MODULES = frozenset({"cprofile", "coverage", "doctest", "pdb", "profile", "trace"})
-#: These end with 0 where the script that they start ends with 1: ``find -exec a \;``, ``coproc a``.
-_END_WELL = frozenset({"coproc", "cprofile", "find", "pdb", "profile", "script", "trace"})
+#: These end with 0 whatever becomes of the script that they start,
+_END_WELL = frozenset({"coproc", "find", "script"})
+#: ...and these if it calls ``sys.exit(1)``. They show an exception.
+_LOSE_AN_EXIT = frozenset({"cprofile", "pdb", "profile", "trace"})
 
 
 #: As :func:`_program` names them.
@@ -927,6 +960,11 @@ _PYTHONS = frozenset({"py", "python"})
 def _program(word: str) -> str:
     """:func:`_interpreter_name`, and ``python`` for ``python3.12``."""
     return re.sub(r"^python[\d.]+$", "python", _interpreter_name(word))
+
+
+def _ends_well(step: Step, starters: Collection[str] = _END_WELL) -> bool:
+    """Whether one of ``starters`` starts the script, so that ``step`` ends with 0 anyhow."""
+    return _program(step.words[0]) in starters or _tool(step.words) in starters
 
 
 def _behind_options(words: list[str], program: str = "") -> tuple[list[str], list[str]]:
@@ -1187,16 +1225,18 @@ def _counts(step: Step, output: str, before: bool, *, cut: bool = False, over: b
     text says that nothing was tested and the command may be why: ``jest x.js -t name``. The start
     of a long text (``cut``) cannot say that. One in the background that nobody saw end (not
     ``over``) has shown nothing: its files count where they did ``before``. So does a script behind
-    an option that nothing here knows, and one whose exit status is lost, ``a | tail``, unless a
-    group or another script holds it. An ``echo $?`` tells nothing of it behind :data:`_END_WELL`.
+    an option that nothing here knows, and one whose exit status is lost, ``a | tail``, or is always
+    0, unless a group or another script holds it. An ``echo $?`` tells nothing of that 0.
     """
     suite = _is_a_suite(step.words)
     if suite and over:
         return step.proven and (cut or _tested_something(output) or _runs_whole_files(step.words))
-    if not suite and not step.lost and _run_by(step.words, step.reads)[1]:
-        ends_well = not _END_WELL.isdisjoint((_program(step.words[0]), _tool(step.words)))
-        return step.status != "told" or not ends_well
-    return before and not (step.lost and step.inside)
+    if step.status in ("else", "told") and _ends_well(step, _END_WELL | _LOSE_AN_EXIT):
+        return False
+    lost = step.lost or _ends_well(step)
+    if not suite and not lost and _run_by(step.words, step.reads)[1]:
+        return True
+    return before and not (lost and step.inside)
 
 
 def _runs_test_suite(command: str) -> bool:
@@ -1637,6 +1677,21 @@ def _shell_write_targets(command: str) -> list[str]:
     return [path for step in steps(command) for path, _ in _writes(step)]
 
 
+def _moved_before(command: str) -> set[str]:
+    """What ``cp``, ``install`` and ``mv`` write as far as the gate saw it before ADR-0461.
+
+    Such a file is no text of the turn, if what they copy or move is none. The harness runs it all
+    the same (ADR-0140). It may well do something, so no more of them are run than there were.
+    """
+    segments = [words for words in _segments(command) if words]
+    named = [
+        [word for word in words[1:] if not word.startswith("-")]
+        for words in segments
+        if _interpreter_name(words[0]) in ("cp", "install", "mv")
+    ]
+    return {words[-1].strip("'\"") for words in named if words}
+
+
 #: What stands in quotes in a script.
 _QUOTED = re.compile(r"""["'`]([^"'`\n]+)["'`]""")
 #: With these an interpreter runs nothing.
@@ -1939,10 +1994,18 @@ class _Script:
     #: Its runs in the command that is being read, and what else in that may have run it.
     runs: list[Step] = field(default_factory=list)
     doubts: list[Step] = field(default_factory=list)
-    #: What was there before a command in the background that may not have written it after all.
+    #: What was there before, if the turn did not write it for certain: a command in the background
+    #: may not have done so after all, or it was found there.
     was: _Script | None = None
     #: Whether it has its name from another script, which a command copied or moved.
     renamed: bool = False
+    #: Whether git put its text there and the turn has not seen it before. Then what is said here
+    #: is what was known of the one in its place, and says nothing of a copy.
+    lent: bool = False
+    #: When it was there no more, if it is not.
+    left_at: int = 0
+    #: How it stood before the calls that are being observed.
+    earlier: _Script | None = None
 
 
 def _copy_of(script: _Script, path: str, text: str | None, born: int) -> _Script:
@@ -1963,9 +2026,10 @@ class _Run(NamedTuple):
 
     script: _Script
     steps: list[Step]
-    #: Whether nothing had run it before, and whether nothing behind them prints words of its own.
+    #: Whether nothing had run it before, and how many steps of the command stand before what is
+    #: behind the last of them.
     first: bool
-    alone: bool
+    at: int
     #: Whether the command ran it for the gate before ADR-0460, which knew no script by a new name.
     before: bool
 
@@ -2052,9 +2116,20 @@ class RecipeCursor:
         #: Where each command starts. Without it the cursor goes by the names in the commands and
         #: looks at no file (ADR-0461).
         self._root = None if workspace_root is None else os.path.abspath(workspace_root)
-        self._since = time.time() - 2  # some file systems count in steps of two seconds
+        #: When the turn started, and when the gate last looked at the files. Some file systems
+        #: count in steps of two seconds.
+        self._since = self._looked_at = time.time() - 2
         self.nudges = 0  # verification attempts spent (nudges + harness runs) toward the cap
         self._scripts: list[_Script] = []  # runnable scripts written this turn, the newest last
+        #: Other texts that the turn knows, for they may come back or be copied: what stood in a
+        #: script before, was in one that is gone, or was run without the turn having written it.
+        #: That one was never ``born``.
+        self._past: list[_Script] = []
+        #: Of the command that is being read: the folders it makes, which may not be there yet, and
+        #: the scripts that it may not have written, for it failed: those that are not there now,
+        #: and those with a text from before the turn, or that ``sed`` may have left as they were.
+        self._made: list[str | None] = []
+        self._lost: list[_Script] = []
         self._released: list[str] = []  # paths a turn-end hook took over (ADR-0244)
         self._background: dict[str, _Sent] = {}  # by task id
         #: What those that still run hold up for now, read afresh each time the turn wants to end.
@@ -2068,12 +2143,13 @@ class RecipeCursor:
         # recipe_stalled. It says nothing of a script that got its text later.
         self._green_at = 0  # when the last one ran, or 0,
         self._unscoped_at = 0  # ...and the last that did NOT narrow itself to a subset (ADR-0141)
-        self._replaced: list[_Script] = []  # what the command that is being read wrote anew
+        self._suites: list[int] = []  # when each of them ran, and each that ``_spared_at`` is for
         self._now = 0  # counts the writes and the commands of the turn
         #: When the iteration that is being observed started, a test runner last ran, and a command
         #: that may change files without naming them.
         self._started_at = self._tested_at = self._stirred_at = 0
-        self._formatted_at = 0  # ...and one that only lays them out anew
+        self._formatted_at = 0  # ...and one that only lays them out anew,
+        self._put_back_at = 0  # ...and git put a text there that it holds.
         #: When a suite last ran that was green before ADR-0455, and whether the harness leaves its
         #: Python test files alone too: see :meth:`_count_as_before`.
         self._spared_at = 0
@@ -2126,6 +2202,8 @@ class RecipeCursor:
         if not self.enabled:
             return
         self._started_at = self._now
+        for script in self._scripts:
+            script.earlier = replace(script, earlier=None)
         by_id = {r.tool_use_id: r for r in results}
         for i, call in enumerate(calls):
             result = by_id.get(call.id)
@@ -2141,6 +2219,7 @@ class RecipeCursor:
                     self._now += 1
                     self._write(path, "", text=text if isinstance(text, str) else None)
         self._look_again()
+        self._looked_at = time.time() - 2
 
     def _observe_command(self, command: str, result: ToolResultBlock, rest: list[Step]) -> None:
         """Go through what a command wrote and what it ran, in that order. ``rest`` came after it,
@@ -2171,10 +2250,9 @@ class RecipeCursor:
         found, line = self._steps(command, rest, over=over)
         if not found or (result.is_error and code is None and not broke_off and not refusal):
             return
-        for script in self._scripts:
+        for script in [*self._past, *self._scripts]:
             script.runs, script.doubts = [], []
-        self._replaced = []
-        words = [step.words for step, _ in found]
+        self._made, self._lost = [], []
         folders = {folder for step, _ in found for folder in (step.folder, folder_behind(step))}
         before = self._now
 
@@ -2187,14 +2265,22 @@ class RecipeCursor:
             (names, fits), (others, fit) = in_line(base), _names_in(command, base)
             return None if fits or fit else (names | others) or None
 
+        @functools.cache
+        def moved() -> set[str]:
+            return _moved_before(command)
+
         for step, ours in found:
             self._now += 1
+            if step.words[0] == "mkdir":
+                self._made += [self._at(word, step.folder) for word in step.words[1:]]
             for path, source in _writes(step):
                 folder, sure, text = step.folder, not result.is_error, _content(step)
                 if folder is None and over:
                     folder = self._written_in(folders, path, text)
-                self._write(path, folder, source, text, sure=sure, ours=ours, over=over)
-            self._note_a_run(step, in_line)
+                new = ours and (source in (None, path) or path in moved())
+                by = _program(step.words[step.words[:2] == ["git", "mv"]])
+                self._write(path, folder, source, text, sure=sure, ours=new, over=over, by=by)
+            self._note_a_run(step, in_line, over=over)
         ran = [step for step, _ in found]
         self._follow(ran, line, before, named)
         self._now += 1  # when it was over, or left to itself
@@ -2204,14 +2290,14 @@ class RecipeCursor:
             stands = "was cut off" if result.is_error else "ended"
         else:
             stands = f"ended with exit code {code}"
-        scripts = [*self._replaced, *self._scripts]
+        scripts = [*self._past, *self._scripts]
         by_name = _named_in_a_run(command, {_basename_any(script.path) for script in scripts})
         runs = [
             _Run(
                 script,
                 script.runs,
                 first=not script.ran and not script.doubts,
-                alone=all(_tool(w) in _PASSES_ON for w in words[script.surely_at - before :]),
+                at=script.surely_at - before,
                 before=_basename_any(script.path) in by_name and not script.renamed,
             )
             for script in scripts
@@ -2223,8 +2309,14 @@ class RecipeCursor:
                 script.ran = (without_texts(command).strip(), stands)
                 script.failed, script.asked = result.is_error, False
                 script.refuted |= result.is_error
-                if refusal and any(step.status != "open" for step in script.runs):
+                if refusal and any(step.sure for step in script.runs):
                     script.verified_at = self._now
+        self._scripts = [
+            script
+            for script in self._scripts
+            if script not in self._lost
+            or (script.ran and script.ran_at and self._digest(script.path) is not None)
+        ]
         tested_at = self._tested_at if self._tested_at > before else 0
         written = [script for script in self._scripts if script.born > before]
         sent = _Sent(command, before, ran, tested_at, runs, written)
@@ -2237,22 +2329,26 @@ class RecipeCursor:
             return
         if not result.is_error:
             self._credit(sent, output, cut=cut)
-        for script in self._replaced:
+        for script in self._past:
             self._share(script)
 
-    def _note_a_run(self, step: Step, in_line: Callable[[str], tuple[set[str], bool]]) -> None:
+    def _note_a_run(
+        self, step: Step, in_line: Callable[[str], tuple[set[str], bool]], *, over: bool
+    ) -> None:
         """Mark the scripts that ``step`` runs or may run. ``in_line`` asks :func:`_names_in` of its
-        command, with the text of the scripts that it runs."""
+        command, with the text of the scripts that it runs. For ``over`` see :meth:`_meant`."""
         tool = _tool(step.words)
         if _is_a_suite(step.words):
             self._tested_at = self._now
-        if tool in _FORMATTERS:
+        if tool in _FORMATTERS or tool == "git commit":  # its hooks do so
             self._formatted_at = self._now
+        elif _git_does(_handed_on(step.words) or step.words) in _PUTS_BACK:
+            self._put_back_at = self._now
         elif tool not in _READERS | _WRITERS or any(_UNREAD.search(p) for p, _ in _writes(step)):
             self._stirred_at = self._now
         bare = _handed_on(step.words) == step.words
         for name in _run_by(step.words, step.reads)[0]:
-            named = self._meant(name, step.folder, sure=True)
+            named = self._meant(name, step.folder, sure=True, over=over)
             copies = [] if named else self._copied(name, step.folder)
             there = named or copies
             # Where it is not there, only an exit status of its own tells that something ran, and
@@ -2268,6 +2364,9 @@ class RecipeCursor:
                     script.surely_at = self._now
                 else:
                     script.doubts.append(step)
+            if not meant and (older := self._older_one(name, step.folder)):
+                older.ran_at = older.surely_at = self._now
+                older.runs.append(step)
         for script in self._scripts:
             # What a step prints into a file is there once the step is over: it has not run that.
             earlier = max(script.born, script.ran_at) < self._now
@@ -2281,13 +2380,26 @@ class RecipeCursor:
         """Mark the scripts that the steps ``found`` may run by another name, or out of a variable,
         a pipe or a file that the command writes (:func:`_may_have_run`). The first step ran at
         ``before`` + 1. ``named`` has the names by which the command may mean a script, or None."""
-        last = _may_have_run(found, line, {_basename_any(script.path) for script in self._scripts})
+        bases = {_basename_any(script.path) for script in self._scripts}
+        last = _may_have_run(found, line, bases)
+
+        @functools.cache
+        def others(program: str, since: int) -> tuple[list[Step], dict[str, int]]:
+            steps = [step for step in found[since:] if step.words[0] != program]
+            return steps, _may_have_run(steps, line, bases)
+
         for script in self._scripts:
-            at = last.get(_basename_any(script.path), -1)
+            at = last.get(base := _basename_any(script.path), -1)
             later = before + 1 + at > max(script.born, script.ran_at)
             if at >= 0 and later and self._is_named(script, named, found):
                 script.ran_at = before + 1 + at
                 script.doubts.append(found[at])
+            # Behind `python3 a*.py` a program that is not there does not mean that nothing ran.
+            programs = {step.words[0] for step in (*script.runs, *script.doubts)}
+            if len(programs) == 1 and _is_missing(*programs):
+                steps, last_one = others(*programs, max(script.born - before, 0))
+                if base in last_one and self._is_named(script, named, steps):
+                    script.doubts.append(steps[last_one[base]])
 
     def _is_named(
         self, script: _Script, named: Callable[[str], set[str] | None], found: list[Step]
@@ -2340,6 +2452,7 @@ class RecipeCursor:
         passed = passed and self.acceptance is None and not _only_handles(sent.steps)
         if passed and _passed_before(sent.command, output):
             self._spared_at = sent.tested_at or self._now
+            self._suites.append(self._spared_at)
             self._spares_tests = not over or _SUITE_FAILED.search(output) is not None
 
     def _steps(
@@ -2437,9 +2550,12 @@ class RecipeCursor:
             return None  # no path, or Git Bash's `/tmp`
         return os.path.normpath(os.path.join(self._root, place))
 
-    def _meant(self, name: str, folder: str | None, *, sure: bool = False) -> list[_Script]:
+    def _meant(
+        self, name: str, folder: str | None, *, sure: bool = False, over: bool = True
+    ) -> list[_Script]:
         """The written scripts that ``name`` may be for a command that runs in ``folder``. It is not
-        ``sure`` that the command runs there, for ``uv run --directory`` say."""
+        ``sure`` that the command runs there, for ``uv run --directory`` say. While it is not
+        ``over`` a file may be missing that it makes itself."""
         alike = [s for s in self._scripts if _basename_any(s.path) == _basename_any(name)]
         place = self._at(name, folder) if alike else None
         if place is not None:
@@ -2448,7 +2564,8 @@ class RecipeCursor:
                     return [script]
             if sure or os.path.exists(place):
                 # Another file of that name, unless nobody knows where the script is.
-                alike = [s for s in alike if not os.path.isabs(s.path) and self._is_new(place)]
+                new = self._is_new(place) or not (over or os.path.exists(place))
+                alike = [s for s in alike if not os.path.isabs(s.path) and new]
         return [script for script in alike if _may_be(name, script.path)]
 
     def _copied(self, name: str, folder: str | None) -> list[_Script]:
@@ -2458,6 +2575,22 @@ class RecipeCursor:
             return []
         alike = [script for script in self._scripts if script.text == self._digest(place)]
         return [script for script in alike if self._works_alike(script.path, place)]
+
+    def _older_one(self, name: str, folder: str | None) -> _Script | None:
+        """The file ``name`` as a script, if the turn has not written it. The text of one that is
+        gone by now is that of its new name: ``./old.sh; mv old.sh b.sh`` (:meth:`_write`)."""
+        place = self._at(name, folder)
+        if place is None:
+            return None
+        if _basename_any(name) == name and not (_is_runnable_target(name) or os.path.isfile(place)):
+            return None  # `ls`
+        # If the command may have written it itself, nobody knows which text ran.
+        text = None if _when(place) >= self._looked_at else self._digest(place)
+        for script in self._past:
+            if script.path == place and not script.born and script.text == text:
+                return script
+        self._past.append(_Script(place, text, None, 0))
+        return self._past[-1]
 
     def _written_in(self, folders: set[str | None], path: str, text: str | None) -> str | None:
         """In which of ``folders`` a command has just written ``path``, where nobody can tell from
@@ -2480,17 +2613,19 @@ class RecipeCursor:
         sure: bool = True,
         ours: bool = True,
         over: bool = True,
+        by: str = "",
     ) -> None:
         """Note that a tool, or a command in ``folder``, wrote ``path``: a new ``text``, whose runs
-        are still to come, or that of the script ``source`` in a new place.
+        are still to come, or that of the script ``source`` in a new place. ``by`` is its program.
 
         It is not ``sure`` that a command which failed got as far, and while it is not ``over`` the
-        file does not tell. What a script writes that is not ``ours``, for the turn did not write
-        it, is new to the gate only if that is.
+        file does not tell. What is not ``ours``, a script that the turn did not write wrote it say,
+        is new to the gate only if it is, or was, a script of the turn.
         """
         origin = self._meant(source, folder) if source is not None else []
+        origin = [script for script in origin if not script.lent]
         place = self._at(path, folder)
-        if source is not None and place is not None and os.path.isdir(place):
+        if source is not None and place is not None and self._is_a_folder(place, path):
             place = os.path.join(place, _basename_any(source)) if origin else None
         # A target that still holds a shell expansion (`"$S/x.sh"`, `$(pwd)/x.py`, a backtick)
         # names a path only the MODEL's shell resolved. The harness re-runs a pending target in a
@@ -2498,13 +2633,33 @@ class RecipeCursor:
         # caused (ADR-0246). Arming nothing here is ADR-0140's own safe direction for a write it
         # cannot follow. If it was a script that the gate holds, _look_again sees the new text.
         if _UNREAD.search(path) or not _is_runnable_target(place or path):
+            gone = origin and not (over and os.path.exists(origin[0].path))
+            if gone and by == "mv" and place is None:  # `mv a.py "$D"`: only its name is known now
+                name = _basename_any(path)
+                known = _is_runnable_target(name) and not _UNREAD.search(name)
+                origin[0].path = name if known else _basename_any(origin[0].path)
+                self._lost = [script for script in self._lost if script is not origin[0]]
             return
         before = self._meant(place or path, folder, sure=True)
         now = self._digest(place) if over else None
         says = None if text is None else _digest_of(text)
-        if not before and not ours:
-            return
+        if source is not None and _when(place) < self._looked_at:  # `mv` leaves a file its date
+            for script in self._past:
+                gone = script.text is None and not script.born
+                if gone and script.path == self._at(source, folder):
+                    script.text = now
+        if not (ours or before) and (not origin or (now and not self._is_new(place))):
+            return  # `git mv a.py old.py` may have failed
+        if not before and source == path and place is not None and _read(place):
+            return  # `touch` gives a file no text, and the turn has written none into this one
         if not sure and (now is None or not (before or self._is_new(place))):
+            if now is None and not before and (origin or source is None):
+                # `cat > a.py <<E` and `mv a.py out/`, before something failed.
+                lost = _Script(place or path, None, says, self._now)
+                self._lost.append(
+                    _copy_of(origin[0], lost.path, None, self._now) if origin else lost
+                )
+                self._scripts.append(self._lost[-1])
             return
         if not before and self._was_there(place, now, says):
             return
@@ -2515,18 +2670,32 @@ class RecipeCursor:
             return  # it left the text as it was
         # By now other calls of the iteration may have changed the file again.
         new = _Script(place or path, now if says == now else None, says, self._now)
+        # If a program changed the script as well, that was before these runs of it or after them.
+        ran = [step for script in origin for step in (*script.runs, *script.doubts)]
         if not over:
             new.was = next(iter(before), None)
+            new.doubts = ran
         elif len(origin) == 1 and self._root is not None:
-            if now in (origin[0].text or now, origin[0].says) and self._works_alike(
-                origin[0].path, new.path
-            ):
+            if not self._works_alike(origin[0].path, new.path):
+                pass
+            elif now in (origin[0].text or now, origin[0].says):
                 new = _copy_of(origin[0], new.path, now, self._now)
                 self._goes_on_in(origin[0], new)
+            else:
+                new.doubts = ran
             if not os.path.exists(origin[0].path):  # `mv`
                 before = [*before, *origin]
         new.renamed = bool(origin)
+        if by == "sed" and not before:  # it may have changed nothing: then this text has run
+            new.doubts = [s for old in self._past for s in old.runs if old.path == place]
+        if not (sure or before or origin) and (by == "sed" or source is not None):
+            self._lost.append(new)
         self._take(new, before)
+
+    def _is_a_folder(self, place: str, path: str) -> bool:
+        """Whether ``place``, which a command calls ``path``, is a folder, or will be."""
+        makes = (f"{made}{os.sep}".startswith(f"{place}{os.sep}") for made in self._made)
+        return os.path.isdir(place) or path.endswith(("/", "\\")) or any(makes)
 
     def _works_alike(self, old: str, new: str) -> bool:
         """Whether a script that was copied or moved from ``old`` to ``new`` does the same there."""
@@ -2544,8 +2713,18 @@ class RecipeCursor:
 
     def _take(self, new: _Script, before: list[_Script]) -> None:
         """Hold the script ``new`` in the place of those of ``before``."""
-        self._replaced += before
-        self._scripts = [*(script for script in self._scripts if script not in before), new]
+        self._let_go(before, self._now)
+        self._scripts.append(new)
+
+    def _let_go(self, scripts: Collection[_Script], at: int) -> None:
+        """Hold the texts ``scripts`` no more, which were there until ``at``. They may come back, so
+        what is known of them is kept."""
+        for script in scripts:
+            script.left_at = at
+            if script.earlier is not None and script.ran_at >= at:  # what ran was the next text
+                vars(script).update(vars(script.earlier), left_at=at)
+        self._past += scripts
+        self._scripts = [script for script in self._scripts if script not in scripts]
 
     def _look_again(self, ended: Collection[_Sent] = ()) -> None:
         """Compare the scripts with their files, now that the calls of one iteration are through, or
@@ -2560,9 +2739,21 @@ class RecipeCursor:
         ):
             ended = self._judge_background()
         since = min([self._started_at, *(sent.began_at for sent in ended)])
-        formatted = self._stirred_at <= since < self._formatted_at
-        changed_at = self._stirred_at if self._stirred_at > since else self._now
+        stirred = self._stirred_at > since
+        formatted = not stirred and self._formatted_at > since
+        # Not so where a program has to show an output: then the file has to, whoever wrote it.
+        put_back = self._put_back_at > since and self.acceptance is None
+        changed_at = self._stirred_at if stirred else self._now
+        if put_back:
+            changed_at = self._put_back_at
         unfinished = {script for sent in self._background.values() for script in sent.writes}
+        held = {script.path for script in self._scripts}
+        for path in dict.fromkeys(old.path for old in self._past if old.born):
+            back = _Script(path, self._digest(path), None, changed_at)
+            back.was = self._known(back) if path not in held else None
+            if back.was is not None:  # `git stash -u`, and later `git stash pop`
+                self._scripts.append(back)
+                self._go_on(back)
         for script in list(self._scripts):
             if script.text is None and script not in unfinished:
                 script.text = self._digest(script.path)
@@ -2581,33 +2772,52 @@ class RecipeCursor:
                 seen = script.text is not None or since < script.born < self._now
                 if seen and self._is_gone(script):
                     self._share(script)
-                    self._scripts.remove(script)
+                    self._let_go([script], changed_at)
                 continue
             if script.text in (None, text) or formatted:
                 script.text = text
                 continue
-            new = _Script(script.path, text, None, changed_at, renamed=script.renamed)
-            if script.ran_at > since:  # it ran as well: before the change or after it
+            new = _Script(script.path, text, None, changed_at, renamed=script.renamed, was=script)
+            if put_back and self._known(new) is None:
+                new = replace(script, text=text, says=None, lent=True)
+                self._goes_on_in(script, new)
+            elif script.ran_at > (changed_at if put_back else since):
+                # It ran as well. If a program changed it, that was before the change or after it.
                 new.ran, new.ran_at, new.failed = script.ran, script.ran_at, script.failed
                 new.refuted = script.failed
-                if script.verified_at >= script.surely_at >= self._stirred_at > since:
+                if script.verified_at >= script.surely_at >= changed_at > since:
                     new.verified_at = script.verified_at
-            self._take(new, [script])
-        for script in [*(run.script for sent in ended for run in sent.runs), *self._scripts]:
+            self._let_go([script], changed_at)
+            self._scripts.append(new)
+            self._go_on(new)
+        ran = [run.script for sent in ended for run in sent.runs]
+        for script in [*ran, *self._past, *self._scripts]:
             self._share(script)
 
+    def _known(self, script: _Script) -> _Script | None:
+        """What is known of the text of ``script`` from when the turn had it there before."""
+        alike = (s for s in reversed(self._past) if s.born and s.path == script.path)
+        text = script.text
+        return next(
+            (s for s in alike if not s.lent and text is not None and text == (s.text or s.says)),
+            None,
+        )
+
     def _go_on(self, script: _Script) -> None:
-        """Let ``script`` go on from what was there before, if the file still holds that text."""
-        old, script.was = script.was, None
-        while old is not None and script.text not in (old.text, old.says):
-            old = old.was
-        if old is None or script.text is None:
+        """Let ``script`` go on from what is known of its text: ``git stash pop`` puts it back, or a
+        command in the background never came to write another one. A suite that ran in between says
+        nothing of it, and one before that nothing of what the turn writes again."""
+        was, script.was = script.was, None
+        old = self._known(script)
+        if old is None:
             return
-        script.born = old.born
+        if was is not None and any(old.born <= at < old.left_at for at in self._suites):
+            script.born = old.born
         if script.ran is None:
-            script.ran, script.ran_at, script.failed = old.ran, old.ran_at, old.failed
-            script.asked, script.refuted = old.asked, old.refuted
-        script.verified_at = script.verified_at or old.verified_at
+            script.ran, script.ran_at, script.surely_at = old.ran, old.ran_at, old.surely_at
+            script.failed, script.refuted, script.asked = old.failed, old.refuted, old.asked
+        if not (script.failed or script.verified_at):
+            script.verified_at, script.unseen = old.verified_at, old.unseen
         if old in self._alive:
             self._alive.add(script)
         for sent in self._background.values():
@@ -2618,7 +2828,7 @@ class RecipeCursor:
     def _share(self, script: _Script) -> None:
         """Let what is known of the run of ``script`` count for its copies, of which nobody knows
         that they ran: ``cp a.sh b.sh; ./b.sh`` may have run either, and ran the text of both."""
-        for copy in self._scripts:
+        for copy in self._scripts if not script.lent else ():
             unknown = not (copy.surely_at or copy.verified_at) and script.surely_at >= copy.ran_at
             if (
                 script.ran is not None
@@ -2729,7 +2939,7 @@ class RecipeCursor:
                         run.script
                         for run in sent.runs
                         if any(
-                            step.status != "open" and _counts(step, output, run.before, over=False)
+                            step.sure and _counts(step, output, run.before, over=False)
                             for step in run.steps
                         )
                     }
@@ -2755,12 +2965,12 @@ class RecipeCursor:
         :func:`_counts`."""
         if self.acceptance is None or self.acceptance in output:
             for run in sent.runs:
-                worked = _worked(run, sent.steps[-1], output, cut=cut, over=over)
+                worked = _worked(run, sent.steps, output, cut=cut, over=over)
                 run.script.failed = worked is False
                 run.script.refuted = not worked and (run.script.refuted or run.script.failed)
                 if worked:
                     run.script.verified_at = self._now
-                    ends = {step.status for step in run.steps}
+                    ends = {step.status for step in run.steps if not _ends_well(step)}
                     run.script.unseen = ends.isdisjoint(("proven", "told"))
         # A green run of a recognized test runner (this is the success path — is_error
         # is False here) verifies the written modules through their tests even though
@@ -2776,6 +2986,7 @@ class RecipeCursor:
         # and a text carrying no verdict credits nothing.
         if self._suite_is_green(sent, output, cut=cut, over=over):
             self._green_at = max(self._green_at, sent.tested_at)
+            self._suites.append(sent.tested_at)
             if not _suite_run_is_scoped(sent.steps) or self._selection_is_the_suite(sent.steps):
                 self._unscoped_at = max(self._unscoped_at, sent.tested_at)
 
@@ -2938,7 +3149,7 @@ class RecipeCursor:
         """
         released = list(dict.fromkeys(script.path for script in self._scripts))
         self._released.extend(released)
-        self._scripts = []
+        self._scripts, self._past = [], []
         self.nudges = 0
         return released
 
@@ -2973,6 +3184,8 @@ class RecipeCursor:
             for one in alike:
                 one.asked = True
             script = next(iter(alike), script)
+        elif script is not None and self._root is not None and self._digest(script.path) is None:
+            script.asked = True  # nor can the harness find it: once is enough
         hint = self._run_hint(script.path if script is not None else None)
         if script is not None and script.ran is not None:
             command, stands = script.ran

@@ -30013,6 +30013,9 @@ real files with a scripted provider. ADR-0455 bounds the second runs since, and 
   `sed` that changed nothing was run again. So was one that a shell script runs, by its name, in a loop or
   through a variable, and each script whose name a command puts together: `for i in 1 2; do python step$i.py;
   done`.
+- What ran or was tested while `git stash` held the turn's change away counted for the change. So a change
+  that fails, and that nobody had tried, ended `completed`. So did a script that a command wrote, moved and
+  then ran without success.
 - A probe that a command wrote, ran and removed held the turn, and so did a script that was never written.
 - `python a.py | tail` and `python a.py || true` counted with a traceback in the output, and `python a.py;
   echo "exit=$?"` did not count with `exit=0` in it.
@@ -30025,15 +30028,27 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
 - **The files decide.** After each answer's calls, and when a background command has ended, the gate
   compares the scripts with their files. It reads them and changes nothing. The same text is no change,
   whatever wrote it. Another text needs a run of its own, also when no command names the change. A
-  formatter is trusted to leave what a script does. What a command says it writes counts as far as the
-  file bears it out, because the shell may not have got that far: `[ -f a.py ] || cat > a.py`.
+  formatter is trusted to leave what a script does, and so are the hooks of a commit. What a command says it
+  writes counts as far as the file bears it out, because the shell may not have got that far:
+  `[ -f a.py ] || cat > a.py`.
+- **What git puts there.** A text that the turn had there before comes back with all that is known of it:
+  `git stash pop`, `git checkout`, `git merge`. What ran or was tested in between says nothing of it. Any other
+  text that these bring leaves what is known of the script as it was, for the turn did not write it. A patch
+  (`git apply`) is a new text, and where an exact output is asked for, so is any that git brings.
+- **What arms the gate.** Not a script from before the turn that is only touched, or that `git mv` moves (both
+  amend ADR-0140). Nor one that a command copied, moved or gave to `sed -i` before it failed, for nothing says
+  that its text is another now. If the command also ran it after that, the gate holds it. A script of the turn
+  is followed wherever a command moves it, also into a folder that the same command makes, and out of a
+  command that failed.
 - **In doubt, ask.** Where a script ran and was changed in one answer and nobody knows in which order, the
-  model gets ADR-0455's question instead of a second run. So it does where the command does not say what it
-  runs: `bash $x`, `ls | xargs bash`. ADR-0460 follows a script's name through copies, patterns, variables
-  and texts. Here the files tell which script such a name means, and only what ran behind the script's last
-  write counts. "command not found" proves that nothing started, for `uv run a.py` too where there is no `uv`,
-  and the harness gives the script its run. Behind a file that the shell sources it proves nothing: the file can
-  change where a program is found.
+  model gets ADR-0455's question instead of a second run. So it does where a script from before the turn ran
+  and a `sed -i` behind it may have changed nothing, and where the command does not say what it runs:
+  `bash $x`, `ls | xargs bash`. ADR-0460 follows a script's name through copies, patterns, variables and texts.
+  Here the files tell which script such a name means, and only what ran behind the script's last write counts.
+  "command not found" proves that nothing started, for `uv run a.py` too where there is no `uv`, and the
+  harness gives the script its run. It proves nothing behind a file that the shell sources, for the file can
+  change where a program is found, nor where another command of the line may have run the script:
+  `python a*.py; python9 a.py`.
 - **A name that is put together** may be a script's too: `python step$i.py`, `xargs -I{} sh step{}.sh`,
   `f"step{i}.py"` in a text that starts programs. Where the command says what its variables hold, it means these
   scripts and no other: `step1.py` and `step2.py` for `for i in 1 2`. Where it does not (`step$(cat n).py`, `i++`,
@@ -30049,22 +30064,25 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   only checks a file, `[sys.executable, "-m", "py_compile", path]`.
 - **A copy** goes on from the original's run, one in the background too, unless it may do something else in
   its place: it asks where it is, imports from beside it, or is a test and the original is not. In the same way
-  the run of another file with the script's text counts for the script. If nobody saw how that run ended, the
-  model is asked. So it is about a script that is written again as it was behind such a run.
+  the run of another file with the script's text counts for the script, and so does that of a script from before
+  the turn for its copy and its new name. If nobody saw how that run ended, the model is asked. So it is about
+  a script that is written again as it was behind such a run.
 - **A script that is not there** holds no turn, unless its last run is known to have failed.
 - **A green suite** covers what was written before it ran and is still there as it was then.
 - **A shell script** is read when it runs, whatever it is called and however a shell gets it: `bash go`,
   `. ./env`, `bash < go`, `cat go | bash`. What it runs counts as if it stood in the command. That holds for a
   test suite too: `pytest -q || true` in a script hides the suite's exit status, so its text decides
   (ADR-0460). What the turn did not write itself arms nothing new.
-- **A lost exit status.** What the command prints of it counts: `echo "exit=$?"`, `|| echo failed`. That tells
-  nothing behind a program that ends well whatever happened: `python -m cProfile`, `find -exec`, `coproc`. An
-  uncaught error at the end of the output is a failure. One further up leaves a doubt if something else
-  printed behind it, else the script went on from it. If nothing says how a run ended, it counts where
-  ADR-0455 counted it: for a script that the command itself names, `python a.py | tail`. A command in front of
-  it, `chmod +x a.sh && ./a.sh || true`, has to be one that says why it fails, and the output must not say it.
-  About a script by a new name, what a group or another script ran, and an output that says that something was
-  not found, the model is asked.
+- **A lost exit status.** What the command prints of it counts: `echo "exit=$?"`, `|| echo failed`. So does its
+  own ending if that is the ending of one of the runs, whichever it was: `python9 a.py || python a.py`. Neither
+  tells anything behind a program that ends well whatever happened, `coproc`, `find -exec` and `script`, or
+  that loses what `sys.exit` is given, `python -m cProfile`. An uncaught error at the end of the output is a
+  failure of the script that it names, or of this one if nothing behind it can end like that. One further up
+  leaves a doubt if something else printed behind it, else the script went on from it. If nothing says how a
+  run ended, it counts where ADR-0455 counted it: for a script that the command itself names,
+  `python a.py | tail`. A command in front of it, `chmod +x a.sh && ./a.sh || true`, has to be one that says
+  why it fails, and the output must not say it. About a script by a new name, what a group or another script
+  ran, and an output that says that something was not found, the model is asked.
 - **An answer** (ADR-0455) settles the script that it names. One question covers all the scripts that one
   command ran, and each needs its own line. The folder tells two scripts of one name apart. No answer settles a
   script whose output shows that it failed. It goes for the text that ran, so for a later copy too.
@@ -30106,6 +30124,10 @@ Not done.
   then. A module that a script imports is run once more by the harness, as before.
 - What a script runs that is started by a pattern or a pipe itself, `ls *.sh | xargs bash`, is run once more,
   as before. So is a test file that a command hands to a test runner in a loop: it is made to be run again.
+- `cp`, `mv` and `install` of a script from before the turn arm the gate where ADR-0140 saw them, and so does a
+  `sed -i` that changes nothing. If the turn has not run that script, the harness does, as before.
+- A green suite speaks for all or for none: also for a test file that it did not run, and for no script any more
+  once another one is written. The harness then runs each that has no run of its own, as before.
 - Of a folder that nobody can know (`cd "$X"`), the gate goes by the names, as it did everywhere.
 - A change that no command names is not noticed where the same answer writes the script as well. Nor is one
   background command that writes what another one is running.

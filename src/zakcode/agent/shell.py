@@ -26,9 +26,10 @@ from typing import Literal, NamedTuple
 Status = Literal[
     "proven",  # it has run and ended with 0 itself
     "told",  # the `echo` behind it tells: `a; echo "exit=$?"`, `a || echo failed`
+    "else",  # it has too, if what stands before it has not: the `b` of `a || b`
     "hidden",  # it has run, and what it ended with was thrown away: `a | tail`, `a || true`
     "apart",  # it was started, and nobody waited for it: `a &`
-    "open",  # it may not have run, or have failed unseen: `a; b`, `x || a`, a loop
+    "open",  # it may not have run, or have failed unseen: `a; b`, a loop
 ]
 
 
@@ -64,6 +65,11 @@ class Step(NamedTuple):
     def lost(self) -> bool:
         """Whether nobody can tell how it ended, though it has run or still runs."""
         return self.status in ("apart", "hidden")
+
+    @property
+    def sure(self) -> bool:
+        """Whether it has run, or still runs."""
+        return self.status not in ("else", "open")
 
 
 #: What may stand in front of a command, runs it as it is and ends with its exit status, with those
@@ -335,7 +341,9 @@ def _now(found: list[Step], status: Status) -> list[Step]:
     seen: list[Step] = []
     sure = True
     for step in found:
-        if step.proven:
+        if step.status == "else":
+            step = step._replace(status="open")
+        elif step.proven:
             step = step._replace(status=status if sure or status != "hidden" else "open")
             sure = sure and _says_why(step)
         seen.append(step)
@@ -455,7 +463,7 @@ def _and_or(pending: _Pieces) -> tuple[bool, list[Step]]:
         else:
             found = _now(found, "told" if _echoed(other) else "hidden")
             pending.folder = left if left == pending.folder else None
-        found += other if needed else _open(other)
+        found += other if needed else _open(other, "else")
         sure = sure and all(map(_says_why, other))
     if lost:
         pending.folder = None
@@ -637,7 +645,7 @@ def run_by_a_shell(
     """The commands of ``line``, which the shell ``words`` runs: ``bash -e`` as if by ``set -e``.
     ``status`` is what is known of how that shell itself ended."""
     found = steps("set -e\n" + line, folder)[1:] if _stops(words) else steps(line, folder)
-    return _open(found) if status == "open" else _now(found, status)
+    return _open(found) if status in ("else", "open") else _now(found, status)
 
 
 def run_by_a_step(step: Step, text: str) -> list[Step]:
