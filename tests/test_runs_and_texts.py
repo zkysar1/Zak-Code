@@ -1800,6 +1800,39 @@ def test_but_nobody_gets_rid_of_a_failure_by_removing_the_script(turn: _Turn, ke
     assert (reason, ran) == ("recipe_stalled", "a")
 
 
+#: What came of the script is gone again when the command has ended, or it is where nobody looks.
+_AWAY = [
+    "mv a.py b.py && rm b.py",
+    "mv a.py b.py; mv b.py c.py; rm c.py",
+    "mv a.py b.py && mv b.py c.txt",
+    "cp a.py b.py && rm a.py b.py",
+    "mkdir out && mv a.py out && mv out new",
+]
+
+
+@pytest.mark.parametrize("line", ["rm a.py", *_AWAY, "mv a.py b.py; python b.py | cat; rm b.py"])
+@pytest.mark.parametrize("bad", ["loud", "quiet"])
+def test_nor_by_a_command_that_moves_and_removes_it(turn: _Turn, bad: str, line: str) -> None:
+    reason, _ = turn.play(
+        turn.write("a.py", getattr(turn, bad)()), turn.sh("python a.py"), turn.sh(line)
+    )
+    assert (reason, len(turn.asked)) == ("recipe_stalled", 1)
+
+
+@pytest.mark.parametrize("line", _AWAY)
+def test_nor_by_the_command_that_ran_it(turn: _Turn, line: str) -> None:
+    reason, ran = turn.play(turn.write("a.py", turn.loud()), turn.sh(f"python a.py; {line}"))
+    assert (reason, ran, len(turn.asked)) == ("recipe_stalled", "a", 1)
+
+
+@pytest.mark.parametrize("line", _AWAY)
+@pytest.mark.parametrize("ran", ["a", ""])
+def test_a_script_that_never_failed_may_go(turn: _Turn, ran: str, line: str) -> None:
+    calls = [turn.write("a.py", turn.good()), turn.sh("python a.py"), turn.sh(line)]
+    assert turn.play(*(calls if ran else calls[::2])) == ("completed", ran)
+    assert turn.asked == []
+
+
 def test_nor_by_another_script_whose_text_nobody_has_seen_either(turn: _Turn) -> None:
     """The first is written where only the shell knows. The second one is gone again."""
     turn.old("one.py", f"print({turn.good('b')!r})\n")
