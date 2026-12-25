@@ -2319,7 +2319,6 @@ def _seen(*commands: str) -> RecipeCursor:
     "command",
     [
         "cp other/a.py b.py",  # another file of that name
-        "cd other && cp a.py b.py",
         "cp /x/a.py b.py",
         "cp ../a.py b.py",
         "cp x.py b.py",
@@ -2797,3 +2796,35 @@ def test_a_namesake_that_is_gone_holds_no_turn(streaming: bool, tmp_path: Path) 
     run = _bash("rm x/run.py && python3 y/run.py")
     assert _turn(tmp_path, streaming, *writes, run)[0] == "completed"
     assert (_marks(tmp_path, "x"), _marks(tmp_path, "y")) == (0, 1)
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "after",
+    [
+        "touch x/run.py && python3 y/run.py",
+        "python3 y/run.py && touch x/run.py",
+        "cp -n x/run.py z.py; python3 y/run.py",
+        "mkdir z && cp x/run.py z/run.py && python3 y/run.py",
+    ],
+)
+def test_no_text_runs_again_beside_a_namesake(after: str, streaming: bool, tmp_path: Path) -> None:
+    x, y = _namesakes(tmp_path, x="", y="")
+    calls = x, _bash("python3 x/run.py"), y, _bash(after)
+    assert _turn(tmp_path, streaming, *calls)[0] == "completed"
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "y")) == (1, 1)
+
+
+@BOTH
+def test_the_harness_runs_the_file_in_the_folder_where_it_was_written(
+    streaming: bool, tmp_path: Path
+) -> None:
+    """Not the older one of that name in the folder of the project."""
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "b.py").write_text("raise SystemExit(3)\n", encoding="utf-8")
+    assert _turn(tmp_path, streaming, _bash("cd lib && echo 1 > b.py"))[0] == "completed"
+
+
+def test_a_file_that_a_command_wrote_in_a_folder_is_known_by_its_path() -> None:
+    assert _seen("python a.py", "cd other && cp a.py b.py").unrun_target() == "other/b.py"
+    assert _seen("python a.py", "cd /x && echo > b.py").unrun_target() == "/x/b.py"

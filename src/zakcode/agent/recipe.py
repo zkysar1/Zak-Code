@@ -24,8 +24,8 @@ rules), and the harness only enforces that a real run happened.
 
 from __future__ import annotations
 
-import filecmp
 import fnmatch
+import hashlib
 import importlib.util
 import os
 import posixpath
@@ -1744,12 +1744,17 @@ _UNSAID_RE = re.compile(r"(?s)<think>.*?(?:</think>|\Z)|<!--.*?(?:-->|\Z)")
 _FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 
 
-def _same_text(path: str, other: str) -> bool:
-    """Whether two files are there and hold the same."""
+#: What makes a command start in a folder that no ``cd`` of it names, or leaves one again.
+_HIDES_A_FOLDER = re.compile(r"\(|(?<!\S)(?:-C|--chdir|--directory)(?![\w-])")
+
+
+def _digest(path: str) -> str | None:
+    """What stands for the text of a file, or None if it cannot be read."""
     try:
-        return filecmp.cmp(path, other, shallow=False)
+        with open(path, "rb") as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
     except OSError:
-        return False
+        return None
 
 
 def _own_lines(text: str) -> list[str]:
@@ -1807,6 +1812,9 @@ class RecipeCursor:
         #: command that may have run each and how it stands, or None if there was none. Read only
         #: where two of them share a name (:meth:`_apart`): a run of one says nothing of the other.
         self._open: dict[str, tuple[str, str] | None] = {}
+        #: The texts that ran, as :func:`_digest` has them: the last command of each and how it
+        #: stands, or None if a run has shown that it works.
+        self._texts: dict[str, tuple[str, str] | None] = {}
         self.attempt_cap = max(0, attempt_cap)
         self.acceptance = acceptance  # required substring in the run output, or None
         #: ADR-0141 (amended 2026-09-26): the test files the workspace holds, read on demand —
@@ -1914,7 +1922,7 @@ class RecipeCursor:
                     if isinstance(command, str):
                         refused = _executed_targets(command, self._targets)
                         self._verified |= refused
-                        self._close(command, refused)
+                        self._close(command, refused, seen=refused)
                         self._counted_before |= self._named_before(command)
                 continue
             if call.name in _WRITE_TOOLS:
@@ -1981,7 +1989,7 @@ class RecipeCursor:
                         self._open[self._place(at)] = None
                     self.wrote_runnable = True
                     self._targets.add(base)
-                    self._abs_targets.append(written)
+                    self._abs_targets.append(at if start and at else written)
                     self._forget_runs(base)  # a fresh write must be re-verified
                     self._suite_verified = False  # ...and a prior green suite did not see it
                     self._suite_unscoped = False  # ADR-0141: scoped or not, it predates this
@@ -2021,17 +2029,23 @@ class RecipeCursor:
         found = {path for path in self._places if _basename_any(path) == base}
         return found if len(found) > 1 and not any(p.startswith("?/") for p in found) else set()
 
-    def _meant(self, command: str | None, base: str, *, run: bool) -> set[str]:
-        """Which of the scripts that share a name a command names, or, with ``run``, runs by it.
-        In doubt all of them, as if they were one."""
+    def _meant(self, command: str | None, base: str, *, sure: bool) -> set[str]:
+        """Which of the scripts that share a name a command may run, by their paths, or, with
+        ``sure``, runs. In doubt all of them, as if they were one."""
         among = {path for path in self._places if _basename_any(path) == base}
-        folder = None if command is None else _starts_in(command)
-        if command is None or not self._apart(base):
+        if command is None or not self._apart(base) or _HIDES_A_FOLDER.search(command):
             return among
+        folder: str | None = ""
         named: set[str] = set()
+        may: set[str] = set()
         ran: set[str] = set()
         count = 0
         for step in steps(command):
+            if _program(step.words[0]) in ("cd", "popd", "pushd"):
+                to = step.words[1:]
+                plain = len(to) == 1 and to[0][:1] != "-" and set("$`~").isdisjoint(to[0])
+                plain = plain and step.proven and not step.into and step.words[0] == "cd"
+                folder = os.path.join(folder, to[0]) if plain and folder is not None else None
             here = [word for word in step.words if _basename_any(word) == base]
             count += len(here) + sum(_basename_any(path) == base for path in step.writes)
             if any("$" in word or "`" in word for word in here):
@@ -2040,16 +2054,31 @@ class RecipeCursor:
                 return among
             paths = {self._place(os.path.join(folder or "", word)) for word in here}
             named |= paths
+            may_run = _may_run_of(step.words, {base})
+            if step.into or step.reads or any(_matching(name, {base}) for name in may_run):
+                may |= paths
             if _run_by(step.words, {base})[0]:
                 ran |= paths
         if not named or count < _mentions(command, base) or any(map(os.path.islink, named)):
             return among  # a loop, a variable or a text names it, or it goes by another name too
-        return (ran if run and ran else named) & among
+        return ((sure and ran) or may or named) & among
 
-    def _close(self, command: str | None, bases: Iterable[str]) -> None:
-        """Count the scripts that a command has shown to work, each by its whole path."""
-        for path in {path for base in bases for path in self._meant(command, base, run=True)}:
-            self._open.pop(path, None)
+    def _close(self, command: str | None, bases: Iterable[str], *, seen: Collection[str]) -> None:
+        """Count the scripts that a command has shown to work, each by its whole path. ``seen`` are
+        those whose own exit status showed it."""
+        for base in bases:
+            for path in self._meant(command, base, sure=True):
+                self._open.pop(path, None)
+                if base in seen and (text := self._ran_text(command, path)):
+                    self._texts[text] = None
+
+    @staticmethod
+    def _ran_text(command: str | None, path: str) -> str | None:
+        """The text that a command has run at ``path``, unless it may have changed it as well."""
+        base = os.path.basename(path)
+        if command is None or _is_changed(command, base, False, well=True):
+            return None
+        return _digest(path)
 
     def _settled(self) -> set[str]:
         """The names of the scripts that need nothing more. Not one that two scripts share while a
@@ -2059,27 +2088,22 @@ class RecipeCursor:
         )
 
     def _match_texts(self) -> None:
-        """Read what only the files tell of scripts that share a name. One that is gone needs no
-        run. Nor does one, unless it has failed, if a script of the turn with the same text has run:
-        ``cp a/run.py b/run.py``."""
+        """Read what only the files tell. A script whose text a run has shown to work, by another
+        path or before a ``touch``, needs none. If scripts of the turn share a name, one that is
+        gone needs none either, and the model is asked about a text that has run without a proof."""
+        shared = any(map(self._apart, self._targets))
         for path, state in list(self._open.items()):
             base = os.path.basename(path)
-            if not self._apart(base):
-                continue
-            if not os.path.exists(path):
+            if not os.path.exists(path) and self._apart(base):
                 del self._open[path]
-            if path not in self._open or base not in self._ran:
-                continue
-            for other in sorted(self._places - {path}):
-                name = os.path.basename(other)
-                proven = other not in self._open
-                last = self._ran.get(name) if proven else self._open[other]
-                if last is None or proven and name in self._changed or not _same_text(path, other):
-                    continue
-                if proven and (state is None or base not in self._failed):
+            elif (text := _digest(path)) in self._texts:
+                last = self._texts[text]
+                if last is None and (state is None or base not in self._failed):
                     del self._open[path]
-                    break
-                self._open[path] = state or last
+                    self._verified.add(base)
+                elif shared and last is not None and state is None:
+                    self._open[path] = last
+                    self._ran.setdefault(base, last)
 
     def _scripts(self) -> int:
         """How many scripts the turn wrote."""
@@ -2177,8 +2201,11 @@ class RecipeCursor:
         """Note the last command that may have run each script, by its name and by its path."""
         self._ran |= ran
         for base, last in ran.items():
-            for path in self._meant(command, base, run=False) & self._open.keys():
-                self._open[path] = last
+            for path in self._meant(command, base, sure=False):
+                if path in self._open:
+                    self._open[path] = last
+                if text := self._ran_text(command, path):
+                    self._texts.setdefault(text, last)
 
     def _named_before(self, command: str) -> set[str]:
         """The scripts that the gate before ADR-0455 took for run by ``command``.
@@ -2254,7 +2281,7 @@ class RecipeCursor:
                 if base in never & first:
                     self._ran.pop(base, None)
                     self._counted_before.discard(base)  # it was counted as the command started
-                    for path in self._meant(command, base, run=False) & self._open.keys():
+                    for path in self._meant(command, base, sure=False) & self._open.keys():
                         self._open[path] = None
                 elif base in self._ran and code is not None:
                     last = (self._ran[base][0], f"ended with exit code {code}")
@@ -2286,7 +2313,7 @@ class RecipeCursor:
             )
             self._unseen = (self._unseen | (executed - self._verified)) - (executed & seen)
             self._verified |= executed
-            self._close(command, executed)
+            self._close(command, executed, seen=seen)
             self._as_a_copy -= executed
         # A green run of a recognized test runner (this is the success path — is_error
         # is False here) verifies the written modules through their tests even though
@@ -2455,7 +2482,7 @@ class RecipeCursor:
         for base in self._asked - self._settled():
             if self._may_vouch(base) and _says_it_worked(text, base):
                 self._verified.add(base)
-                for path in self._meant(None, base, run=True):
+                for path in self._meant(None, base, sure=True):
                     if self._open.get(path):
                         del self._open[path]
                 self._unseen.discard(base)

@@ -29686,12 +29686,15 @@ Amended 2026-12-25: a run of one script says nothing about another one of the sa
 - Of `a/run.py` and `b/run.py`, both written in the turn, a run of one counted for both, so the turn ended
   `completed` with a script that never ran or had failed. Where two scripts of a turn share a name, a run
   now counts for the one whose path the command gives, from the folder it starts in (`_meant`). The other
-  one gets its first run, or the model is asked about it by its path. A turn whose scripts all have
-  different names is judged as before.
-- In doubt a run still counts for both: a loop, a variable, `python -m run`, a `cd` that is not the plain
-  start of the command, a link.
-- A script that never ran needs no run if another one of the turn holds the same text and has run, nor if
-  it is gone (`_match_texts`). Only here is the content of the files read.
+  one gets its first run, or the model is asked about it by its path.
+- In doubt a run still counts for both: a loop, a variable, `python -m run`, a `cd` that may have failed
+  unseen, a link.
+- So that this starts no text a second time, the gate remembers which texts ran, each by a hash of the file
+  (`_texts`), and does not take one that the same command may have changed. A script whose text is known to
+  work is not run, in any turn. Where scripts share a name, the model is asked about a text that ran without a
+  proof, and a script that is gone holds no turn (`_match_texts`).
+- The harness runs a file that a command wrote behind a `cd` where it is. It used to look for it in the
+  folder that every command starts in.
 
 How often a script runs in all, by the model's command and by the harness, if the model then only says that
 it is done. Whole turns with a scripted model, a real shell and a script that marks each run, the same on
