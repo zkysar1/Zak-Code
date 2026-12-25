@@ -387,6 +387,7 @@ def test_the_run_of_a_copy_counts_for_each_script_with_its_text(turn: _Turn) -> 
         (["python old.py && cp old.py c.py"], "o"),
         (["python old.py", "cat old.py > c.py"], "o"),
         (["python old.py && mv old.py c.py"], "o"),  # nobody can read what it held by then
+        (["python old.py; cp nosuch old.py; cp old.py c.py && rm old.py"], "o"),
         (["python old.py", "mkdir sub && mv old.py sub/c.py"], "o"),
         (["python old.py", "sed -i 's/@@/x/' old.py"], "o"),
         # Each of these has a text that did not run, or never started.
@@ -413,6 +414,8 @@ def test_the_run_of_a_script_from_before_the_turn_counts_for_its_copy(
         ["python old.py && cp old.py c.py && rm old.py"],
         ["python old.py", "cp old.py c.py && rm old.py"],
         ["python old.py | tail -3", "mkdir sub && cp old.py sub/c.py && rm old.py"],
+        ["python old.py", "touch old.py", "cp old.py c.py && rm old.py"],
+        ["cp old.py bak; python old.py", "cp bak old.py", "cp old.py c.py && rm old.py"],
     ],
 )
 def test_the_model_is_asked_about_the_copy_of_a_script_that_ran_and_is_gone(
@@ -1022,6 +1025,273 @@ def test_a_new_script_comes_back_with_its_run(turn: _Turn) -> None:
     turn.log.unlink()
     calls = turn.write("b.py", turn.quiet()), turn.sh("git stash -u"), turn.sh("git stash pop")
     assert turn.play(*calls) == ("recipe_stalled", "a")
+
+
+#: Commits the new script on another branch, and leaves that.
+_LEFT = "git checkout -q -b o && git add . && git commit -qm x && git checkout -q main"
+#: Behind each of these a new script is not there any more, but git has it.
+_KEPT = [
+    ["git stash -u"],
+    ["git add n.py; git stash push -m n"],
+    [_LEFT],
+    ["git add . && git commit -qm x && git branch o && git reset -q --hard HEAD~1"],
+    ["git checkout -q -b o", "git add . && git commit -qm x", "git checkout -q main"],
+    ["git stash -u", "git stash pop", "git stash -u"],
+    [_LEFT, "git checkout -q o", "git checkout -q main"],
+    [_LEFT, "rm -f n.py"],
+]
+
+
+@pytest.mark.parametrize("commands", _KEPT)
+def test_a_new_script_that_nobody_ran_is_not_done_because_git_has_it(
+    turn: _Turn, commands: list[str]
+) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    calls = turn.write("n.py", turn.good()), *map(turn.sh, commands)
+    assert turn.play(*calls) == ("recipe_stalled", "")
+    assert len(turn.asked) == 1
+    assert "have not run it" in turn.asked[0]
+    assert "Git may have n.py in its stash or on another branch" in turn.asked[0]
+
+
+@one_way
+@pytest.mark.parametrize("script", ["good", "quiet"])
+@pytest.mark.parametrize("commands", _KEPT)
+def test_nor_if_nobody_saw_how_its_run_ended(turn: _Turn, commands: list[str], script: str) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    first, *more = commands
+    calls = [turn.write("n.py", getattr(turn, script)()), turn.sh(f"python n.py | cat; {first}")]
+    assert turn.play(*calls, *map(turn.sh, more)) == ("recipe_stalled", "a")
+    assert len(turn.asked) == 1
+    assert "n.py may have run, but" in turn.asked[0]
+    assert "Git may have n.py in its stash or on another branch" in turn.asked[0]
+
+
+@one_way
+@pytest.mark.parametrize(
+    ("path", "command"),
+    [
+        ("n.py", "rm n.py"),
+        ("n.py", "rm -f ./n.py"),
+        ("n.py", "rm n*.py"),
+        ("n.py", "unlink n.py"),
+        ("n.py", "git rm -q n.py"),
+        ("n.py", "git -C . rm -q n.py"),
+        ("n.py", "rm n.py; git commit -qam y"),
+        ("n.py", "mv n.py n.txt"),
+        ("n.py", "git mv n.py n.txt"),
+        ("d/n.py", "rm d/n.py"),
+        ("d/n.py", "rm d/*"),
+        ("d/n.py", "rm -r d"),
+        ("d/n.py", "rm -rf ./d*/"),
+        ("d/n.py", "cd d && rm n.py"),
+    ],
+)
+def test_a_script_that_the_turn_removes_holds_it_no_more_although_git_has_it(
+    turn: _Turn, path: str, command: str
+) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.old("d/x.txt", "")
+    turn.commit()
+    committed = turn.sh("git add . && git commit -qm x")
+    assert turn.play(turn.write(path, turn.good()), committed, turn.sh(command)) == (
+        "completed",
+        "",
+    )
+    assert not turn.asked
+
+
+@one_way
+def test_nor_does_a_script_that_is_gone_and_that_git_never_had(turn: _Turn) -> None:
+    turn.old("x.txt", "")
+    turn.commit()
+    gone = "python -c \"import os; os.remove('n.py')\""
+    calls = turn.sh("git commit -q --allow-empty -m x"), turn.write("n.py", turn.good())
+    assert turn.play(*calls, turn.sh(f"git stash list; {gone}")) == ("completed", "")
+    assert not turn.asked
+
+
+@one_way
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rm a.py",
+        "touch d/n.py; rm d/n.py",
+        "touch n.txt; rm n.t*",
+        "rm d/*",
+        "rm -r d",
+        "mv a.py b.txt",
+        "git rm -q a.py",
+        "git -C d rm -q x.txt",
+    ],
+)
+def test_but_not_one_that_removes_another_file(turn: _Turn, command: str) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.old("d/x.txt", "")
+    turn.commit()
+    calls = turn.write("n.py", turn.good()), turn.sh(command), turn.sh("git stash -u")
+    assert turn.play(*calls) == ("recipe_stalled", "")
+    assert "n.py" in turn.asked[0]
+
+
+@pytest.mark.parametrize(
+    ("script", "commands", "ends", "ran"),
+    [
+        # Where it is back the harness runs it, once.
+        ("good", ["git checkout -q o"], "completed", "a"),
+        ("good", ["git merge -q o"], "completed", "a"),
+        ("quiet", ["git checkout -q o"], "recipe_stalled", "a"),
+        # The model may run it there, and leave it again.
+        ("good", ["git checkout -q o && python n.py && git checkout -q main"], "completed", "a"),
+        ("good", ["git checkout -q o", "python n.py", "git checkout -q main"], "completed", "a"),
+        (
+            "good",
+            ["git checkout -q o && python n.py && git checkout -q main", "git checkout -q o"],
+            "completed",
+            "a",
+        ),
+        (
+            "quiet",
+            ["git checkout -q o && python n.py && git checkout -q main"],
+            "recipe_stalled",
+            "a",
+        ),
+        (
+            "quiet",
+            ["git checkout -q o && python n.py; git checkout -q main"],
+            "recipe_stalled",
+            "a",
+        ),
+        # Or in another place.
+        ("good", ["git worktree add -q ../w o && python ../w/n.py"], "completed", "a"),
+        ("good", ["git worktree add -q ../w o && (cd ../w && python n.py)"], "completed", "a"),
+        (
+            "good",
+            ["git worktree add -q ../w o", "python ../w/n.py", "git worktree remove ../w"],
+            "completed",
+            "a",
+        ),
+        ("good", ["git show o:n.py > m.py && python m.py"], "completed", "a"),
+        ("quiet", ["git worktree add -q ../w o && python ../w/n.py"], "recipe_stalled", "a"),
+        # None of these runs it.
+        ("good", ["python n.py"], "recipe_stalled", ""),
+        ("good", ["cp a.py ../n.py && python ../n.py"], "recipe_stalled", "o"),
+        ("good", ["cp a.py ../n.py && python ../n.py; rm ../n.py"], "recipe_stalled", "o"),
+        (
+            "good",
+            ["git worktree add -q ../w side && python ../w/n.py && git -C ../w checkout -q o"],
+            "recipe_stalled",
+            "s",
+        ),
+    ],
+)
+def test_a_script_that_git_has_can_be_run_where_it_is(
+    turn: _Turn, script: str, commands: list[str], ends: str, ran: str
+) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    turn.old("n.py", turn.good("s"))  # another one, on another branch
+    for line in ("checkout -q -b side", "add n.py", "commit -q -m s", "checkout -q main"):
+        subprocess.run(["git", *line.split()], cwd=turn.root, check=True)
+    calls = turn.write("n.py", getattr(turn, script)()), turn.sh(_LEFT)
+    assert turn.play(*calls, *map(turn.sh, commands)) == (ends, ran)
+    assert len(turn.asked) == (ends != "completed")
+
+
+def test_the_model_can_say_that_a_script_worked_which_ran_where_nobody_can_look(
+    turn: _Turn,
+) -> None:
+    """It ran in a folder that the same command removes: nobody can read which text that was."""
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    there = "git worktree add -q ../w o && python ../w/n.py && git worktree remove --force ../w"
+    calls = turn.write("n.py", turn.good()), turn.sh(_LEFT), turn.sh(there)
+    turn.says = "n.py worked: yes, it wrote its mark."
+    assert turn.play(*calls) == ("completed", "a")
+    assert "n.py may have run, but" in turn.asked[0]
+    assert "`n.py worked: yes, `" in turn.asked[0]
+
+
+@pytest.mark.parametrize(
+    ("commands", "ends", "ran"),
+    [
+        ([SUITE, _LEFT], "completed", ""),
+        ([_LEFT, SUITE], "recipe_stalled", ""),
+        ([SUITE + " > log.txt || true", _LEFT], "recipe_stalled", ""),
+        # The suite counts for what is there: m.py. The model is asked about n.py alone.
+        ([_LEFT, "echo 'x = 1' > m.py", SUITE], "recipe_stalled", ""),
+        ([_LEFT, "echo 'x = 1' > m.py"], "recipe_stalled", ""),
+    ],
+)
+def test_a_suite_counts_for_a_new_script_only_while_it_is_there(
+    turn: _Turn, commands: list[str], ends: str, ran: str
+) -> None:
+    turn.old("test_a.py", "def test_it():\n    pass\n")
+    turn.commit()
+    calls = turn.write("n.py", turn.good()), *map(turn.sh, commands)
+    assert turn.play(*calls) == (ends, ran)
+    assert len(turn.asked) == (ends != "completed")
+    assert all("n.py" in asked and "m.py" not in asked for asked in turn.asked)
+
+
+@one_way
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ["cp n.py m.py && python m.py", _LEFT],
+        ["git stash -u", "git stash pop && python n.py && cp n.py m.py", "python -c '{}'"],
+    ],
+)
+def test_nobody_is_asked_about_a_text_that_has_worked(turn: _Turn, commands: list[str]) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    commands = [command.replace("{}", 'import os; os.remove("m.py")') for command in commands]
+    calls = turn.write("n.py", turn.good()), *map(turn.sh, commands)
+    assert turn.play(*calls) == ("completed", "a")
+    assert not turn.asked
+
+
+@pytest.mark.parametrize("ran", ["", "python a.py | cat; python b.py | cat; python c.py | cat;"])
+def test_one_question_is_about_all_that_git_took_along(turn: _Turn, ran: str) -> None:
+    turn.old("x.txt", "")
+    turn.commit()
+    calls = [turn.write(f"{name}.py", turn.good(name)) for name in "abc"]
+    ends = "recipe_stalled", "abc" if ran else ""
+    assert turn.play(*calls, turn.sh(f"{ran} git stash -u")) == ends
+    assert len(turn.asked) == 1
+    assert ("a.py, b.py and c.py may have run, but" in turn.asked[0]) == bool(ran)
+    assert "Git may have a.py, b.py and c.py in its stash or on another" in turn.asked[0]
+
+
+@one_way
+def test_each_script_that_git_took_along_by_itself_is_asked_about(turn: _Turn) -> None:
+    """There are more of them than attempts for one script (ADR-0135)."""
+    turn.old("x.txt", "")
+    turn.commit()
+    calls = []
+    for name in "abcde":
+        calls += [turn.write(f"{name}.py", turn.good(name))]
+        calls += [turn.sh(f"python {name}.py | cat; git stash -u")]
+    assert turn.play(*calls) == ("recipe_stalled", "abcde")
+    assert [asked.count("may have run") for asked in turn.asked] == [1] * 5
+
+
+def test_what_git_has_is_released_as_well(cursor: RecipeCursor, tmp_path: Path) -> None:
+    """A hook that refuses the end of the turn takes over what is unfinished (ADR-0244)."""
+    script = tmp_path / "a.sh"
+    script.write_text("true\n", encoding="utf-8")
+    _observe(cursor, "tee a.sh")
+    script.unlink()
+    _observe(cursor, "git stash -u")
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is None
+    assert cursor.can_nudge()
+    cursor.nudge()
+    assert not cursor.can_nudge()
+    assert cursor.stand_down() == [str(script)]
+    assert not cursor.needs_verification()
 
 
 @pytest.mark.parametrize(

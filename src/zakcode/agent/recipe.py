@@ -43,6 +43,7 @@ import sys
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field, replace
+from pathlib import PurePath
 from typing import NamedTuple
 
 from zakcode.agent.shell import (
@@ -465,6 +466,38 @@ def _git_moves(step: Step) -> str:
     if {"-b", "-B", "-c", "-C", "--create", "--orphan"} & options and len(names) < 2:
         return ""  # a new branch from what is there
     return "either" if does in _PUTS_BACK else ""
+
+
+def _git_keeps(step: Step) -> bool:
+    """Whether git takes texts of the turn into its keeping here: ``git commit``, ``git stash``."""
+    does = _git_does(_handed_on(step.words) or step.words)
+    return does == "commit" or (does == "stash" and _git_moves(step) == "away")
+
+
+def _removed_by(step: Step) -> list[str]:
+    """What a step takes away by its name: ``rm a.py``, ``git rm a.py``, ``mv a.py a.txt``."""
+    words = _handed_on(step.words) or step.words
+    does = _git_does(words) or _program(words[0])
+    if does == "mv":
+        return [source for _, source in _writes(step) if source is not None]
+    if does not in ("ri", "rm", "unlink"):
+        return []
+    told = words[words.index(does) + 1 :] if does in words else words[1:]
+    return [word for word in told if word and not word.startswith("-")]
+
+
+def _listed(names: list[str]) -> str:
+    """``a, b and c``"""
+    return " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+
+
+def _is_among(names: set[str], path: str) -> bool:
+    """Whether one of ``names``, some of them patterns, is the file ``path`` or a folder of it."""
+    places = [PurePath(path), *PurePath(path).parents]
+    patterns = [name for name in names if _UNREAD.search(name) and PurePath(name).name]
+    return any(str(place) in names for place in places) or any(
+        place.match(pattern) for pattern in patterns for place in places
+    )
 
 
 def _git_does(words: list[str]) -> str:
@@ -2078,8 +2111,11 @@ class _Script:
     named_at: int = 0
     #: When its file was last written, as the clock says, or 0: the gate has not seen that yet.
     stamp: int = 0
-    #: When it was there no more, if it is not.
+    #: When it was there no more, if it is not, and when a command last named it to remove it.
     left_at: int = 0
+    removed_at: int = 0
+    #: Whether git has it, in a commit or in its stash, and so still does if it is not there.
+    kept: bool = False
     #: How it stood before the calls that are being observed.
     earlier: _Script | None = None
 
@@ -2095,6 +2131,7 @@ def _copy_of(script: _Script, path: str, text: str | None, born: int) -> _Script
         runs=[*script.runs],
         doubts=[*script.doubts],
         stamp=0,
+        kept=False,
     )
 
 
@@ -2226,13 +2263,15 @@ class RecipeCursor:
         # recipe_stalled. It says nothing of a script that got its text later.
         self._green_at = 0  # when the last one ran, or 0,
         self._unscoped_at = 0  # ...and the last that did NOT narrow itself to a subset (ADR-0141)
-        self._suites: list[int] = []  # when each of them ran, and each that ``_spared_at`` is for
+        #: When each of them ran, and each that ``_spared_at`` is for, and whether it was green.
+        self._suites: dict[int, bool] = {}
         self._now = 0  # counts the writes and the commands of the turn
         #: When the iteration that is being observed started, a test runner last ran, and a command
         #: that may change files without naming them.
         self._started_at = self._tested_at = self._stirred_at = 0
         self._formatted_at = 0  # ...and one that only lays them out anew,
-        self._put_back_at = 0  # ...and git put a text there that it holds.
+        self._put_back_at = 0  # ...and git put a text there that it holds,
+        self._kept_at = 0  # ...or took what was there into its keeping.
         #: How git may have taken the texts of the turn away since ``_started_at``. And what may
         #: have written files, when and which: git (:func:`_git_moves`) or a "program" any, and a
         #: step the one that it names.
@@ -2277,7 +2316,31 @@ class RecipeCursor:
 
     def _unverified(self) -> list[_Script]:
         """The scripts that still need a run that works, the newest first."""
-        return [s for s in reversed(self._scripts) if not s.verified_at and s not in self._alive]
+        aside = self._aside()
+        if aside and (self._suite_verified or self._suite_alive):
+            return aside
+        held = [s for s in reversed(self._scripts) if not s.verified_at and s not in self._alive]
+        return held + aside
+
+    def _aside(self) -> list[_Script]:
+        """The scripts that git has, in its stash or on another branch, and that nothing shows to
+        work. They are not in their place, but nobody removed them: they are not done."""
+        if not self._kept_at:
+            return []
+        last = {script.path: script for script in self._past if script.born}
+        aside = [script for script in last.values() if script.kept and not script.verified_at]
+        held = {script.path for script in self._scripts}
+        others = [s for s in (*self._past, *self._scripts) if s.text and not s.unseen]
+        worked = {script.text for script in others if script.verified_at}
+        green = [at for at, passed in self._suites.items() if passed]
+        return [
+            script
+            for script in reversed(aside)
+            if script not in self._alive
+            and (script.text or script.says) not in worked
+            and not any(script.born <= at < script.left_at for at in green)
+            and not (script.path in held or os.path.exists(script.path))
+        ]
 
     @property
     def written_paths(self) -> list[str]:
@@ -2378,6 +2441,12 @@ class RecipeCursor:
             self._now += 1
             if step.words[0] == "mkdir":
                 self._made += [self._at(word, step.folder) for word in step.words[1:]]
+            if _git_keeps(step):
+                self._kept_at = self._now
+            removed = {self._at(name, step.folder) or name for name in _removed_by(step)}
+            for script in self._scripts if removed else ():
+                if _is_among(removed, script.path):
+                    script.removed_at = self._now
             for path, source in _writes(step):
                 folder, sure, text = step.folder, not result.is_error, _content(step)
                 if not self._may_be_in(folder):  # a `cd` before it may have failed
@@ -2550,6 +2619,10 @@ class RecipeCursor:
             if not meant and (older := self._older_one(name, step.folder)):
                 older.ran_at = older.surely_at = self._now
                 older.runs.append(step)
+                for script in self._aside() if older.text is None else ():
+                    if script is not older and _basename_any(script.path) == _basename_any(name):
+                        script.ran_at = self._now  # as far as anybody can tell: see _look_again
+                        script.doubts.append(step)
         if changer == "program" and self._put_back_at > self._started_at:
             texts = [_read(self._at(name, step.folder) or "") for name in _run_by(step.words)[0]]
             text = "\n".join([*step.words, step.reads, *filter(None, texts)])
@@ -2644,7 +2717,7 @@ class RecipeCursor:
         passed = passed and (sent.tested_at > 0 or None not in self._apart)
         if passed and _passed_before(sent.command, output):
             self._spared_at = sent.tested_at or self._now
-            self._suites.append(self._spared_at)
+            self._suites.setdefault(self._spared_at, False)
             self._spares_tests = not over or _SUITE_FAILED.search(output) is not None
 
     def _steps(
@@ -2806,6 +2879,8 @@ class RecipeCursor:
             return None  # `ls`
         # If the command may have written it itself, nobody knows which text ran.
         text = None if _when(place) >= self._looked_at else self._digest(place)
+        if text is None and (aside := [s for s in self._aside() if s.path == place]):
+            return aside[0]  # `git checkout side && python a.py; git checkout main`
         for script in self._past:
             if script.path == place and not script.born and script.text == text:
                 return script
@@ -2975,11 +3050,12 @@ class RecipeCursor:
         new.renamed = bool(origin)
         if by == "sed" and not before:  # it may have changed nothing: then this text has run
             new.doubts = [s for old in self._past for s in old.runs if old.path == place]
-        elif source is not None and source != path and not origin:
-            was = self._at(source, folder)
-            for old in self._past:  # `cp old.py a.py && rm old.py`: nobody can read now what ran
-                again = any(at > old.ran_at and p == was for at, _, p in self._writers)
-                if old.path == was and old.text is None and not (again or os.path.exists(was)):
+        elif source is not None and not origin:
+            # `cp old.py a.py && rm old.py`, `touch old.py && mv old.py a.py`: nobody can read now
+            # what ran, nor whether it is what is there.
+            places = {self._at(source, folder), None if before else place}
+            for old in self._past:
+                if old.path in places and old.text is None and not os.path.exists(old.path):
                     new.doubts, new.ran, new.ran_at = [*old.runs], old.ran, old.ran_at
         if not (sure or before or origin) and (by == "sed" or source is not None):
             self._lost.append(new)
@@ -3091,7 +3167,11 @@ class RecipeCursor:
                 seen = script.text is not None or since < script.born < self._now
                 if seen and self._is_gone(script):
                     self._share(script)
+                    # What git has was not removed, and nobody may have run it yet (`_aside`).
+                    kept = script.kept or self._kept_at > script.born
+                    removed = script.removed_at > script.born
                     self._let_go([script], changed_at)
+                    script.kept = kept and not removed
                 continue
             if script.text in (None, text) or formatted:
                 script.text = text
@@ -3106,6 +3186,13 @@ class RecipeCursor:
             self._let_go([script], at)
             self._scripts.append(new)
             self._go_on(new)
+        last = {path: at for at, _, path in wrote}
+        texts = {script.text or script.says for script in self._aside()}
+        for old in self._past if texts else ():  # `git worktree add ../b side && python ../b/a.py`
+            unread = old.text is None and not old.born and old.ran_at > since
+            if unread and old.ran_at >= max(last.get(None, 0), last.get(old.path, 0)):
+                now = self._digest(old.path)
+                old.text = now if now in texts else None
         ran = [run.script for sent in ended for run in sent.runs]
         for script in [*ran, *self._past, *self._scripts]:
             self._share(script)
@@ -3129,6 +3216,7 @@ class RecipeCursor:
             return
         if was is not None and any(old.born <= at < old.left_at for at in self._suites):
             script.born = old.born
+        script.kept = old.kept
         if script.ran is None:
             script.ran, script.ran_at, script.surely_at = old.ran, old.ran_at, old.surely_at
             script.failed, script.refuted, script.asked = old.failed, old.refuted, old.asked
@@ -3326,7 +3414,7 @@ class RecipeCursor:
         # and a text carrying no verdict credits nothing.
         if self._suite_is_green(sent, output, cut=cut, over=over):
             self._green_at = max(self._green_at, sent.tested_at)
-            self._suites.append(sent.tested_at)
+            self._suites[sent.tested_at] = True
             if not _suite_run_is_scoped(sent.steps) or self._selection_is_the_suite(sent.steps):
                 self._unscoped_at = max(self._unscoped_at, sent.tested_at)
 
@@ -3389,7 +3477,8 @@ class RecipeCursor:
         """
         if ended := self._judge_background():
             self._look_again(ended)
-        return self.enabled and self.wrote_runnable and not self.verified
+        unfinished = self.wrote_runnable and not self.verified
+        return self.enabled and (unfinished or bool(self._aside()))
 
     def can_nudge(self) -> bool:
         """Whether another verification attempt is allowed before giving up (recipe_stalled).
@@ -3405,8 +3494,9 @@ class RecipeCursor:
         Nor is there one when each script left has run and the model has been asked about it
         since: the same question again would only spend the attempts (ADR-0455).
         """
-        return self.nudges < max(self.attempt_cap, len(self._scripts)) and (
-            self._script_to_ask() is not None or not self._scripts
+        scripts = len(self._scripts) + len(self._aside())
+        return self.nudges < max(self.attempt_cap, scripts) and (
+            self._script_to_ask() is not None or not scripts
         )
 
     def pending_target(self) -> str | None:
@@ -3487,7 +3577,8 @@ class RecipeCursor:
         critic and the quality gate key on :attr:`wrote_runnable` too, so they also leave the
         released files alone until a new runnable is written.
         """
-        released = list(dict.fromkeys(script.path for script in self._scripts))
+        scripts = [*self._scripts, *self._aside()]
+        released = list(dict.fromkeys(script.path for script in scripts))
         self._released.extend(released)
         self._scripts, self._past = [], []
         self.nudges = 0
@@ -3517,7 +3608,7 @@ class RecipeCursor:
     def nudge(self) -> str:
         """Consume one attempt and return the one-step corrective instruction to inject."""
         self.nudges += 1
-        script = self._script_to_ask() or next(iter(self._unverified()), None)
+        script, aside = self._script_to_ask() or next(iter(self._unverified()), None), self._aside()
         alike: list[_Script] = []  # one command ran them all: one question is enough
         if script is not None and script.ran is not None:
             alike = [s for s in self._unverified() if s.ran == script.ran and not s.asked][::-1]
@@ -3525,7 +3616,10 @@ class RecipeCursor:
                 one.asked = True
             script = next(iter(alike), script)
         elif script is not None and self._root is not None and self._digest(script.path) is None:
-            script.asked = True  # nor can the harness find it: once is enough
+            # Nor can the harness find it: once is enough, for all that git took along.
+            alike = [s for s in aside if s.ran is None][::-1] if script in aside else []
+            for one in alike or [script]:
+                one.asked = True
         hint = self._run_hint(script.path if script is not None else None)
         if script is not None and script.ran is not None:
             command, stands = script.ran
@@ -3536,13 +3630,12 @@ class RecipeCursor:
             names = [self._name(one) for one in asked]
             if len(names) > 1:
                 message = (
-                    f"{', '.join(names[:-1])} and {names[-1]} may have run, but nothing shows that "
-                    f"they worked. The last command that {how} them was `{command}`, and it "
-                    f"{stands}. Read what it printed and decide for each: it failed, it did not "
-                    "start, or the exit code is another command's. If one failed, fix the file. "
-                    "Then, and only if a second run of it is safe, run it by itself: for "
-                    f"{names[0]}, {hint}. If a second run would repeat a change, do not run it: "
-                    "check its result instead."
+                    f"{_listed(names)} may have run, but nothing shows that they worked. The last "
+                    f"command that {how} them was `{command}`, and it {stands}. Read what it "
+                    "printed and decide for each: it failed, it did not start, or the exit code is "
+                    "another command's. If one failed, fix the file. Then, and only if a second "
+                    f"run of it is safe, run it by itself: for {names[0]}, {hint}. If a second run "
+                    "would repeat a change, do not run it: check its result instead."
                 )
             else:
                 message = (
@@ -3564,6 +3657,11 @@ class RecipeCursor:
                 "You created or edited a runnable script but have not run it successfully yet. "
                 f"{hint} to verify it works; if it errors, fix "
                 "the file and run it again. Do not finish until the program runs without error."
+            )
+        if names := [self._name(one) for one in alike if one in aside]:
+            message += (
+                f" Git may have {_listed(names)} in its stash or on another branch: bring that "
+                "back before you run it."
             )
         if self.acceptance is not None:
             message += (

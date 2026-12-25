@@ -30181,6 +30181,11 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   once `a.py` is mended. A failure is not made good by a move to where nobody sees the script any more, in one
   command either: `mv a.py b.py && rm b.py`. A copy that a failed command never came to make is no script, and
   nor is one that is in none of the folders that the command may have been in, if the gate knows them all.
+- **A script that git has** is not gone. What was committed or stashed since it was written, and what no command
+  took away by its name, waits on another branch or in the stash. If nothing shows that it works, the turn is not
+  done. The harness cannot run it there, so the model is asked, once for all that git took along. A run there
+  counts, `git checkout side && python a.py && git checkout main`. So does one of the same text in another place,
+  `git worktree add ../b side && python ../b/a.py`, and a green suite that ran while the script was there.
 - **In the background** a command proves nothing until it has ended. Then the gate looks for what it wrote, first
   where its words lead to, and takes no older file of that name for it. The question says how it ended, also of
   a script that it only may have run. A program that was not found there has run nothing.
@@ -30228,8 +30233,8 @@ The one that is left in the first row fails without a word behind a pipe. The ad
 and the repair of scripts whose failure went unseen before.
 
 What it costs. One read of each written script after each answer. A file over 5 MB is not read. A question
-where a run was in doubt and used to count. No question any more where a script is gone and nobody could see
-how its run ended: a probe that fails without a word in `python probe.py; rm probe.py` leaves the turn
+where a run was in doubt and used to count. No question any more where a script was removed and nobody could
+see how its run ended: a probe that fails without a word in `python probe.py; rm probe.py` leaves the turn
 `completed`. More first runs by the harness, 1,071 in the 1,000 turns instead of 839, all of texts that had
 never run. Scripts that start scripts are read five deep, and they, the functions of a line and the texts that
 it prints add up to 2,000 commands each: where each starts the next one twice, there is no end. Behind that,
@@ -30240,7 +30245,8 @@ Not done.
   words thrown away, counts, as before (ADR-0455).
 - A text that has worked once counts, as before, also where a later run of it fails: a script that makes a
   folder can do so only once. The same now holds for its copy.
-- A change that the turn leaves in `git stash` or on another branch counts as if it was still there, as before.
+- A change to a script from before the turn that is left in `git stash` or on another branch: the harness runs
+  what git put in its place, and that counts for the change, as before.
 - Where the file system's dates are so coarse that a stash and its pop have the same one (two seconds on FAT), a
   run between them in one command counts, as before.
 - `make x` and `npm run x` are not read, so what they run is not seen.
