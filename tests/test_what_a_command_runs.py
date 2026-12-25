@@ -2892,3 +2892,142 @@ def test_a_change_behind_a_run_in_the_background_is_a_new_text(
         calls = [run, look, later]
     assert _turn(tmp_path, streaming, write, *calls)[0] == "recipe_stalled"
     assert _marks(tmp_path, "x") == 2
+
+
+#: What puts a broken text on ``run.py`` once the script has worked, by its name or another one.
+_TAKES_OVER = [
+    "cp new/run.py run.py",
+    "cp run.py.bak run.py",
+    "mv run.py.new run.py",
+    "cat new/run.py > link.py",
+    "cp new/run.py link.py",
+]
+
+
+def _with_a_broken_text(root: Path) -> ToolCall:
+    """A write of ``run.py``, and files that hold a text for it which fails."""
+    line = f"open({str(root / 'x.log')!r}, 'a').write('x\\n')\n"
+    (root / "new").mkdir()
+    for name in ("new/run.py", "run.py.bak", "run.py.new"):
+        (root / name).write_text(f"{line}raise SystemExit(3)\n", encoding="utf-8")
+    (root / "link.py").symlink_to(root / "run.py")
+    return ToolCall(id="x", name="Write", arguments={"file_path": "run.py", "content": line})
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("change", _TAKES_OVER)
+@pytest.mark.parametrize("answers", ["one", "two"])
+def test_a_file_that_a_later_call_puts_there_has_not_run(
+    answers: str, change: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _with_a_broken_text(tmp_path)
+    calls = [_bash("python3 run.py"), _bash(change).model_copy(update={"id": "c"})]
+    sent = [calls] if answers == "one" else calls
+    assert _turn(tmp_path, streaming, write, *sent)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "x") == 2
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("name", ["link.py", "run.py"])
+def test_a_text_that_a_tool_puts_there_in_the_answer_of_the_run_has_not_run(
+    name: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _with_a_broken_text(tmp_path)
+    broken = (tmp_path / "run.py.bak").read_text(encoding="utf-8")
+    later = ToolCall(id="c", name="Write", arguments={"file_path": name, "content": broken})
+    assert _turn(tmp_path, streaming, write, [_bash("python3 run.py"), later])[0] == (
+        "recipe_stalled"
+    )
+    assert _marks(tmp_path, "x") == 2
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "change",
+    [*_TAKES_OVER[:3], "cat new/run.py > run.py", "sed -i '$a raise SystemExit(3)' run.py"],
+)
+@pytest.mark.parametrize("run", ["python3 run.py", "python3 run.py | cat"])
+def test_a_text_that_the_command_of_the_run_puts_there_has_not_run(
+    run: str, change: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _with_a_broken_text(tmp_path)
+    stopped = _turn(tmp_path, streaming, write, _bash(f"{run} && {change}"))[0]
+    assert (stopped, _marks(tmp_path, "x")) == ("recipe_stalled", 2)
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp run.py a.txt && python3 run.py && cp a.txt run.py",  # the text that ran
+        "python3 run.py && cp run.py new/run.py",
+        "cp run.py a.txt && python3 run.py | cat && cp a.txt run.py",
+        "python3 run.py && touch run.py",
+        "python3 run.py && cat run.py > a.txt",
+        "cp run.py a.txt; cp a.txt run.py && python3 run.py",
+        "python3 run.py && mv run.py other.py",
+    ],
+)
+def test_a_command_that_leaves_the_text_that_ran_needs_no_second_run(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _with_a_broken_text(tmp_path)
+    assert _turn(tmp_path, streaming, write, _bash(command))[0] == "completed"
+    assert _marks(tmp_path, "x") == 1
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("change", ["cp new/run.py run.py", "cat new/run.py > link.py"])
+@pytest.mark.parametrize("waits", [True, False])
+def test_a_file_that_is_put_there_behind_a_run_in_the_background_has_not_run(
+    waits: bool, change: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _with_a_broken_text(tmp_path)
+    run = _bash("python3 run.py", run_in_background=True)
+    look = ToolCall(id="t", name="TaskOutput", arguments={"block": True})
+    pause = _bash("sleep 1").model_copy(update={"id": "s"})
+    later = _bash(change).model_copy(update={"id": "c"})
+    calls = [run, look, later] if waits else [[run, pause, later]]
+    assert _turn(tmp_path, streaming, write, *calls)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "x") == 2
+
+
+@posix
+@BOTH
+def test_a_command_in_the_background_that_puts_a_file_there_has_not_run_it(
+    streaming: bool, tmp_path: Path
+) -> None:
+    write = _with_a_broken_text(tmp_path)
+    run = _bash("python3 run.py && cp new/run.py run.py", run_in_background=True)
+    look = ToolCall(id="t", name="TaskOutput", arguments={"block": True})
+    assert _turn(tmp_path, streaming, write, run, look)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "x") == 2
+
+
+@posix
+@BOTH
+def test_a_text_that_was_written_and_run_by_one_call_is_not_that_of_the_next(
+    streaming: bool, tmp_path: Path
+) -> None:
+    write = _with_a_broken_text(tmp_path)
+    run = _bash(f"cat > run.py <<'E'\n{write.arguments['content']}E\npython3 run.py")
+    later = _bash("cp new/run.py run.py").model_copy(update={"id": "c"})
+    assert _turn(tmp_path, streaming, [run, later])[0] == "recipe_stalled"
+    assert _marks(tmp_path, "x") == 2
+
+
+@posix
+@BOTH
+def test_a_text_that_was_put_there_and_run_by_the_same_command_has_run(
+    streaming: bool, tmp_path: Path
+) -> None:
+    write = _with_a_broken_text(tmp_path)
+    (tmp_path / "good.txt").write_text(f"{write.arguments['content']}pass\n", encoding="utf-8")
+    run = _bash("python3 run.py && cp good.txt run.py && python3 run.py")
+    assert _turn(tmp_path, streaming, write, run)[0] == "completed"
+    assert _marks(tmp_path, "x") == 2

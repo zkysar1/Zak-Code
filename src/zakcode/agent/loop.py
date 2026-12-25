@@ -8558,7 +8558,12 @@ class AgentLoop:
         logger.info("turn cut off in a tool batch: finished=%d of=%d", finished, len(uses))
 
     async def _execute_batch(
-        self, calls: list[ToolCall], ctx: ToolContext, *, restrict_to: set[str] | None = None
+        self,
+        calls: list[ToolCall],
+        ctx: ToolContext,
+        cursor: RecipeCursor,
+        *,
+        restrict_to: set[str] | None = None,
     ) -> list[ToolResultBlock]:
         """Execute one iteration's tool-call batch, parallelizing when it is safe.
 
@@ -8569,7 +8574,8 @@ class AgentLoop:
         Result order matches call order either way. This is the one place where
         :class:`ConcurrencyClass` decides about parallelism; a streaming turn runs its calls one
         at a time. ``restrict_to`` (a stuck NARROW step) is forwarded so a withheld tool is
-        rejected at the single execution seam.
+        rejected at the single execution seam. ``cursor`` sees each call before the next one runs,
+        so it reads the files as that call left them (ADR-0455).
         """
         if len(calls) > 1 and all(self._is_read_only_safe(c) for c in calls):
             blocks = list(
@@ -8577,11 +8583,13 @@ class AgentLoop:
                     *(self._execute_tool_call(c, ctx, restrict_to=restrict_to) for c in calls)
                 )
             )
+            cursor.observe(calls, blocks)
         else:
             blocks = []
             for call in calls:
                 blocks.append(await self._execute_tool_call(call, ctx, restrict_to=restrict_to))
                 self._hold_result(blocks[-1])
+                cursor.observe([call], [blocks[-1]])
         return blocks
 
     def _refuse_plan_only(
@@ -11832,7 +11840,7 @@ class AgentLoop:
                 result_blocks = self._refuse_plan_only(result.tool_calls, stuck)
             else:
                 result_blocks = await self._execute_batch(
-                    result.tool_calls, ctx, restrict_to=restrict_now
+                    result.tool_calls, ctx, cursor, restrict_to=restrict_now
                 )
             turn_tool_results.extend(result_blocks)
             # ADR-0168 lever N: remember if the harness advanced the plan on this batch, or asked
@@ -11883,7 +11891,6 @@ class AgentLoop:
                 self.session.add_message(grounding)
                 self._persist()
 
-            cursor.observe(result.tool_calls, result_blocks)
             verify.observe(result.tool_calls, result_blocks)
 
             # Stuck detection + recovery ladder: nudge -> narrow-to-read-only -> step-back
@@ -14177,6 +14184,7 @@ class AgentLoop:
                         block = await self._execute_tool_call(call, ctx, restrict_to=restrict_now)
                     result_blocks.append(block)
                     self._hold_result(block)
+                    cursor.observe([call], [block])  # before the next call changes a file
                     yield AgentToolResult(
                         tool_use_id=block.tool_use_id,
                         output=block.output,
@@ -14235,7 +14243,6 @@ class AgentLoop:
                     self.session.add_message(grounding)
                     self._persist()
 
-                cursor.observe(tool_calls, result_blocks)
                 verify.observe(tool_calls, result_blocks)
 
                 # Stuck detection + recovery ladder (see _run_turn); surfaced live as

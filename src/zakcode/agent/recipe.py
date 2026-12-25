@@ -1757,6 +1757,17 @@ def _digest(path: str) -> str | None:
         return None
 
 
+def _writes_after_its_run(command: str, base: str) -> bool:
+    """Whether a command writes a file named ``base`` behind its last run of one."""
+    ran = after = False
+    for step in steps(command):
+        if _run_by(step.words, {base})[0]:
+            ran, after = True, False
+        written = [*step.writes, *_shell_write_targets(shlex.join(step.words))]
+        after = after or (ran and base in map(_basename_any, written))
+    return after
+
+
 def _own_lines(text: str) -> list[str]:
     """The lines of a reply that are the model's own words, not a code block or a quotation."""
     lines: list[str] = []
@@ -1815,7 +1826,9 @@ class RecipeCursor:
         #: The texts that ran, as :func:`_digest` has them: the last command of each and how it
         #: stands, or None if a run has shown that it works.
         self._texts: dict[str, tuple[str, str] | None] = {}
-        self._later: list[ToolCall] = []  # what the same answer calls behind the one we look at
+        #: What the scripts held when the last call had ended, by their paths (:func:`_digest`).
+        self._held: dict[str, str | None] = {}
+        self._launched: dict[str, dict[str, str | None]] = {}  # and before a background command
         self.attempt_cap = max(0, attempt_cap)
         self.acceptance = acceptance  # required substring in the run output, or None
         #: ADR-0141 (amended 2026-09-26): the test files the workspace holds, read on demand —
@@ -1893,15 +1906,15 @@ class RecipeCursor:
         return list(seen)
 
     def observe(self, calls: list[ToolCall], results: list[ToolResultBlock]) -> None:
-        """Update state from one iteration's *successful* tool calls."""
+        """Update state from tool calls that ended without an error. The loop hands them over one by
+        one, each before the next one runs: the files are read as the call left them."""
         if not self.enabled:
             return
         by_id = {r.tool_use_id: r for r in results}
-        for at_call, call in enumerate(calls, 1):
+        for call in calls:
             result = by_id.get(call.id)
             if result is None:
                 continue
-            self._later = calls[at_call:]
             if result.is_error:
                 command = call.arguments.get("command") if call.name in _RUN_TOOLS else None
                 if isinstance(command, str):
@@ -2014,12 +2027,14 @@ class RecipeCursor:
                     # Answered before the command ended: judged when the turn wants to (ADR-0455).
                     first = executed - ran_before
                     self._background[str(data.get("task_id"))] = (command, executed, first)
+                    self._launched[str(data.get("task_id"))] = self._held
                 else:
                     self._credit(command, executed, output, cut=cut)
+                    self._reopen(command)
                 self._verified -= kept & self._unseen
                 for base, copy in copied.items():
                     self._take_over(base, copy, command)
-        self._later = []
+        self._held = {path: _digest(path) for path in self._places}
 
     def _place(self, path: str) -> str:
         """The whole path of a file, whose folder may be a link."""
@@ -2076,19 +2091,23 @@ class RecipeCursor:
                     self._texts[text] = None
 
     def _ran_text(self, command: str | None, path: str) -> str | None:
-        """The text that a command has run at ``path``, unless it may have changed it as well, or
-        a later call of the same answer: the file is read when all of them have ended."""
-        base = os.path.basename(path)
+        """The text that a command has run at ``path``, or None if that may be another one than
+        the file holds now."""
+        base, now = os.path.basename(path), _digest(path)
         if command is None or _is_changed(command, base, False, well=True):
             return None
-        for call in self._later:
-            to = call.arguments.get("path") or call.arguments.get("file_path")
-            if call.name in _WRITE_TOOLS and _basename_any(str(to)) == base:
-                return None
-            line = call.arguments.get("command") if call.name in _RUN_TOOLS else None
-            if isinstance(line, str) and _is_changed(line, base, False, well=True):
-                return None
-        return _digest(path)
+        changed = self._held.get(path, "") != now
+        return None if changed and _writes_after_its_run(command, base) else now
+
+    def _reopen(self, command: str | None) -> None:
+        """A command that wrote another text to a script once it had run it, as in
+        ``python a.py && cp x a.py``, has shown nothing about that text."""
+        for path in self._places if command is not None else ():
+            base = os.path.basename(path)
+            changed = base in self._targets and self._held.get(path, "") != _digest(path)
+            if changed and _writes_after_its_run(command or "", base):
+                self._forget_runs(base)
+                self._open[path] = None
 
     def _settled(self) -> set[str]:
         """The names of the scripts that need nothing more. Not one that two scripts share while a
@@ -2270,6 +2289,7 @@ class RecipeCursor:
         """
         self._alive = set()
         self._suite_alive = False
+        held = self._held
         for task_id, (command, executed, first) in list(self._background.items()):
             seen = self._background_run(task_id) if self._background_run is not None else None
             status, code, output = seen or ("unknown", None, "")
@@ -2280,6 +2300,7 @@ class RecipeCursor:
                 self._suite_alive |= self._suite_is_green(command, output, cut=cut, over=False)
                 continue
             del self._background[task_id]
+            self._held = self._launched.pop(task_id, {})
             over = status == "completed"
             proven = executed
             if over and command is not None:  # only now its output is known
@@ -2300,6 +2321,8 @@ class RecipeCursor:
                         self._failed.add(base)
             if not over or code == 0:
                 self._credit(command, proven - never, output, cut=cut, over=over)
+                self._reopen(command)
+        self._held = held
 
     def _credit(
         self,
