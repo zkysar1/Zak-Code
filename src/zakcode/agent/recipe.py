@@ -2855,7 +2855,8 @@ class RecipeCursor:
                 self._goes_on_in(origin[0], new)
             else:
                 new.doubts = ran
-            if not os.path.exists(origin[0].path):  # `mv`
+            # `mv`. If nobody sees what came of it (`mv a.py b.py && rm b.py`), _look_again decides.
+            if (now or place is None) and not os.path.exists(origin[0].path):
                 before = [*before, *origin]
         new.renamed = bool(origin)
         if by == "sed" and not before:  # it may have changed nothing: then this text has run
@@ -3047,8 +3048,8 @@ class RecipeCursor:
         path = script.path
         if self._root is None or not os.path.isabs(path) or os.path.exists(path):
             return False
-        if script.text is None and script.ran_at <= script.born:
-            return True
+        if script.text is None:
+            return script.ran_at <= script.born or not script.refuted
         held = {other.path for other in self._scripts if other is not script}
         alike = [s for s in (*self._past, *self._scripts) if s.text == script.text]
         return not script.refuted or any(other.path in held for other in alike)

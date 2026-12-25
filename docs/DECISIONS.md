@@ -30093,8 +30093,9 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   about a script that is written again as it was behind such a run.
 - **A script that is not there** holds no turn, unless a run of it failed and none since shows that it works.
   The same text in another place, or what came of it there, answers for it: `cp a.py old.py`, and `rm old.py`
-  once `a.py` is mended. A copy that a failed command never came to make is no script, and nor is one that is in
-  none of the folders that the command may have been in, if the gate knows them all.
+  once `a.py` is mended. A failure is not made good by a move to where nobody sees the script any more, in one
+  command either: `mv a.py b.py && rm b.py`. A copy that a failed command never came to make is no script, and
+  nor is one that is in none of the folders that the command may have been in, if the gate knows them all.
 - **In the background** a command proves nothing until it has ended. Then the gate looks for what it wrote, and
   the question says how it ended, also of a script that it only may have run. A program that was not found
   there has run nothing.
@@ -30127,14 +30128,14 @@ Measured with a scripted provider and real files, with each of the three decisio
 | Of 1,000 random turns: `completed`, though the last text of a script had failed or never run | 106 | 96 | 1 |
 | Of these turns: the harness ran a text that had run | 11 | 4 | 0 |
 | Of these turns: `recipe_stalled`, though all was well | 57 | 59 | 57 |
-| Their model calls behind the last of the work | 2,490 | 2,475 | 2,593 |
+| Their model calls behind the last of the work | 2,490 | 2,475 | 2,592 |
 | Of 1,050 commands that ran a good script: the run counts | 386 | 537 | 634 |
 | Of these commands: the model is asked | 521 | 513 | 416 |
 | Of these commands: the harness would run the script again | 143 | 0 | 0 |
-| Of 393 commands that ran a good script which something was given (`bash go.sh a.py`): the harness would run it again | 77 | 51 | 4 |
+| Of 393 commands that ran a good script which something was given (`bash go.sh a.py`): the harness would run it again | 77 | 51 | 3 |
 | Of 367 commands of that kind that ran no script, or not to its end: the run counts | 76 | 24 | 0 |
-| Of 290 runs of a script whose name the command puts together: the harness would run it again | 266 | 272 | 0 |
-| Of 106 scripts next to such a command that it did not run: the harness gives them their first run | 106 | 102 | 86 |
+| Of 841 runs of a script whose name the command puts together: the harness would run it again | 794 | 791 | 0 |
+| Of 3,139 scripts next to such a command that it did not run: the harness gives them their first run | 3,105 | 3,104 | 2,855 |
 | Of 315 commands that lose the exit status of a script that fails without a word: `completed` | 91 | 85 | 79 |
 | Of these commands: the harness ran the script again | 73 | 63 | 0 |
 
@@ -30142,10 +30143,12 @@ The one that is left in the first row fails without a word behind a pipe. The ad
 and the repair of scripts whose failure went unseen before.
 
 What it costs. One read of each written script after each answer. A file over 5 MB is not read. A question
-where a run was in doubt and used to count. More first runs by the harness, 1,072 in the 1,000 turns instead of
-839, all of texts that had never run. Scripts that start scripts are read five deep, and they, the
-functions of a line and the texts that it prints add up to 2,000 commands each: where each starts the next
-one twice, there is no end. Behind that, the model is asked.
+where a run was in doubt and used to count. No question any more where a script is gone and nobody could see
+how its run ended: a probe that fails without a word in `python probe.py; rm probe.py` leaves the turn
+`completed`. More first runs by the harness, 1,072 in the 1,000 turns instead of 839, all of texts that had
+never run. Scripts that start scripts are read five deep, and they, the functions of a line and the texts that
+it prints add up to 2,000 commands each: where each starts the next one twice, there is no end. Behind that,
+the model is asked.
 
 Not done.
 - A script that the command names and that fails without a word behind `| tail`, `|| true` or `&`, or with its
@@ -30168,10 +30171,14 @@ Not done.
   About what ran behind it the model is asked, and so it is about a run in the background behind any `cd` that
   failed.
 - A change that no command names is not noticed where the same answer writes the script as well. Nor is one
-  background command that writes what another one is running.
+  background command that writes what another one is running. A script from before the turn arms nothing if a
+  program changes it that no command shows to do so: `python fix.py`, which edits `old.py`. This is the most
+  common way in which a random turn still ends `completed` falsely.
+- About a script behind an older shell script that stops half-way, the model is asked, as nobody saw how far that
+  one got. So it is about a backup of a failing version that stays in the workspace.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
-background processes, each rule by itself. Of its 476 whole turns 306 fail with ADR-0455, and 300 with
+background processes, each rule by itself. Of its 1,020 whole turns 546 fail with ADR-0455, and 540 with
 ADR-0460. `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random
 lines with every way their commands can end.
 

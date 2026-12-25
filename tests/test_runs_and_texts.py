@@ -35,6 +35,8 @@ from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
 from zakcode.session.store import Session
 from zakcode.tools import default_registry
 
+posix = pytest.mark.skipif(os.name == "nt", reason="Windows keeps the folder that a shell is in")
+
 PYTHON = f'"{sys.executable}"'
 
 
@@ -957,6 +959,35 @@ def test_a_run_behind_a_cd_that_failed_is_known(turn: _Turn) -> None:
     assert not turn.asked
 
 
+@pytest.mark.parametrize(
+    ("line", "ends", "ran"),
+    [
+        ("mkdir -p sub && cd sub; python a.py", "completed", "ar"),
+        ("cd no/sub; cd sub; python a.py", "completed", "ar"),
+        # The folder is gone again. The shell complained about `bc`, not about `b`.
+        pytest.param(
+            "mkdir b; cd bc; cd b; rmdir ../b; python ../sub/a.py", "completed", "ar", marks=posix
+        ),
+        pytest.param(  # ...nor did `cat`
+            "mkdir b; cd b; cat b; rmdir ../b; python ../sub/a.py", "completed", "ar", marks=posix
+        ),
+        # Nobody knows to which of the two it could not go.
+        pytest.param(
+            "mkdir -p b/x; cp old.py b/x/a.py; cd no/x; cd b/x; python a.py && rm -r ../../b",
+            "recipe_stalled",
+            "o",
+            marks=posix,
+        ),
+    ],
+)
+def test_of_two_scripts_of_one_name_the_folder_tells_which_one_ran(
+    turn: _Turn, line: str, ends: str, ran: str
+) -> None:
+    turn.old("old.py", turn.good("o"))
+    first = turn.write("a.py", turn.good("r")), turn.write("sub/a.py", turn.good())
+    assert turn.play(*first, turn.sh(line)) == (ends, ran)
+
+
 def test_an_old_file_is_not_run_in_its_place(turn: _Turn) -> None:
     turn.old("a.py", turn.good("o"))
     write = turn.sh(_SOMEWHERE[1] + turn.here("a.py", turn.good()))
@@ -1800,6 +1831,77 @@ def test_but_nobody_gets_rid_of_a_failure_by_removing_the_script(turn: _Turn, ke
     assert (reason, ran) == ("recipe_stalled", "a")
 
 
+#: What came of the script is gone again when the command has ended, or it is where nobody looks.
+_AWAY = [
+    "mv a.py b.py && rm b.py",
+    "mv a.py b.py; mv b.py c.py; rm c.py",
+    "mv a.py b.py && mv b.py c.txt",
+    "cp a.py b.py && rm a.py b.py",
+    "mkdir out && mv a.py out && mv out new",
+]
+
+
+@pytest.mark.parametrize("line", ["rm a.py", *_AWAY, "mv a.py b.py; python b.py | cat; rm b.py"])
+@pytest.mark.parametrize("bad", ["loud", "quiet"])
+def test_nor_by_a_command_that_moves_and_removes_it(turn: _Turn, bad: str, line: str) -> None:
+    reason, _ = turn.play(
+        turn.write("a.py", getattr(turn, bad)()), turn.sh("python a.py"), turn.sh(line)
+    )
+    assert (reason, len(turn.asked)) == ("recipe_stalled", 1)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        *(f"python a.py; {line}" for line in _AWAY),
+        "mkdir out && mv a.py out; python out/a.py; rm -r out",  # `out` was a folder
+    ],
+)
+def test_nor_by_the_command_that_ran_it(turn: _Turn, line: str) -> None:
+    reason, ran = turn.play(turn.write("a.py", turn.loud()), turn.sh(line))
+    assert (reason, ran, len(turn.asked)) == ("recipe_stalled", "a", 1)
+
+
+@pytest.mark.parametrize("line", _AWAY)
+@pytest.mark.parametrize("ran", ["a", ""])
+def test_a_script_that_never_failed_may_go(turn: _Turn, ran: str, line: str) -> None:
+    calls = [turn.write("a.py", turn.good()), turn.sh("python a.py"), turn.sh(line)]
+    assert turn.play(*(calls if ran else calls[::2])) == ("completed", ran)
+    assert turn.asked == []
+
+
+@pytest.mark.parametrize("bad", ["loud", "quiet"])
+def test_nor_by_a_move_to_a_folder_that_nobody_knows(turn: _Turn, bad: str) -> None:
+    (turn.root / "sub").mkdir()
+    reason, ran = turn.play(
+        turn.write("a.py", getattr(turn, bad)()),
+        turn.sh("python a.py"),
+        turn.sh("X=sub; cd $X; mv ../a.py b.py"),
+    )
+    assert (reason, ran, len(turn.asked)) == ("recipe_stalled", "a", 1)
+
+
+@pytest.mark.parametrize("line", ["mv a.py b.py; python a.py", "mv a.py b.py; python a.py; true"])
+def test_a_script_that_was_never_run_but_by_its_old_name_gets_its_run(
+    turn: _Turn, line: str
+) -> None:
+    """Nothing stands there any more, so nothing ran."""
+    reason, ran = turn.play(turn.write("a.py", turn.good()), turn.sh(line))
+    assert (reason, ran, turn.asked) == ("completed", "a", [])
+
+
+def test_nor_by_another_script_whose_text_nobody_has_seen_either(turn: _Turn) -> None:
+    """The first is written where only the shell knows. The second one is gone again."""
+    turn.old("one.py", f"print({turn.good('b')!r})\n")
+    turn.old("two.py", f"print({turn.loud()!r})\n")
+    (turn.root / "sub").mkdir()
+    reason, ran = turn.play(
+        turn.sh("D=sub; cd $D; python ../one.py > b.py; python b.py"),
+        turn.sh("mkdir t; python two.py > t/a.py; python t/a.py; rm -r t"),
+    )
+    assert (reason, ran) == ("recipe_stalled", "ba")
+
+
 @pytest.mark.parametrize("awaited", [True, False])
 @pytest.mark.parametrize(
     "line", ["cp a.py b.py", "mv a.py b.py", "install a.py b.py", "cp a.py out/"]
@@ -2011,6 +2113,28 @@ def test_what_the_shell_says_of_a_command_in_front_is_no_error_of_the_script(
     cursor.nudge()
     cursor.take_answer("a.sh worked: yes, it prints nothing")
     assert cursor.needs_verification() is failed
+
+
+@pytest.mark.parametrize(
+    ("output", "counts"),
+    [
+        ("bash: line 1: cd: no: No such file or directory\n", True),
+        ("sh: 1: cd: can't cd to no\n", True),
+        ("cd : Cannot find path 'C:\\w\\no' because it does not exist.\n", True),
+        ("Set-Location: Cannot find path '/w/no' because it does not exist.\n", True),
+        ("", False),
+        ("bash: line 1: cd: nor: No such file or directory\n", False),
+        ("cat: no: No such file or directory\n", False),
+        ("no: 3\n", False),
+    ],
+)
+def test_the_run_behind_a_cd_counts_if_the_shell_says_that_it_went_nowhere(
+    cursor: RecipeCursor, tmp_path: Path, output: str, counts: bool
+) -> None:
+    (tmp_path / "a.sh").write_text("true\n", encoding="utf-8")
+    _observe(cursor, "tee a.sh")
+    _observe(cursor, "cd no; ./a.sh", output)
+    assert cursor.needs_verification() is not counts
 
 
 @pytest.mark.parametrize(
