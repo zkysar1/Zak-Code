@@ -30034,15 +30034,21 @@ real files with a scripted provider. ADR-0455 bounds the second runs since, and 
 - What ran or was tested while `git stash` held the turn's change away counted for the change. So a change
   that fails, and that nobody had tried, ended `completed`. So did a script that a command wrote, moved and
   then ran without success.
-- A probe that a command wrote, ran and removed held the turn, and so did a script that was never written.
+- A probe that a command wrote, ran and removed held the turn, and so did a script that was never written, or a
+  backup of one that had failed, long after it was removed and the script was mended.
 - `python a.py | tail` and `python a.py || true` counted with a traceback in the output, and `python a.py;
   echo "exit=$?"` did not count with `exit=0` in it.
 - A script counted that was only given to what ran: `python3 - a.py <<E`, `perl -i -pe 's/x/y/' ./a.py`.
+- Of a script that a command in the background may have run, `for f in *.py; do python $f; done`, the question
+  said "it is in the background" long after that had ended, and no answer settled the script.
 
 Decision. What is known of a run belongs to one text of one script: a file, and what it held.
 - **Order.** `RecipeCursor` goes through the commands of a line, and the calls of an answer, in their order.
   A run counts for the text that the script had then. A script's file is its folder and its name, and
-  `shell.steps()` now says in which folder each command runs, as far as each `cd` before it surely ran.
+  `shell.steps()` now says in which folder each command runs, as far as each `cd` before it surely ran. A `cd`
+  is taken to work, unless its folder is not there and the output says so: `cd: sub: No such file or directory`.
+  Then what stands behind it ran where the shell was. Where nobody can tell, the gate looks for a script that a
+  command writes in each folder that the command may have been in.
 - **The files decide.** After each answer's calls, and when a background command has ended, the gate
   compares the scripts with their files. It reads them and changes nothing. The same text is no change,
   whatever wrote it. Another text needs a run of its own, also when no command names the change. A
@@ -30085,7 +30091,13 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   the run of another file with the script's text counts for the script, and so does that of a script from before
   the turn for its copy and its new name. If nobody saw how any of its runs ended, the model is asked. So it is
   about a script that is written again as it was behind such a run.
-- **A script that is not there** holds no turn, unless its last run is known to have failed.
+- **A script that is not there** holds no turn, unless a run of it failed and none since shows that it works.
+  The same text in another place, or what came of it there, answers for it: `cp a.py old.py`, and `rm old.py`
+  once `a.py` is mended. A copy that a failed command never came to make is no script, and nor is one that is in
+  none of the folders that the command may have been in, if the gate knows them all.
+- **In the background** a command proves nothing until it has ended. Then the gate looks for what it wrote, and
+  the question says how it ended, also of a script that it only may have run. A program that was not found
+  there has run nothing.
 - **A green suite** covers what was written before it ran and is still there as it was then.
 - **A shell script** is read when it runs, whatever it is called and however a shell gets it: `bash go`,
   `. ./env`, `bash < go`, `cat go | bash`. What it runs counts as if it stood in the command. That holds for a
@@ -30095,7 +30107,7 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   own ending if that is the ending of one of the runs, whichever it was: `python9 a.py || python a.py`. Neither
   tells anything behind a program that ends well whatever happened, `coproc`, `find -exec` and `script`, or
   that loses what `sys.exit` is given, `python -m cProfile`. An uncaught error at the end of the output is a
-  failure of the script that it names, or of this one if nothing behind it can end like that. One further up
+  failure of the script that it names, or of this one if no other command can end like that. One further up
   leaves a doubt if something else printed behind it, else the script went on from it. If nothing says how a
   run ended, it counts where ADR-0455 counted it: for a script that the command itself names,
   `python a.py | tail`. A command in front of it, `chmod +x a.sh && ./a.sh || true`, has to be one that says
@@ -30150,7 +30162,11 @@ Not done.
   `sed -i` that changes nothing. If the turn has not run that script, the harness does, as before.
 - A green suite speaks for all or for none: also for a test file that it did not run, and for no script any more
   once another one is written. The harness then runs each that has no run of its own, as before.
-- Of a folder that nobody can know (`cd "$X"`), the gate goes by the names, as it did everywhere.
+- Of a folder that nobody can know (`cd "$X"`), the gate goes by the names, as it did everywhere. About a script
+  that is written there and has the name of another one, the model is asked.
+- A `cd` that fails without a word (`2> /dev/null`), or in a script that a command runs, is taken to have worked.
+  About what ran behind it the model is asked, and so it is about a run in the background behind any `cd` that
+  failed.
 - A change that no command names is not noticed where the same answer writes the script as well. Nor is one
   background command that writes what another one is running.
 

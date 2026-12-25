@@ -868,7 +868,16 @@ def test_a_script_is_found_through_a_link(turn: _Turn, path: str, run: str) -> N
 _SOMEWHERE = ["mkdir -p sub; test -d sub && cd sub; ", "mkdir -p sub; X=sub; cd $X; "]
 
 
-@pytest.mark.parametrize("line", ["mkdir -p sub && cd sub && {}", _SOMEWHERE[0] + "{}"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "mkdir -p sub && cd sub && {}",
+        _SOMEWHERE[0] + "{}",
+        "mkdir sub; cd nosuch || cd sub\n{}",
+        "mkdir sub; cd nosuch 2> /dev/null; cd sub\n{}",
+        "mkdir sub; cd sub && cat nosuch\n{}",
+    ],
+)
 @pytest.mark.parametrize("behind", ["", "touch ../a.py"])
 def test_a_script_written_in_another_folder_is_run_there(
     turn: _Turn, line: str, behind: str
@@ -883,6 +892,69 @@ def test_a_script_written_in_another_folder_is_run_there(
 def test_a_script_written_nobody_knows_where_gets_its_run(turn: _Turn, to: str, run: str) -> None:
     write = turn.sh(to + turn.here("a.py", turn.good()))
     assert turn.play(write, turn.sh(run.replace("{}", to))) == ("completed", "a")
+
+
+@pytest.mark.parametrize("line", [_SOMEWHERE[0] + "{}", "mkdir sub; cd nosuch || cd sub\n{}"])
+def test_so_is_one_that_the_background_wrote_there(turn: _Turn, line: str) -> None:
+    first = turn.write("a.py", turn.good("r")), turn.sh("python a.py")
+    second = line.replace("{}", turn.here("a.py", turn.good()))
+    assert turn.play(*first, turn.sh(second, run_in_background=True)) == ("completed", "ra")
+
+
+@pytest.mark.parametrize("behind", [False, True], ids=["awaited", "in the background"])
+@pytest.mark.parametrize(
+    ("line", "ends", "ran"),
+    [
+        ("{}", "recipe_stalled", "r"),  # the other one is not run a second time in its place
+        ("{}python a.py", "completed", "ra"),
+        ("X=.; cd $X; {}", "completed", "ra"),
+        ("X=.; cd $X; echo '# more' >> a.py", "completed", "rr"),
+    ],
+)
+def test_a_script_of_the_same_name_that_is_nobody_knows_where_is_another_one(
+    turn: _Turn, line: str, ends: str, ran: str, behind: bool
+) -> None:
+    first = turn.write("a.py", turn.good("r")), turn.sh("python a.py")
+    line = line if "X=" in line else _SOMEWHERE[1] + line
+    second = turn.sh(line.replace("{}", turn.here("a.py", turn.good())), run_in_background=behind)
+    assert turn.play(*first, second) == (ends, ran)
+
+
+@pytest.mark.parametrize("behind", [False, True], ids=["awaited", "in the background"])
+def test_a_run_nobody_knows_where_that_failed_is_not_run_again(turn: _Turn, behind: bool) -> None:
+    line = _SOMEWHERE[1] + turn.here("a.py", turn.quiet()) + "python a.py"
+    assert turn.play(turn.sh(line, run_in_background=behind)) == ("recipe_stalled", "a")
+
+
+@pytest.mark.parametrize("behind", [False, True], ids=["awaited", "in the background"])
+@pytest.mark.parametrize(("text", "reason"), [("good", "completed"), ("quiet", "recipe_stalled")])
+@pytest.mark.parametrize(
+    "front",
+    [
+        "cd nosuch\n",
+        "cd nosuch && ls\n",
+        "cd nosuch || true\n",
+        "cd sub && cd ../nosuch; cd .. && ls\n",
+        "mkdir sub && cd sub\n",  # it is there, so `mkdir` fails
+        "cat nosuch && cd sub\n",
+    ],
+)
+def test_a_script_written_behind_a_cd_that_failed_is_held_where_it_is(
+    turn: _Turn, front: str, text: str, reason: str, behind: bool
+) -> None:
+    turn.old("sub/old.txt", "")
+    write = front + turn.here("a.py", getattr(turn, text)())
+    assert turn.play(turn.sh(write, run_in_background=behind)) == (reason, "a")
+    turn.log.unlink()
+    both = turn.sh(write + "python a.py", run_in_background=behind)
+    assert turn.play(both) == (reason, "a")  # not run a second time
+
+
+def test_a_run_behind_a_cd_that_failed_is_known(turn: _Turn) -> None:
+    write = turn.write("a.py", turn.good() + "import os\nos.mkdir('made')\n")
+    run = turn.sh("cd nosuch && cp b.py a.py\npython a.py")
+    assert turn.play(write, run, write) == ("completed", "a")
+    assert not turn.asked
 
 
 def test_an_old_file_is_not_run_in_its_place(turn: _Turn) -> None:
@@ -1680,6 +1752,172 @@ def test_a_background_command_ends_with_one_of_its_runs_too(
     assert cursor.unrun_target() is None
 
 
+@pytest.mark.parametrize(("code", "settled"), [(0, True), (2, False)])
+@pytest.mark.parametrize(
+    "line", ["for f in a*.py; do python3 $f; done", "F=a; python3 $F.py", "cd no\npython3 a.py"]
+)
+def test_the_question_tells_how_a_command_in_the_background_ended_that_may_have_run_it(
+    tmp_path: Path, line: str, code: int, settled: bool
+) -> None:
+    cursor = RecipeCursor(
+        enabled=True, workspace_root=tmp_path, background_run=lambda _: ("completed", code, "")
+    )
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "tee a.py")
+    _observe(cursor, line, background=True, task_id="t", exit_code=None)
+    assert cursor.needs_verification() and cursor.unrun_target() is None
+    assert f"`{line}`, and it ended with exit code {code}" in cursor.nudge()
+    cursor.take_answer("a.py worked: yes, it prints nothing")
+    assert cursor.needs_verification() is not settled
+
+
+@pytest.mark.parametrize("bad", ["loud", "quiet"])
+@pytest.mark.parametrize("kept", ["cp a.py old.py", "cat a.py > old.py", "mv a.py old.py"])
+@pytest.mark.parametrize("when", ["before", "behind"])
+def test_a_removed_backup_of_what_failed_holds_no_turn(
+    turn: _Turn, bad: str, kept: str, when: str
+) -> None:
+    """The script in its old place answers for the text: it was mended, and it has run."""
+    mended = [turn.write("a.py", turn.good("b")), turn.sh("python a.py")]
+    removed = [turn.sh("rm old.py")]
+    reason, ran = turn.play(
+        turn.write("a.py", getattr(turn, bad)()),
+        turn.sh("python a.py"),
+        turn.sh(kept),
+        *(removed + mended if when == "before" else mended + removed),
+    )
+    assert (reason, ran, turn.asked) == ("completed", "ab", [])
+
+
+@pytest.mark.parametrize("kept", ["mv a.py old.py", "cp a.py old.py; rm a.py"])
+def test_but_nobody_gets_rid_of_a_failure_by_removing_the_script(turn: _Turn, kept: str) -> None:
+    reason, ran = turn.play(
+        turn.write("a.py", turn.loud()),
+        turn.sh("python a.py"),
+        turn.sh(kept),
+        turn.sh("rm old.py"),
+    )
+    assert (reason, ran) == ("recipe_stalled", "a")
+
+
+@pytest.mark.parametrize("awaited", [True, False])
+@pytest.mark.parametrize(
+    "line", ["cp a.py b.py", "mv a.py b.py", "install a.py b.py", "cp a.py out/"]
+)
+def test_a_copy_that_was_never_made_holds_no_turn(turn: _Turn, line: str, awaited: bool) -> None:
+    """The run in front of it fails."""
+    reason, ran = turn.play(
+        turn.write("a.py", turn.loud()),
+        turn.sh(f"mkdir -p out; python a.py && {line}", run_in_background=not awaited),
+        *([] if awaited else [turn.sh("sleep .6")]),
+        turn.write("a.py", turn.good("b")),
+        turn.sh("python a.py"),
+    )
+    assert (reason, ran, turn.asked) == ("completed", "ab", [])
+
+
+@pytest.mark.parametrize("awaited", [True, False])
+@pytest.mark.parametrize(
+    "front",
+    ["test -d nosuch && cd nosuch", "cd nosuch || cd sub", "if [ -d nosuch ]; then cd nosuch; fi"],
+)
+def test_a_script_that_a_command_wrote_nowhere_holds_no_turn(
+    turn: _Turn, front: str, awaited: bool
+) -> None:
+    """Nobody can tell which of these folders it was. The file is in none of them."""
+    (turn.root / "sub").mkdir()
+    line = f"{front}; cp missing.py b.py; true"
+    reason, _ = turn.play(
+        turn.sh(line, run_in_background=not awaited),
+        *([] if awaited else [turn.sh("sleep .6")]),
+    )
+    assert (reason, turn.asked) == ("completed", [])
+
+
+def test_a_missing_script_is_not_the_one_that_was_there_before(turn: _Turn) -> None:
+    """It was not moved there: what is there now was there before the command."""
+    turn.old("old.py", turn.good("d"))
+    reason, ran = turn.play(turn.sh("mv old.py d.py"), turn.sh("python a.py && mv a.py d.py"))
+    assert (reason, ran, turn.asked) == ("completed", "d", [])
+
+
+_IN_DOUBT = "F=a; python3 $F.py"
+
+
+def test_a_server_that_the_model_stopped_is_no_failure(tmp_path: Path) -> None:
+    cursor = RecipeCursor(
+        enabled=True, workspace_root=tmp_path, background_run=lambda _: ("killed", 143, "")
+    )
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "tee a.py")
+    _observe(cursor, _IN_DOUBT, background=True, task_id="t", exit_code=None)
+    assert cursor.needs_verification()
+    _observe(cursor, _IN_DOUBT)
+    assert cursor.needs_verification() and "worked: yes" in cursor.nudge()
+    cursor.take_answer("a.py worked: yes, it prints nothing")
+    assert not cursor.needs_verification()
+
+
+@pytest.mark.parametrize(
+    ("commands", "told"),
+    [
+        (["nosuch9 a.py &"], None),
+        (["nosuch9 a.py &", "nosuch9 a.py &", "nosuch9 a.py &"], None),
+        (["nosuch9 a.py &", _IN_DOUBT], _IN_DOUBT),
+        (["nosuch9 a.py &", f"{_IN_DOUBT} &", "nosuch9 a.py &"], _IN_DOUBT),
+        ([_IN_DOUBT, "nosuch9 a.py &", "nosuch9 a.py &"], _IN_DOUBT),
+        (["python3 a.py | nosuch9 a.py &"], "python3 a.py | nosuch9 a.py"),
+    ],
+)
+def test_what_never_started_in_the_background_is_no_run_and_hides_none(
+    tmp_path: Path, commands: list[str], told: str | None
+) -> None:
+    says = "bash: line 1: nosuch9: command not found\n"
+    ends = [("completed", 127 if "nosuch9" in line else 0, says) for line in commands]
+    cursor = RecipeCursor(
+        enabled=True, workspace_root=tmp_path, background_run=lambda task: ends[int(task)]
+    )
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "tee a.py")
+    for i, line in enumerate(commands):
+        behind = line.endswith(" &")
+        more: dict[str, Any] = {"background": True, "task_id": str(i), "exit_code": None}
+        _observe(cursor, line.removesuffix(" &"), **(more if behind else {}))
+    assert cursor.needs_verification()
+    assert (cursor.unrun_target() is None) is (told is not None)
+    if told is not None:
+        assert f"`{told}`, and it ended with exit code " in cursor.nudge()
+
+
+def test_the_question_names_the_last_command_and_not_the_one_that_ended_last(
+    tmp_path: Path,
+) -> None:
+    cursor = RecipeCursor(
+        enabled=True, workspace_root=tmp_path, background_run=lambda _: ("completed", 2, "")
+    )
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "tee a.py")
+    _observe(cursor, "sleep 1; python3 a.py", background=True, task_id="t", exit_code=None)
+    _observe(cursor, _IN_DOUBT)
+    assert cursor.needs_verification() and cursor.unrun_target() is None
+    message = cursor.nudge()
+    assert f"`{_IN_DOUBT}`, and it ended with exit code 0" in message
+    assert "worked: yes" not in message  # the other run of it failed
+
+
+@pytest.mark.parametrize("line", ["nosuch9 a.sh; true", "ls a.sh | xargs bash"])
+def test_a_failure_stays_when_the_script_is_removed_behind_a_run_that_shows_nothing(
+    cursor: RecipeCursor, tmp_path: Path, line: str
+) -> None:
+    (tmp_path / "a.sh").write_text("true\n", encoding="utf-8")
+    _observe(cursor, "tee a.sh")
+    _observe(cursor, "bash a.sh", exit_code=2)
+    _observe(cursor, line)
+    (tmp_path / "a.sh").unlink()
+    _observe(cursor, "rm a.sh")
+    assert cursor.needs_verification() and cursor.unrun_target() is None
+
+
 @pytest.mark.parametrize(
     ("command", "counts"),
     [
@@ -1737,7 +1975,8 @@ def test_an_old_script_that_git_wrote_anew_has_run(
         ("./a.sh | tail -3; python3 b.py | cat", "/work/a.sh", True),
         ("./a.sh | tail -3; python3 b.py | cat", "ba.sh", False),
         ("./a.sh | tail -3; rm b.py; ls | cat", "<stdin>", True),  # who else can end like that?
-        ("python3 b.py; ./a.sh | tail -3", "<stdin>", True),
+        ("python3 b.py; ./a.sh | tail -3", "<stdin>", False),  # if this one printed nothing
+        ("rm b.py; ./a.sh | tail -3", "<stdin>", True),
         ("! ./a.sh", "a.sh", True),
     ],
 )
@@ -1751,6 +1990,26 @@ def test_the_error_at_the_end_is_that_of_the_script_that_it_names(
     assert cursor.needs_verification() and cursor.unrun_target() is None
     cursor.nudge()
     cursor.take_answer("a.sh worked: yes, it printed what it should")
+    assert cursor.needs_verification() is failed
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "failed"),
+    [
+        ("cd sub\n./a.sh | tail -3", "bash: line 1: cd: sub: No such file or directory\n", False),
+        ("cd My Files; ./a.sh || true", "bash: line 1: cd: too many arguments\n", False),
+        ("cd sub; ./a.sh || true", "./a.sh: line 3: cd: sub: No such file or directory\n", True),
+    ],
+)
+def test_what_the_shell_says_of_a_command_in_front_is_no_error_of_the_script(
+    cursor: RecipeCursor, tmp_path: Path, command: str, output: str, failed: bool
+) -> None:
+    (tmp_path / "a.sh").write_text("true\n", encoding="utf-8")
+    _observe(cursor, "tee a.sh")
+    _observe(cursor, command, output)
+    assert cursor.needs_verification() and cursor.unrun_target() is None
+    cursor.nudge()
+    cursor.take_answer("a.sh worked: yes, it prints nothing")
     assert cursor.needs_verification() is failed
 
 

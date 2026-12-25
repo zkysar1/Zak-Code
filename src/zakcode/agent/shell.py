@@ -19,7 +19,7 @@ import posixpath
 import re
 import shlex
 from collections import deque
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import Literal, NamedTuple
 
 #: What an exit status of 0 for the whole line says of one of its commands.
@@ -133,11 +133,11 @@ _POWERSHELL_VALUES = re.compile(r"-(?:config|cus|e|if|inp|o|psc|set|w)\w*|-versi
 #: Behind these the shell runs nothing more.
 _EXITS = ("exec", "exit", "return")
 #: These change the folder.
-_CDS = ("cd", "popd", "pushd", "set-location")
+CDS = ("cd", "popd", "pushd", "set-location")
 #: These programs print why they fail, if they do, behind their own name. So does the shell for its
 #: own commands.
 SAY_WHY = ("cat", "chmod", "cp", "ln", "ls", "mkdir", "mv", "rm", "touch")
-_SAY_WHY = frozenset({*SAY_WHY, *_CDS, ":", "echo", "export", "set", "true"})
+_SAY_WHY = frozenset({*SAY_WHY, *CDS, ":", "echo", "export", "set", "true"})
 
 
 #: What means nothing to :func:`_past`: most of a long word, such as a picture's.
@@ -238,8 +238,13 @@ def without_texts(command: str) -> str:
     return command
 
 
-def steps(command: str, folder: str | None = "") -> list[Step]:
+def steps(
+    command: str, folder: str | None = "", failed: Callable[[Step], bool] | None = None
+) -> list[Step]:
     """The commands that ``command`` is made of, in order. The shell starts in ``folder``.
+
+    A ``cd`` is taken to work, unless who saw how the command went knows of a step that it
+    ``failed``: then what comes behind the ``&&`` runs where the shell was.
 
     One that cannot be read, for an unfinished quote say, is split at each operator, and none of
     its commands is proven.
@@ -248,7 +253,7 @@ def steps(command: str, folder: str | None = "") -> list[Step]:
         pieces = [(kind, command[start:end]) for kind, start, end in _pieces(command)]
         texts = iter([text for kind, text in pieces if kind == "text"])  # as they were opened
         pending = _Pieces()
-        pending.folder, pending.functions = folder, {}
+        pending.folder, pending.functions, pending.failed = folder, {}, failed
         for kind, text in pieces:
             if kind == "opened":
                 given = next(texts, "")
@@ -282,8 +287,20 @@ class _Pieces(deque[tuple[str, str]]):
     is by then, with the functions that it has."""
 
     folder: str | None = ""
+    failed: Callable[[Step], bool] | None = None
     functions: dict[str, list[Step]]
     room = MOST_ADDED
+
+    def saw(self, found: list[Step]) -> tuple[bool, bool]:
+        """Whether it could be seen if one of ``found`` had failed, and nobody saw it, and whether
+        they are a ``cd`` of which somebody did."""
+        shows = [_says_why(step) for step in found]
+        failed = [
+            self.failed is not None and shown and self.failed(step)
+            for step, shown in zip(found, shows, strict=True)
+        ]
+        cd = len(found) == 1 and _name(found[0].words[0]) in CDS
+        return all(shows) and not any(failed), cd and failed[0]
 
 
 def _fails(step: Step) -> bool:
@@ -376,7 +393,7 @@ def _until(pending: _Pieces, closing: tuple[str, str] | None) -> list[Step]:
     while pending and pending[0][0] not in ("operator", "word"):  # `{ a; b; } > file`
         kind, text = pending.popleft()
         if kind == "filled":
-            found = _open(_filled_in(text, pending.folder)) + found
+            found = _open(_filled_in(text, pending)) + found
         elif kind == "script":
             found = [step if step.reads else step._replace(reads=text) for step in found]
         elif kind == "output":
@@ -440,18 +457,24 @@ def _and_or(pending: _Pieces) -> tuple[bool, list[Step]]:
     nobody knows which side it was, unless one cannot end with 0: ``a || exit 1``, ``false || b``.
 
     Behind ``a && cd b`` the shell is in ``b`` as long as ``&&`` follows, then nobody knows. Nor
-    does anybody behind ``{ cd b; c; } ||``."""
+    does anybody behind ``{ cd b; c; } ||``. If the ``cd`` is known to have failed, what follows
+    ``&&`` never ran, and what comes later runs where the shell was."""
     group = pending[0] == ("word", "{")  # it may end with such a list: `{ a; b && c; }`
     start = pending.folder  # of the last pipe
     found = last = _pipe(pending)
     one = bool(found) and not group
-    lost, sure = False, all(map(_says_why, found))
+    lost = False
+    sure, failed = pending.saw(found)
+    stays = [start] if failed else []  # where the shell is then, in place of the `cd`'s folder
     while _next_is(pending, "&&", "||"):
         one = False
         found = _untold(found)
         either = pending.popleft()[1] == "||"
         left = pending.folder
-        if lost or (left != start and len(last) > 1):
+        if either and stays:
+            left = start = stays.pop()
+            lost, sure = False, True
+        elif lost or (left != start and len(last) > 1):
             start = None
         start = pending.folder = start if either else left  # `cd a || b`: it is not in `a`
         other = last = _pipe(pending)
@@ -464,9 +487,12 @@ def _and_or(pending: _Pieces) -> tuple[bool, list[Step]]:
             found = _now(found, "told" if _echoed(other) else "hidden")
             pending.folder = left if left == pending.folder else None
         found += other if needed else _open(other, "else")
-        sure = sure and all(map(_says_why, other))
-    if lost:
-        pending.folder = None
+        worked, failed = pending.saw(other)
+        sure = sure and worked
+        if failed and not stays:
+            stays = [start]
+    if stays or lost:
+        pending.folder = stays[0] if stays else None
     return one, found
 
 
@@ -482,6 +508,7 @@ def _pipe(pending: _Pieces) -> list[Step]:
         pending.popleft()
         pending.folder = folder  # each stage is a shell of its own
         given, found = stages[-1], _command(pending)
+        pending.folder = folder
         if len(given) == len(found) == 1:
             (program, *files), words = given[0].words, found[0].words
             shell, text = _runs_what_it_reads(words), printed(given[0])
@@ -489,11 +516,10 @@ def _pipe(pending: _Pieces) -> list[Step]:
             if text:  # as in `python <<E`
                 found = [found[0]._replace(reads=text)]
             if shell and text:
-                found += _ending_in(_run_by_reading(words, text, folder), found[0].ends_in)
+                found += _ending_in(_run_by_reading(words, text, pending), found[0].ends_in)
             elif one_file and (shell or _name(words[0]) in _READERS):  # as in `bash < a.sh`
                 found = [found[0]._replace(words=_fed(words, files))]
         stages.append(found)
-        pending.folder = folder
     whole = stages[-1]
     into: tuple[tuple[str, ...], ...] = ()
     places: list[str] = []
@@ -536,7 +562,7 @@ def _command(pending: _Pieces) -> list[Step]:
         if kind != "operator":
             if kind != "filled":
                 given[kind].append(_bare(text))
-            filled.append(_filled_in(text, pending.folder))
+            filled.append(_filled_in(text, pending))
             continue
         _until(pending, ("operator", ")"))
         if pending and pending[0] == ("word", "{"):  # `f() { ...; }`
@@ -556,20 +582,21 @@ def _command(pending: _Pieces) -> list[Step]:
         return _open(inner) + _writing(call, writes)
     script = "".join(given["script"][-1:])
     if words[1:] and _name(words[0]) in _POWERSHELLS:
-        found = _writing(_run_by_powershell(words[1:], pending.folder), writes)
-        return [*_open(inner), *found, *_open(steps(script, pending.folder))]
+        found = _writing(_run_by_powershell(words[1:], pending), writes)
+        return [*_open(inner), *found, *_open(steps(script, pending.folder, pending.failed))]
     if _name(words[0]) in SHELLS:
         for i, option in enumerate(words[:-1]):
             if re.fullmatch(r"-\w*c", option):  # `bash -lc "a; b"`
                 line = _with_arguments(words[i + 1], words[i + 3 :])  # `bash -c 'a $1' name b`
-                found = run_by_a_shell(words[: i + 1], line, pending.folder)
+                shell = words[: i + 1]
+                found = run_by_a_shell(shell, line, pending.folder, failed=pending.failed)
                 return _open(inner) + _writing(found, writes)
     words = _fed(words, given["input"])
     found = [Step(words, "proven", pending.folder, (), script)]
     if script and _runs_what_it_reads(words):
-        found += _run_by_reading(words, script, pending.folder)
+        found += _run_by_reading(words, script, pending)
     found = _open(inner) + _writing(found, writes)
-    if _name(words[0]) in _CDS:
+    if _name(words[0]) in CDS:
         pending.folder = _behind_a_cd(pending.folder, words[1:])
     return found
 
@@ -588,17 +615,18 @@ def _fed(words: list[str], files: list[str]) -> list[str]:
     return words + files
 
 
-def _run_by_reading(words: list[str], text: str, folder: str | None) -> list[Step]:
+def _run_by_reading(words: list[str], text: str, pending: _Pieces) -> list[Step]:
     """The commands of ``text``, which the shell ``words`` reads. PowerShell may do so or not."""
     status: Status = "open" if _name(words[0]) in _POWERSHELLS else "proven"
     text = _with_arguments(text, _arguments(words))
-    return inside(run_by_a_shell(words, text, folder, status))
+    return inside(run_by_a_shell(words, text, pending.folder, status, pending.failed))
 
 
-def _filled_in(word: str, folder: str | None) -> list[Step]:
+def _filled_in(word: str, pending: _Pieces) -> list[Step]:
     """The commands whose output stands in ``word``. ``x=$(a)`` gives it a name."""
     name = re.match(r"(\w+)=", word)
-    found = _in_turn(inside(steps(line, folder)) for line in _substituted(word))
+    lines = (steps(line, pending.folder, pending.failed) for line in _substituted(word))
+    found = _in_turn(map(inside, lines))
     return _ending_in(found, [f"${name[1]}"]) if name else found
 
 
@@ -620,7 +648,7 @@ def _substituted(word: str) -> Iterator[str]:
 
 def folder_behind(step: Step) -> str | None:
     """Where the shell is behind ``step``, if that worked: a ``cd`` may lead it elsewhere."""
-    if _name(step.words[0]) not in _CDS:
+    if _name(step.words[0]) not in CDS:
         return step.folder
     return _behind_a_cd(step.folder, step.words[1:])
 
@@ -640,11 +668,16 @@ def _behind_a_cd(folder: str | None, words: list[str]) -> str | None:
 
 
 def run_by_a_shell(
-    words: list[str], line: str, folder: str | None = "", status: Status = "proven"
+    words: list[str],
+    line: str,
+    folder: str | None = "",
+    status: Status = "proven",
+    failed: Callable[[Step], bool] | None = None,
 ) -> list[Step]:
     """The commands of ``line``, which the shell ``words`` runs: ``bash -e`` as if by ``set -e``.
-    ``status`` is what is known of how that shell itself ended."""
-    found = steps("set -e\n" + line, folder)[1:] if _stops(words) else steps(line, folder)
+    ``status`` is what is known of how that shell itself ended. For ``failed`` see :func:`steps`."""
+    first = "set -e\n" if _stops(words) else ""
+    found = steps(first + line, folder, failed)[len(first) and 1 :]
     return _open(found) if status in ("else", "open") else _now(found, status)
 
 
@@ -696,12 +729,12 @@ def _with_arguments(text: str, given: list[str]) -> str:
     return _ARGUMENTS.sub(words, text)
 
 
-def _run_by_powershell(words: list[str], folder: str | None) -> list[Step]:
+def _run_by_powershell(words: list[str], pending: _Pieces) -> list[Step]:
     """All that follows the options is one line, with or without ``-Command`` or ``-File``."""
     at = 0
     while at < len(words) and words[at].startswith("-"):
         at += 2 if _POWERSHELL_VALUES.fullmatch(words[at].lower()) else 1
-    return steps(" ".join(words[at:]), folder)
+    return steps(" ".join(words[at:]), pending.folder, pending.failed)
 
 
 def _stops(words: list[str]) -> bool:
@@ -737,7 +770,7 @@ def _compound(pending: _Pieces) -> list[Step]:
     while opening in ("case", "for", "select") and pending and pending[0][0] == "word":
         if pending[0] in _ENDS:
             break
-        through += _open(_filled_in(pending.popleft()[1], folder))
+        through += _open(_filled_in(pending.popleft()[1], pending))
     found = _until(pending, ("word", _COMPOUNDS[opening]))
     if opening == "{":
         return found

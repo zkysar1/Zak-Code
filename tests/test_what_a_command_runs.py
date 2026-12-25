@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +36,7 @@ from zakcode.agent.recipe import (
     _suite_run_is_green,
     _suite_run_is_scoped,
 )
-from zakcode.agent.shell import MOST_ADDED, Step, steps, without_texts
+from zakcode.agent.shell import MOST_ADDED, Step, folder_behind, steps, without_texts
 from zakcode.background import output_tail
 from zakcode.config import Settings
 from zakcode.events import AgentDone
@@ -392,25 +393,64 @@ def test_a_command_runs_where_each_cd_before_it_leads(line: str, folders: list[s
     assert [step.folder for step in steps(line) if step.words == ["t"]] == folders
 
 
+@pytest.mark.parametrize(
+    ("line", "folders"),
+    [
+        ("cd no; t", [""]),
+        ("cd no && t; t", ["no", ""]),  # it never ran
+        ("cd no && cd a && t || t; t", ["no/a", "", ""]),
+        ("cd a && cd no; t", ["a"]),
+        ("t && cd no; t", ["", ""]),
+        ("t && cd a && cd no; t", ["", "a"]),  # else it had not come to that
+        ("cd no || cd a; t", [None]),
+        ("cd no || ls && cd a; t", ["a"]),
+        ("cd no || t && cd a; t", ["", None]),
+        ("ls no && cd a; t", [None]),
+        ("ls a && cd a; t", ["a"]),
+        ("ls no | cat && cd a; t", [None]),
+        ("bash -c 'cd no; t'; (cd no; t) | t", ["", "", ""]),
+        ("t $(cd no; t); for x in $(cd no; t); do t; done", [""] * 4),
+        ("cat <<E\n$(cd no; t)\nE", [""]),
+        ("bash <<E\ncd no\nt\nE\necho 'cd no; t' | bash; pwsh -Command cd no; t", [""] * 3),
+    ],
+)
+def test_behind_a_cd_that_is_known_to_have_failed_the_shell_is_where_it_was(
+    line: str, folders: list[str | None]
+) -> None:
+    found = steps(line, failed=lambda step: step.words[-1] == "no")
+    assert [step.folder for step in found if step.words[0] == "t"] == folders
+
+
 class _Walks(_Lines):
-    """Such lines that change the folder as well. Each folder that they name is there."""
+    """Such lines that change the folder as well, to one that is there or in ``others``."""
+
+    def __init__(self, seed: int, others: Sequence[str]) -> None:
+        super().__init__(seed)
+        self.folders = ["a", "b", "./a", "a/b", ".", "a/..", '"b"', "b/", "~/a", "~", *others]
 
     def _simple(self) -> str:
         if self.random.random() < 0.55:
             return super()._simple()
-        folder = self.random.choice(["a", "b", "./a", "a/b", ".", "a/..", '"b"', "b/", "~/a", "~"])
+        folder = self.random.choice(self.folders)
         return self.random.choice([f"cd {folder}"] * 4 + ["pushd a > log", "mkdir -p a", "true"])
 
 
 @posix
+@pytest.mark.parametrize("others", [[], ["x", "x/a", "a/x", "../x", "~/x", "x", "x"]])
 def test_no_command_runs_elsewhere_than_the_reader_says(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, others: list[str]
 ) -> None:
-    """80 lines with every way their commands can end. None is no answer, so never a wrong one."""
+    """80 lines with every way their commands can end. None is no answer, so never a wrong one. The
+    reader is told of each ``cd`` to one of the ``others`` that it failed."""
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for folder in itertools.product("ab", repeat=6):
         tmp_path.joinpath("home", *folder).mkdir(parents=True, exist_ok=True)
-    lines = [_Walks(seed).line() for seed in range(80)]
+
+    def failed(step: Step) -> bool:
+        to = folder_behind(step)
+        return to is not None and "x" in to.split("/") and to != step.folder
+
+    lines = [_Walks(seed, others).line() for seed in range(80)]
     script = ['r() { echo "$1 $PWD" >> "$LOG"; eval "return \\$S$1"; }']
     script += [f"t{i}() {{ r {i}; }}" for i in range(1, 5)]
     script += ["export LOG S1 S2 S3 S4; export -f r t1 t2 t3 t4"]
@@ -429,7 +469,8 @@ def test_no_command_runs_elsewhere_than_the_reader_says(
     for number, log in plays:
         ran = [line.split(" ", 1) for line in log.read_text().splitlines()] if log.exists() else []
         for name, where in ran:
-            folders = {s.folder for s in steps(lines[number]) if s.words[0] == f"t{name}"}
+            found = steps(lines[number], failed=failed)
+            folders = {step.folder for step in found if step.words[0] == f"t{name}"}
             there = {os.path.normpath(os.path.join(home, f)) for f in folders if f is not None}
             seen, said = seen + 1, said + (None not in folders)
             assert None in folders or where in there, lines[number]
@@ -918,9 +959,9 @@ def test_a_driver_may_start_a_module_of_a_package(script: str, module: str, tmp_
 def test_substitutions_deep_in_each_other_are_not_all_read(monkeypatch: pytest.MonkeyPatch) -> None:
     read = []
 
-    def counted(command: str, folder: str | None = "") -> list[Step]:
+    def counted(command: str, *more: Any, **others: Any) -> list[Step]:
         read.append(command)
-        return steps(command, folder)
+        return steps(command, *more, **others)
 
     monkeypatch.setattr(recipe, "steps", counted)
     writes = "cat > go <<E\n{}\nE\n. ./go"
