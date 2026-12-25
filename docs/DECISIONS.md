@@ -30083,7 +30083,9 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   because the shell may not have got that far: `[ -f a.py ] || cat > a.py`, `cp -n a.py old.py`.
 - **What git puts there.** A text that the turn had there before comes back with all that is known of it:
   `git stash pop`, `git checkout`, `git merge`. What ran or was tested in between says nothing of it. Any other
-  text that these bring leaves what is known of the script as it was, for the turn did not write it. A patch
+  text that these bring leaves what is known of the script as it was, for the turn did not write it. That holds
+  for a copy within one command too, `cp a.py old.py; git stash`, unless another program than the script itself
+  ran behind the copy: git leaves a file alone that it does not know, and that text may be the program's. A patch
   (`git apply`) is a new text, and where an exact output is asked for, so is any that git brings.
 - **What arms the gate.** Not a script from before the turn that is only touched, or that `git mv` moves (both
   amend ADR-0140). Nor one that a command copied, moved or gave to `sed -i` before it failed, for nothing says
@@ -30208,7 +30210,7 @@ Not done.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
 background processes, each rule by itself. The rows of its longest tables, which differ in the commands only,
-go one of the two paths by turns. Of its 771 whole turns 422 fail with ADR-0455, and 419 with ADR-0460.
+go one of the two paths by turns. Of its 789 whole turns 434 fail with ADR-0455, and 431 with ADR-0460.
 `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random lines with
 every way their commands can end.
 
