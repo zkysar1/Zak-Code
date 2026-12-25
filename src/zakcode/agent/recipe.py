@@ -2131,7 +2131,6 @@ def _copy_of(script: _Script, path: str, text: str | None, born: int) -> _Script
         runs=[*script.runs],
         doubts=[*script.doubts],
         stamp=0,
-        kept=False,
     )
 
 
@@ -2328,18 +2327,17 @@ class RecipeCursor:
         if not self._kept_at:
             return []
         last = {script.path: script for script in self._past if script.born}
-        aside = [script for script in last.values() if script.kept and not script.verified_at]
-        held = {script.path for script in self._scripts}
         others = [s for s in (*self._past, *self._scripts) if s.text and not s.unseen]
         worked = {script.text for script in others if script.verified_at}
         green = [at for at, passed in self._suites.items() if passed]
         return [
             script
-            for script in reversed(aside)
-            if script not in self._alive
+            for script in reversed(last.values())
+            if script.kept
+            and not (script.verified_at or script in self._alive)
             and (script.text or script.says) not in worked
             and not any(script.born <= at < script.left_at for at in green)
-            and not (script.path in held or os.path.exists(script.path))
+            and not os.path.exists(script.path)
         ]
 
     @property
@@ -2620,7 +2618,7 @@ class RecipeCursor:
                 older.ran_at = older.surely_at = self._now
                 older.runs.append(step)
                 for script in self._aside() if older.text is None else ():
-                    if script is not older and _basename_any(script.path) == _basename_any(name):
+                    if _basename_any(script.path) == _basename_any(name):
                         script.ran_at = self._now  # as far as anybody can tell: see _look_again
                         script.doubts.append(step)
         if changer == "program" and self._put_back_at > self._started_at:
@@ -3053,7 +3051,7 @@ class RecipeCursor:
         elif source is not None and not origin:
             # `cp old.py a.py && rm old.py`, `touch old.py && mv old.py a.py`: nobody can read now
             # what ran, nor whether it is what is there.
-            places = {self._at(source, folder), None if before else place}
+            places = {self._at(source, folder), place}
             for old in self._past:
                 if old.path in places and old.text is None and not os.path.exists(old.path):
                     new.doubts, new.ran, new.ran_at = [*old.runs], old.ran, old.ran_at
@@ -3169,7 +3167,7 @@ class RecipeCursor:
                     self._share(script)
                     # What git has was not removed, and nobody may have run it yet (`_aside`).
                     kept = script.kept or self._kept_at > script.born
-                    removed = script.removed_at > script.born
+                    removed = script.removed_at > since
                     self._let_go([script], changed_at)
                     script.kept = kept and not removed
                 continue

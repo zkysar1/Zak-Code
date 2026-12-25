@@ -395,6 +395,13 @@ def test_the_run_of_a_copy_counts_for_each_script_with_its_text(turn: _Turn) -> 
         (["python old.py && mv old.py c.py && echo '# more' >> c.py"], "oo"),
         (["python old.py", "echo '# more' >> old.py && mv old.py c.py"], "oo"),
         (["python old.py && echo '# more' >> old.py && cp old.py c.py && rm old.py"], "oo"),
+        (
+            [
+                "python old.py",
+                "python -c \"open('old.py', 'a').write('#')\" && cp old.py c.py && rm old.py",
+            ],
+            "oo",
+        ),
         (["python old.py", "python -c \"open('old.py', 'a').write('#')\" && cp old.py c.py"], "oo"),
         (["python old.py && python -c \"open('old.py', 'a').write('#')\" && cp old.py c.py"], "oo"),
         (["python3.99 old.py", "cp old.py c.py"], "o"),
@@ -1056,6 +1063,23 @@ def test_a_new_script_that_nobody_ran_is_not_done_because_git_has_it(
 
 
 @one_way
+@pytest.mark.parametrize(
+    ("command", "name"),
+    [
+        ("mv n.py m.py; git stash -u", "m.py"),
+        ("mkdir d && mv n.py d/ && git stash -u", "n.py"),
+        ("mkdir d; git mv -f n.py d/m.py || mv n.py d/m.py; git stash -u", "m.py"),
+    ],
+)
+def test_nor_because_it_got_a_new_name(turn: _Turn, command: str, name: str) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    assert turn.play(turn.write("n.py", turn.good()), turn.sh(command)) == ("recipe_stalled", "")
+    assert len(turn.asked) == 1
+    assert f"Git may have {name} in its stash or on another branch" in turn.asked[0]
+
+
+@one_way
 @pytest.mark.parametrize("script", ["good", "quiet"])
 @pytest.mark.parametrize("commands", _KEPT)
 def test_nor_if_nobody_saw_how_its_run_ended(turn: _Turn, commands: list[str], script: str) -> None:
@@ -1115,25 +1139,27 @@ def test_nor_does_a_script_that_is_gone_and_that_git_never_had(turn: _Turn) -> N
 
 @one_way
 @pytest.mark.parametrize(
-    "command",
+    ("path", "command"),
     [
-        "rm a.py",
-        "touch d/n.py; rm d/n.py",
-        "touch n.txt; rm n.t*",
-        "rm d/*",
-        "rm -r d",
-        "mv a.py b.txt",
-        "git rm -q a.py",
-        "git -C d rm -q x.txt",
+        ("n.py", "rm a.py"),
+        ("n.py", "touch d/n.py; rm d/n.py"),
+        ("n.py", "touch n.txt; rm n.t*"),
+        ("n.py", "rm d/*"),
+        ("n.py", "rm -r d"),
+        ("n.py", "mv a.py b.txt"),
+        ("n.py", "git rm -q a.py"),
+        ("d/n.py", "rm d/x.txt"),
+        ("d/n.py", "git -C d rm -q x.txt"),
+        ("n.py", "git add n.py; git rm -q --cached n.py"),  # the file stays
     ],
 )
-def test_but_not_one_that_removes_another_file(turn: _Turn, command: str) -> None:
+def test_but_not_one_that_removes_another_file(turn: _Turn, path: str, command: str) -> None:
     turn.old("a.py", turn.good("o"))
     turn.old("d/x.txt", "")
     turn.commit()
-    calls = turn.write("n.py", turn.good()), turn.sh(command), turn.sh("git stash -u")
+    calls = turn.write(path, turn.good()), turn.sh(command), turn.sh("git stash -u")
     assert turn.play(*calls) == ("recipe_stalled", "")
-    assert "n.py" in turn.asked[0]
+    assert path in turn.asked[0]
 
 
 @pytest.mark.parametrize(
@@ -1200,6 +1226,46 @@ def test_a_script_that_git_has_can_be_run_where_it_is(
     assert len(turn.asked) == (ends != "completed")
 
 
+@one_way
+@pytest.mark.parametrize(
+    "command",
+    [
+        "python lib/n.py",
+        "python a.py | cat",
+        "git worktree add -q ../w o && python ../w/a.py",
+    ],
+)
+def test_a_run_of_another_file_is_none_of_it(turn: _Turn, command: str) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.old("lib/n.py", turn.good("o"))
+    turn.commit()
+    calls = turn.write("n.py", turn.good()), turn.sh(_LEFT), turn.sh(command)
+    assert turn.play(*calls) == ("recipe_stalled", "o")
+    assert "have not run it" in turn.asked[0]
+
+
+@one_way
+def test_nor_is_a_run_that_was_over_before_the_file_got_its_text(turn: _Turn) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.old("lib/n.py", turn.good("o"))
+    turn.commit()
+    calls = turn.write("n.py", turn.good()), turn.sh(_LEFT)
+    late = turn.sh("python lib/n.py && git show o:n.py > lib/n.py")
+    assert turn.play(*calls, late) == ("recipe_stalled", "o")
+
+
+@one_way
+def test_a_script_that_changed_itself_has_not_run_as_it_is_now(turn: _Turn) -> None:
+    """Nobody knows what a file held that the same command brought and ran, but for what git has."""
+    itself = "open('s.py', 'a').write('# more\\n')\n"
+    turn.old("s.py", turn.good("s") + itself)
+    turn.commit()
+    calls = turn.write("n.py", turn.good()), turn.sh(_LEFT)
+    ran = turn.sh("git worktree add -q ../w o && cd ../w && python s.py")
+    assert turn.play(*calls, ran, turn.sh("cp ../w/s.py c.py")) == ("recipe_stalled", "ss")
+    assert ["c.py" in asked for asked in turn.asked] == [False]
+
+
 def test_the_model_can_say_that_a_script_worked_which_ran_where_nobody_can_look(
     turn: _Turn,
 ) -> None:
@@ -1220,6 +1286,7 @@ def test_the_model_can_say_that_a_script_worked_which_ran_where_nobody_can_look(
         ([SUITE, _LEFT], "completed", ""),
         ([_LEFT, SUITE], "recipe_stalled", ""),
         ([SUITE + " > log.txt || true", _LEFT], "recipe_stalled", ""),
+        ([SUITE, "echo '# more' >> n.py", _LEFT], "recipe_stalled", ""),
         # The suite counts for what is there: m.py. The model is asked about n.py alone.
         ([_LEFT, "echo 'x = 1' > m.py", SUITE], "recipe_stalled", ""),
         ([_LEFT, "echo 'x = 1' > m.py"], "recipe_stalled", ""),
@@ -1230,7 +1297,7 @@ def test_a_suite_counts_for_a_new_script_only_while_it_is_there(
 ) -> None:
     turn.old("test_a.py", "def test_it():\n    pass\n")
     turn.commit()
-    calls = turn.write("n.py", turn.good()), *map(turn.sh, commands)
+    calls = turn.sh(SUITE), turn.write("n.py", turn.good()), *map(turn.sh, commands)
     assert turn.play(*calls) == (ends, ran)
     assert len(turn.asked) == (ends != "completed")
     assert all("n.py" in asked and "m.py" not in asked for asked in turn.asked)
@@ -1238,19 +1305,62 @@ def test_a_suite_counts_for_a_new_script_only_while_it_is_there(
 
 @one_way
 @pytest.mark.parametrize(
-    "commands",
+    ("commands", "ran"),
     [
-        ["cp n.py m.py && python m.py", _LEFT],
-        ["git stash -u", "git stash pop && python n.py && cp n.py m.py", "python -c '{}'"],
+        (["N", "cp n.py m.py && python m.py", _LEFT], "n"),
+        (["N", "git stash -u", "git stash pop && python n.py && cp n.py m.py", "RM"], "n"),
+        (["N git stash -u", "M"], "n"),
+        # Another text has taken its place.
+        (["N", "git stash -u", "N2"], "2"),
+        # Nobody could read its text, but the run that somebody saw was of it.
+        (["cp a.py n.py && python n.py && git stash -u"], "o"),
+        (
+            [f"cp a.py n.py && {_LEFT}", "git checkout -q o && python n.py && git checkout -q -"],
+            "o",
+        ),
     ],
 )
-def test_nobody_is_asked_about_a_text_that_has_worked(turn: _Turn, commands: list[str]) -> None:
+def test_nobody_is_asked_about_a_text_that_has_worked(
+    turn: _Turn, commands: list[str], ran: str
+) -> None:
     turn.old("a.py", turn.good("o"))
     turn.commit()
-    commands = [command.replace("{}", 'import os; os.remove("m.py")') for command in commands]
-    calls = turn.write("n.py", turn.good()), *map(turn.sh, commands)
-    assert turn.play(*calls) == ("completed", "a")
+    texts = {
+        "N2": turn.here("n.py", turn.good("2")),
+        "N": turn.here("n.py", turn.good("n")),
+        "M": turn.here("m.py", turn.good("n")),
+        "RM": "python -c 'import os; os.remove(\"m.py\")'",
+    }
+    calls = [turn.sh(re.sub(r"^(N2?|M|RM)\b", lambda m: texts[m[0]], c)) for c in commands]
+    assert turn.play(*calls) == ("completed", ran)
     assert not turn.asked
+
+
+@one_way
+def test_but_about_one_whose_run_nobody_saw_to_its_end(turn: _Turn) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    calls = (
+        turn.write("n.py", turn.good()),
+        turn.sh("git stash -u"),
+        turn.write("m.py", turn.good()),
+    )
+    assert turn.play(*calls, turn.sh("python m.py | tail -3")) == ("recipe_stalled", "a")
+    assert "Git may have n.py in its stash" in turn.asked[0]
+
+
+def test_nor_is_a_server_asked_about_that_still_runs(tmp_path: Path) -> None:
+    script = tmp_path / "a.sh"
+    script.write_text("read x\n", encoding="utf-8")
+    status = "running"
+    cursor = RecipeCursor(
+        enabled=True, workspace_root=tmp_path, background_run=lambda _: (status, None, "")
+    )
+    _observe(cursor, "tee a.sh")
+    _observe(cursor, "./a.sh", background=True, task_id="t", exit_code=None)
+    script.unlink()
+    _observe(cursor, "git stash -u")
+    assert not cursor.needs_verification()
 
 
 @pytest.mark.parametrize("ran", ["", "python a.py | cat; python b.py | cat; python c.py | cat;"])
@@ -1263,6 +1373,27 @@ def test_one_question_is_about_all_that_git_took_along(turn: _Turn, ran: str) ->
     assert len(turn.asked) == 1
     assert ("a.py, b.py and c.py may have run, but" in turn.asked[0]) == bool(ran)
     assert "Git may have a.py, b.py and c.py in its stash or on another" in turn.asked[0]
+
+
+@one_way
+def test_and_about_what_ran_with_it_and_stayed(turn: _Turn) -> None:
+    turn.old("x.txt", "")
+    turn.commit()
+    calls = turn.write("a.py", turn.good("a")), turn.write("b.py", turn.good("b"))
+    ran = turn.sh("python a.py | cat; python b.py | cat; git stash push -u b.py")
+    assert turn.play(*calls, ran) == ("recipe_stalled", "ab")
+    assert len(turn.asked) == 1
+    assert "b.py and a.py may have run, but" in turn.asked[0]
+    assert "Git may have b.py in its stash or on another branch" in turn.asked[0]
+
+
+@one_way
+def test_but_not_about_one_that_ran_and_one_that_did_not(turn: _Turn) -> None:
+    turn.old("x.txt", "")
+    turn.commit()
+    calls = turn.write("a.py", turn.good("a")), turn.write("b.py", turn.good("b"))
+    assert turn.play(*calls, turn.sh("python a.py | cat; git stash -u")) == ("recipe_stalled", "a")
+    assert ["may have run" in asked for asked in turn.asked] in ([True, False], [False, True])
 
 
 @one_way

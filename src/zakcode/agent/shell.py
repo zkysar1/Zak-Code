@@ -662,7 +662,7 @@ def _behind_a_cd(folder: str | None, words: list[str]) -> str | None:
     if not path.startswith(("/", "\\")) and not os.path.isabs(path):
         if folder is None:
             return None
-        path = posixpath.join(folder, path)
+        path = posixpath.join(folder.replace(os.sep, "/"), path)  # else `..` drops all of `C:\a\b`
     path = posixpath.normpath(path)
     return "" if path == "." else path
 
