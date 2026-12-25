@@ -350,13 +350,14 @@ def _counted_parts(statements: list[str]) -> list[str]:
 _READERS = frozenset(
     {
         *(":", "[", "[[", "ast", "awk", "bandit", "base64", "basename", "bat", "cat", "cd"),
-        *("cksum", "cmp", "column", "comm", "cut", "diff", "dir", "dirname", "dis", "du", "echo"),
+        *("cksum", "cmp", "column", "comm", "compileall", "cut", "diff", "dir", "dirname", "dis"),
+        *("du", "echo"),
         *("egrep", "exit", "export", "false", "fgrep", "file", "flake8", "fold", "gc", "gci"),
         *("git add", "git commit", "git diff", "git log", "git push", "git show", "git status"),
         *("grep", "head", "hexdump", "jq", "json.tool", "less", "ls", "mapfile", "md5sum", "more"),
         *("mypy", "nl", "od", "paste", "popd", "printf", "pushd", "pwd", "pycodestyle"),
-        *("pydocstyle", "pyflakes", "pylint", "pyright", "read", "readarray", "readlink"),
-        *("realpath", "rg", "set", "sha1sum"),
+        *("py_compile", "pydocstyle", "pyflakes", "pylint", "pyright", "read", "readarray"),
+        *("readlink", "realpath", "rg", "set", "sha1sum"),
         *("sha256sum", "shasum", "shellcheck", "sleep", "sls", "sort", "stat", "strings"),
         *("tabnanny", "tac", "tail", "test", "tokenize", "tr", "tree", "true", "type", "uniq"),
         *("wc", "which", "xxd"),
@@ -379,9 +380,8 @@ _WRITERS = frozenset(
 #: and these do not.
 _CHANGERS = frozenset(
     {
-        *("code", "compileall", "copy", "curl", "dos2unix", "gh", "git", "gzip", "move", "nano"),
-        *("patch", "py_compile", "ren", "rsync", "scp", "tar", "tsc", "unix2dos", "unzip", "vi"),
-        *("vim", "zip"),
+        *("code", "copy", "curl", "dos2unix", "gh", "git", "gzip", "move", "nano", "patch"),
+        *("ren", "rsync", "scp", "tar", "tsc", "unix2dos", "unzip", "vi", "vim", "zip"),
     }
 )
 _HANDLERS = _READERS | _FORMATTERS | _WRITERS | _CHANGERS
@@ -474,13 +474,14 @@ def _tool(words: list[str]) -> str:
 def _may_change(step: Step) -> str:
     """What may change a file here that the step does not name: a ``formatter``, also as a hook of
     ``git commit``, ``git`` by what it puts back, or any other ``program``. Or nothing does."""
-    tool = _tool(step.words)
+    tool, words = _tool(step.words), _handed_on(step.words) or step.words
     if tool in _FORMATTERS or tool == "git commit":
         return "formatter"
-    if _git_does(_handed_on(step.words) or step.words) in _PUTS_BACK:
+    if _git_does(words) in _PUTS_BACK:
         return "git"
     named = not any(_UNREAD.search(path) for path, _ in _writes(step))
-    return "" if tool in _READERS | _WRITERS and named else "program"
+    checks = _checks_only(tool, _behind_options(words[1:], tool)[0])  # `bash -n a.sh`
+    return "" if named and (checks or tool in _READERS | _WRITERS) else "program"
 
 
 def _can_start(words: list[str]) -> bool:
@@ -2045,6 +2046,8 @@ class _Script:
     #: Whether git put its text there and the turn has not seen it before. Then what is said here
     #: is what was known of the one in its place, and says nothing of a copy.
     lent: bool = False
+    #: When a program last named it behind git, and not to run it: that may have written it.
+    named_at: int = 0
     #: When it was there no more, if it is not.
     left_at: int = 0
     #: How it stood before the calls that are being observed.
@@ -2466,6 +2469,12 @@ class RecipeCursor:
             if not meant and (older := self._older_one(name, step.folder)):
                 older.ran_at = older.surely_at = self._now
                 older.runs.append(step)
+        if changer == "program" and self._put_back_at > self._started_at:
+            texts = [_read(self._at(name, step.folder) or "") for name in _run_by(step.words)[0]]
+            text = "\n".join([*step.words, step.reads, *filter(None, texts)])
+            for script in self._scripts:
+                if script.ran_at < self._now and _names_in(text, _basename_any(script.path))[0]:
+                    script.named_at = self._now
         words = _handed_on(step.words)
         for script in self._scripts if words and not _is_a_handler(_tool(words)) else ():
             # What a step prints into a file is there once the step is over: it has not run that.
@@ -3017,17 +3026,18 @@ class RecipeCursor:
             if script.text in (None, text) or formatted:
                 script.text = text
                 continue
-            new = _Script(script.path, text, None, changed_at, renamed=script.renamed, was=script)
-            if put_back and self._known(new) is None:
+            at = max(changed_at, script.named_at)
+            new = _Script(script.path, text, None, at, renamed=script.renamed, was=script)
+            if put_back and at == changed_at and self._known(new) is None:
                 new = replace(script, text=text, says=None, lent=True)
                 self._goes_on_in(script, new)
             elif script.ran_at > (changed_at if put_back else since):
                 # It ran as well. If a program changed it, that was before the change or after it.
                 new.ran, new.ran_at, new.failed = script.ran, script.ran_at, script.failed
                 new.refuted = script.failed
-                if script.verified_at >= script.surely_at >= changed_at > since:
+                if script.verified_at >= script.surely_at >= at > since:
                     new.verified_at = script.verified_at
-            self._let_go([script], changed_at)
+            self._let_go([script], at)
             self._scripts.append(new)
             self._go_on(new)
         ran = [run.script for sent in ended for run in sent.runs]
