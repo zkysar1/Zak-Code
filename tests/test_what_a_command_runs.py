@@ -2180,6 +2180,9 @@ def test_the_question_says_how_a_suite_in_the_background_ended(command: str, cod
         ("uv run python -m trace -t a.py; echo $?", "0\n", False),
         ("python3.12 -u -i a.py < /dev/null; echo $?", "0\n", False),
         ("python -I a.py -i trace; echo $?", "0\n", True),
+        # Of `a && b` a 0 speaks for both.
+        ("python a.py && python b.py; echo $?", "0\n", True),
+        ("python a.py && python b.py; echo $?", "1\n", False),
         ("python -m coverage run a.py; echo $?", "0\n", True),
     ],
 )
@@ -2479,6 +2482,9 @@ def test_the_exit_code_of_the_pipe_hides_no_error(
         ("python a.py 2>&1 | tail -5; echo done", "done"),
         ("python a.py 2>&1 | tail -5", "status 200"),  # the script says so
         ("python a.py 2>&1 | tail -5; echo rc=$?", "exit code: 3\n\nrc=0"),
+        ("python a.py 2>&1 | tail -5; echo rc=$?", "rc=3\nrc=0"),
+        ("python a.py > log 2>&1; echo rc=$?; cat log", "status 200"),
+        ('python a.py > log 2>&1; echo "status: $?"; cat log', "status 200"),
         ("python a.py 2>&1 | tail -5; test $? = 0", "3 rows"),
     ],
 )
@@ -2498,6 +2504,94 @@ def test_a_closed_pipe_is_no_failure_on_either_system(last: str) -> None:
 @pytest.mark.parametrize("last", ["ValueError: rc=3", "OSError: [Errno 22] Invalid argument: 'a?'"])
 def test_an_error_is_read_as_a_whole(last: str) -> None:
     assert _shown_to_fail("python a.py | tail -9", {"a.py"}, f"{_FRAMES}{last}\n")
+
+
+@pytest.mark.parametrize(
+    ("echo", "line"),
+    [
+        *(("echo rc=$?", "rc=0"), ('echo "rc="$?', "rc=0"), ("echo rc:   $?", "rc: 0")),
+        *(('echo "exit code:" $?', "exit code: 0"), ("printf 'rc=%s\\n' $?", "rc=0")),
+        *(
+            ('printf "exit %d\\n" "$?"', "exit 0"),
+            ('echo -e "\\n[step 2 exit=$?]"', "[step 2 exit=0]"),
+        ),
+        ('echo "$NAME rc=$?"', "a rc=0"),
+    ],
+)
+def test_the_exit_code_that_a_command_prints_is_known_in_each_form(echo: str, line: str) -> None:
+    output = f"{_FRAMES}ValueError: x\n{line}\n"
+    assert _shown_to_fail(f"python a.py 2>&1 | tail -9; {echo}", {"a.py"}, output) != {}
+
+
+_HALVES = """def half(n):
+    return n / 2
+
+
+if __name__ == "__main__":
+    open("core.log", "a").write("x\\n")
+"""
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "line",
+    ['{} core.py && {} next.py; echo "rc=$?"', "{} core.py | cat; {} next.py 2>&1 | tail -20"],
+)
+@pytest.mark.parametrize(
+    ("bad", "fine"),
+    [
+        ("raise SystemExit(3)\n", "print('fine')\n"),
+        ("import core\ncore.half('4')\n", "import core\ncore.half(4)\n"),
+    ],
+    ids=["ends with 3", "breaks off in the first"],
+)
+def test_a_script_that_worked_is_not_run_again_because_the_next_one_failed(
+    bad: str, fine: str, line: str, streaming: bool, tmp_path: Path
+) -> None:
+    """What the output says of the second was held against the first, whose traceback may name it
+    too. Then only a second run settled the first."""
+    python = f'"{sys.executable}"'
+    first, then = (
+        ToolCall(id="o", name="Write", arguments={"file_path": "next.py", "content": text})
+        for text in (bad, fine)
+    )
+    calls = [_core(_HALVES), first, _bash(line.replace("{}", python)), then]
+    word = _says("core.py worked: yes, core.log has its line.")
+    stop, _ = _turn(tmp_path, streaming, *calls, _bash(f"{python} next.py"), word)
+    assert stop == "completed"
+    assert _marks(tmp_path, "core") == 1
+
+
+#: `b.py` breaks off in what it has imported from `a.py`.
+_IN_ANOTHER = (
+    'Traceback (most recent call last):\n  File "/w/b.py", line 2, in <module>\n    a.f()\n'
+    '  File "/w/a.py", line 9, in f\n    1 / 0\nZeroDivisionError: division by zero\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "failed"),
+    [
+        ("python a.py | cat; python b.py | tail -20", _IN_ANOTHER, {"b.py"}),
+        ('python a.py && python b.py; echo "rc=$?"', f"{_IN_ANOTHER}rc=1\n", {"b.py"}),
+        ('python b.py && python a.py; echo "rc=$?"', f"{_IN_ANOTHER}rc=1\n", {"b.py"}),
+        (
+            "python a.py | cat; python -m b | cat",
+            _IN_ANOTHER.replace("\n", '\n  File "<frozen runpy>", line 88, in _run_code\n', 1),
+            {"b.py"},
+        ),
+        # Its start is cut off.
+        ("python b.py | tail -5", _IN_ANOTHER.split("\n", 1)[1], {"b.py"}),
+        ("python a.py && python b.py | tail -5", _IN_ANOTHER.split("\n", 1)[1], {"b.py"}),
+        ("python a.py | cat; python b.py | tail -5", _IN_ANOTHER.split("\n", 1)[1], set()),
+        ("python a.py | cat; python b.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], set()),
+        ("python b.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], set()),
+    ],
+)
+def test_a_traceback_begins_with_the_script_that_broke_off(
+    command: str, output: str, failed: set[str]
+) -> None:
+    assert set(_shown_to_fail(command, {"a.py", "b.py"}, output)) == failed
 
 
 def test_each_exit_code_that_a_command_prints_is_passed_over() -> None:

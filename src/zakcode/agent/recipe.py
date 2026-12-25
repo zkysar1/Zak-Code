@@ -638,9 +638,11 @@ _ENDS_IN_AN_ERROR = re.compile(
 )
 
 
-#: A line that only gives an exit code: ``RC=0``, ``== exit code: 1 ==``.
+#: A line that only gives an exit code: ``RC=0``, ``== exit code: 1 ==``. The group is what stands
+#: in front of the number.
 _ONLY_A_CODE = re.compile(
-    r"[^\w:]*[\w =-]{0,60}?(?:rc|exit|code|status)\w{0,20}\s*[=: ]\s*-?\d+[^\w:]*", re.IGNORECASE
+    r"[^\w:]*[\w =-]{0,60}?((?:rc|exit|code|status)\w{0,20}\s*[=: ]\s*)-?\d+[^\w:]*",
+    re.IGNORECASE,
 )
 #: The error of a script whose reader has closed the pipe, on Linux and on Windows.
 _PIPE_CLOSED = re.compile(r"BrokenPipeError\b.*|OSError: \[Errno 22\] Invalid argument")
@@ -651,16 +653,20 @@ _KEEPS_A_CODE = re.compile(r"(?i:pipestatus|pipefail)|(?:^|[;&|\n({])[ \t]*\w+=\
 def _uncaught(command: str, output: str) -> str:
     """The uncaught error that the ``output`` of a command ends in, with its frames, or nothing.
 
-    Lines behind it that only give an exit code are passed over, as many as the command prints and
-    unless one may be the script's. Another such line is the script's own, which then went on.
+    Lines behind it that only give an exit code are passed over, as many as the command prints, if
+    it prints them in these words and unless one may be the script's. Another such line is the
+    script's own, which then went on.
     A pipe that its reader has closed is no error of the script: ``python a.py | head -3``.
     """
     lines = _EXIT_CODE_LINE.sub("", output).rstrip().splitlines()
+    prints = re.sub(r"%[ds]", "$?", re.sub(r"[\s\"'\\]", "", command))  # `rc=$?`, as in `rc=%s`
     for _ in range(0 if _KEEPS_A_CODE.search(command) else command.count("$?")):
-        if lines and len(lines[-1]) < 200 and _ONLY_A_CODE.fullmatch(lines[-1]):
+        code = _ONLY_A_CODE.fullmatch(lines[-1]) if lines and len(lines[-1]) < 200 else None
+        if not code or "".join(code[1].split()) + "$?" not in prints:
+            break
+        lines.pop()
+        while lines and not lines[-1].strip():
             lines.pop()
-            while lines and not lines[-1].strip():
-                lines.pop()
     error = _ENDS_IN_AN_ERROR.search("\n".join(lines).rstrip() + "\n")
     return error[0] if error and not _PIPE_CLOSED.fullmatch(lines[-1].rstrip()) else ""
 
@@ -696,19 +702,25 @@ def _shown_to_fail(command: str, targets: set[str], output: str) -> dict[str, st
     """The scripts that failed where ``command`` ended with 0, if ``output`` shows it, and how each
     of them ended: by the number in ``python a.py; echo "rc=$?"``, or by an uncaught error of the
     script at the end of ``python a.py | tail``. A usage line is no failure
-    (:func:`_is_usage_refusal`)."""
+    (:func:`_is_usage_refusal`).
+
+    A traceback names the script that was started first, and then what that one has imported. Where
+    its start is cut off, nobody knows which script it was, unless only one can have failed."""
     if _is_usage_refusal(output):
         return {}
     found = steps(command)
     ended = {b: _status(s, found[-1], output) for s in found for b in _run_by(s.words, targets)[0]}
     error = _uncaught(command, output)
     whole = error != "" and not error.splitlines()[-1].startswith((" ", "\t"))
-    broken = set(re.findall(r'([^"/\\\n]+)", line \d', error)) if whole else set()
+    hidden = [base for base, status in ended.items() if status is None]
+    known = whole and (len(hidden) == 1 or error.startswith("Traceback"))
+    named = re.findall(r'([^"/\\\n]+)", line \d', error) if known else []
+    broken = next((base for base in named if base in ended), None)
     failed: dict[str, str] = {}
     for base, status in ended.items():
         if status:
             failed[base] = f"ended with exit code {status}"
-        elif status is None and base in broken:
+        elif status is None and base == broken:
             failed[base] = "broke off with an uncaught error"
     return failed
 

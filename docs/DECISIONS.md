@@ -30132,12 +30132,14 @@ Amended 2026-12-25: what the output tells where a command hides how its script e
 - An uncaught error at the end of the output, behind `| tail -5`, `| head -5`, `| cat` or `|| true`: a
   traceback, whole or cut off, the one line that `| tail -1` leaves of it, or the line that Node ends with.
   The run counted, as before this record, and the turn ended `completed`. It does not count any more
-  (`_uncaught`), and the model is asked. If a whole traceback names the script, the script has failed. Only
-  what comes last says so. A script that prints an error which it caught, and goes on, counts as before.
+  (`_uncaught`), and the model is asked. If the traceback also says what the error was, the script that it
+  names first has failed. That is the one that was started, and those below are what it has imported. Where
+  the start is cut off and several scripts may have failed, it is held against none. Only what comes last
+  says so. A script that prints an error which it caught, and goes on, counts as before.
 - Behind such an error a line that only gives an exit code, `python3 a.py 2>&1 | tail -20; echo RC=$?`, changes
   nothing: it is the code of `tail`. Where it may be the script's (`PIPESTATUS`, `pipefail`, `rc=$?` in a
-  variable), it is not passed over. Nor is one that the command did not print: the script went on, and says so
-  itself (`status 200`).
+  variable), it is not passed over. Nor is one that the command does not print in these words: the script went
+  on, and says so itself (`status 200`).
 - `BrokenPipeError`, on Windows `OSError: [Errno 22]`, is no failure: `python3 a.py | head -3` ends so when
   `head` has read enough.
 - A command in the background that hid how its script ended, `python3 a.py; echo finished`. Once it had ended,
