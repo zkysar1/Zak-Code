@@ -237,6 +237,7 @@ from zakcode.session.say_inbox import (
     busy_elsewhere,
     busy_path,
     nudge_path,
+    peek_say,
     read_nudge,
     read_say,
     say_path,
@@ -9826,10 +9827,7 @@ class AgentLoop:
             if typed and self._typed_lines:
                 _peek = self._typed_lines[0]
             elif not typed:
-                try:
-                    _peek = path.read_text(encoding="utf-8").strip() or None
-                except OSError:
-                    _peek = None
+                _peek = peek_say(path)
             if _peek is not None and _peek.startswith("/"):
                 _cmd_parts = _peek.split("\n", 1)[0].strip().split(None, 1)
                 if _cmd_parts and _cmd_parts[0][1:].lower() in self._user_only_skills():

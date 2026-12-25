@@ -1,7 +1,9 @@
 """What waits to be said in a chat outlives a chat that can't be read just now (ADR-0457).
 
 The say consumer took a message from the inbox, or the line that a restart had set aside, and only
-then read the chat it was for. When that failed it was lost: no turn ran. Now the chat comes first.
+then read the chat it was for. When that failed it was lost: no turn ran. Now the chat comes first,
+and so does the new one that a message gets when its own is damaged or gone. A wake-up that is due,
+and the news that a background command ended, are taken from the chat that the turn then gets.
 Nor may a message wait for good: while one does, a person can send no other, nor open, start or
 delete a chat. A viewer's suggestion always waited, and closed the same doors.
 """
@@ -9,12 +11,14 @@ delete a chat. A viewer's suggestion always waited, and closed the same doors.
 from __future__ import annotations
 
 import asyncio
+import time
 from pathlib import Path
 
 import pytest
 
 from tests.test_run_ending_own_turn import LONG, _running, _served
 from tests.test_run_stop_message import _until
+from zakcode.background import BackgroundTask
 from zakcode.server.event_bus import SessionEventBus
 from zakcode.session.say_inbox import (
     nudge_path,
@@ -25,22 +29,27 @@ from zakcode.session.say_inbox import (
     write_say,
 )
 from zakcode.session.store import Session, SessionStore
+from zakcode.wakeup import Wakeup
 
-#: How long a message waits here before it opens a new chat.
+#: How long a message waits here before it opens a new chat, and how many looks at the chat that is.
 LIMIT = 0.5
+BEAT = 0.02
+MORE_THAN_HALF = round(0.6 * LIMIT / BEAT)
 
 
 class _Disk:
-    """While ``unread`` is set no chat can be read but ``once``, and none saved while ``unsaved``
-    is."""
+    """While ``unread`` is set no chat can be read but ``once``, nor any but ``free``, and none
+    saved while ``unsaved`` is. ``miss_after_save`` refuses the one look behind the next save."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.unread = self.once = self.unsaved = False
+        self.unread = self.once = self.unsaved = self.miss_after_save = self.miss = False
+        self.free: str | None = None
         self.refused = 0
         load, save = SessionStore.load, SessionStore.save
 
         def loads(store: SessionStore, session_id: str) -> Session:
-            if self.unread and not self.once:
+            if self.miss or (self.unread and not self.once and session_id != self.free):
+                self.miss = False
                 self.refused += 1
                 raise PermissionError("another program holds the file")
             self.once = False
@@ -50,6 +59,7 @@ class _Disk:
             if self.unsaved:
                 self.refused += 1
                 raise OSError("no space left on device")
+            self.miss, self.miss_after_save = self.miss or self.miss_after_save, False
             return save(store, session)
 
         monkeypatch.setattr(SessionStore, "load", loads)
@@ -62,7 +72,7 @@ class _Disk:
 
 @pytest.fixture
 def disk(monkeypatch: pytest.MonkeyPatch) -> _Disk:
-    monkeypatch.setattr("zakcode.server.app._IDLE_BEAT_SECONDS", 0.02)
+    monkeypatch.setattr("zakcode.server.app._IDLE_BEAT_SECONDS", BEAT)
     monkeypatch.setattr("zakcode.server.app._UNREADABLE_CHAT_SECONDS", LIMIT)
     return _Disk(monkeypatch)
 
@@ -146,6 +156,70 @@ def test_what_waits_for_a_chat_that_stays_unreadable_opens_a_new_one(
     assert told[0] == "the chat before it can't be read"
 
 
+def test_two_failed_looks_around_another_chats_turn_are_no_long_wait(
+    tmp_path: Path, disk: _Disk
+) -> None:
+    """While that one runs no beat looks, so nobody knows whether the chat could be read."""
+    log: list[str] = []
+    gates = {"long": asyncio.Event()}
+    app = _served(tmp_path, LONG, log, gates=gates)
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            disk.unread, disk.free = True, run.other
+            _put(tmp_path, "message", "go on")
+            await disk.refuses()
+            run.post("/chat", "long", run.other)
+            await _until(lambda: "long" in log)
+            await asyncio.sleep(LIMIT)
+            gates["long"].set()
+            await disk.refuses()
+            disk.unread = False
+            await _until(lambda: "go on" in log)
+            await asyncio.sleep(0.1)
+            assert (await run.client.get("/sessions/current")).json()["id"] == run.chat
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("what", ["wake-up", "command that ended"])
+def test_what_a_chat_holds_for_later_gets_its_turn(tmp_path: Path, disk: _Disk, what: str) -> None:
+    """It is taken out of the chat's file first, and the turn looked for the chat once more."""
+    log: list[str] = []
+    app = _served(tmp_path, LONG, log)
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            store = SessionStore(base_dir=tmp_path / "sessions")
+            chat = store.load(run.chat)
+            if what == "wake-up":
+                now = time.time()
+                chat.pending_wakeup = Wakeup(
+                    prompt="go on", due_at=now - 1, armed_at=now - 601, delay_seconds=600
+                )
+            else:
+                ended = tmp_path / "exit"
+                ended.write_text("0\n", encoding="utf-8")
+                chat.background_tasks.append(
+                    BackgroundTask(
+                        id="b1",
+                        command="go on",
+                        cwd=str(tmp_path),
+                        output_file=str(tmp_path / "output"),
+                        exit_file=str(ended),
+                        pid=1,
+                        started_at="2026-12-24T00:00:00Z",
+                    )
+                )
+            store.save(chat)
+            disk.miss_after_save = True
+            await _until(lambda: bool(log) and disk.refused == 1)  # the next beat looks again
+            await asyncio.sleep(0.1)  # some beats more
+
+    asyncio.run(scenario())
+    assert ["go on" in said for said in log] == [True]
+
+
 @pytest.mark.parametrize("then", ["said", "taken by another process"])
 def test_two_short_waits_are_not_one_long_one(tmp_path: Path, disk: _Disk, then: str) -> None:
     """The next message comes while the first one's turn runs, or some time after it was taken."""
@@ -157,7 +231,7 @@ def test_two_short_waits_are_not_one_long_one(tmp_path: Path, disk: _Disk, then:
         async with _running(app) as run:
             disk.unread = True
             _put(tmp_path, "message", "one")
-            await disk.refuses()
+            await disk.refuses(MORE_THAN_HALF)
             if then == "said":
                 disk.once = True
                 await _until(lambda: "one" in log)
@@ -166,7 +240,7 @@ def test_two_short_waits_are_not_one_long_one(tmp_path: Path, disk: _Disk, then:
             await asyncio.sleep(LIMIT)
             _put(tmp_path, "message", "two")
             gates["one"].set()
-            await disk.refuses()
+            await disk.refuses(MORE_THAN_HALF)
             disk.once = True
             await _until(lambda: "two" in log)
             await asyncio.sleep(0.1)
@@ -194,6 +268,36 @@ def test_a_message_stays_while_no_new_chat_can_be_saved_either(tmp_path: Path, d
             assert len((await run.client.get("/sessions")).json()) == 2
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("its_chat", ["damaged", "gone", "not there yet"])
+def test_a_message_stays_until_the_chat_it_opens_is_saved(
+    tmp_path: Path, disk: _Disk, its_chat: str
+) -> None:
+    log: list[str] = []
+    app = _served(tmp_path, LONG, log)
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            document = tmp_path / "sessions" / f"{run.chat}.json"
+            if its_chat == "damaged":
+                document.write_bytes(b"\xff")
+            elif its_chat == "gone":
+                document.unlink()
+            else:
+                (tmp_path / ".current-session").unlink()
+            disk.unsaved = True
+            _put(tmp_path, "message", "go on")
+            await disk.refuses()
+            assert say_pending(say_path(tmp_path))
+            disk.unsaved = False
+            await _until(lambda: "go on" in log)
+            await asyncio.sleep(0.1)
+            current = (await run.client.get("/sessions/current")).json()["id"]
+            assert current not in (run.chat, run.other)
+
+    asyncio.run(scenario())
+    assert log == ["go on"]
 
 
 def test_a_message_is_said_although_no_chat_can_be_made_current(

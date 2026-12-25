@@ -153,7 +153,15 @@ class _Turn:
 
 @pytest.fixture(params=[False, True], ids=["buffered", "streamed"])
 def turn(request: pytest.FixtureRequest, tmp_path: Path) -> _Turn:
-    return _Turn(tmp_path, request.param)
+    way = request.param
+    if way is None:
+        way = sum(request.node.callspec.indices.values()) % 2 == 1
+    return _Turn(tmp_path, way)
+
+
+#: For the tables that take longest: their rows go one of the two ways by turns. They differ in the
+#: commands, which both ways give to the same code.
+one_way = pytest.mark.parametrize("turn", [None], indirect=True, ids=["one way"])
 
 
 # ── a run counts behind the script's last write ──────────────────────────────────
@@ -180,6 +188,7 @@ def test_work_that_can_only_be_done_once_is_not_done_a_second_time(
     assert not turn.asked
 
 
+@one_way
 @pytest.mark.parametrize(
     ("commands", "reason"),
     [
@@ -246,6 +255,7 @@ def test_calls_of_one_answer_count_in_their_order(turn: _Turn) -> None:
 # ── a text that stays the same keeps its run ─────────────────────────────────────
 
 
+@one_way
 @pytest.mark.parametrize(
     "command",
     [
@@ -347,6 +357,7 @@ def test_the_run_of_a_copy_counts_for_the_script(turn: _Turn, line: str) -> None
     assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
 
 
+@one_way
 @pytest.mark.parametrize(
     "commands",
     [
@@ -371,6 +382,7 @@ def test_the_run_of_a_copy_counts_for_each_script_with_its_text(turn: _Turn) -> 
     assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
 
 
+@one_way
 @pytest.mark.parametrize(
     ("commands", "ran"),
     [
@@ -414,6 +426,7 @@ def test_and_if_that_failed_the_model_is_asked_about_the_copy(
     assert "c.py" in turn.asked[0]
 
 
+@one_way
 @pytest.mark.parametrize(
     ("command", "ran"),
     [
@@ -442,6 +455,7 @@ def test_git_moves_what_the_turn_wrote_and_what_it_did_not(
 SUITE = "python -m pytest -q -p no:cacheprovider"
 
 
+@one_way
 @pytest.mark.parametrize(
     ("commands", "ran"),
     [
@@ -487,6 +501,7 @@ def test_a_script_that_the_hook_of_a_commit_lays_out_anew_keeps_its_run(
     assert "# x" in (turn.root / "a.py").read_text(encoding="utf-8")
 
 
+@one_way
 @pytest.mark.parametrize(
     ("commands", "ran"),
     [
@@ -605,6 +620,7 @@ def test_a_text_that_the_turn_writes_again_has_run(
     assert turn.play(*calls) == (ends, ran)
 
 
+@one_way
 @pytest.mark.parametrize(
     "command",
     [
@@ -671,6 +687,7 @@ def test_an_old_script_that_a_move_left_alone_is_not_run(turn: _Turn, command: s
     assert turn.play(*calls) == ("completed", "a")
 
 
+@one_way
 @pytest.mark.parametrize("background", [False, True])
 @pytest.mark.parametrize(
     ("command", "text", "ends"),
@@ -709,6 +726,7 @@ def test_an_old_script_that_ran_and_was_edited_in_one_command_is_asked_about(
     assert turn.play(turn.sh(command)) == (ends, ran)
 
 
+@one_way
 @pytest.mark.parametrize(
     ("command", "ends", "ran"),
     [
@@ -838,6 +856,7 @@ def test_neither_is_one_that_was_there_for_a_moment(turn: _Turn, behind: bool) -
     turn.old("make.py", f"open('run.py', 'w').write({turn.good('m')!r})\n")
     turn.old("clean.py", "import os\nos.remove('run.py')\n")
     line = "python make.py && python run.py && python clean.py"
+    line = f"sleep 1 && {line}" if behind else line
     calls = turn.write("x/run.py", turn.quiet()), turn.sh(line, run_in_background=behind)
     assert turn.play(*calls) == ("recipe_stalled", "m")
     assert "run.py may have run" in turn.asked[0]
@@ -870,6 +889,7 @@ def test_a_script_is_found_through_a_link(turn: _Turn, path: str, run: str) -> N
 _SOMEWHERE = ["mkdir -p sub; test -d sub && cd sub; ", "mkdir -p sub; X=sub; cd $X; "]
 
 
+@one_way
 @pytest.mark.parametrize(
     "line",
     [
@@ -903,6 +923,7 @@ def test_so_is_one_that_the_background_wrote_there(turn: _Turn, line: str) -> No
     assert turn.play(*first, turn.sh(second, run_in_background=True)) == ("completed", "ra")
 
 
+@one_way
 @pytest.mark.parametrize("behind", [False, True], ids=["awaited", "in the background"])
 @pytest.mark.parametrize(
     ("line", "ends", "ran"),
@@ -928,6 +949,7 @@ def test_a_run_nobody_knows_where_that_failed_is_not_run_again(turn: _Turn, behi
     assert turn.play(turn.sh(line, run_in_background=behind)) == ("recipe_stalled", "a")
 
 
+@one_way
 @pytest.mark.parametrize("behind", [False, True], ids=["awaited", "in the background"])
 @pytest.mark.parametrize(("text", "reason"), [("good", "completed"), ("quiet", "recipe_stalled")])
 @pytest.mark.parametrize(
@@ -1044,6 +1066,7 @@ def test_a_failure_that_the_removal_hides_is_read_from_the_output(turn: _Turn) -
 # ── what a green suite covers ────────────────────────────────────────────────────
 
 
+@one_way
 @pytest.mark.parametrize(
     ("line", "background", "ran"),
     [
@@ -1079,6 +1102,7 @@ print("went on")
 """
 
 
+@one_way
 @pytest.mark.parametrize(
     ("text", "command", "ends"),
     [
@@ -1119,6 +1143,7 @@ def test_what_is_known_of_a_run_that_lost_its_status(
     assert len(turn.asked) == (ends != "completed")
 
 
+@one_way
 @pytest.mark.parametrize(
     "command",
     [
@@ -1280,6 +1305,7 @@ def test_a_shell_script_shows_what_it_runs(turn: _Turn, driver: str, ends: str) 
     assert turn.play(turn.write("a.py", turn.good()), go, turn.sh("bash go.sh")) == (ends, "a")
 
 
+@one_way
 @pytest.mark.parametrize(
     ("name", "run"),
     [
@@ -1335,6 +1361,7 @@ def test_a_driver_that_was_written_in_the_same_command_is_read_too(turn: _Turn) 
     assert turn.play(both) == ("completed", "a")
 
 
+@one_way
 @pytest.mark.parametrize(
     ("text", "command"),
     [
@@ -1382,6 +1409,7 @@ def test_scripts_that_start_the_next_one_many_times_are_not_all_read(
     assert MOST_ADDED / 6 <= len(read) < MOST_ADDED / 6 + 5  # and not 1,555
 
 
+@one_way
 @pytest.mark.parametrize(
     ("files", "command", "asked"),
     [
@@ -1447,6 +1475,7 @@ def _starts_each(name: str) -> str:
     return f"import subprocess, sys\nfor n in (1, 2):\n  subprocess.run([sys.executable, {name}])\n"
 
 
+@one_way
 @pytest.mark.parametrize(
     "command",
     [
@@ -1595,6 +1624,7 @@ def test_an_answer_about_a_copy_goes_for_the_next_one(cursor: RecipeCursor, tmp_
     assert not cursor.needs_verification()
 
 
+@one_way
 @pytest.mark.parametrize(
     ("command", "ran"),
     [
@@ -1802,6 +1832,7 @@ def test_the_question_tells_how_a_command_in_the_background_ended_that_may_have_
     assert cursor.needs_verification() is not settled
 
 
+@one_way
 @pytest.mark.parametrize("bad", ["loud", "quiet"])
 @pytest.mark.parametrize("kept", ["cp a.py old.py", "cat a.py > old.py", "mv a.py old.py"])
 @pytest.mark.parametrize("when", ["before", "behind"])
@@ -1841,6 +1872,7 @@ _AWAY = [
 ]
 
 
+@one_way
 @pytest.mark.parametrize("line", ["rm a.py", *_AWAY, "mv a.py b.py; python b.py | cat; rm b.py"])
 @pytest.mark.parametrize("bad", ["loud", "quiet"])
 def test_nor_by_a_command_that_moves_and_removes_it(turn: _Turn, bad: str, line: str) -> None:
@@ -1862,6 +1894,7 @@ def test_nor_by_the_command_that_ran_it(turn: _Turn, line: str) -> None:
     assert (reason, ran, len(turn.asked)) == ("recipe_stalled", "a", 1)
 
 
+@one_way
 @pytest.mark.parametrize("line", _AWAY)
 @pytest.mark.parametrize("ran", ["a", ""])
 def test_a_script_that_never_failed_may_go(turn: _Turn, ran: str, line: str) -> None:
@@ -1902,6 +1935,7 @@ def test_nor_by_another_script_whose_text_nobody_has_seen_either(turn: _Turn) ->
     assert (reason, ran) == ("recipe_stalled", "ba")
 
 
+@one_way
 @pytest.mark.parametrize("awaited", [True, False])
 @pytest.mark.parametrize(
     "line", ["cp a.py b.py", "mv a.py b.py", "install a.py b.py", "cp a.py out/"]
@@ -1918,6 +1952,7 @@ def test_a_copy_that_was_never_made_holds_no_turn(turn: _Turn, line: str, awaite
     assert (reason, ran, turn.asked) == ("completed", "ab", [])
 
 
+@one_way
 @pytest.mark.parametrize("awaited", [True, False])
 @pytest.mark.parametrize(
     "front",
