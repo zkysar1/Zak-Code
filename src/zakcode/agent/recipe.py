@@ -461,7 +461,7 @@ def _tool(words: list[str]) -> str:
     ``python -m black``."""
     words = _handed_on(words)
     program = _program(words[0]) if words else ""
-    options, behind = _behind_options(words[1:])
+    options, behind = _behind_options(words[1:], program)
     first = "".join(behind[:1]).lower()
     if program in _INTERPRETERS and options[-1:] == ["-m"]:
         return first
@@ -988,11 +988,18 @@ def _ends_well(step: Step, starters: Collection[str] = _END_WELL) -> bool:
     return _program(step.words[0]) in starters or _tool(step.words) in starters
 
 
+#: Python's ``-m`` and ``-c`` behind other flags or with the value in the same word: ``-Bmpdb``.
+_GLUED = re.compile(r"-[bBdEhiIOPqRsSuvVx]*([mc])(.*)", re.DOTALL)
+
+
 def _behind_options(words: list[str], program: str = "") -> tuple[list[str], list[str]]:
     """``words`` behind ``program`` up to where a script, a program or the value of ``-m`` or ``-c``
-    stands, and from there on."""
+    stands, and from there on. ``-mx`` is ``-m x``."""
     at = 0
     while at < len(words) and words[at].startswith(("-", "+")):
+        if program in _PYTHONS and (glued := _GLUED.fullmatch(words[at])):
+            given = [f"-{glued[1]}", *filter(None, [glued[2]])]
+            words = [*words[:at], *given, *words[at + 1 :]]
         option, value = words[at], "".join(words[at + 1 : at + 2])
         at += 1
         if _is_given_code(program, [option]):
@@ -1006,9 +1013,9 @@ def _behind_options(words: list[str], program: str = "") -> tuple[list[str], lis
     return words[:at], words[at:]
 
 
-#: Options that give an interpreter its code as the next word: ``python -uc``, ``ruby -pi -e``.
+#: Options that give an interpreter its code as the next word: ``python -c``, ``ruby -pi -e``.
 _GIVE_CODE = {
-    **dict.fromkeys(_PYTHONS, re.compile(r"-[bBdEiIOPqsSuvx]*c")),
+    **dict.fromkeys(_PYTHONS, re.compile(r"-c")),
     **dict.fromkeys(("bun", "node", "ts-node", "tsx"), re.compile(r"-p|-p?e|--eval|--print")),
     "perl": re.compile(r"-\w*[eE]"),
     "php": re.compile(r"-r|--run"),

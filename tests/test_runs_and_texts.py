@@ -2521,6 +2521,8 @@ def cursor(tmp_path: Path) -> RecipeCursor:
         ("git add a.py && ls -l ./a.py && vim a.py", False),
         ("uv run env X=1 ruff check a.py; ls a.py | xargs env X=1 wc -l a.py", False),
         ("ls a.py | xargs; awk '/system/' a.py", False),
+        ("python3 -mpy_compile a.py; python3 -Bm black a.py; python3 -c'x = 1' a.py", False),
+        ("python3 -mpdb a.py", True),
         ("nobodyknows a.py", True),
         ("bash other.sh a.py", True),
         ("cat a.py | python3", True),
