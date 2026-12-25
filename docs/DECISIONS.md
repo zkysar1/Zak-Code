@@ -23272,6 +23272,10 @@ Decision.
   replay after `bus_since` writes the rest into the same row.
 - A turn on an agent with no loop to ask is drawn as before: the saved chat, then the bus from its
   oldest event.
+- The route starts over when the turn it saw running is over by the time it has read the chat (added
+  2026-12-25). A turn saves its chat, and only then stops counting as running. The route reads the
+  chat first and asks afterwards, so a turn that ended in between was answered as over, with a chat
+  that lacked its reply. The page drew that chat and nothing after it, until it was loaded again.
 
 The terminal. A cockpit pane joining a served chat draws `partial` as the start of a turn of its
 own, and the watch after the cursor draws the rest into it, so the reply is drawn once and whole.
@@ -23286,11 +23290,12 @@ drawn again: its tool cards and its thinking. Its finished replies are drawn fro
 (ADR-0286), and the reply in progress is drawn whole.
 
 New tests.
-- `tests/test_reply_so_far.py` (10 cases): the loop holds each part once its event is out, and
-  none once the reply is saved, before its tool runs, or thrown away (retried, degenerate, an
+- `tests/test_reply_so_far.py` (10 cases, 12 since 2026-12-25): the loop holds each part once its
+  event is out, and none once the reply is saved, before its tool runs, or thrown away (retried, degenerate, an
   apology spiral, failed with its text saved, stopped). On a live server with a bus of four, a
   running turn longer than the bus is read from its loop and its reply drawn once, for a say turn
-  and a `POST /chat/stream` turn, and `partial` is redacted as the chat is.
+  and a `POST /chat/stream` turn, and `partial` is redacted as the chat is. A turn that ends while
+  the route reads its chat, or right after, is drawn with its reply.
 - `tests/test_webclient_reload_history.py` (+1), the page's own script under node against a live
   server: a page opened in the middle of a reply longer than the bus draws it whole, in one row.
 - `tests/test_served_mirror.py` (+1): a pane joining in the middle of such a reply draws it whole,
@@ -30178,13 +30183,18 @@ Considered and not done.
 
 The proof. On a scratch branch, one test that fails and one that hangs turned all four jobs red, in 5 to 7
 minutes. Each log names both tests and shows where the second one hung. `tests/test_suite_runs_side_by_side.py`
-adds three tests, and each fails without this change; no other test was added or taken out.
+adds three tests, and each fails without this change. The only other new ones are the two cases of ADR-0363
+below, and no test was taken out.
 
-One test needed a repair: `test_an_old_chat_opened_from_the_list_is_drawn_and_the_next_message_continues_it`
-failed in one of the first six jobs with eight workers. The page asks for its chat list when the end of a turn
-arrives, and the server saves the chat just after it has sent that end. On a busy machine the list came back
-in its old order. The page asks again every 10 s, which the test never let happen. Now it does. With the save
-held back by 0.3 s, the test failed every time before the repair and passes after it.
+What a busy machine brought out, and what was repaired:
+
+- The server answered a page that asked for a chat just as its turn ended with the chat from before the
+  turn. ADR-0363 has the repair. Before it, a test of that decision failed in one of the Windows runs.
+- `test_an_old_chat_opened_from_the_list_is_drawn_and_the_next_message_continues_it` failed in one of the
+  first six jobs with eight workers. The page asks for its chat list when the end of a turn arrives, and
+  the server saves the chat just after it has sent that end. On a busy machine the list came back in its old
+  order. The page asks again every 10 s, which the test never let happen. Now it does. With the save held
+  back by 0.3 s, the test failed every time before the repair and passes after it.
 
 Not verified: the suite on a machine with less than 16 GB of memory. On one with 16 GB, the eight workers and
 the programs their tests start took 4.6 GB at most.
