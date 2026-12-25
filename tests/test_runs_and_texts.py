@@ -562,6 +562,21 @@ def test_a_program_may_load_a_script_and_change_it_then(
     assert turn.play(*calls) == (ends, "a")
 
 
+@pytest.mark.parametrize(
+    "command", ["./tool.sh ./a.py", "bash tool.sh a.py", "bash tool.sh ./a.py"]
+)
+@pytest.mark.parametrize(
+    ("tool", "ends", "ran"),
+    [('cat "$1"', "recipe_stalled", ""), (f'{PYTHON} "$1"', "completed", "a")],
+)
+def test_a_script_runs_what_it_is_given_or_not(
+    turn: _Turn, command: str, tool: str, ends: str, ran: str
+) -> None:
+    turn.old("tool.sh", f"#!/bin/sh\n{tool}\n")
+    (turn.root / "tool.sh").chmod(0o755)
+    assert turn.play(turn.write("a.py", turn.good()), turn.sh(command)) == (ends, ran)
+
+
 def test_a_program_may_do_so_behind_a_runner_too() -> None:
     [step] = steps("uv run python -c \"import a; open('a.py', 'a')\"")
     assert recipe._is_named_behind_its_run(step, "a.py")
@@ -2521,6 +2536,8 @@ def cursor(tmp_path: Path) -> RecipeCursor:
         ("git add a.py && ls -l ./a.py && vim a.py", False),
         ("uv run env X=1 ruff check a.py; ls a.py | xargs env X=1 wc -l a.py", False),
         ("ls a.py | xargs; awk '/system/' a.py", False),
+        ("python3 -mpy_compile a.py; python3 -Bm black a.py", False),
+        ("python3 -mpdb a.py", True),
         ("nobodyknows a.py", True),
         ("bash other.sh a.py", True),
         ("cat a.py | python3", True),
@@ -2693,6 +2710,7 @@ def test_a_driver_that_starts_what_it_is_given_has_run_itself(
         ("cat b.py | python3 - a.py", None),
         ("python3 - a.py <<E\nprint(1)\nE", None),
         ("python3 -uc 'print(1)' a.py", None),
+        ("python3 -uc'print(1)' a.py", None),
         ("node -p 'process.argv[1]' a.js", None),
         ("node -e 'console.log(1)' a.js", None),
         ("ruby -pi -e 'gsub(/x/, %q(y))' a.rb", None),
