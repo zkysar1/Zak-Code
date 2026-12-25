@@ -6,6 +6,12 @@ been run successfully — and that it ends gracefully as ``recipe_stalled`` when
 The gate self-arms from the observed write and the harness runs the file itself whenever
 that run would not prompt; there is no feature flag (one way of doing things). When the
 harness run WOULD prompt, the gate falls back to nudging the model instead.
+
+Its parts, roughly in order: the pure cursor; a green test-suite run that satisfies the gate;
+the gate in the loop; the completion review; comparing the output with the request; the run the
+harness makes itself (which shell, the streaming path, the permission policy); usage refusals;
+how Python files are run; a turn-end hook after the gate gave up; and a run the model already
+made, which the harness does not repeat.
 """
 
 from __future__ import annotations

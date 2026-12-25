@@ -1,4 +1,8 @@
-"""Tests for the provider ABC, value objects, streaming events, and error taxonomy."""
+"""Tests for the provider ABC, value objects, streaming events, and error taxonomy.
+
+``zakcode.providers.base`` is what the agent loop knows of a provider; the default ``astream``
+wraps ``acomplete``, so a provider that only completes can still be streamed.
+"""
 
 from __future__ import annotations
 

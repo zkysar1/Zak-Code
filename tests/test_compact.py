@@ -1,4 +1,9 @@
-"""Tests for the M8 Compactor (pure, with injected count_tokens / summarize)."""
+"""Tests for the M8 Compactor (pure, with injected count_tokens / summarize).
+
+``Compactor`` decides when a conversation is too long and shortens it: ``compact`` replaces the old
+part with a summary, ``elide`` cuts old tool outputs without a model call. ``test_compact_loop.py``
+covers how the agent loop uses it.
+"""
 
 from __future__ import annotations
 
@@ -206,7 +211,8 @@ def test_elide_reports_nothing_to_do_on_a_plain_transcript() -> None:
 
 
 def _chars_over_4(messages: list[Message]) -> int:
-    """A stand-in tokenizer: the provider's own estimate is chars/4."""
+    """A stand-in tokenizer: one token per 4 characters of tool output, the ratio of the
+    provider's rough estimate."""
     return (
         sum(
             len(block.output)

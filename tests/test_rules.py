@@ -1,4 +1,8 @@
-"""Tests for the always-on rules surface (zakcode.rules) and its prompt integration."""
+"""Tests for the always-on rules surface (zakcode.rules) and its prompt integration.
+
+Finding the rule files and which one wins a name clash, the size caps, ``lean_rules`` (the prompt
+holds one line per rule instead of its text), and that sub-agents get the same rules.
+"""
 
 from __future__ import annotations
 

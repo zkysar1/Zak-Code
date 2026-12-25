@@ -341,9 +341,9 @@ async def test_watch_unknown_session_is_404(live_url: str) -> None:
 async def test_watch_current_alias_resolves_active_session(live_url: str, tmp_path: Path) -> None:
     """``/watch/current`` maps the ``.current-session`` marker to the live session id.
 
-    The watch UI streams ``/watch/current`` without knowing the concrete id; the box
-    resolves it to the session the sidecar-driver names in the marker. The marker is read
-    fresh per request, so writing it after the server starts is enough.
+    The watch UI streams ``/watch/current`` without knowing the concrete id; the server
+    resolves it to the session the marker names. The marker is read fresh per request, so
+    writing it after the server starts is enough.
     """
     sid = await _run_turn(live_url)
     (tmp_path / ".current-session").write_text(sid, encoding="utf-8")
@@ -429,7 +429,7 @@ async def test_watch_marker_rejects_unknown_event_type(live_url: str) -> None:
 
 async def test_watch_marker_publishes_user_message_to_observers(live_url: str) -> None:
     """POST /watch/{sid}/marker with event=user_message (the watch/talk unification: the
-    question the driver consumed) reaches a since=0 watcher as the allow-listed
+    question a turn is about to answer) reaches a since=0 watcher as the allow-listed
     SafeUserMessage frame, so the shared transcript reads question-then-answer."""
     sid = await _run_turn(live_url)  # buffers the turn's events AND creates the bus
     async with httpx.AsyncClient(base_url=live_url, timeout=10.0) as ac:
@@ -442,7 +442,7 @@ async def test_watch_marker_publishes_user_message_to_observers(live_url: str) -
 
     frames = await _watch_frames(live_url, f"/watch/{sid}?since=0", count=6)
     questions = [f for f in frames if f.get("event") == "user_message"]
-    # The turn's own line comes first (ADR-0325); the driver's marker is the one published after.
+    # The turn's own line comes first (ADR-0325); the posted marker is the one published after.
     assert [q["text"] for q in questions] == ["hi", "what did you learn about volcanoes?"]
 
 

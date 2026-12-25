@@ -26,7 +26,8 @@ while the *behavior* comes from whatever plugs in. The full plan and boundary ru
 **Every compatibility surface is OFF by default at the library layer.** Each is enabled
 per-`Agent` (e.g. `Agent(enable_settings_hooks=True)`) or via its env flag, so a workspace carrying
 *another* runtime's `.claude/` config never changes Zak Code's behavior unless someone opts in.
-**Hooks are the exception — always on (ADR-0025)**: a workspace's declared hooks load
+**Hooks, permissions and the statusLine are the exceptions — always on (ADR-0025, ADR-0029,
+ADR-0215)**: what a workspace declares there loads
 unconditionally at Agent construction, with no flag, prompt, or override. A framework whose
 protections ride on hooks must never silently run without them; the security floor (danger scan,
 hard-deny in autonomous, provider-key scrubbing) is not a flag and always applies. The

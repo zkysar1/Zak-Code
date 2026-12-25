@@ -1,4 +1,8 @@
-"""Glob for files within the workspace using pathlib patterns."""
+"""The ``Glob`` tool: find files in the workspace by a pathlib pattern.
+
+Ignored paths (:mod:`zakcode.tools.builtins._ignore`) are left out, and a pattern that matches
+nothing is answered with the closest paths (:mod:`zakcode.tools.builtins._suggest`).
+"""
 
 from __future__ import annotations
 
@@ -89,7 +93,8 @@ class GlobTool(Tool):
                 return ToolResult.error(f"Base path is not a directory: {base}")
 
             matcher = resolved_base.rglob if "**" in pattern else resolved_base.glob
-            # Strip leading recursive marker for rglob, which already recurses.
+            # rglob already recurses, so the first ``**/`` is dropped, wherever it stands:
+            # ``src/**/*.py`` becomes ``src/*.py``, which finds only the files directly in ``src``.
             effective = pattern.replace("**/", "", 1) if "**" in pattern else pattern
 
             try:

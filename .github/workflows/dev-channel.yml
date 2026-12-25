@@ -29,8 +29,8 @@ name: Dev channel
 # write latest/: that pointer belongs to ci.yml's publish-sidecar alone, gated to a push to main.
 # The discriminator and its refusal land in the same change as the trigger.
 #
-# THE CONTRACT FOR THE CONSUMER, which is not built yet (it is the follow-up in the environment
-# server's provisioner): its default is the OPPOSITE of the one here, and that is not an
+# THE CONTRACT FOR THE CONSUMER, the environment server's ops/mind-sidecar/provision-env.sh
+# (ZAKCODE_LANE): its default is the OPPOSITE of the one here, and that is not an
 # inconsistency. Here a wrong channel corrupts what production boots, so the safe default is
 # REFUSE. A vessel's provisioner that cannot resolve a channel is a broken launch, so there only
 # the exact literal dev opens the dev prefix and everything else, unset included, reads prod. Both

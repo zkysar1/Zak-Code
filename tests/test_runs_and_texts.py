@@ -544,6 +544,30 @@ def test_what_a_program_makes_of_a_text_from_git_is_another_one(
 
 
 @one_way
+@pytest.mark.parametrize("command", ['python -c "{}"', "env python - <<'E'\n{}\nE"])
+@pytest.mark.parametrize(
+    ("code", "ends"),
+    [
+        ("import a; open('a.py', 'a').write('raise SystemExit(2)'); import os", "recipe_stalled"),
+        ("import a; open('a.py', 'a').write('raise SystemExit(2)'); import a", "recipe_stalled"),
+        ("__import__('a'); open('a.py', 'a').write('raise SystemExit(2)')", "recipe_stalled"),
+        ("import a; print(open('a.py').read())", "completed"),
+        ("open('a.py', 'a').write('# more'); import a", "completed"),
+    ],
+)
+def test_a_program_may_load_a_script_and_change_it_then(
+    turn: _Turn, command: str, code: str, ends: str
+) -> None:
+    calls = turn.write("a.py", turn.good()), turn.sh(command.format(code))
+    assert turn.play(*calls) == (ends, "a")
+
+
+def test_a_program_may_do_so_behind_a_runner_too() -> None:
+    [step] = steps("uv run python -c \"import a; open('a.py', 'a')\"")
+    assert recipe._is_named_behind_its_run(step, "a.py")
+
+
+@one_way
 @pytest.mark.parametrize("commands", [["git stash && python a.py"], ["git stash", "python a.py"]])
 def test_an_older_script_that_git_puts_back_may_fail(turn: _Turn, commands: list[str]) -> None:
     """The turn's own has run well, and an older one is not its work."""

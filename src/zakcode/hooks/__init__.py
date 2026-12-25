@@ -1,19 +1,23 @@
 """The lifecycle hook runtime.
 
-Hooks let the operator (and, later, plugins) observe and gate the agent at defined
-points — most importantly **before** and **after** each tool call. Two flavours:
+Hooks let the operator and plugins observe and gate the agent at defined points — most
+importantly **before** and **after** each tool call. Two flavours:
 
 * **Shell hooks** — a configured command run as an **argv array** (never through a
   shell, so model-influenced arguments can't be injected). The hook receives a JSON
   payload on **stdin** and signals via its **exit code**: ``0`` = allow, ``2`` =
   block/deny, anything else = warn-and-continue. Its stdout, if valid JSON, may
   carry a ``message`` and (for ``PreToolUse``) rewritten ``arguments``.
-* **In-process callbacks** — Python callables (the surface plugins will register).
+* **In-process callbacks** — Python callables (a plugin registers one with
+  :meth:`zakcode.plugins.PluginContext.register_hook`).
 
 The defining invariant is **error isolation**: a hook that raises, times out, or
 exits weirdly is downgraded to a warning and the turn continues. One bad hook never
-breaks the loop (``docs/ARCHITECTURE.md`` / ``docs/GUARDRAILS.md``). Only ``PreToolUse``
-can *block* or *mutate*; ``PostToolUse`` is observe-and-warn (the tool already ran).
+breaks the loop (``docs/ARCHITECTURE.md`` / ``docs/GUARDRAILS.md``).
+
+``PreToolUse`` can *block* or *rewrite* a call; ``PostToolUse`` cannot undo one (the tool
+already ran) and may add context; ``TurnEnd`` can veto the end of a turn. The text a
+``SessionStart``, ``UserPromptSubmit`` or ``PreLLMCall`` hook prints is given to the model.
 """
 
 from __future__ import annotations
@@ -254,6 +258,10 @@ class TurnEndPayload(BaseModel):
     Field names match Claude Code's Stop-hook stdin protocol so a host
     framework's turn-end hook works unmodified: it reads ``session_id`` and
     ``last_assistant_message`` via ``json.load(sys.stdin).get()``.
+
+    Cross-repo: the framework's ``core/scripts/stop-hook.sh`` also reads ``iterations`` and
+    ``stop_reason``. Claude Code sends no ``iterations``, so a number there tells the hook that
+    Zak Code called it.
     """
 
     event: HookEvent = HookEvent.TURN_END
@@ -295,6 +303,8 @@ def _wakeup_from_doc(doc: Any) -> dict[str, Any]:
     ``{"wakeup": {"cancel": true}}`` cancels. Anything else — no key, a non-object, an
     empty prompt — is ignored: a hook's wake-up is a courtesy the loop honours, never a
     shape it fails on.
+
+    Cross-repo: the framework's ``core/scripts/stop-hook.sh`` prints both shapes.
     """
     if not isinstance(doc, dict):
         return {}
@@ -599,7 +609,7 @@ class HookManager:
         self.turn_end_observers: list[InProcessTurnEndHook] = []
 
     def register(self, event: HookEvent, hook: InProcessHook) -> None:
-        """Add an in-process hook (used by the plugin surface later)."""
+        """Add an in-process hook (the plugin surface registers through this)."""
         self.in_process.setdefault(event, []).append(hook)
 
     def register_context(self, hook: ContextHook) -> None:
@@ -1387,7 +1397,7 @@ def _msgs(message: str) -> list[str]:
 #: How much of ONE SessionStart hook's output reaches the model (ADR-0211). Generous on purpose:
 #: measured 2026-09-21, a host framework's post-compaction banner is about 2,500 characters,
 #: and its own header says it does not truncate. The bound exists for the hook that misbehaves,
-#: not for the one that works: a quarter of the shell tool's own output ceiling.
+#: not for the one that works.
 _MAX_SESSION_START_CHARS = 16 * 1024
 
 #: How much of a blocking hook's stderr reaches the model (ADR-0198). A reason is a sentence

@@ -8,8 +8,8 @@ Generation and selection are DECOUPLED: the caller supplies an async ``generate`
 call, a sub-agent run — anything that yields a candidate + its :class:`~zakcode.usage.Usage`) and
 the ``criteria``; this orchestrates the fan-out and the selection. For best-of-N to actually help,
 the thunk must produce DIVERSE candidates (sample at a non-zero temperature, or vary the prompt) —
-N identical tries select nothing. Synthesis (merging the best parts of several candidates,
-graph-of-thoughts style) is a future option; this first cut SELECTS one winner.
+N identical tries select nothing. It SELECTS one winner; it does not merge the best parts of
+several candidates.
 """
 
 from __future__ import annotations

@@ -11,13 +11,17 @@ only be written by referencing a specific plug-in, the host has leaked plug-in b
 core and the design is wrong. See docs/CLAUDE-CODE-HOST-ROADMAP.md and
 docs/HOST-FRAMEWORK-COMPAT.md.
 
-Contract areas (each roadmap row lands its test here):
-  - Skills      (done)    — .claude/skills/<name>/SKILL.md discovery + tolerant frontmatter
-  - Hooks       (done)    — settings.json ingestion, Stop->TurnEnd mapping, $CLAUDE_PROJECT_DIR
-  - Commands    (Phase 1) — triggers-based dispatch, args, user-invocable
-  - Settings    (Phase 1) — settings.json + settings.local.json layering
-  - Permissions (Phase 3) — permissions.{allow,deny} Tool(glob) gestures → the deny-first policy,
-                            tighten-only (the safety floor outranks any ingested allow)
+Contract areas, one section below for each (a new roadmap row lands its test here):
+  - Skills        — .claude/skills/<name>/SKILL.md discovery, tolerant frontmatter, triggers
+  - Hooks         — settings.json + settings.local.json ingestion, Stop->TurnEnd mapping,
+                    $CLAUDE_PROJECT_DIR, additionalContext
+  - Commands      — slash arguments, triggers-based dispatch, user-invocable
+  - Lifecycle     — SessionStart ``source``, PreCompact ``trigger``
+  - Transcript    — the ``.jsonl`` view at ``transcript_path``
+  - Status line   — the ``statusLine`` command read from settings.json
+  - Output styles — ``outputStyle`` + .claude/output-styles/<name>.md
+  - Permissions   — permissions.{allow,deny} Tool(glob) gestures → the deny-first policy,
+                    tighten-only (the safety floor outranks any ingested allow)
 """
 
 from __future__ import annotations

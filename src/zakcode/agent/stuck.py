@@ -23,10 +23,12 @@ signals** and, when enough of them fire for enough iterations in a row, drives a
 * **stop** — end the turn cleanly with ``stop_reason="stuck"`` rather than burning the
   whole iteration budget flailing.
 
-The ladder fires only on *sustained* trouble (a streak of ≥2-signal iterations), so a
-capable model that hits a single transient error never triggers it — and the doom guard
-still owns the pure exact-repeat case (it fires *before* execution, so exact repeats end as
-``doom_loop`` exactly as before). This is always-on and self-pacing — not a feature flag.
+The ladder fires only on *sustained* trouble (a streak of ≥2-signal iterations, or one strong
+signal: the same outcome seen again and again, the same check polled, or completions that
+only plan, print or look a rule up), so a capable model that hits a single transient error
+never triggers it — and the doom guard still owns the pure exact-repeat case (it fires
+*before* execution, so exact repeats end as ``doom_loop``). This is always-on and self-pacing
+— not a feature flag.
 
 Pure per-turn state, mirroring :class:`~zakcode.agent.recipe.RecipeCursor`: the loop creates
 one tracker per turn, feeds it each tool-call iteration's ``(calls, results, assistant_text)``
@@ -344,9 +346,9 @@ class StuckTracker:
     The STEP_BACK rung is once per turn and *consumes the streak*: choosing it resets the
     counter (and the per-call failure counts) so the reassessment gets the same runway a
     fresh approach would. If the model climbs all the way back, the second arrival at
-    ``step_back_at`` is a STOP. ``stop_at`` (> ``step_back_at``) is a pure backstop for
-    custom threshold layouts where the streak can pass ``step_back_at`` without landing on
-    it; with the defaults the reset makes it unreachable.
+    ``step_back_at`` is a STOP. ``stop_at`` (> ``step_back_at``) catches a streak that passes
+    ``step_back_at``: a strong signal (a repeated outcome, a poll, a refused plan-, print- or
+    lookup-only completion) sets the streak from its own count, which the reset does not clear.
     """
 
     def __init__(
@@ -509,7 +511,7 @@ class StuckTracker:
 
     @property
     def took_action(self) -> bool:
-        """Whether any recovery step (nudge/narrow/stop) has fired this turn."""
+        """Whether any recovery step (nudge/narrow/step back/stop) has fired this turn."""
         return bool(self._actions)
 
     def evidence(self) -> dict[str, object]:

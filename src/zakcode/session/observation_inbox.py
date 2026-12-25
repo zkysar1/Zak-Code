@@ -78,6 +78,9 @@ OBSERVATION_STAGE_LOCK = threading.Lock()
 #: The envelope version this reader speaks. An envelope stamped with anything else is from a
 #: vessel newer or older than this mind; it is consumed and ignored rather than guessed at,
 #: because misreading a perception is worse than missing one (the next round brings another).
+#: Cross-repo: the env-server's ``PerceptionBridgeVerticle.ENVELOPE_VERSION`` stamps it, and
+#: ``server/app.py`` holds the same constant and refuses any other value. Change all three
+#: together.
 OBSERVATION_ENVELOPE_VERSION = 1
 
 #: The vessel's envelope discriminator, as the environment server's PerceptionBridgeVerticle
@@ -143,6 +146,9 @@ def envelope_id(envelope: dict[str, Any] | None) -> str | None:
     holding the same envelope can recompute. Deliberately not a counter or a clock: a counter
     restarts with the process, and a clock cannot be recomputed from the envelope.
     Returns ``None`` only when there is no envelope at all.
+
+    Cross-repo: the framework's ``core/scripts/character-loop.py`` derives the same id from the
+    staged file. Change both together.
     """
     if not isinstance(envelope, dict):
         return None
@@ -197,6 +203,9 @@ EARLIER_UNREAD_SLICE = "earlierUnread"
 SHED_UNREAD_SLICE = "earlierUnreadShed"
 
 #: The file an urgent frame's event is queued in: beside the single slot, never in it.
+#: Cross-repo: the framework's ``core/scripts/interruptible-sleep.sh`` ends a wait when this file or
+#: the say inbox's ``.say`` appears, and its ``character-loop.py`` peeks at this file and at
+#: :data:`OBSERVATION_FILENAME`.
 URGENT_FILENAME = ".observation-urgent"
 
 #: The slice an urgent frame carries: ONE event, ``{urgentKind, logId, seq, entry?, suppressed?}``.

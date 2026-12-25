@@ -1,4 +1,9 @@
-"""ADR-0186: log records are transcript lines, never raw output — and never carry a key."""
+"""ADR-0186: log records are transcript lines, never raw output — and never carry a key.
+
+``zakcode.cli.logsink``: the terminal client prints a log record as one short line in the
+transcript, leaves out other libraries' chatter, and keeps every record in ``logs/zakcode.log``.
+Keys are masked in both, and in the log a server writes to stdout.
+"""
 
 from __future__ import annotations
 

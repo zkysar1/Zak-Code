@@ -2,26 +2,27 @@
 
 When the configured model is the string ``"auto"``, the resolver picks a concrete
 model by **availability**: local Ollama if it is up and has a model, else the first
-viable external provider in the configured preference order (default groq → openai →
+viable external provider in the configured preference order (default openai →
 anthropic). Viability is established with cheap **read-only** probes (``/api/tags``,
 ``/v1/models``) — never a chat call. Probe results are cached for the process and
 re-probed on failure (the runtime failover path probes fresh).
 
 Tool reliability is capability metadata, not a hardcoded sort (D21): when the
 session has tools registered the resolver skips models whose
-:class:`~zakcode.providers.base.Capabilities` say ``tools_unreliable`` — both
-``groq/openai/gpt-oss-120b`` and ``groq/llama-3.3-70b-versatile`` are flagged (their native
-tool calls hit Groq's ``tool_use_failed``), so ``groq/qwen/qwen3-32b`` is the groq tools pick,
-and the rule keeps doing the right thing as models are added.
+:class:`~zakcode.providers.base.Capabilities` say ``tools_unreliable``, so the rule keeps
+doing the right thing as models are added.
 
-The resolver is a pluggable seam: anything matching :class:`ModelResolver` —
-``resolve(task, require_tools=...) -> ResolvedModel | None`` — can replace the v1
-:class:`AvailabilityResolver` later (Zachary's "zakpick" task-category routing)
-without API breakage. v1 ignores ``task`` and resolves purely on availability.
+The resolver is a pluggable seam: anything matching :class:`ModelResolver` can replace the
+v1 :class:`AvailabilityResolver` without API breakage. v1 ignores ``task`` and resolves
+purely on availability. Task-category routing (``"zakpick"``) is a separate path, in
+:mod:`zakcode.providers.routing`.
 
 Nothing viable is a LOUD failure: :class:`ModelResolutionError` carries a per-source
 diagnosis (including each provider key's presence and provenance via
 :func:`zakcode.config.env_source`) so the operator knows exactly what to set.
+
+:func:`apply_vault_provider_keys` also lives here: it copies provider keys a user saved in the
+secrets file into the environment, where litellm reads them.
 """
 
 from __future__ import annotations

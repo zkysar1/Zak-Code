@@ -7,6 +7,10 @@ export shaping. It lived inline in ``server/app.py`` until the interface-purity
 pass (business logic belongs in the SDK, interfaces stay thin); the
 server routes now call :func:`read_knowledge_bundle` / :func:`okf_bundle` and do
 nothing else.
+
+Cross-repo: the framework's ``core/scripts/knowledge-export.py`` writes that file, and on a served
+machine the env-server's ``ops/mind-sidecar/scripts/knowledge-export.sh`` runs it. Nothing here
+fails when a section is renamed or reshaped there: it only reads as empty.
 """
 
 from __future__ import annotations
@@ -264,6 +268,10 @@ def read_knowledge_bundle(workspace_root: Path) -> dict[str, Any]:
 #      was filtered out by KnowledgeProjection is a frontier marker, not an
 #      error, so no link is validated or pruned here.
 #   7. index.md is the optional progressive-disclosure index.
+#
+# Cross-repo: the framework keeps these rules in its
+# ``core/config/conventions/transfer-bundle-export-shape.md`` and checks a bundle against them with
+# ``core/scripts/okf-bundle-conformance.py``. Its ``knowledge-export.py`` is the other producer.
 #
 # NOTE this producer adds NO dependency. Frontmatter scalars/lists are emitted
 # via json.dumps, which is valid YAML by construction (YAML 1.2 is a JSON

@@ -5,8 +5,8 @@ WHY THIS FILE EXISTS
 --------------------
 Interfaces carry NO business logic. The SDK (:class:`zakcode.Agent`)
 owns all of it and emits the one canonical stream of
-:data:`~zakcode.events.AgentEvent`; every interface (HTTP/SSE, WebSocket, and the
-CLI's remote client) is a thin transport that RELAYS that stream. This test pins
+:data:`~zakcode.events.AgentEvent`; every interface (HTTP/SSE and the CLI's
+remote client) is a thin transport that RELAYS that stream. This test pins
 that contract with a demonstrable *break point*: it proves the interface
 reproduces the SDK's stream, and when it does not, it says WHICH layer broke.
 
@@ -20,7 +20,7 @@ expected normalized AgentEvent stream)``. One scenario runs through three layers
   ``POST /chat/stream``; its SSE frames are parsed back into ``AgentEvent`` via
   the wire adapter (:func:`~zakcode.server.wire.event_from_dict`).
 * ``cli``  — the CLI's REMOTE path: the SAME agent reached through the real
-  :class:`~zakcode.server.client.ServerClient` (the production ``zakcode chat
+  :class:`~zakcode.server.client.ServerClient` (the production ``zakcode cli
   --server`` → sidecar transport) over an in-memory ASGI client. This is the
   only true *interface* in the CLI's path — the CLI's LOCAL mode calls
   :meth:`Agent.astream_turn` directly (no relay), and the terminal
@@ -45,10 +45,10 @@ written golden stale.
 EXTENDING
 ---------
 Add a scenario to :data:`SCENARIOS`, or a runner to :data:`_LAYERS`. Every
-scenario is then checked against every interface against the one golden. The
-the end interfaces (http, cli) are covered here; the DISTINCT axes this
+scenario is then checked against every interface against the one golden.
+The end interfaces (http, cli) are covered here; the DISTINCT axes this
 harness deliberately does NOT fold in — each needs its own positive control —
-now live in sibling files: config-parity (``test_sdk_iface_config_parity.py``),
+live in sibling files: config-parity (``test_sdk_iface_config_parity.py``),
 the permission-escalation round-trip (``test_sdk_iface_permission_parity.py``),
 and rendering-correctness of the lossy CLI ``StreamRenderer``
 (``test_sdk_iface_render_correctness.py``).
@@ -366,7 +366,7 @@ def _run_http(scenario: Scenario, workspace_root: Path) -> list[AgentEvent]:
 def _run_cli(scenario: Scenario, workspace_root: Path) -> list[AgentEvent]:
     """L3 — the CLI's REMOTE path: the SAME agent reached through ``ServerClient``.
 
-    ``zakcode chat --server`` drives a turn through
+    ``zakcode cli --server`` drives a turn through
     :meth:`ServerClient.astream_turn`, which POSTs ``/chat/stream`` and
     reconstructs each ``AgentEvent`` from the wire (``event_from_dict``) before the
     terminal renderer ever sees it. That reconstruction is the CLI's real interface

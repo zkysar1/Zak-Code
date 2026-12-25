@@ -1,17 +1,16 @@
-"""The HTTP/WS wire layer — JSON shapes the server and its clients exchange.
+"""The HTTP wire layer — JSON shapes the server and its clients exchange.
 
 This is pure (de)serialization: no FastAPI, no agent logic. It defines
 
 * :func:`event_to_dict` / :func:`event_from_dict` — round-trip a client-facing
   :data:`~zakcode.events.AgentEvent` through a plain ``dict`` (the body of every
-  SSE frame and every server→client WebSocket message), and
-* the request/response models the REST surface uses
-  (:class:`ChatRequest`, :class:`ChatResponse`, :class:`SessionInfo`,
-  :class:`ToolInfo`) and the WebSocket control frames
-  (:class:`WSClientMessage`, :class:`WSActionRequired`).
+  SSE frame), and
+* the request/response models the REST surface uses (:class:`ChatRequest`,
+  :class:`ChatResponse`, :class:`SessionInfo`, :class:`SessionTranscript` and the rest), and
+  :class:`WSActionRequired`, the frame that asks an operator to approve a tool call.
 
 Keeping it standalone means the whole wire contract is unit-testable without a
-running server, and a future web/IDE client can depend on these shapes alone.
+running server, and a client can depend on these shapes alone.
 The single source of truth for the *event* shapes remains
 :mod:`zakcode.events`; this module only serializes them.
 """
@@ -38,7 +37,7 @@ _EVENT_ADAPTER: TypeAdapter[AgentEvent] = TypeAdapter(AgentEvent)
 
 
 def event_to_dict(event: AgentEvent) -> dict[str, Any]:
-    """Serialize an :data:`AgentEvent` to a JSON-ready ``dict`` (one SSE/WS frame)."""
+    """Serialize an :data:`AgentEvent` to a JSON-ready ``dict`` (one SSE frame)."""
     return _EVENT_ADAPTER.dump_python(event, mode="json")
 
 
@@ -316,6 +315,9 @@ class UploadResponse(BaseModel):
     prompt: str = ""
 
 
+# Cross-repo: the env-server's ``BudgetMeterVerticle`` bills a Mind from this answer
+# (``usage``, ``usage_by_model``, ``call_count``, ``calls_by_model``, ``model``, ``created_at``).
+# Rename or re-define none of them on one side alone.
 class SessionInfo(BaseModel):
     """Summary of a stored session (``GET /sessions`` / ``GET /sessions/{id}``)."""
 
@@ -523,9 +525,9 @@ class ToolInfo(BaseModel):
         )
 
 
-# ── WebSocket control frames ──────────────────────────────────────────────────
-# Client → server messages are a small discriminated union; server → client
-# frames are serialized AgentEvents plus the out-of-band action_required prompt.
+# ── the permission-prompt frame ───────────────────────────────────────────────
+# Goes out on a session's watch bus beside the serialized AgentEvents, as SSE on
+# ``GET /watch/{session_id}?full=1``. The server has no WebSocket; ``WS`` is only its name.
 
 
 class WSActionRequired(BaseModel):
