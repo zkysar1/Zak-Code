@@ -214,3 +214,23 @@ def _modules_needing_the_server_extra() -> list[str]:
 collect_ignore: list[str] = []
 if importlib.util.find_spec("fastapi") is None:
     collect_ignore += _modules_needing_the_server_extra()
+
+
+#: The suite's workers (pytest-xdist) that went down before the run was over.
+_lost_workers: list[str] = []
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node: Any, error: object) -> None:
+    if error:
+        _lost_workers.append(node.gateway.id)
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    """A run that lost a worker is red (ADR-0466).
+
+    A worker that dies while it still reads the test files takes no test with it. So nothing has
+    failed, and pytest would report success for a run that it broke off before the first test.
+    """
+    if _lost_workers and session.exitstatus == 0:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED

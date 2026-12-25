@@ -2127,7 +2127,9 @@ def _turn(root: Path, streaming: bool, *calls: ToolCall) -> tuple[str, int]:
         assert isinstance(done[-1], AgentDone)
         return done[-1].stop_reason
 
-    return asyncio.run(turn()), model.answers
+    stopped = asyncio.run(turn())
+    print(*loop.session.messages, sep="\n")  # shown when a test fails: what the shell answered
+    return stopped, model.answers
 
 
 def _project(root: Path, *, good: bool, says: str = "", runner: str = "pytest") -> ToolCall:
