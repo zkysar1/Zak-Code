@@ -29637,6 +29637,9 @@ Amended 2026-12-24, third: a new name is no new text, and a program may be where
   is in doubt: `perl -pi`, `python -c "open('b.py', 'w')…"`, a formatter, `sed -i … *.py`, in the same
   command or a later one. So it is if the copy may not have been made: `cp -n`, `mv a.py b.py || true`.
   The model is then asked. A run of the copy settles it.
+- A run whose exit status the command hides (`python3 a.py | tail -3`, `python3 a.py || true`) counts for
+  the file as it ran, as before, but not for its copy, its new name or after a `touch`: nobody saw whether
+  it failed. The model is asked there.
 - The proof that an attempt never started looks for its program where the harness looks. It proves
   nothing where the command sets `PATH`, or runs commands from a file or a text itself
   (`. .venv/bin/activate`, `eval`): the program may have been found there, and the script may have ended

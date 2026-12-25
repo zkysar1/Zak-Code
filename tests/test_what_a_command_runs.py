@@ -2466,6 +2466,51 @@ def test_a_copy_that_has_the_text_that_ran_counts(commands: tuple[str, ...]) -> 
     assert not _seen("python a.py", *commands).needs_verification()
 
 
+#: The script fails, and the command hides it.
+HIDDEN = [
+    (_RUN + " | tail -3", "cp core.py new.py"),
+    (_RUN + " | tail -3", "mv core.py new.py"),
+    (_RUN + " | tail -3", "touch core.py"),
+    (_RUN + " | tail -3", "mkdir old && cp core.py old/core.py"),
+    (_RUN + " || true", "mv core.py new.py"),
+    (_RUN + " | tail -3 && mv core.py new.py",),
+    (_RUN + " | tail -3 && touch core.py",),
+    (_RUN + "; true", "mv core.py b.py && mv b.py new.py"),
+]
+
+
+@BOTH
+@pytest.mark.parametrize("commands", HIDDEN)
+def test_a_failure_that_nobody_saw_does_not_count_under_a_new_name(
+    commands: tuple[str, ...], streaming: bool, tmp_path: Path
+) -> None:
+    assert _played(tmp_path, streaming, False, commands) == ("recipe_stalled", 1)
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ("python a.py", "python a.py | tail -3", "mv a.py b.py"),  # one run was seen to work
+        ("python a.py | tail -3", "python a.py", "mv a.py b.py"),
+        ("python a.py | tail -3",),  # as before
+        ("python a.py | tail -3", "cp a.py b.py", "python b.py"),
+        ("python a.py | tail -3", "echo > a.py", "python a.py", "mv a.py b.py"),
+    ],
+)
+def test_a_run_that_was_seen_to_work_counts_under_a_new_name(commands: tuple[str, ...]) -> None:
+    assert not _seen(*commands).needs_verification()
+
+
+def test_the_word_of_the_model_goes_with_the_text() -> None:
+    cursor = _seen("python a.py | tail -3", "touch a.py")
+    assert cursor.needs_verification()
+    cursor.nudge()
+    cursor.take_answer("a.py worked: yes, it printed the sum")
+    ended = ToolResultBlock(tool_use_id="b", output="", data={"exit_code": 0})
+    cursor.observe([_bash("mv a.py b.py")], [ended])
+    assert not cursor.needs_verification()
+
+
 def test_the_last_copy_to_a_file_tells_its_text() -> None:
     assert _seen("python a.py", "cp a.py b.py && cp c.py ./b.py").unrun_target() == "./b.py"
 

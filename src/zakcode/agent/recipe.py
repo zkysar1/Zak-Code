@@ -657,7 +657,13 @@ def _unwrapped(seg: list[str]) -> list[str]:
 
 
 def _executed_targets(
-    command: str, targets: set[str], output: str = "", *, cut: bool = False, over: bool = True
+    command: str,
+    targets: set[str],
+    output: str = "",
+    *,
+    cut: bool = False,
+    over: bool = True,
+    seen: bool = False,
 ) -> set[str]:
     """The subset of ``targets`` (basenames) that ``command`` actually *executes*.
 
@@ -671,6 +677,8 @@ def _executed_targets(
 
     A suite in the background that nobody saw end (not ``over``) has shown nothing: the files that
     it names count where they did before ADR-0460. A script that still runs counts, as a server.
+
+    With ``seen``, only the runs that the exit status speaks for.
     """
     if not command or not targets:
         return set()
@@ -685,7 +693,7 @@ def _executed_targets(
         (proven if spoken_for and sure and (over or not suite) else before).update(ran)
         if not _is_known(_tool(words)):
             before |= {base for word in words[1:] if (base := _basename_any(word)) in targets}
-    return proven | (before and before & _named_in_a_run(command, targets))
+    return proven if seen else proven | (before and before & _named_in_a_run(command, targets))
 
 
 #: Options of what runs a script whose value is the next word, unless that is a script itself:
@@ -1798,6 +1806,9 @@ class RecipeCursor:
         #: known to leave it. And those that count as a copy only, which they then do no more.
         self._changed: set[str] = set()
         self._as_a_copy: set[str] = set()
+        #: Those that count by a run whose exit status the command hid: ``python a.py | tail``. That
+        #: is good for the file as it ran, and for no copy of it.
+        self._unseen: set[str] = set()
         #: Those that failed as they now are. Only a run that proves them or a new text ends that.
         self._failed: set[str] = set()
         #: What the gate counted as run before ADR-0455, kept by that rule alone, and what the last
@@ -1907,6 +1918,7 @@ class RecipeCursor:
                 targets = _shell_write_targets(command)
                 copies = _copies(command, targets)
                 copied: dict[str, _Copy] = {}
+                kept: set[str] = set()
                 for written in targets:
                     if not _is_runnable_target(written):
                         continue
@@ -1922,6 +1934,7 @@ class RecipeCursor:
                     if copy and any(_same_file(copy.source, path) for path in self.written_paths):
                         if _basename_any(copy.source) == base:
                             self._as_a_copy.add(base)
+                            kept.add(base)
                             continue  # `touch a.py`, `cp a.py old/a.py`: the text is known
                         copied[base] = copy
                     else:
@@ -1953,6 +1966,7 @@ class RecipeCursor:
                     self._background[str(data.get("task_id"))] = (command, executed, first)
                 else:
                     self._credit(command, executed, output, cut=cut)
+                self._verified -= kept & self._unseen
                 for base, copy in copied.items():
                     self._take_over(base, copy)
 
@@ -1961,7 +1975,7 @@ class RecipeCursor:
         still holds. A script that ran under its old name is not run again under the new one."""
         old = _basename_any(copy.source)
         sure = copy.placed and self._changed.isdisjoint((old, base))
-        if old in self._verified and sure:
+        if old in self._verified - self._unseen and sure:
             self._verified.add(base)
             self._as_a_copy.add(base)
         if old in self._ran:
@@ -2114,6 +2128,10 @@ class RecipeCursor:
         if command is not None and _hides_a_start(command, output):
             executed = set()
         if self.acceptance is None or self.acceptance in output:
+            seen = _executed_targets(
+                command or "", self._targets, output, cut=cut, over=over, seen=True
+            )
+            self._unseen = (self._unseen | (executed - self._verified)) - (executed & seen)
             self._verified |= executed
             self._as_a_copy -= executed
         # A green run of a recognized test runner (this is the success path — is_error
@@ -2270,6 +2288,7 @@ class RecipeCursor:
         for base in self._asked - self._verified:
             if self._may_vouch(base) and _says_it_worked(text, base):
                 self._verified.add(base)
+                self._unseen.discard(base)
 
     def consume_attempt(self) -> None:
         """Count one verification attempt (e.g. a harness-issued run) toward the cap."""
