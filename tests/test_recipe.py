@@ -447,8 +447,9 @@ def test_a_piped_suite_run_does_not_hand_the_gate_the_pipes_exit_code() -> None:
     assert _recipe._suite_exit_belongs_to_the_runner("cd sub && uv run pytest -q") is True
     assert _recipe._suite_exit_belongs_to_the_runner("uv run pytest 2>&1 | tail -10") is False
     assert _recipe._suite_exit_belongs_to_the_runner("uv run pytest | head -5") is False
-    # `||` is not a pipe, and a pipeline ENDING in the runner keeps its own status.
-    assert _recipe._suite_exit_belongs_to_the_runner("make setup || uv run pytest") is True
+    # `||` is not a pipe, but no test has run where `make setup` succeeds (ADR-0460).
+    assert _recipe._suite_exit_belongs_to_the_runner("make setup || uv run pytest") is False
+    # A pipeline ENDING in the runner keeps its own status.
     assert _recipe._suite_exit_belongs_to_the_runner("echo hi | uv run pytest") is True
 
     # When the status is not the runner's, the verdict is read from the TEXT.
@@ -1744,18 +1745,18 @@ def test_the_harness_runs_an_older_script_that_never_ran(tmp_path: Path, streami
     assert (tmp_path / "b.txt").read_text() == "line\n"
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        "bash <<'E'\n{run}\nE",
-        "sh -s <<-E\n\t{run}\n\tE",
-        "cat <<'E' | bash\n{run}\nE",
-        "cat <<'E' | tee c.txt | bash\n{run}\nE",
-        "bash /dev/stdin <<'E'\n{run}\nE",
-    ],
-)
+_HERE_DOCUMENTS = [
+    "bash <<'E'\n{run}\nE",
+    "sh -s <<-E\n\t{run}\n\tE",
+    "cat <<'E' | bash\n{run}\nE",
+    "cat <<'E' | tee c.txt | bash\n{run}\nE",
+    "bash /dev/stdin <<'E'\n{run}\nE",
+]
+
+
+@pytest.mark.parametrize("command", _HERE_DOCUMENTS)
 @pytest.mark.parametrize("streaming", [False, True])
-def test_a_script_that_a_here_document_ran_is_asked_about(
+def test_a_script_that_a_here_document_ran_is_not_run_again(
     tmp_path: Path, streaming: bool, command: str
 ) -> None:
     run = _python_or_skip()
@@ -1763,8 +1764,41 @@ def test_a_script_that_a_here_document_ran_is_asked_about(
     ran = _c("r1", "bash", command=command.format(run=run))
     reason, said = _play(tmp_path, streaming, write, ran)
     assert (tmp_path / "log.txt").read_text() == "line\n"
+    assert reason == "completed"  # its exit status is the command's (ADR-0460)
+    assert said == []
+
+
+@pytest.mark.parametrize("command", _HERE_DOCUMENTS)
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_script_whose_end_a_here_document_hides_is_asked_about(
+    tmp_path: Path, streaming: bool, command: str
+) -> None:
+    run = _python_or_skip()
+    write = _c("w1", "write_file", path="edit.py", content=_APPEND)
+    ran = _c("r1", "bash", command=command.format(run=f"{run}\necho done"))
+    reason, said = _play(tmp_path, streaming, write, ran)
+    assert (tmp_path / "log.txt").read_text() == "line\n"
     assert reason == "recipe_stalled"
     assert not any("I ran the file" in text for text in said)
+    # Asked once, as one that may have run. "Run it now" alone would have the model run it twice.
+    assert len(said) == 1
+    assert "edit.py may have run" in said[0]
+    assert "only if a second run is safe" in said[0]
+    assert "have not run it" not in said[0]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_script_rewritten_after_its_run_gets_a_run_from_the_harness(
+    tmp_path: Path, streaming: bool
+) -> None:
+    """What the model ran was the old text, by the rule before ADR-0455 too."""
+    run = _python_or_skip()
+    write = _c("w1", "write_file", path="edit.py", content=_APPEND)
+    ran = _c("r1", "bash", command=run)
+    rewrite = _c("w2", "write_file", path="edit.py", content=_APPEND.replace("line", "new"))
+    reason, _ = _play(tmp_path, streaming, write, ran, rewrite)
+    assert reason == "completed"
+    assert (tmp_path / "log.txt").read_text() == "line\nnew\n"
 
 
 def test_the_harness_runs_no_script_that_it_did_not_run_before_adr_0455() -> None:
@@ -1888,9 +1922,7 @@ def test_only_a_program_that_is_not_there_proves_that_nothing_started(
         _observe(cursor, command, is_error=True, output=output, exit_code=code)
     assert cursor.needs_verification() is True
     assert cursor.already_ran("edit.py") is not proven
-    # In the background the rule before ADR-0455 counted it at once, but not on a second line.
-    counted = background and "\n" not in command
-    assert cursor.unrun_target() == ("edit.py" if proven and not counted else None)
+    assert cursor.unrun_target() == ("edit.py" if proven else None)
 
 
 def test_a_pipe_hides_a_start_only_when_something_was_not_found() -> None:
@@ -2336,31 +2368,35 @@ def test_an_answer_does_not_settle_what_failed_or_must_print_or_was_not_asked() 
         ("python3 -c \"import ast; ast.parse(open('edit.py').read())\"", False),
         ("for i in 1; do ./edit.py; done", False),
         ("python3 edit.py; echo done", False),
-        # Each of these only LOOKS at the script (a compiler, a type checker, a syntax check)
-        # or runs a snippet that ignores its name, or waits behind `||` on a side that already
-        # succeeded: the script never ran, so its failure stands.
+        # Each of these only LOOKS at the script (a compiler, a type checker, a syntax check),
+        # runs a snippet that ignores its name, or stands behind `true ||`, where nothing runs:
+        # the script has not run, so its failure stands.
         ("python3 -m py_compile edit.py", False),
         ("bash -n edit.py", False),
         ("python3 -m mypy edit.py", False),
         ("true || ./edit.py", False),
         ("python3 -m compileall edit.py", False),
         ("python3 -c 'print(1)' edit.py", False),
-        # The glued and combined forms of the same looks: `-mpy_compile` is `-m py_compile`
-        # with the module glued to the flag; `-c'print(1)'` is `-c` with its snippet glued;
-        # `-o noexec` is bash's way of saying "check only"; `-nx`/`-xn` carry `n` inside a
-        # combined short option. None of them runs the script.
+        # Other spellings of the same: the module or the snippet glued to its flag, and behind
+        # other flags; `n` among other letters, and `-o noexec`.
         ("python3 -mpy_compile edit.py", False),
+        ("python3 -Bmpy_compile edit.py", False),
+        ("python3 -W ignore -m py_compile edit.py", False),
         ("python3 -c'print(1)' edit.py", False),
-        ("bash -nx edit.sh", False),
-        ("bash -xn edit.sh", False),
-        ("bash -o noexec edit.sh", False),
+        ("bash -nx edit.py", False),
+        ("bash -xn edit.py", False),
+        ("bash -o noexec edit.py", False),
+        ("true ||\n./edit.py", False),
         # The first proves it; the second writes it anew before a run that may be one.
         ("python3 edit.py", True),
         ("touch edit.py\nfor i in 1; do ./edit.py; done", True),
-        # A `-c` or `-m` BEHIND the script's name is the script's own argument (a config
-        # file, a mode flag), not the interpreter's: these are good runs that the old
-        # whole-line scan wrongly blanked. A `-m` module that RUNS the file (coverage,
-        # cProfile, trace, pdb) is a run too, not a look.
+        # A `-c` or `-m` behind the script's name is the script's own argument, and a `-m`
+        # module that runs the file (coverage, cProfile, trace, pdb) runs it. So does what
+        # follows `|| exit 1`, `|| echo` or `false ||`.
+        ("cd . || exit 1; python3 edit.py", True),
+        ("[ -f edit.py ] || echo missing; python3 edit.py", True),
+        ("false || ./edit.py", True),
+        ("true || ./edit.py && python3 edit.py", True),
         ("python3 edit.py -c config.yaml", True),
         ("python3 edit.py -m fast", True),
         ("python3 -m coverage run edit.py", True),
@@ -2385,6 +2421,43 @@ def test_a_failure_stands_until_a_run_proves_the_script_or_it_is_written_anew(
     assert cursor.needs_verification() is not settled
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "then",
+    [
+        "{python} -m py_compile edit.py",
+        "bash -n edit.py",
+        "{python} -m mypy edit.py",
+        "true || ./edit.py",
+        "{python} -m compileall edit.py",
+        "{python} -c 'print(1)' edit.py",
+    ],
+)
+def test_a_turn_does_not_end_completed_on_a_look_at_a_script_that_failed(
+    tmp_path: Path, then: str, streaming: bool
+) -> None:
+    """The script fails. The command after it ends well and runs nothing of it."""
+    if os.name == "nt":
+        pytest.skip("needs a POSIX shell")
+    python = f'"{sys.executable}"'
+    script = [
+        LLMResult(tool_calls=[_c("w1", "write_file", path="edit.py", content="assert 0\n")]),
+        LLMResult(tool_calls=[_c("r1", "bash", command=f"{python} edit.py")]),
+        LLMResult(tool_calls=[_c("r2", "bash", command=then.format(python=python))]),
+        LLMResult(text="done"),
+    ]
+    loop = _loop(_ScriptedProvider(script), tmp_path)
+    if streaming:
+        events = _drain_stream(loop, "make edit.py")
+        ended = next(e for e in events if isinstance(e, AgentDone)).stop_reason
+    else:
+        ended = asyncio.run(loop.arun_turn("make edit.py")).stop_reason
+    blocks = [b for m in loop.session.messages for b in m.blocks]
+    failed = [b.is_error for b in blocks if isinstance(b, ToolResultBlock)]
+    assert failed[:3] == [False, True, False]  # written, the run failed, the look ended well
+    assert ended == "recipe_stalled"
+
+
 @pytest.mark.parametrize(("code", "settled"), [(0, True), (None, False)])
 def test_an_answer_needs_an_ending_that_is_known(code: int | None, settled: bool) -> None:
     cursor = _asked("python3 edit.py; echo done", exit_code=code)
@@ -2393,7 +2466,7 @@ def test_an_answer_needs_an_ending_that_is_known(code: int | None, settled: bool
 
 
 def test_an_answer_settles_a_script_that_only_the_older_rule_saw_run() -> None:
-    cursor = _asked("bash <<'E'\npython3 edit.py\nE", exit_code=0)
+    cursor = _asked("python3 gen.py <<'E'\npython3 edit.py\nE", exit_code=0)
     cursor.take_answer("edit.py worked: yes, it printed 3")
     assert cursor.needs_verification() is False
 

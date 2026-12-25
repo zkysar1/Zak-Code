@@ -20,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -113,6 +114,71 @@ async def test_run_in_background_returns_at_once_with_an_id_and_an_output_file(
     await _settle(tasks, record)
     assert tasks.status(record) == ("completed", 0)
     assert Path(record.output_file).read_text(encoding="utf-8").strip() == "finished"
+
+
+@pytest.mark.parametrize("background", [False, True])
+async def test_a_command_of_several_lines_without_a_space_runs_whole(
+    background: bool, tmp_path: Path
+) -> None:
+    """In Git Bash on Windows it arrived in pieces: none of it ran, and nothing said so."""
+    session, tasks = _tasks(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    res = await BashTool().execute(
+        {"command": ":>one\npwd>&2\necho>two", "run_in_background": background},
+        _ctx(work, tasks),
+    )
+    assert not res.is_error, res.output
+    for task in session.background_tasks if background else ():
+        await _settle(tasks, task)
+        assert tasks.status(task) == ("completed", 0)
+    assert sorted(path.name for path in work.iterdir()) == ["one", "two"]
+
+
+#: Git Bash takes an argument that a Windows program gives it for a pattern of file names.
+TEXTS = {
+    "two backslashes": "print('a\\\\nb', r'\\\\server\\share', '\\\\\\')\n",
+    "backslashes and quotes": 'x = "\\\\" + "\\"" + "\\\\\\""\n',
+    "a line that goes on": "a \\\nb \\\\\nc\n",
+    "patterns": "*.py ?? [a-z] {a,b} ~ $x `x` 'q' \"q\" @x\n",
+    "other letters": "ä \\\\ 你好 \\n 🙂\n",
+    "a long text": "".join(f"line {n}\n" for n in range(2_000)),
+}
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("text", TEXTS.values(), ids=TEXTS)
+async def test_a_text_in_a_command_arrives_as_it_was_written(
+    text: str, background: bool, tmp_path: Path
+) -> None:
+    session, tasks = _tasks(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    command = f"cat > a.txt <<'E'\n{text}E\nprintf x > end"
+    res = await BashTool().execute(
+        {"command": command, "run_in_background": background}, _ctx(work, tasks)
+    )
+    assert not res.is_error, res.output
+    for task in session.background_tasks if background else ():
+        await _settle(tasks, task)
+    assert (work / "a.txt").read_bytes().decode("utf-8") == text
+    assert (work / "end").exists()  # and what stands behind the text ran too
+
+
+async def test_a_command_runs_where_the_path_holds_an_apostrophe() -> None:
+    """Git Bash took it for a quotation mark, and what followed for one argument. (The folder of
+    the other tests has a space in its name on CI, which hides that.)"""
+    with tempfile.TemporaryDirectory(prefix="it's_{a,b}_") as folder:
+        session, tasks = _tasks(Path(folder))
+        res = await BashTool().execute(
+            {"command": "printf x > end; exit 3", "run_in_background": True},
+            _ctx(Path(folder), tasks),
+        )
+        assert not res.is_error, res.output
+        (task,) = session.background_tasks
+        await _settle(tasks, task)
+        assert tasks.status(task) == ("completed", 3)
+        assert (Path(folder) / "end").exists()
 
 
 async def test_the_record_round_trips_through_the_session_store(tmp_path: Path) -> None:

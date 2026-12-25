@@ -38,6 +38,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -363,6 +364,46 @@ def find_bash() -> str | None:
     if found and "windowsapps" not in found.lower():  # skip the WSL app-exec stub
         return found
     return None
+
+
+#: How much of a command goes into one argument for Git Bash, which drops what stands behind about
+#: 8,190 characters of one.
+_PIECE_LENGTH = 4000
+#: Runs the command whose pieces are the arguments, each with a space in front.
+_RUN_PIECES = (
+    '_zakcode=; for _zakcode_piece; do _zakcode+="${_zakcode_piece# }"; done; '
+    'exec "$BASH" -c "$_zakcode"'
+)
+
+
+def _is_git_bash(bash: str) -> bool:
+    """Whether ``bash`` stands on the runtime of Cygwin, as that of Git for Windows and of MSYS2
+    do. Git's own ``bin/bash.exe`` only starts the one in ``usr/bin``."""
+    folder = os.path.dirname(bash)
+    libraries = ("msys-2.0.dll", "cygwin1.dll", "../usr/bin/msys-2.0.dll")
+    return any(os.path.exists(os.path.join(folder, library)) for library in libraries)
+
+
+def bash_call(bash: str, command: str) -> list[str]:
+    """The program and the arguments that run ``command`` in ``bash`` as it is written.
+
+    On Windows a child gets one string and takes it apart itself, and Git Bash takes each argument
+    that another program gives it for a pattern of file names (ADR-0191):
+
+    - It splits at a line end too, and at a single quote reads on to the next. Python puts quotes
+      around an argument only if it holds a space or a tab. A space in front gets it the quotes, and
+      means nothing to a shell.
+    - In quotes, two backslashes arrive as one. Python doubles only those in front of a quote.
+    - Of a long argument only the beginning arrives, so a long command goes in pieces.
+    """
+    if sys.platform != "win32":
+        return [bash, "-c", command]
+    if not _is_git_bash(bash):
+        return [bash, "-c", f" {command}"]
+    places = range(0, max(len(command), 1), _PIECE_LENGTH)
+    pieces = [f" {command[at : at + _PIECE_LENGTH]}" for at in places]
+    pieces = [re.sub(r'\\{2,}(?=[^"\\])', lambda run: run[0] * 2, piece) for piece in pieces]
+    return [bash, "-c", *([_RUN_PIECES, "bash"] if len(pieces) > 1 else []), *pieces]
 
 
 def resolve_executable(name: str) -> str:

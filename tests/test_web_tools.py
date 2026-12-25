@@ -437,7 +437,7 @@ class _FakeResponse:
         if self.status_code >= 400:
             raise RuntimeError(f"HTTP {self.status_code}")
 
-    async def aiter_bytes(self, chunk_size=None):
+    async def aiter_raw(self, chunk_size=None):
         if self._raises is not None:
             raise self._raises
         for chunk in self._chunks:
@@ -647,6 +647,74 @@ async def test_web_fetch_refuses_oversize_content_length(
     )
     res = await WebFetchTool().execute({"url": "http://93.184.216.34/"}, _ctx(tmp_path))
     assert res.is_error and "too large" in res.output
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "br", "GZIP", "identity, deflate"])
+async def test_web_fetch_refuses_an_encoded_body(
+    encoding: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Refused on the header, before any of the body is read.
+    _patch_httpx(
+        monkeypatch,
+        lambda url: _FakeResponse(
+            headers={"content-type": "text/html", "content-encoding": encoding},
+            raises=AssertionError("the body was read"),
+        ),
+    )
+    res = await WebFetchTool().execute({"url": "http://93.184.216.34/"}, _ctx(tmp_path))
+    assert res.is_error and "encoded body" in res.output
+    assert res.fix is None  # the host is fine, so no advice about hosts
+
+
+@pytest.mark.parametrize("encoding", ["identity", "Identity"])
+async def test_web_fetch_reads_a_body_marked_identity(
+    encoding: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_httpx(
+        monkeypatch,
+        lambda url: _FakeResponse(
+            headers={"content-type": "text/plain", "content-encoding": encoding}, body=b"as sent"
+        ),
+    )
+    res = await WebFetchTool().execute({"url": "http://93.184.216.34/"}, _ctx(tmp_path))
+    assert not res.is_error and "as sent" in res.output
+
+
+async def test_web_fetch_and_json_reader_take_the_body_as_it_was_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The real httpx, so this holds for its stream and not only for the stand-in above.
+    import gzip
+    import types
+
+    import httpx
+
+    import zakcode.tools.builtins.web_fetch as web_fetch
+
+    packed = gzip.compress(b'{"a": 1}')
+    headers = {"content-type": "application/json"}
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        assert request.headers["accept-encoding"] == "identity"
+        extra = {"content-encoding": "gzip"} if request.url.path == "/packed" else {}
+        body = packed if extra else b'{"a": 1}'
+        return httpx.Response(
+            200, headers={**headers, **extra}, stream=httpx.ByteStream(body), request=request
+        )
+
+    real = types.SimpleNamespace(
+        URL=httpx.URL,
+        AsyncClient=lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(answer), **kw),
+    )
+    monkeypatch.setattr(web_fetch, "load_httpx", lambda: real)
+    plain = await WebFetchTool().execute({"url": "http://93.184.216.34/plain"}, _ctx(tmp_path))
+    assert not plain.is_error and '{"a": 1}' in plain.output
+    refused = await WebFetchTool().execute({"url": "http://93.184.216.34/packed"}, _ctx(tmp_path))
+    assert refused.is_error and "encoded body" in refused.output
+
+    assert await _http.fetch_json_capped(real, "GET", "http://e/plain", timeout=5) == {"a": 1}
+    with pytest.raises(ValueError, match="encoded body"):
+        await _http.fetch_json_capped(real, "GET", "http://e/packed", timeout=5)
 
 
 async def test_web_fetch_redirect_loop_exhausts(

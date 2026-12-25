@@ -237,6 +237,7 @@ from zakcode.session.say_inbox import (
     busy_elsewhere,
     busy_path,
     nudge_path,
+    peek_say,
     read_nudge,
     read_say,
     say_path,
@@ -1565,6 +1566,8 @@ def _ends_on_plan_status(text: str) -> bool:
     return _PLAN_STATUS_RE.search(text.rstrip()[-400:]) is not None
 
 
+#: What the trace says when a finish is the end of an operator's stop (ADR-0464).
+_STOP_DONE_NOTE = "the operator's stop is done: no finish gate asked for more"
 #: Deferral rail (ADR-0117): the completion's conclusion leaves part of the request for LATER
 #: — "will enable further debugging in a future session", "remains unresolved", "still
 #: present, but now debuggable", "to be addressed in a follow-up". The field turn of
@@ -3413,6 +3416,8 @@ class AgentLoop:
         # perception is the world reporting itself, is latest-wins, and is worthless once
         # superseded. Sub-agents must never set this.
         self._consume_observation_inbox = consume_observation_inbox
+        # Says whether the run this loop serves is ending (ADR-0463); None outside a served run.
+        self._run_ending: Callable[[], bool] | None = None
         # Monotonic moment the last perception reached THIS turn (ADR-0271); the mid-turn bound
         # measures from it. Reset per turn, so a turn's first perception is never held.
         self._observation_delivered_at: float | None = None
@@ -3488,6 +3493,8 @@ class AgentLoop:
         # An operator-only command reached this turn MID-TURN (ADR-0265): the turn now runs
         # the operator's control input, so no fresh-eyes review may reopen its finished plan.
         self._turn_operator_command = False
+        # Whether an operator's command stood this session's loop down THIS turn (ADR-0464).
+        self._turn_stood_down = False
         self._turn_plan_judged = False
         # The model response the last applied ``step_done`` came from (ADR-0416). Every call of a
         # response is written before any result comes back, so a response closes one step at
@@ -6920,6 +6927,33 @@ class AgentLoop:
         ran = {block.tool_use_id for block in blocks if not block.is_error}
         return any(self._is_wakeup_call(call) and call.id in ran for call in calls)
 
+    def _note_stood_down(
+        self, calls: Sequence[ToolCall], blocks: Sequence[ToolResultBlock]
+    ) -> None:
+        """Mark that an operator's command stood the session's loop down (ADR-0464).
+
+        ``ScheduleWakeup`` with ``stop: true`` cancels the wake-up that would bring the loop back,
+        and a host's stop command makes that call when its work is saved. Only in a turn an
+        operator-only command opened or entered, and only when the call ran without an error: a
+        host's own gate may refuse it while the loop still runs.
+        """
+        if not (
+            self._turn_operator_command
+            or (self._turn_skill or "").lower() in self._user_only_skills()
+        ):
+            return
+        ran = {block.tool_use_id for block in blocks if not block.is_error}
+        if any(
+            self._is_wakeup_call(call) and call.arguments.get("stop") is True and call.id in ran
+            for call in calls
+        ):
+            self._turn_stood_down = True
+
+    def _stop_is_done(self) -> bool:
+        """True when a finish in this turn is the end of an operator's stop (ADR-0464): the loop
+        was stood down in it and nothing armed a wake-up since."""
+        return self._turn_stood_down and self.wakeup_slot.pending() is None
+
     def _note_plan_gate_wait(self, ignore: Sequence[Task]) -> None:
         """Say on the trace that the plan gate let a finish through because the batch before
         it armed a wake-up (ADR-0452; a gate that decides says so, ADR-0204)."""
@@ -7892,6 +7926,7 @@ class AgentLoop:
                 )
                 self._turn_fatal = ("skill_too_large", too_large)
         output = tool_res.output if tool_res.verbatim else self._clamp_tool_output(tool_res.output)
+        clamped = output != tool_res.output
         # An ALLOWED PreToolUse hook's additionalContext reaches the model with this call's result,
         # as in Claude Code. HookManager.run aggregates it for every event, but only the
         # PostToolUse fold below read it, so PreToolUse context was silently dropped (measured
@@ -7925,6 +7960,8 @@ class AgentLoop:
                 output = f"{output}\n{_WRITE_AFTER_FAILED_READ_NOTE}"
 
         data = tool_res.data
+        if clamped:  # the finish gate must not take what is left for all of it
+            data = {**(data or {}), "truncated": True}
         if tool_res.hint or tool_res.fix:
             rail = {k: v for k, v in (("hint", tool_res.hint), ("fix", tool_res.fix)) if v}
             data = {**(data or {}), **rail}
@@ -9114,6 +9151,22 @@ class AgentLoop:
         self._session_started = True
         self._session_start_done = True
 
+    def hold_world_input_while(self, run_ending: Callable[[], bool]) -> None:
+        """Leave perceptions and viewer suggestions staged while ``run_ending()`` (ADR-0463).
+
+        A run's ending is work the turn finishes: the stop command and the steps that save. The
+        world does not stop reporting meanwhile, and a frame folded in at the next boundary is new
+        input the model answers, so the turn went on after its stop was done. The web app calls
+        this for every turn it builds a loop for. It is asked at each boundary, before any inbox
+        is read, so what it holds stays on disk for the next run. Says are not held: the ending
+        itself is one.
+        """
+        self._run_ending = run_ending
+
+    def _world_input_held(self) -> bool:
+        """True while the run is ending: perceptions and suggestions stay where they are."""
+        return self._run_ending is not None and self._run_ending()
+
     def end_turn_on_quota_refusal(self) -> None:
         """End this loop's turns on a quota refusal, without asking a Stop hook (ADR-0393).
 
@@ -9805,10 +9858,7 @@ class AgentLoop:
             if typed and self._typed_lines:
                 _peek = self._typed_lines[0]
             elif not typed:
-                try:
-                    _peek = path.read_text(encoding="utf-8").strip() or None
-                except OSError:
-                    _peek = None
+                _peek = peek_say(path)
             if _peek is not None and _peek.startswith("/"):
                 _cmd_parts = _peek.split("\n", 1)[0].strip().split(None, 1)
                 if _cmd_parts and _cmd_parts[0][1:].lower() in self._user_only_skills():
@@ -9844,6 +9894,7 @@ class AgentLoop:
             self.on_say_taken(text)
         self._turn_checks.note_message_taken()
         self._loop_floor = False  # a person has spoken (ADR-0421)
+        self._turn_stood_down = False  # and is owed an answer (ADR-0464)
         if text.startswith("/") and self._compose_skill is not None:
             return await self._deliver_midturn_skill(text, source=source)
         self.session.add_message(
@@ -9875,7 +9926,7 @@ class AgentLoop:
         nudge lands mid-step: a suggestion is a suggestion, not a message that keeps its
         meaning across a step boundary, so holding it would only delay it.
         """
-        if not self._consume_say_inbox:
+        if not self._consume_say_inbox or self._world_input_held():
             return None
         # ADR-0320: while another process serves the workspace, a nudge in the slot was
         # written for the chat that server has open, so a turn here leaves it there.
@@ -9885,6 +9936,7 @@ class AgentLoop:
         if text is None:
             return None
         self._loop_floor = False  # a person has spoken (ADR-0421)
+        self._turn_stood_down = False  # and is owed an answer (ADR-0464)
         self.session.add_message(
             Message.user(_MIDTURN_NUDGE_FRAME.format(text=text), written_by="said")
         )
@@ -9920,7 +9972,7 @@ class AgentLoop:
         model can answer the frame instead and never run the command. Like the bound, the hold
         is checked before the read, so the held frame stays staged.
         """
-        if not self._consume_observation_inbox:
+        if not self._consume_observation_inbox or self._world_input_held():
             return False
         # A command turn's start (ADR-0273), before the read like the bound below.
         if self._turn_skill is not None and not self._turn_did_work:
@@ -9966,7 +10018,7 @@ class AgentLoop:
         whatever has queued by then. Skipping would leave an event queued behind a sleep that
         nothing wakes again, since its one wake was spent on the frame that is waiting.
         """
-        if not self._consume_observation_inbox:
+        if not self._consume_observation_inbox or self._world_input_held():
             return False
         # A command turn's start (ADR-0273), before the read, so the queue is not consumed.
         if self._turn_skill is not None and not self._turn_did_work:
@@ -9978,6 +10030,8 @@ class AgentLoop:
             wait = _URGENT_INTERVAL_S - (time.monotonic() - self._urgent_delivered_at)
             if wait > 0:
                 await asyncio.sleep(wait)
+                if self._world_input_held():  # the run's ending began during the wait
+                    return False
         # The queue is shaped like a staged frame, so the same reader consumes it (exactly
         # once: read then delete) and the same renderer frames it as untrusted DATA (P1).
         envelope = read_observation(path)
@@ -10308,6 +10362,7 @@ class AgentLoop:
             user_text
         )  # a ceremony plan is not judged (ADR-0059)
         self._turn_operator_command = False  # ADR-0265: per turn
+        self._turn_stood_down = False  # ADR-0464: per turn
         self._loop_floor = False  # ADR-0421: per turn
         self._turn_plan_judged = False  # judged decomposition (ADR-0050): once per turn
         self._say_waited = 0  # task-boundary say hold (ADR-0052): per-turn
@@ -10881,6 +10936,29 @@ class AgentLoop:
                 # hook's refusal passes the floor on it, in _fire_turn_end (ADR-0421).
                 if continued_answer or len(result.text.strip()) > _LOOP_PROSE_CAP:
                     self._loop_floor = True
+                # The operator's stop is done (ADR-0464): no gate below sends this reply back to
+                # work. The TURN_END hook still decides whether the turn ends.
+                if self._stop_is_done():
+                    self._note("notice", _STOP_DONE_NOTE, kind="stop_done")
+                    if not result.text:
+                        self._refund_iteration()
+                    prompt = await self._fire_turn_end(
+                        "completed",
+                        iterations=iterations,
+                        veto_count=turn_end_vetoes,
+                        turn_assistant=turn_assistant,
+                        stuck_took_action=stuck.took_action,
+                        replied=bool(result.text.strip()),
+                    )
+                    if prompt is None:
+                        stop_reason = "completed"
+                        break
+                    turn_end_vetoes += 1
+                    self._persist()
+                    last_signature = None
+                    repeat_count = 0
+                    stuck.reset()
+                    continue
                 # Recipe gate: a create-and-run turn may not end until the written file
                 # has actually been run successfully. Nudge the model to verify; give up
                 # gracefully (recipe_stalled) once the attempt cap is hit.
@@ -11729,6 +11807,7 @@ class AgentLoop:
             # ADR-0452: remember a batch that left a wake-up armed, so the finish right after it
             # reads as a wait on that wake-up at the plan gate.
             last_armed = self._batch_armed_wakeup(result.tool_calls, result_blocks)
+            self._note_stood_down(result.tool_calls, result_blocks)
             self._harvest_skill_invocations(result.tool_calls, result_blocks, skills_invoked)
             # If the whole batch was denied/vetoed, no work happened — refund the unit.
             if self._batch_did_no_work(result_blocks):
@@ -12152,6 +12231,7 @@ class AgentLoop:
                 user_text
             )  # a ceremony plan is not judged (ADR-0059)
             self._turn_operator_command = False  # ADR-0265: per turn
+            self._turn_stood_down = False  # ADR-0464: per turn
             self._loop_floor = False  # ADR-0421: per turn
             self._turn_plan_judged = False  # judged decomposition (ADR-0050): once per turn
             self._say_waited = 0  # task-boundary say hold (ADR-0052): per-turn
@@ -13108,6 +13188,28 @@ class AgentLoop:
                     # A full answer passes the floor to the loop (ADR-0421): see the buffered twin.
                     if continued_answer or len(assistant_text.strip()) > _LOOP_PROSE_CAP:
                         self._loop_floor = True
+                    if self._stop_is_done():  # ADR-0464 — see the buffered twin
+                        self._note("notice", _STOP_DONE_NOTE, kind="stop_done")
+                        if not assistant_text:
+                            self._refund_iteration()
+                        prompt = await self._fire_turn_end(
+                            "completed",
+                            iterations=iterations,
+                            veto_count=turn_end_vetoes,
+                            turn_assistant=turn_assistant,
+                            stuck_took_action=stuck.took_action,
+                            replied=bool(assistant_text.strip()),
+                        )
+                        if prompt is None:
+                            stop_reason = "completed"
+                            break
+                        turn_end_vetoes += 1
+                        self._persist()
+                        last_signature = None
+                        repeat_count = 0
+                        stuck.reset()
+                        yield AgentStatus(message=self._veto_status())
+                        continue
                     cursor.take_answer(assistant_text or "")
                     if cursor.needs_verification():
                         if not cursor.can_nudge():
@@ -14048,6 +14150,7 @@ class AgentLoop:
                 )
                 # ADR-0452: a batch that left a wake-up armed, for the finish after it.
                 last_armed = self._batch_armed_wakeup(tool_calls, result_blocks)
+                self._note_stood_down(tool_calls, result_blocks)
 
                 self.session.add_message(Message.tool_results(result_blocks))
                 self._persist()
