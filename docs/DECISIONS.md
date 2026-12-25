@@ -30441,3 +30441,24 @@ say where the library sends a query: if one of those services answers with a red
 HTTP client follows it, with the address it came from as `Referer`, and `ddgs` offers no switch
 for that. One of the seven is a word the names test keeps out (#730), so the files that list the
 services may spell it.
+
+## ADR-0469: a skill typed as a script is answered with the Skill call
+
+Status: accepted. 2026-12-25.
+
+Context. A model that knows a workspace skill sometimes types it as a script,
+`bash <scripts>/<skill>.sh`. ADR-0378 answers a skill typed as a bare command name, but not one
+with an extension or a directory: the script-path check (ADR-0106) refused the command without
+naming the skill, and when a script was spelled almost like it, offered that script instead. In one
+long run of a host framework, 3 of the 25 script names the model made up were the names of its own
+skills, and two of those three were offered a similarly named script.
+
+Decision. When a script that is run is not found and its name without the extension is a workspace
+skill, the hint says so first, with the Skill call. The script-path check says it before anything
+runs; a shell or Python that could not open the file says it after a run, which covers a bare name
+and `./name.sh`. Nothing is added when a file of that name exists where the other hints look, behind
+a virtual prefix included, or when a path was read or listed rather than run.
+
+Consequences. The other hint stays after it, so a near script is still offered to a model that did
+mean a script. A script kept deeper than the bounded walk reaches can be answered with the skill of
+the same name; the sentence says "if that is what you meant".

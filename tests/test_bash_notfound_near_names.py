@@ -142,3 +142,52 @@ async def test_a_virtual_prefix_in_a_command_that_ran_names_its_real_directory(t
     assert res.is_error
     assert res.fix is not None and "virtual prefix" in res.fix
     assert (world / "notes.txt").as_posix() in res.fix
+
+
+async def test_a_skill_name_typed_as_a_script_is_named_as_a_skill(tmp_path) -> None:
+    """A skill's name run as a script is refused before it runs. The refusal named no skill, and
+    could offer a near-named script in its place."""
+    _scripts(tmp_path, "verify-units.sh")
+    ctx = ToolContext(workspace_root=tmp_path, skill_resolver=_Skills())
+    res = await BashTool().execute({"command": "bash tools/scripts/verify-unit.sh"}, ctx)
+    assert res.is_error
+    assert res.data is not None and res.data.get("script_path_missing") is True
+    assert res.fix is not None and 'Skill(skill="verify-unit")' in res.fix
+    assert res.fix.index('Skill(skill="verify-unit")') < res.fix.index("verify-units.sh")
+    lone = await BashTool().execute({"command": "python3 tools/scripts/work-loop.py"}, ctx)
+    assert lone.fix is not None and 'Skill(skill="work-loop")' in lone.fix
+
+
+async def test_a_skill_script_the_shell_could_not_open_is_named_as_a_skill(tmp_path) -> None:
+    """With no interpreter and directory in the command there is nothing to check up front, so
+    the shell fails and the hint after the run names the skill."""
+    ctx = ToolContext(workspace_root=tmp_path, skill_resolver=_Skills())
+    for command in ("verify-unit.sh", "bash verify-unit.sh", "./verify-unit.sh"):
+        res = await BashTool().execute({"command": command}, ctx)
+        assert res.is_error
+        assert res.fix is not None and 'Skill(skill="verify-unit")' in res.fix, command
+    unopened = "python3: can't open file '/w/verify-unit.py': [Errno 2] No such file or directory\n"
+    res = BashTool()._finish("python3 verify-unit.py", unopened, 2, ctx)
+    assert res.fix is not None and 'Skill(skill="verify-unit")' in res.fix
+
+
+async def test_a_path_is_not_a_skill_just_because_its_name_is(tmp_path) -> None:
+    """The skill is named only for a script that is nowhere. A file of that name elsewhere means
+    the script was meant, and reading or listing a path is not running it."""
+    workspace = tmp_path / "ws"
+    _scripts(workspace, "verify-unit.sh")
+    shared = tmp_path / "elsewhere" / "shared"
+    shared.mkdir(parents=True)
+    (shared / "work-loop.sh").write_text("echo ran\n", encoding="utf-8")
+    ctx = ToolContext(
+        workspace_root=workspace, virtual_roots={"shared": shared}, skill_resolver=_Skills()
+    )
+    moved = await BashTool().execute({"command": "bash scripts/verify-unit.sh"}, ctx)
+    assert moved.fix is not None and "tools/scripts/verify-unit.sh" in moved.fix
+    assert "Skill(" not in moved.fix
+    virtual = await BashTool().execute({"command": "bash shared/work-loop.sh"}, ctx)
+    assert virtual.fix is not None and "virtual prefix" in virtual.fix
+    assert "Skill(" not in virtual.fix
+    for command in ("cat notes/work-loop", "ls work-loop", "cat src/work-loop.py"):
+        res = await BashTool().execute({"command": command}, ctx)
+        assert res.is_error and "Skill(" not in (res.fix or ""), command
