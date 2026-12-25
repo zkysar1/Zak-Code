@@ -30122,9 +30122,12 @@ otherwise on the gate before this change.
 Amended 2026-12-25: what the output tells where a command hides how its script ended.
 - `python3 a.py; echo "rc=$?"`. The model was asked about it, as behind any `;`. But the number is what the
   script ended with. With 0 the run is proven (`Step.told`, `_status`). With any other the script has failed,
-  and the model's word cannot settle it. This holds for an `echo` that ends the line, and for what stands
-  right in front of it. It does not hold in `bash -c "python3 a.py; echo $?"`: there the shell around it fills
-  in the number before the script runs. Nor behind `python3 -m cProfile a.py` or `python3 -i a.py`, which end
+  and the model's word cannot settle it. Behind `a && b` a 0 proves both. With any other number nobody knows
+  which of the two failed, or whether `b` started, so it says nothing about either, and the model is asked
+  (`Step.own`). Only a `cd` may stand in front, which says so where it fails.
+  All this holds for an `echo` that ends the line, and for what stands right in front of it. It does not hold
+  in `bash -c "python3 a.py; echo $?"`: there the shell around it fills in the number before the script runs.
+  Nor behind `python3 -m cProfile a.py` or `python3 -i a.py`, which end
   with 0 whatever became of the script.
 - An uncaught error at the end of the output, behind `| tail -5`, `| head -5`, `| cat` or `|| true`: a
   traceback, whole or cut off, the one line that `| tail -1` leaves of it, or the line that Node ends with.

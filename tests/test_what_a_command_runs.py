@@ -267,6 +267,25 @@ def test_the_echo_at_the_end_tells_how_a_command_ended(line: str, told: list[str
     assert [" ".join(step.words) for step in steps(line) if step.told] == told
 
 
+@pytest.mark.parametrize(
+    ("line", "own"),
+    [
+        *(("a; echo $?", ["a"]), ("a; b; echo $?", ["b"]), ("a | b; echo $?", ["b"])),
+        *(("cd x && a; echo $?", ["a"]), ("(cd x && a); echo $?", ["a"])),
+        *(("cd x && b | a; echo $?", ["a"]), ("a & b; echo $?", ["b"])),
+        # Nobody knows which of them failed, or whether the last one started.
+        *(("a && b; echo $?", []), ("cd x && a && b; echo $?", []), ("a | b && c; echo $?", [])),
+        *(("(a && b); echo $?", []), ("{ a && b; }; echo $?", []), ("! a && b; echo $?", [])),
+        *(("bash -ec 'a; b'; echo $?", []), ("(a || exit 3; b); echo $?", [])),
+        *(("a || exit 1; echo $?", []), ("a || b; echo $?", []), ("a || b && c; echo $?", [])),
+        *(("a && b || c; echo $?", []), ("cd x || cd y && a; echo $?", [])),
+        *(("cd x 2> /dev/null && a; echo $?", []), ("set -o pipefail; a | b; echo $?", [])),
+    ],
+)
+def test_a_number_that_is_not_0_is_one_command_s_or_nobody_s(line: str, own: list[str]) -> None:
+    assert [" ".join(step.words) for step in steps(line) if step.own] == own
+
+
 def test_a_group_reads_what_nobody_in_it_reads() -> None:
     found = steps("{ cat <<A; sort; } <<B\nfor cat\nA\nfor the group\nB")
     assert [step.reads for step in found] == ["for cat\n", "for the group\n"]
@@ -325,7 +344,7 @@ def test_the_exit_status_speaks_for_no_more_than_in_a_real_shell(
     """120 lines, each with every way its commands can end: one that is called proven has run and
     ended with 0 whenever the line did. The other way round too, but for what the reader says it
     leaves out: conditions, and ``set -e`` in a group. The same with an ``echo`` behind each line,
-    for the status that this prints."""
+    for the status that this prints. One whose own a printed 1 is has run and ended with 1."""
     lines = [_Lines(seed).line() + '\necho "rc=$?"' * printed for seed in range(120)]
     script = ['r() { printf "%s" "$1" >> "$LOG"; eval "return \\$S$1"; }']
     script += [f"t{i}() {{ r {i}; }}" for i in range(1, 5)]
@@ -346,13 +365,20 @@ def test_the_exit_status_speaks_for_no_more_than_in_a_real_shell(
     codes = ran.stdout.split()
     assert len(codes) == len(plays) > 700
     always: dict[int, set[int]] = {}  # what had ended with 0 in each play that did
+    owned = 0
     for (number, ends, log), code in zip(plays, codes, strict=True):
         assert code != "2x", lines[number]  # bash cannot read it
         if code == "0x":
             text = log.read_text(encoding="utf-8") if log.exists() else ""
             ended = {name for name, end in ends.items() if end == "0" and str(name) in text}
             always[number] = always.get(number, ended) & ended
+        for step in steps(lines[number]) if code == "1x" else ():
+            if step.own and step.words[0] != "true":
+                name = int(step.words[0][1])
+                assert ends[name] == "1" and str(name) in log.read_text("utf-8"), lines[number]
+                owned += 1
     assert len(always) > 100
+    assert owned > 50 or not printed
     for number, ended in always.items():
         found = [step for step in steps(lines[number]) if step.words[0].startswith("t")]
         proven = {
@@ -2338,6 +2364,31 @@ _FRAMES = 'Traceback (most recent call last):\n  File "/w/a.py", line 3, in <mod
         ),
         # The first line is cut off, and the error is one of the script's own.
         ("python a.py | tail -3", f"{_FRAMES[35:]}a.Stop: now\n", "broke off with an unc", False),
+        ('cd d && python a.py; echo "rc=$?"', "rc=3\n", "ended with exit code 3", False),
+        # The number is another command's, or may be, and a script behind `&&` may not have started.
+        (
+            'python a.py && python b.py; echo "rc=$?"',
+            "fine\nrc=1\n",
+            "ended with exit code 0",
+            True,
+        ),
+        ('python a.py && pytest -q; echo "rc=$?"', "fine\nrc=1\n", "ended with exit code 0", True),
+        ('python a.py && ls no; echo "rc=$?"', "fine\nrc=2\n", "ended with exit code 0", True),
+        ('python b.py && python a.py; echo "rc=$?"', "rc=1\n", "ended with exit code 0", True),
+        ('python a.py || python b.py; echo "rc=$?"', "rc=1\n", "ended with exit code 0", True),
+        (
+            'cd no && python a.py; echo "rc=$?"',
+            "bash: line 1: cd: no: No such file or directory\nrc=1\n",
+            "ended with exit code 0",
+            True,
+        ),
+        # But the error at the end says whose it is.
+        (
+            'python b.py && python a.py; echo "rc=$?"',
+            f"{_FRAMES}ValueError: x\nrc=1\n",
+            "broke off with an unc",
+            False,
+        ),
         # A number without a line end and a 0, and a run that rightly wanted its arguments.
         ("python a.py; echo $?", "10\n", "ended with exit code 0", True),
         ("python a.py; echo $?", "usage: a.py [-h] x\na.py: error: no x\n2\n", "ended with", True),

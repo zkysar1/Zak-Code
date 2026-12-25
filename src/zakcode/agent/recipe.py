@@ -687,6 +687,8 @@ def _status(step: Step, last: Step, output: str) -> int | None:
     status = int(printed[1])
     if status and not status % 10 and printed[0] == printed[1]:
         return None  # `10` may be the 1 of a script that ends no line, and a 0
+    if status and (not step.own or "cd:" in output):
+        return None  # another command of `a && b` may have failed, and this one never have started
     return status
 
 

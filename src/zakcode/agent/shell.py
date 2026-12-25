@@ -39,6 +39,9 @@ class Step(NamedTuple):
     again: bool = False
     #: Whether the ``echo`` that ends the line prints what it ended with: ``a; echo "rc=$?"``.
     told: bool = False
+    #: Whether a number other than 0 that it prints is this one's own. In ``a && b; echo $?`` nobody
+    #: knows whether ``a`` or ``b`` failed, and ``b`` may never have started.
+    own: bool = False
 
 
 #: What may stand in front of a command, runs it as it is and ends with its exit status, with those
@@ -292,6 +295,16 @@ def _prints_a_status(entry: list[Step]) -> bool:
     )
 
 
+def _ends_by_its_last(entry: list[Step], kept: list[Step]) -> bool:
+    """Whether only the last command of ``entry`` can have ended it with another number than 0, or
+    a ``cd`` in front of it, which says so where it fails: ``cd x && a``, ``b | a``."""
+    pipes = not any("pipefail" in step.words for step in kept)
+    return all(
+        (pipes and step.into) or (step.proven and step.words[0] == "cd" and not step.writes)
+        for step in entry[:-1]
+    )
+
+
 def _until(pending: _Pieces, closing: tuple[str, str] | None) -> list[Step]:
     """The lists up to ``closing``, which is taken too, and as for the exit status one list."""
     found: list[Step] = []
@@ -335,8 +348,10 @@ def _list(pending: _Pieces, *, outermost: bool) -> list[Step]:
             one, entry = False, _unproven(entry)
         found = kept + entry
         if outermost and _prints_a_status(entry):
+            own = _ends_by_its_last(before, kept)
             for at, step in enumerate(before, len(kept) - len(before)):
-                found[at] = found[at]._replace(told=step.proven)
+                last = at == len(kept) - 1
+                found[at] = found[at]._replace(told=step.proven, own=step.proven and last and own)
         kept += entry if one and stops else _unproven(entry)
         before = entry
         if outermost and one and entry[-1].words[0] == "set":
