@@ -3163,3 +3163,329 @@ def test_a_background_command_is_only_asked_for_when_a_file_differs(tmp_path: Pa
     (tmp_path / "a.py").write_text("x = 2\n", encoding="utf-8")
     _observe(cursor, "ls")
     assert asked == ["t"]
+
+
+#: An edit that leaves a script as good as it was, and one that breaks it.
+EDITS = {"@EDIT": "'s/x$/y/'", "@BREAK": "'s/^# x$/raise SystemExit(2)/'"}
+
+
+@one_way
+@pytest.mark.parametrize(
+    ("ends", "ran", "commands"),
+    [
+        ("completed", "ao", ["python a.py", "cp other/a.py b.py"]),
+        ("completed", "ao", ["python a.py", "cd other && cp a.py b.py"]),
+        ("completed", "a", ["python a.py", "cd lib && cp ../a.py b.py"]),
+        ("completed", "ao", ["python a.py", "cp x.py b.py"]),
+        ("completed", "aa", ["python a.py", "sed -i @EDIT a.py && cp a.py b.py"]),
+        ("completed", "aaa", ["python a.py", "python a.py && sed -i @EDIT a.py && cp a.py b.py"]),
+        ("completed", "aa", ["python a.py", "cp a.py b.py && sed -i @EDIT b.py"]),
+        ("completed", "a", ["python a.py", "@W b.py", "mv a.py b.py || true"]),
+        ("completed", "ab", ["python a.py", "@W b.py", 'cd "$HOME" && cp a.py b.py']),
+        ("completed", "aa", ["python a.py", "cp a.py b.py && perl -pi -e @EDIT b.py"]),
+        ("completed", "aa", ["python a.py", "cp a.py b.py", "perl -pi -e @EDIT b.py"]),
+        (
+            "completed",
+            "aa",
+            ["python a.py", "cp a.py b.py", "perl -pi -e @EDIT ./b.py; false || true"],
+        ),
+        ("completed", "aa", ["python a.py", "cp a.py b.py", "perl -pi -e @EDIT *.py"]),
+        ("completed", "aa", ["python a.py", "cp a.py b.py", "perl -pi -e @EDIT {b,c}.py"]),
+        ("completed", "aa", ["python a.py", "cp a.py b.py", "f=b.py; perl -pi -e @EDIT $f"]),
+        (
+            "completed",
+            "aa",
+            ["python a.py", "cp a.py b.py", "for f in *.py; do sed -i @EDIT $f; done"],
+        ),
+        ("completed", "aa", ["python a.py", "cp a.py b.py", "sed -i @EDIT b.py c.txt"]),
+        ("completed", "ao", ["python a.py", "cp a.py b.py", "cp other/b.py ."]),
+        ("completed", "a", ["python a.py", "cp a.py b.py", "ls b.py | xargs cp"]),
+        ("completed", "a", ["python a.py", "cp a.py b.py", "git checkout b.py"]),
+        ("completed", "ao", ["python a.py", "cp a.py b.py", "python fix.py b.py"]),
+        ("completed", "aa", ["python a.py", "perl -pi -e @EDIT a.py", "cp a.py b.py"]),
+        ("completed", "aa", ["python a.py", "perl -pi -e @EDIT a.py && cp a.py b.py"]),
+        (
+            "completed",
+            "aa",
+            ["python a.py", "cp a.py b.py && mv b.py c.py && perl -pi -e @EDIT c.py"],
+        ),
+        ("completed", "a", ["python a.py", "cp -n a.py b.py"]),
+        ("completed", "a", ["python a.py", "cp -u a.py b.py"]),
+        ("completed", "a", ["python a.py", "cp -i a.py b.py"]),
+        ("completed", "a", ["python a.py", "mv --no-clobber a.py b.py"]),
+        ("completed", "a", ["python a.py", "cp a.py b.py || true"]),
+        ("completed", "aa", ["python a.py", "cp a.py old/a.py && perl -pi -e @EDIT old/a.py"]),
+        ("completed", "aa", ["python a.py", "touch a.py && perl -pi -e @EDIT a.py"]),
+        ("completed", "aa", ["python a.py", "perl -pi -e @EDIT a.py && cp a.py old/a.py"]),
+        ("completed", "aa", ["python a.py", "perl -pi -e @EDIT a.py", "touch a.py"]),
+        (
+            "completed",
+            "aa",
+            ["python a.py", "cp a.py b.py", "ls b.py nosuch", "perl -pi -e @EDIT b.py; false"],
+        ),
+        (
+            "completed",
+            "ao",
+            ["python a.py", "cp a.py b.py", "ls b.py nosuch", "cp c.py b.py && false"],
+        ),
+        (
+            "completed",
+            "aa",
+            ["python a.py", "cp a.py b.py", "ls b.py nosuch", "echo '# more' >> b.py && false"],
+        ),
+        (
+            "completed",
+            "a",
+            [
+                "python a.py",
+                "cp a.py b.py",
+                "ls -l b.py | wc -l; cat ./b.py 2>/dev/null; wc -l *.py",
+            ],
+        ),
+        (
+            "completed",
+            "a",
+            ["python a.py", "cp a.py b.py", "cat > README.md <<'E'\nRun b.py now.\nE"],
+        ),
+        (
+            "completed",
+            "a",
+            ["python a.py", "cp a.py b.py", "cat b.py 2>/dev/null; ls b.py 2>/dev/null"],
+        ),
+        ("completed", "aa", ["python a.py", "cp a.py b.py", "python -c 'import b'"]),
+        (
+            "completed",
+            "a",
+            ["python a.py", "cp a.py b.py", "git add b.py && git commit -m 'Add b.py'"],
+        ),
+        ("completed", "a", ["python a.py", "cp a.py b.py", "rm b.py"]),
+        (
+            "completed",
+            "a",
+            ["python a.py", "cp a.py b.py", "find . -name b.py; ls b.py | xargs cat"],
+        ),
+        ("completed", "ao", ["python a.py", "cp a.py b.py", "chmod +x b.py && python fix.py"]),
+        (
+            "completed",
+            "aa",
+            ["python a.py", "cp a.py b.py", "perl -pi -e @EDIT b.py", "python b.py"],
+        ),
+        (
+            "completed",
+            "aa",
+            ["python a.py", "cp a.py b.py", "perl -pi -e @EDIT b.py && python b.py"],
+        ),
+        (
+            "completed",
+            "aa",
+            ["python a.py", "perl -pi -e @EDIT a.py", "python a.py", "cp a.py b.py"],
+        ),
+        ("completed", "ab", ["python a.py", "@W a.py", "python a.py", "cp a.py b.py"]),
+        ("completed", "a", ["python a.py", "rm -f b.py; cp a.py b.py"]),
+        ("completed", "a", ["python a.py", "cp -pv a.py b.py"]),
+        ("completed", "a", ["python a.py", "cp --preserve=all a.py b.py"]),
+        ("completed", "a", ["python a.py", "mv -f a.py b.py"]),
+        ("completed", "aa", ["python a.py", "perl -pi -e @EDIT a.py"]),
+        (
+            "completed",
+            "aaa",
+            ["python a.py", "cp a.py b.py", "python b.py", "perl -pi -e @EDIT b.py"],
+        ),
+        (
+            "completed",
+            "ab",
+            ["python a.py", "cp a.py b.py", "@W b.py", "python b.py", "perl -pi -e @EDIT b.py"],
+        ),
+        ("completed", "aa", ["python a.py", "python a.py | tail -3", "mv a.py b.py"]),
+        ("completed", "aa", ["python a.py | tail -3", "python a.py", "mv a.py b.py"]),
+        ("completed", "a", ["python a.py | tail -3"]),
+        ("completed", "aa", ["python a.py | tail -3", "cp a.py b.py", "python b.py"]),
+        ("completed", "ab", ["python a.py | tail -3", "@W a.py", "python a.py", "mv a.py b.py"]),
+        ("completed", "ao", ["python a.py", "cp a.py b.py && cp c.py ./b.py"]),
+        ("completed", "ab", ["@W lib/a.py", "python a.py", "cp a.py b.py"]),
+        ("completed", "ba", ["@W lib/b.py", "python lib/b.py", "python a.py", "cp a.py b.py"]),
+        ("completed", "boa", ["@W lib/c.py", "python lib/c.py", "cp c.py b.py"]),
+        (
+            "completed",
+            "ooa",
+            ["(cd lib && cp ../x.py d.py)", "python lib/d.py", "cp lib/d.py b.py"],
+        ),
+        ("completed", "a", ["python a.py", "cp a.py b.py && cp a.py old/b.py"]),
+        ("completed", "a", ["python a.py", "touch c.py"]),
+        ("completed", "boa", ["@W lib/c.py", "python lib/c.py", "(cd lib && ls) && cp c.py b.py"]),
+        ("completed", "boa", ["@W lib/c.py", "python lib/c.py", "cp c.py b.py && cd lib"]),
+        ("completed", "boa", ["@W lib/c.py", "python lib/c.py", "cd lib | cat && cp c.py b.py"]),
+        ("completed", "ba", ["@W lib/c.py", "python lib/c.py", "cd lib || true && cp c.py b.py"]),
+        ("completed", "a", ["python a.py", 'cd "$X" && cp a.py old/a.py']),
+        ("completed", "a", ["mv a.py old/a.py"]),
+        ("completed", "a", ["mv a.py old/a.py", "mv old/a.py old/b.py"]),
+        ("completed", "a", ["python a.py", "cd @HERE && cp a.py b.py"]),
+        ("completed", "a", ["python a.py", 'cd "$X" && touch a.py']),
+        ("completed", "a", ["python a.py", "cd lib && cp ../a.py b.py", "cd lib && mv b.py c.py"]),
+        (
+            "completed",
+            "ab",
+            ["python a.py", "@W b.py", "python b.py | tail -1", "cp a.py b.py", "mv b.py c.py"],
+        ),
+        ("completed", "a", ["mv a.py old/a.py || true"]),
+        ("completed", "a", ["cp a.py b.py"]),
+        ("completed", "a", ["mv a.py b.py || true"]),
+        ("completed", "a", ["mv a.py b.py"]),
+        ("completed", "a", ["mv a.py b.py", "python b.py"]),
+        ("completed", "ao", ["python a.py", "mv a.py b.py && cp c.py a.py"]),
+        ("completed", "boa", ["@W c.py", "python c.py", "cp other/c.py b.py"]),
+        ("recipe_stalled", "aa", ["python a.py", "sed -i @BREAK a.py && cp a.py b.py"]),
+        (
+            "recipe_stalled",
+            "aaa",
+            ["python a.py", "python a.py && sed -i @BREAK a.py && cp a.py b.py"],
+        ),
+        ("recipe_stalled", "aa", ["python a.py", "cp a.py b.py && sed -i @BREAK b.py"]),
+        ("recipe_stalled", "aa", ["python a.py", "cp a.py b.py && perl -pi -e @BREAK b.py"]),
+        ("recipe_stalled", "aa", ["python a.py", "cp a.py b.py", "perl -pi -e @BREAK b.py"]),
+        (
+            "recipe_stalled",
+            "aa",
+            ["python a.py", "cp a.py b.py", "perl -pi -e @BREAK ./b.py; false || true"],
+        ),
+        ("recipe_stalled", "aa", ["python a.py", "cp a.py b.py", "perl -pi -e @BREAK *.py"]),
+        ("recipe_stalled", "aa", ["python a.py", "cp a.py b.py", "perl -pi -e @BREAK {b,c}.py"]),
+        ("recipe_stalled", "aa", ["python a.py", "cp a.py b.py", "f=b.py; perl -pi -e @BREAK $f"]),
+        (
+            "recipe_stalled",
+            "aa",
+            ["python a.py", "cp a.py b.py", "for f in *.py; do sed -i @BREAK $f; done"],
+        ),
+        (
+            "recipe_stalled",
+            "a",
+            ["python a.py", "cp a.py b.py", "ls b.py | xargs perl -pi -e @EDIT"],
+        ),
+        (
+            "recipe_stalled",
+            "a",
+            ["python a.py", "cp a.py b.py", "ls b.py | xargs perl -pi -e @BREAK"],
+        ),
+        (
+            "recipe_stalled",
+            "a",
+            ["python a.py", "cp a.py b.py", "echo b.py > list; xargs perl -pi -e @EDIT < list"],
+        ),
+        (
+            "recipe_stalled",
+            "a",
+            ["python a.py", "cp a.py b.py", "echo b.py > list; xargs perl -pi -e @BREAK < list"],
+        ),
+        ("recipe_stalled", "aa", ["python a.py", "cp a.py b.py", "sed -i @BREAK b.py c.txt"]),
+        (
+            "recipe_stalled",
+            "aa",
+            ["python a.py", "cp a.py b.py", "python b.py | tail -1; perl -pi -e @EDIT b.py"],
+        ),
+        (
+            "recipe_stalled",
+            "aa",
+            ["python a.py", "cp a.py b.py", "python b.py | tail -1; perl -pi -e @BREAK b.py"],
+        ),
+        ("recipe_stalled", "aa", ["python a.py", "perl -pi -e @BREAK a.py", "cp a.py b.py"]),
+        (
+            "recipe_stalled",
+            "aa",
+            ["python a.py", "perl -pi -e @EDIT a.py", "python a.py || true", "cp a.py b.py"],
+        ),
+        (
+            "recipe_stalled",
+            "aa",
+            ["python a.py", "perl -pi -e @BREAK a.py", "python a.py || true", "cp a.py b.py"],
+        ),
+        (
+            "recipe_stalled",
+            "aa",
+            [
+                "python a.py",
+                'python -c \'import a; open("a.py", "a").write("# more")\'',
+                "cp a.py b.py",
+            ],
+        ),
+        (
+            "recipe_stalled",
+            "aa",
+            [
+                "python a.py",
+                'python -c \'import a; open("a.py", "a").write("raise SystemExit(2)")\'',
+                "cp a.py b.py",
+            ],
+        ),
+        ("recipe_stalled", "aa", ["python a.py", "perl -pi -e @BREAK a.py && cp a.py b.py"]),
+        (
+            "recipe_stalled",
+            "aa",
+            ["python a.py", "cp a.py b.py && mv b.py c.py && perl -pi -e @BREAK c.py"],
+        ),
+        (
+            "recipe_stalled",
+            "aa",
+            ["python a.py", "cp a.py old/a.py && perl -pi -e @BREAK old/a.py"],
+        ),
+        ("recipe_stalled", "aa", ["python a.py", "touch a.py && perl -pi -e @BREAK a.py"]),
+        ("recipe_stalled", "aa", ["python a.py", "perl -pi -e @BREAK a.py && cp a.py old/a.py"]),
+        ("recipe_stalled", "aa", ["python a.py", "perl -pi -e @BREAK a.py", "touch a.py"]),
+        (
+            "recipe_stalled",
+            "aa",
+            ["python a.py", "cp a.py b.py", "ls b.py nosuch", "perl -pi -e @BREAK b.py; false"],
+        ),
+        (
+            "recipe_stalled",
+            "aa",
+            [
+                "python a.py",
+                "cp a.py b.py",
+                "ls b.py nosuch",
+                "echo 'raise SystemExit(2)' >> b.py && false",
+            ],
+        ),
+        (
+            "recipe_stalled",
+            "aa",
+            ["python a.py", "cp a.py b.py", "perl -pi -e @BREAK b.py", "python b.py"],
+        ),
+        (
+            "recipe_stalled",
+            "aa",
+            ["python a.py", "cp a.py b.py", "perl -pi -e @BREAK b.py && python b.py"],
+        ),
+        (
+            "recipe_stalled",
+            "aa",
+            ["python a.py", "perl -pi -e @BREAK a.py", "python a.py", "cp a.py b.py"],
+        ),
+        ("recipe_stalled", "aa", ["python a.py", "perl -pi -e @BREAK a.py"]),
+        (
+            "recipe_stalled",
+            "aaa",
+            ["python a.py", "cp a.py b.py", "python b.py", "perl -pi -e @BREAK b.py"],
+        ),
+    ],
+)
+def test_a_copy_keeps_its_run_as_long_as_it_keeps_its_text(
+    turn: _Turn, ends: str, ran: str, commands: list[str]
+) -> None:
+    """The commands of ADR-0455's third amendment, which went by their words and asked about most of
+    these copies. ``@W`` writes a script with the tool, and those from before the turn leave an o.
+    """
+    for path in ("other/a.py", "other/b.py", "other/c.py", "x.py", "c.py", "fix.py"):
+        turn.old(path, turn.good("o"))
+    for path, text in {"c.txt": "x\n", "lib/n.txt": "", "old/n.txt": ""}.items():
+        turn.old(path, text)
+    if any("git " in command for command in commands):
+        turn.commit()
+    edits = {**EDITS, "@HERE": f"'{turn.root.as_posix()}'"}
+    calls = [turn.write("a.py", turn.good() + "# x\n")]
+    for command in commands:
+        for word, edit in edits.items():
+            command = command.replace(word, edit)
+        written = command.removeprefix("@W ")
+        new = written != command
+        calls.append(turn.write(written, turn.good("b")) if new else turn.sh(command))
+    assert turn.play(*calls) == (ends, ran)

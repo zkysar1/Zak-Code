@@ -29632,9 +29632,48 @@ before, so a model that ignores the question gains nothing. A tool call alone is
 not say what the model saw. What it costs: a model that states the line falsely, after a command that
 hides the script's failure, ends `completed`.
 
-Not done. A script run through another script that does not name it (`tool.sh` that calls `tool.py`,
-when only `tool.sh` stands in the command) is still not seen as run. The harness may then run it, once
-instead of three times.
+Amended 2026-12-24, third: a new name is no new text, and a program may be where only the command looks.
+- `mv`, `cp` and `touch` counted as a write. So a script that had run was run again by the harness under
+  its new name, or after a `touch`. What is known about a script now goes with its text: that it ran, that a
+  run proved it, that it failed. With `mv` the old name is gone. This amendment first went by the commands
+  alone, and asked about each copy that a command named later. ADR-0461 reads the files instead: the same text
+  keeps its run, whatever command names it, and another text needs its own.
+- A run whose exit status the command hides (`python3 a.py | tail -3`, `python3 a.py || true`) counts for
+  the file as it ran, as before, but not for its copy or its new name: nobody saw whether it failed. The model
+  is asked there. So it is where a later command writes the file again as it was, or touches it.
+- The proof that an attempt never started looks for its program where the harness looks. It proves
+  nothing where the command sets `PATH`, or runs commands from a file or a text itself
+  (`. .venv/bin/activate`, `eval`): the program may have been found there, and the script may have ended
+  with 127 on its own. The model is asked.
+
+How often a script runs in all, by the model's command and by the harness, if the model then only says that
+it is done. Whole turns with a scripted model, a real shell and a script that marks each run, the same on
+both loops; a script that passes / one that fails.
+
+| The model's command | before this record | with the first two amendments | now, with ADR-0460 |
+| --- | --- | --- | --- |
+| `python3 a.py` | 1 / 4 | 1 / 1 | 1 / 1 |
+| `echo y\|python3 a.py`, `cd .&&python3 a.py`, `[ -f a.py ]&&python3 a.py` | 2 / 4 | 2 / 2 | 1 / 1 |
+| `cat <(python3 a.py)` | 2 / 4 | 2 / 2 | 1 / 1 |
+| `python3 a.py`, then `mv a.py b.py`, `cp a.py b.py` or `touch a.py` | 2 / 4 | 2 / 2 | 1 / 1 |
+| `python3 a.py && mv a.py b.py`, and with `cp` | 2 / 4 | 2 / 1 | 1 / 1 |
+| `export PATH=…; prog a.py`, `. .venv/bin/activate && prog a.py`; the failing script ends with 127 and prints the shell's words | 2 / 4 | 1 / 2 | 1 / 1 |
+| `bash <<E` or `sh -s <<E` that holds `python3 a.py` | 1 / 4 | 1 / 2 | 1 / 1 |
+
+These forms were still open then: the harness ran a script once more that had run. ADR-0461 reads the files
+that they go by.
+
+| The command, which does not name `a.sh` | passes / fails, before ADR-0461 | with it |
+| --- | --- | --- |
+| `bash tool.sh`, an older script that calls `a.sh` | 2 / 2 | 1 / 1 |
+| the same, `tool.sh` written in the turn too: if `a.sh` fails, so does `tool.sh`, and that is asked about | 2 / 1 | 1 / 1 |
+| `while read f; do bash $f; done < list`, with an older `list`; the model is asked | 2 / 2 | 1 / 1 |
+| `for f in {a,b}.sh; do bash $f; done`; the model is asked | 2 / 2 | 1 / 1 |
+| `bash a.sh && cat a.sh > c.sh` | 2 / 1 | 1 / 1 |
+| `make x`, with an older `Makefile`, and `xargs -n 1 bash < list` | 2 / 2 | 2 / 2 |
+
+What it costs. A script that acts on its own name is not run under the new one. After `touch`, a script that
+failed is still one that failed.
 
 The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last
 line and on the first; the nudge for a script that ran; attempts that provably never started and
@@ -30217,7 +30256,8 @@ Not done.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
 background processes, each rule by itself. The rows of its longest tables, which differ in the commands only,
-go one of the two paths by turns. Of its 824 whole turns 451 fail with ADR-0455, and 448 with ADR-0460.
+go one of the two paths by turns. Of its 944 whole turns 525 fail with ADR-0455, 520 with ADR-0460, and 466
+with the third amendment of ADR-0455, which came into `dev` before this record.
 `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random lines with
 every way their commands can end. What `bash` runs with its options is measured in the same way: 3,090 command
 lines that end with 0. In 897 of them a script counted with ADR-0460 that had not run, and in none now.
