@@ -1054,6 +1054,16 @@ def _loads(code: str) -> list[str]:
     return [*(module.replace(".", "/") + ".py" for module in modules), *paths]
 
 
+def _is_named_behind_its_run(step: Step, base: str) -> bool:
+    """Whether the code that ``step`` gives an interpreter names the script ``base`` once it has
+    loaded that: ``import a; open('a.py', 'w')``. Then what is there may be a newer text, for a
+    module is loaded once."""
+    code, _ = _given_code(_handed_on(step.words) or step.words, step.reads)
+    loads = [m for kind in (_IMPORTED_MODULES, _LOADED) for m in kind.finditer(code)]
+    ends = [m.end() for m in loads if base in map(_basename_any, _loads(m[0]))]
+    return bool(ends) and bool(_names_in(code[min(ends) :], base)[0])
+
+
 #: PowerShell's commands that do no more: ``Get-Content``, ``Test-Path``.
 _HANDLING_CMDLET = re.compile(
     r"(?:add|compare|copy|format|get|move|new|out|remove|rename|select|set|test|unblock|write)-\w+"
@@ -2026,7 +2036,7 @@ class _Script:
     #: Whether git put its text there and the turn has not seen it before. Then what is said here
     #: is what was known of the one in its place, and says nothing of a copy.
     lent: bool = False
-    #: When a program last named it behind git, and not to run it: that may have written it.
+    #: When a program last named it behind git or behind its run: that may have written it.
     named_at: int = 0
     #: When it was there no more, if it is not.
     left_at: int = 0
@@ -2432,6 +2442,8 @@ class RecipeCursor:
                 if seen and (copies or len(meant) == 1):
                     script.runs.append(step)
                     script.surely_at = self._now
+                    if _is_named_behind_its_run(step, _basename_any(script.path)):
+                        script.named_at = self._now
                 else:
                     script.doubts.append(step)
             if not meant and (older := self._older_one(name, step.folder)):
@@ -2963,7 +2975,8 @@ class RecipeCursor:
                 # It ran as well. If a program changed it, that was before the change or after it.
                 new.ran, new.ran_at, new.failed = script.ran, script.ran_at, script.failed
                 new.refuted = script.failed
-                if script.verified_at >= script.surely_at >= at > since:
+                own = script.verified_at >= script.surely_at >= changed_at > since
+                if own and script.surely_at > script.named_at:
                     new.verified_at = script.verified_at
             self._let_go([script], at)
             self._scripts.append(new)

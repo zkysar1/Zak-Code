@@ -30095,9 +30095,10 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   is followed wherever a command moves it, also into a folder that the same command makes, and out of a
   command that failed.
 - **In doubt, ask.** Where a script ran and was changed in one answer and nobody knows in which order, the
-  model gets ADR-0455's question instead of a second run. So it does where a script from before the turn ran
-  and a `sed -i` behind it may have changed nothing, and where the command does not say what it runs:
-  `bash $x`, `ls | xargs bash`. ADR-0460 follows a script's name through copies, patterns, variables and texts.
+  model gets ADR-0455's question instead of a second run. So it does where a program loads a script and names it
+  again behind that, `import a; open("a.py", "w")`, and the text is another one afterwards. So it does where a
+  script from before the turn ran and a `sed -i` behind it may have changed nothing, and where the command does
+  not say what it runs: `bash $x`, `ls | xargs bash`. ADR-0460 follows a script's name through copies, patterns, variables and texts.
   Here the files tell which script such a name means, and only what ran behind the script's last write counts.
   "command not found" proves that nothing started, for `uv run a.py` too where there is no `uv`, and the
   harness gives the script its run. It proves nothing behind a file that the shell sources, for the file can
@@ -30212,7 +30213,7 @@ Not done.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
 background processes, each rule by itself. The rows of its longest tables, which differ in the commands only,
-go one of the two paths by turns. Of its 802 whole turns 438 fail with ADR-0455, and 435 with ADR-0460.
+go one of the two paths by turns. Of its 812 whole turns 445 fail with ADR-0455, and 442 with ADR-0460.
 `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random lines with
 every way their commands can end.
 
