@@ -30083,8 +30083,8 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
 - **A copy** goes on from the original's run, one in the background too, unless it may do something else in
   its place: it asks where it is, imports from beside it, or is a test and the original is not. In the same way
   the run of another file with the script's text counts for the script, and so does that of a script from before
-  the turn for its copy and its new name. If nobody saw how that run ended, the model is asked. So it is about
-  a script that is written again as it was behind such a run.
+  the turn for its copy and its new name. If nobody saw how any of its runs ended, the model is asked. So it is
+  about a script that is written again as it was behind such a run.
 - **A script that is not there** holds no turn, unless its last run is known to have failed.
 - **A green suite** covers what was written before it ran and is still there as it was then.
 - **A shell script** is read when it runs, whatever it is called and however a shell gets it: `bash go`,
@@ -30100,7 +30100,8 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   run ended, it counts where ADR-0455 counted it: for a script that the command itself names,
   `python a.py | tail`. A command in front of it, `chmod +x a.sh && ./a.sh || true`, has to be one that says
   why it fails, and the output must not say it. About a script by a new name, what a group or another script
-  ran, and an output that says that something was not found, the model is asked.
+  ran, and an output that says that something was not found, the model is asked. A usage text in the output of
+  a failed command settles the script whose exit status it explains, and no other one of the command.
 - **An answer** (ADR-0455) settles the script that it names. One question covers all the scripts that one
   command ran, and each needs its own line. The folder tells two scripts of one name apart. No answer settles a
   script whose output shows that it failed. It goes for the text that ran, so for a later copy too.
@@ -30137,6 +30138,9 @@ one twice, there is no end. Behind that, the model is asked.
 Not done.
 - A script that the command names and that fails without a word behind `| tail`, `|| true` or `&`, or with its
   words thrown away, counts, as before (ADR-0455).
+- A text that has worked once counts, as before, also where a later run of it fails: a script that makes a
+  folder can do so only once. The same now holds for its copy.
+- A change that the turn leaves in `git stash` or on another branch counts as if it was still there, as before.
 - `make x` and `npm run x` are not read, so what they run is not seen.
 - A script that a Python program starts is seen where the program names it or is given it. The model is asked
   then. A module that a script imports is run once more by the harness, as before.

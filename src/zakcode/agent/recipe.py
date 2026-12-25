@@ -837,7 +837,7 @@ def _worked(
         return None
     tell = [step for step in runs if not _ends_well(step)]
     statuses = {step.status for step in tell}
-    if "proven" in statuses or (over and _ends_with_one_of(tell, steps)):
+    if "proven" in statuses or _ends_with_one_of(tell, steps):
         return True
     if "told" in statuses:
         return _told(steps[-1], output)
@@ -860,7 +860,7 @@ def _ends_with_one_of(runs: list[Step], steps: list[Step]) -> bool:
     """Whether the command ended with one of ``runs``, whichever that was, and so as it did:
     ``python3 a.py || python a.py``."""
     last = itertools.takewhile(lambda step: step in runs, reversed(steps))
-    hidden = any(step.status == "hidden" and not step.into for step in last)
+    hidden = any(step.status == "hidden" for step in last)
     return steps[-1].status == "else" and hidden
 
 
@@ -2303,13 +2303,19 @@ class RecipeCursor:
             for script in scripts
             if script.runs
         ]
+        # The usage text may be that of another script: `{ ./a.sh & }; ./b.sh`.
+        refused = {
+            run.script
+            for run in (runs if refusal else ())
+            if any(step.sure and _counts(step, output, run.before) for step in run.steps)
+        }
         for script in scripts:
             tried = [*script.runs, *script.doubts]
             if tried and not _never_started(tried, command, output, code):
                 script.ran = (without_texts(command).strip(), stands)
                 script.failed, script.asked = result.is_error, False
                 script.refuted |= result.is_error
-                if refusal and any(step.sure for step in script.runs):
+                if script in refused:
                     script.verified_at = self._now
         self._scripts = [
             script
@@ -2816,7 +2822,8 @@ class RecipeCursor:
         if script.ran is None:
             script.ran, script.ran_at, script.surely_at = old.ran, old.ran_at, old.surely_at
             script.failed, script.refuted, script.asked = old.failed, old.refuted, old.asked
-        if not (script.failed or script.verified_at):
+        # A run that failed undoes nothing that counted until then, and brings nothing back.
+        if not (script.verified_at or (script.failed and not (was and was.verified_at))):
             script.verified_at, script.unseen = old.verified_at, old.unseen
         if old in self._alive:
             self._alive.add(script)
@@ -2969,9 +2976,10 @@ class RecipeCursor:
                 run.script.failed = worked is False
                 run.script.refuted = not worked and (run.script.refuted or run.script.failed)
                 if worked:
-                    run.script.verified_at = self._now
                     ends = {step.status for step in run.steps if not _ends_well(step)}
-                    run.script.unseen = ends.isdisjoint(("proven", "told"))
+                    if run.script.unseen or not run.script.verified_at:
+                        run.script.unseen = ends.isdisjoint(("proven", "told"))
+                    run.script.verified_at = self._now
         # A green run of a recognized test runner (this is the success path — is_error
         # is False here) verifies the written modules through their tests even though
         # their filenames are imported, not named as run tokens. It satisfies the gate

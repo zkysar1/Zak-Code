@@ -157,6 +157,51 @@ def turn(request: pytest.FixtureRequest, tmp_path: Path) -> _Turn:
 # ── a run counts behind the script's last write ──────────────────────────────────
 
 
+@pytest.mark.parametrize(
+    "behind",
+    [
+        "cp a.py b.py",
+        "mv a.py b.py",
+        "mkdir done; mv a.py done/",
+        "touch a.py",
+        "cat a.py > x; cat x > a.py",
+        "sed -i s/nothing/else/ a.py",
+    ],
+)
+def test_work_that_can_only_be_done_once_is_not_done_a_second_time(
+    turn: _Turn, behind: str
+) -> None:
+    """The second run would fail, and the turn would end as if the work was not done."""
+    once = turn.good() + "import os\nos.mkdir('made')\n"
+    calls = turn.write("a.py", once), turn.sh("python a.py"), turn.sh(behind)
+    assert turn.play(*calls) == ("completed", "a")
+    assert not turn.asked
+
+
+@pytest.mark.parametrize(
+    ("commands", "reason"),
+    [
+        (["python a.py"], "completed"),
+        (["git stash -q", "git stash pop -q", "python a.py"], "completed"),
+        (["git stash -q", "git stash pop -q && python a.py"], "completed"),
+        # Here the turn has changed it since, so that it did not count any more.
+        (["echo 'x = 1' > a.py", "git checkout -q a.py && python a.py"], "recipe_stalled"),
+        (["echo 'x = 1' > a.py", "cp backup a.py && python a.py"], "recipe_stalled"),
+    ],
+)
+def test_nor_does_a_second_run_that_fails_undo_it(
+    turn: _Turn, commands: list[str], reason: str
+) -> None:
+    """A text that has worked once counts, as before ADR-0461, also if git held it away since."""
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    once = turn.good() + "import os\nos.mkdir('made')\n"
+    calls = [turn.write("a.py", once), turn.sh("python a.py"), turn.sh("cp a.py backup")]
+    if "checkout" in commands[-1]:
+        calls.append(turn.sh("git add a.py; git commit -q -m y"))
+    assert turn.play(*calls, *map(turn.sh, commands)) == (reason, "aa")
+
+
 def test_what_failed_in_the_command_that_wrote_it_holds_the_turn(turn: _Turn) -> None:
     both = turn.here("a.py", turn.quiet()) + "python a.py"
     assert turn.play(turn.sh(both)) == ("recipe_stalled", "a")  # not run a second time
@@ -408,9 +453,7 @@ SUITE = "python -m pytest -q -p no:cacheprovider"
         (["git -C . reset --hard && python -c 'print(1)'"], "a"),
         (["git commit -am y", "git revert --no-edit HEAD"], "a"),
         (["git checkout -b x && git commit -am y", "git checkout main", "git merge x"], "a"),
-        # What came with the hook of a commit is no more than another layout,
-        (["printf '#!/bin/sh\\necho >> a.py; echo \"# x\" >> a.py' > .git/hooks/pre-commit"], "a"),
-        # but the text of a patch is a new one.
+        # But the text of a patch is a new one.
         (["git diff > x.diff; git apply -R x.diff"], "ao"),
     ],
 )
@@ -422,10 +465,24 @@ def test_a_script_that_ran_is_not_run_again_for_what_git_puts_there(
     turn.old("test_a.py", "def test_it():\n    pass\n")
     turn.commit()
     subprocess.run(["git", "config", "core.autocrlf", line_ends], cwd=turn.root, check=True)
-    if "pre-commit" in commands[0]:
-        commands = [*commands, "chmod +x .git/hooks/pre-commit && git commit -am y"]
     calls = turn.write("a.py", turn.good()), turn.sh("python a.py"), *map(turn.sh, commands)
     assert turn.play(*calls) == ("completed", ran)
+
+
+@pytest.mark.parametrize("ends", [0, 1])
+def test_a_script_that_the_hook_of_a_commit_lays_out_anew_keeps_its_run(
+    turn: _Turn, ends: int
+) -> None:
+    """Whether the hook lets the commit through or not."""
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    hook = turn.root / ".git/hooks/pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(f"#!/bin/sh\necho '# x' >> a.py\nexit {ends}\n".encode())
+    hook.chmod(0o755)
+    calls = turn.write("a.py", turn.good()), turn.sh("python a.py"), turn.sh("git commit -am y")
+    assert turn.play(*calls) == ("completed", "a")
+    assert "# x" in (turn.root / "a.py").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -449,6 +506,49 @@ def test_what_runs_while_git_holds_the_turns_text_says_nothing_of_it(
     calls = turn.write("a.py", turn.quiet()), *map(turn.sh, lines)
     assert turn.play(*calls) == ("recipe_stalled", ran)
     assert "exit code 2" in turn.asked[0]
+
+
+def test_what_runs_in_front_of_the_command_that_puts_it_back_was_the_other_text(
+    turn: _Turn,
+) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    lines = "git stash", "python a.py && git stash pop"
+    calls = turn.write("a.py", turn.good()), *map(turn.sh, lines)
+    assert turn.play(*calls) == ("completed", "oa")  # its first run, by the harness
+
+
+def test_a_suite_does_not_count_for_a_text_that_the_turn_writes_again(
+    cursor: RecipeCursor, tmp_path: Path
+) -> None:
+    """Other files may have changed with it. If git puts it back, they come back as well."""
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "tee a.py")
+    _observe(cursor, "pytest -q", "3 passed in 0.10s")
+    assert not cursor.needs_verification()
+    for text in ("x = 22\n", "x = 1\n"):
+        (tmp_path / "a.py").write_text(text, encoding="utf-8")
+        _observe(cursor, "tee a.py")
+    assert cursor.unrun_target() is not None
+
+
+def test_a_text_that_git_puts_back_has_lost_its_exit_status_still(
+    cursor: RecipeCursor, tmp_path: Path
+) -> None:
+    """So the model is asked about its copy, as if it had never been away."""
+    script = tmp_path / "a.sh"
+    script.write_text("true\n", encoding="utf-8")
+    _observe(cursor, "tee a.sh")
+    _observe(cursor, "./a.sh | tail -3")
+    script.write_text("echo old\n", encoding="utf-8")
+    _observe(cursor, "git stash")
+    script.write_text("true\n", encoding="utf-8")
+    _observe(cursor, "git stash pop")
+    assert not cursor.needs_verification()
+    (tmp_path / "b.sh").write_text("true\n", encoding="utf-8")
+    _observe(cursor, "cp a.sh b.sh")
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is None
 
 
 def test_a_suite_that_saw_the_turns_text_goes_on_counting_when_git_puts_it_back(
@@ -526,6 +626,21 @@ def test_a_script_that_is_written_moved_and_run_in_one_command_is_followed(
 
 
 @pytest.mark.parametrize(
+    "command",
+    [
+        "{}python -c \"import os; os.mkdir('out')\"; mv a.py out/",  # the slash says what `out` is
+        "D=out; mkdir $D; {}cp a.py $D/",  # and the original stays where it was
+    ],
+)
+def test_the_harness_finds_what_a_command_in_the_background_wrote(
+    turn: _Turn, command: str
+) -> None:
+    line = command.replace("{}", turn.here("a.py", turn.good())) + "; touch over"
+    waits = turn.sh("until [ -f over ]; do sleep 0.1; done; sleep 0.3")
+    assert turn.play(turn.sh(line, run_in_background=True), waits) == ("completed", "a")
+
+
+@pytest.mark.parametrize(
     ("command", "ends", "ran", "questions"),
     [
         ("{}mv a.py b.py; false", "completed", "a", 0),
@@ -534,6 +649,7 @@ def test_a_script_that_is_written_moved_and_run_in_one_command_is_followed(
         ("{}python a.py && mv a.py b.py && false", "recipe_stalled", "a", 1),
         ("false && {}mv a.py b.py", "completed", "", 0),
         ("mkdir out; false && {}mv a.py out", "completed", "", 0),
+        ("{}python a.py; rm a.py; false", "completed", "a", 0),
         # Nor can the harness find it. One question is enough.
         ("D=out; mkdir $D; {}mv a.py $D/", "recipe_stalled", "", 1),
     ],
@@ -612,6 +728,34 @@ def test_an_old_script_that_a_failed_command_may_have_left_alone_is_not_run(
 ) -> None:
     turn.old("old.py", turn.good("o"))
     assert turn.play(turn.sh(command)) == (ends, ran)
+
+
+@pytest.mark.parametrize("ends", ["true", "false"])
+def test_a_copy_that_may_do_something_else_gets_its_run_whatever_the_command_ended_with(
+    turn: _Turn, ends: str
+) -> None:
+    text = turn.good() + "print(__file__)\n"
+    calls = turn.write("a.py", text), turn.sh("python a.py")
+    copies = turn.sh(f"mkdir sub; cp a.py sub/b.py; {ends}")
+    assert turn.play(*calls, copies) == ("completed", "aa")
+
+
+@pytest.mark.parametrize(
+    ("command", "ran"),
+    [
+        ("ls", "a"),
+        ("sed -i 's/@@/x/' a.py", "a"),
+        ("cp old.py a.py", "o"),
+        ("cp a.py b.py", "a"),
+        ("mv a.py b.py", "a"),
+    ],
+)
+def test_a_script_of_the_turn_is_held_on_if_the_command_that_changed_it_failed(
+    turn: _Turn, command: str, ran: str
+) -> None:
+    turn.old("old.py", turn.quiet("o"))
+    calls = turn.write("a.py", turn.quiet() + "# @@\n"), turn.sh(f"{command}; false")
+    assert turn.play(*calls) == ("recipe_stalled", ran)
 
 
 @pytest.mark.parametrize("line", ["bash tool.sh", "python a.py; bash tool.sh"])
@@ -1367,6 +1511,17 @@ def test_a_script_that_is_only_touched_is_none_that_the_turn_wrote(
     assert turn.play(*calls[: 1 + background]) == ("completed", ran)
 
 
+@pytest.mark.parametrize("text", ["", "x = 1\n"])
+def test_a_script_that_touch_makes_is_one_of_the_turn(
+    cursor: RecipeCursor, tmp_path: Path, text: str
+) -> None:
+    (tmp_path / "new.py").touch()
+    _observe(cursor, "touch new.py")
+    (tmp_path / "new.py").write_text(text, encoding="utf-8")  # by a program that nobody named
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is not None
+
+
 @pytest.mark.parametrize("says", ["a.py worked: yes, x is 1", "Everything is done."])
 def test_an_answer_goes_for_a_later_copy_too(
     cursor: RecipeCursor, tmp_path: Path, says: str
@@ -1394,6 +1549,7 @@ def test_an_answer_goes_for_a_later_copy_too(
         # Another command came last, or may have, or hides how this one ended.
         ("python3.99 a.py || python3 a.py || true", False),
         ("python3.99 a.py || python3 a.py | tail -3", False),
+        ("python3.99 a.py || python3 a.py &", False),
         ("(python3.99 a.py || python3 a.py) | tail -3", False),
         ("python3.99 a.py; ls || python3 a.py", False),
         ("python3.99 a.py | cat || python3 a.py", False),
@@ -1412,6 +1568,138 @@ def test_one_of_the_runs_worked_if_the_command_ended_with_it(
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
     _observe(cursor, "tee a.py")
     _observe(cursor, command, "bash: line 1: python3.99: command not found\n")
+    assert cursor.needs_verification() is not counts
+    assert cursor.unrun_target() is None
+
+
+@pytest.mark.parametrize(
+    ("line", "statuses"),
+    [
+        ("a || b", "hidden else"),
+        ("a || b || c", "hidden open else"),
+        ("a && b || c", "hidden open else"),
+        ("a || { b; c; }", "hidden open else"),
+        ("(a || b) && c", "hidden else proven"),
+        ("a || bash -c b", "hidden else"),
+        # Something else ends in its place, or nobody waits for it.
+        ("(a || b) | c", "hidden open proven"),
+        ("(a || b) &", "hidden open"),
+        ("a || b; c", "open open proven"),
+        ("! { a || b; }", "open open"),
+        ("a || bash -c 'b || c'", "hidden open open"),
+    ],
+)
+def test_the_last_one_behind_an_or_has_run_if_no_other_ended_well(line: str, statuses: str) -> None:
+    assert [step.status for step in shell.steps(line)] == statuses.split()
+
+
+@pytest.mark.parametrize("status", ["else", "open"])
+def test_nothing_is_known_of_what_a_script_runs_that_may_not_have_run(status: shell.Status) -> None:
+    found = shell.run_by_a_shell(["bash", "go"], "a | b; c || d", "", status)
+    assert {step.status for step in found} == {"open"}
+
+
+def test_the_last_one_behind_an_or_is_not_known_to_have_run(tmp_path: Path) -> None:
+    """So a server that is started like that may not be there, and what it says may be another's."""
+    alive = ("running", None, "")
+    for command, counts in (("./a.sh", True), ("./b.sh || ./a.sh", False)):
+        (tmp_path / "a.sh").write_text("read x\n", encoding="utf-8")
+        for data in ({"background": True, "task_id": "t", "exit_code": None}, {"exit_code": 2}):
+            cursor = RecipeCursor(
+                enabled=True, workspace_root=tmp_path, background_run=lambda _: alive
+            )
+            _observe(cursor, "tee a.sh")
+            _observe(cursor, command, "usage: a.sh FILE\n", **data)
+            assert cursor.needs_verification() is not counts, data
+            assert cursor.unrun_target() is None
+
+
+@pytest.mark.parametrize(
+    ("runs", "counts"),
+    [
+        (["./a.sh"], True),
+        (["./a.sh | tail -3"], False),
+        (["coproc ./a.sh"], False),
+        (["find . -name a.sh -exec ./a.sh \\;"], False),
+        # It has worked once, and somebody saw it.
+        (["./a.sh", "./a.sh | tail -3"], True),
+        (["./a.sh | tail -3", "./a.sh"], True),
+        (["./a.sh | tail -3", "./a.sh | tail -3"], False),
+    ],
+)
+@pytest.mark.parametrize("ours", [True, False])
+def test_a_copy_counts_if_somebody_saw_the_script_end_well(
+    cursor: RecipeCursor, tmp_path: Path, ours: bool, runs: list[str], counts: bool
+) -> None:
+    (tmp_path / "a.sh").write_text("true\n", encoding="utf-8")
+    if ours:
+        _observe(cursor, "tee a.sh")
+    else:
+        os.utime(tmp_path / "a.sh", (1, 1))
+    for run in runs:
+        _observe(cursor, run)
+    assert not cursor.needs_verification()
+    (tmp_path / "b.sh").write_text("true\n", encoding="utf-8")
+    _observe(cursor, "cp a.sh b.sh")
+    assert cursor.needs_verification() is not counts
+    assert cursor.unrun_target() is None
+
+
+@pytest.mark.parametrize(("code", "counts"), [(0, True), (1, False)])
+def test_each_text_of_an_old_script_has_runs_of_its_own(
+    cursor: RecipeCursor, tmp_path: Path, code: int, counts: bool
+) -> None:
+    """Git put another one there between two of them, and that is the one that is copied."""
+    for text, ends in (("true\n", 1 - code), ("echo B\n", code)):
+        (tmp_path / "old.sh").write_text(text, encoding="utf-8")
+        os.utime(tmp_path / "old.sh", (1, 1))
+        _observe(cursor, "./old.sh", exit_code=ends)
+    (tmp_path / "b.sh").write_text("echo B\n", encoding="utf-8")
+    _observe(cursor, "cp old.sh b.sh")
+    assert cursor.needs_verification() is not counts
+    assert cursor.unrun_target() is None
+
+
+@pytest.mark.parametrize("line", ["python3 a.py", "python3.99 a.py || python3 a.py"])
+@pytest.mark.parametrize(
+    ("stands", "counts"),
+    [(("completed", 0), True), (("completed", 1), False), (("killed", 143), True)],
+)
+def test_a_background_command_ends_with_one_of_its_runs_too(
+    tmp_path: Path, line: str, stands: tuple[str, int], counts: bool
+) -> None:
+    """If the model stopped it, that says nothing against the script, as with a single run."""
+    says = "bash: line 1: python3.99: command not found\n" if "99" in line else ""
+    cursor = RecipeCursor(
+        enabled=True, workspace_root=tmp_path, background_run=lambda _: (*stands, says)
+    )
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    _observe(cursor, "tee a.py")
+    _observe(cursor, line, background=True, task_id="t", exit_code=None)
+    assert cursor.needs_verification() is not counts
+    assert cursor.unrun_target() is None
+
+
+@pytest.mark.parametrize(
+    ("command", "counts"),
+    [
+        ("./b.sh", True),
+        ("./b.sh || exit 3", True),
+        ("./a.sh && ./b.sh", True),
+        ("{ ./a.sh & }; ./b.sh", False),
+        ("true || { ./a.sh & }; ./b.sh", False),
+        ("(./a.sh | cat); ./b.sh", False),
+    ],
+)
+def test_a_usage_text_speaks_for_the_script_whose_exit_status_it_explains(
+    cursor: RecipeCursor, tmp_path: Path, command: str, counts: bool
+) -> None:
+    """A script that wants arguments and says so has run as it should. Another one of the line may
+    have failed, or never have run."""
+    for name in [name for name in ("a.sh", "b.sh") if name in command]:
+        (tmp_path / name).write_text("true\n", encoding="utf-8")
+        _observe(cursor, f"tee {name}")
+    _observe(cursor, command, "usage: b.sh FILE\n", exit_code=2)
     assert cursor.needs_verification() is not counts
     assert cursor.unrun_target() is None
 
@@ -1450,6 +1738,7 @@ def test_an_old_script_that_git_wrote_anew_has_run(
         ("./a.sh | tail -3; python3 b.py | cat", "ba.sh", False),
         ("./a.sh | tail -3; rm b.py; ls | cat", "<stdin>", True),  # who else can end like that?
         ("python3 b.py; ./a.sh | tail -3", "<stdin>", True),
+        ("! ./a.sh", "a.sh", True),
     ],
 )
 def test_the_error_at_the_end_is_that_of_the_script_that_it_names(
@@ -1860,13 +2149,18 @@ def test_gnus_time_tells_that_a_script_failed(cursor: RecipeCursor, tmp_path: Pa
         assert cursor.needs_verification() is fails
 
 
-def test_a_formatter_leaves_what_a_script_does(cursor: RecipeCursor, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("command", "code"), [("black a.py", 0), ("pre-commit run -a", 1), ("git commit -a -m x", 1)]
+)
+def test_a_formatter_leaves_what_a_script_does(
+    cursor: RecipeCursor, tmp_path: Path, command: str, code: int
+) -> None:
     script = tmp_path / "a.py"
     script.write_text("x=1\n", encoding="utf-8")
     _observe(cursor, "cat > a.py <<'E'\nx=1\nE\npython3 a.py")
     assert not cursor.needs_verification()
     script.write_text("x = 1\n", encoding="utf-8")
-    _observe(cursor, "black a.py")
+    _observe(cursor, command, exit_code=code)
     assert not cursor.needs_verification()
     script.write_text("x = 2\n", encoding="utf-8")
     _observe(cursor, "black a.py && python3 gen.py")
@@ -1951,6 +2245,15 @@ def test_what_may_have_run_is_not_run_again_for_a_program_that_is_not_there(
     assert cursor.unrun_target() is None
 
 
+def test_what_ran_before_the_script_was_there_ran_another(
+    cursor: RecipeCursor, tmp_path: Path
+) -> None:
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    line = "python3 a*.py; cat > a.py <<'E'\nx = 1\nE\npython3.99 a.py"
+    _observe(cursor, line, "bash: line 4: python3.99: command not found\n", exit_code=127)
+    assert cursor.unrun_target() is not None  # and nothing has run this one
+
+
 @pytest.mark.parametrize("over", [False, True])
 def test_a_write_in_the_background_is_looked_at_when_it_is_over(tmp_path: Path, over: bool) -> None:
     stands = [("running", None, "")]
@@ -1995,6 +2298,57 @@ def test_a_copy_of_a_server_holds_nothing_back_as_long_as_that_runs(
     stands.append(("completed", 1, ""))
     assert cursor.needs_verification()
     assert cursor.unrun_target() is None
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_a_text_from_before_the_turn_says_nothing_of_what_the_turn_wrote(
+    turn: _Turn, works: bool
+) -> None:
+    """A fix on a branch of its own is done, though the old text is there again, which failed. A
+    change that failed is not, though nothing is left of it."""
+    fails, runs = turn.quiet, turn.good
+    turn.old("a.py", (fails if works else runs)("o"))
+    turn.commit()
+    calls = [
+        turn.sh("python a.py"),
+        turn.sh("git checkout -q -b fix"),
+        turn.write("a.py", (runs if works else fails)("n")),
+        turn.sh("python a.py"),
+        turn.sh("git commit -q -a -m x"),
+        turn.sh("git checkout -q main"),
+    ]
+    assert turn.play(*calls) == ("completed" if works else "recipe_stalled", "on")
+
+
+@pytest.mark.parametrize(
+    ("commands", "reason", "ran"),
+    [
+        (["git stash", "git stash pop", "python a.py", "git stash"], "completed", "a"),
+        (
+            ["python a.py", "git stash", "git stash pop", "git show HEAD:a.py > a.py"],
+            "recipe_stalled",
+            "ao",
+        ),
+    ],
+)
+def test_nothing_is_known_of_a_text_for_its_time_in_the_place_of_the_turns(
+    turn: _Turn, commands: list[str], reason: str, ran: str
+) -> None:
+    """Not that the turn's own had not run by then, nor that it had if the turn then writes this."""
+    turn.old("a.py", turn.quiet("o"))
+    turn.commit()
+    calls = turn.write("a.py", turn.good()), *map(turn.sh, commands)
+    assert turn.play(*calls) == (reason, ran)
+
+
+def test_a_text_that_comes_back_twice_has_its_newest_run(turn: _Turn) -> None:
+    """It failed before it was away the first time, and has worked since."""
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    new = turn.good("n") + "import os, sys\nsys.exit(not os.path.exists('ok'))\n"
+    run, away, back = "python a.py", "git stash -q", "git stash pop -q"
+    lines = [run, away, back, "touch ok", run, away, back]
+    assert turn.play(turn.write("a.py", new), *map(turn.sh, lines)) == ("completed", "nn")
 
 
 def test_a_server_runs_on_while_git_holds_its_text_away(tmp_path: Path) -> None:
