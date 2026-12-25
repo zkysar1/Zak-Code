@@ -219,6 +219,8 @@ def _after(
         ("make gen | tail -5 | cat", _RAN, "ran"),
         ("make quiet | cat", "fine\n", "ran"),
         ("make gen | tail -1", "fine\n", "may have"),
+        ("(make gen | tail -1) | cat", "fine\n", "may have"),
+        ("make only | tail -1", "all is well\n", "may have"),
         ("make gen | tail -5", _BAD, "may have"),
         ("make gen > log.txt || true", "", "may have"),
         ("make gen &", "", "may have"),
@@ -326,6 +328,54 @@ def test_a_makefile_that_prints_nothing_hides_a_line(tmp_path: Path, silent: str
     files = {"Makefile": f"{silent}\ngen: low\n\techo x\nlow:\n\tpython3 a.py\n"}
     assert _verdict(tmp_path, files, "make gen", "x\n") == "ran"
     assert _verdict(tmp_path, {**files, "low": ""}, "make gen", "x\n") == "may have"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "RUN = python3 \\\n  a.py\n.PHONY: gen\ngen:\n\t@$(RUN)\n",
+        ".PHONY: gen low\ngen: \\\n  low\n\t@echo x\nlow:\n\t@python3 a.py\n",
+        ".PHONY: gen\ngen:\n\t@python3 \\\n\t  a.py\n",
+    ],
+    ids=["value", "need", "command"],
+)
+def test_a_line_of_a_makefile_may_go_on_in_the_next_one(tmp_path: Path, text: str) -> None:
+    assert _verdict(tmp_path, {"Makefile": text}, "make gen", "fine\n") == "ran"
+
+
+@pytest.mark.parametrize(
+    ("command", "line"),
+    [
+        ("python3 $(X) c.py $(Y) --all", "python3  c.py  --all"),
+        ("python3 $(FILE) --all", "python3 c.py --all"),
+    ],
+)
+def test_a_printed_line_is_that_of_the_command_with_all_its_words(
+    tmp_path: Path, command: str, line: str
+) -> None:
+    """``a.py`` failed, and ``make`` went on. The other line begins and ends like that one."""
+    files = {"Makefile": f"FILE = c.py\ngen:\n\t-python3 a.py --all\n\t{command}\n"}
+    failed = "python3 a.py --all\nmake: [Makefile:3: gen] Error 1 (ignored)\n"
+    assert _verdict(tmp_path, files, "make gen", f"{failed}{line}\n") == "may have"
+
+
+@pytest.mark.parametrize(
+    ("text", "command", "output"),
+    [
+        # What it needs only if `X` is set, a line that `make -s` would not print, one that tells
+        # what `make` did before, and the commands of one shell, of which `@` hides all.
+        ("gen:\n\t@echo x\nifdef X\ngen: low\nendif\nlow:\n\t@python3 a.py", "gen", "x"),
+        ("gen:\n\t@echo python3 a.py\nifdef X\n\tpython3 a.py\nendif", "-s gen", "python3 a.py"),
+        ("old:\n\t@python3 a.py", "old", "python3 a.py\nmake: 'old' is up to date."),
+        (".ONESHELL:\ngen:\n\t@echo x\n\tpython3 a.py", "gen", "x\nfine"),
+    ],
+    ids=["need", "silent", "idle", "one shell"],
+)
+def test_what_make_does_not_print_is_no_sure_run(
+    tmp_path: Path, text: str, command: str, output: str
+) -> None:
+    files = {"Makefile": f".PHONY: gen low\n{text}\n", "old": ""}
+    assert _verdict(tmp_path, files, f"cat log.txt; make {command}", f"{output}\n") == "may have"
 
 
 def test_what_is_cut_off_may_hold_the_line(tmp_path: Path) -> None:
@@ -460,6 +510,12 @@ def test_npm_and_its_like_run_what_their_file_says(
 ) -> None:
     files = {"package.json": json.dumps({"name": "p", "scripts": _SCRIPTS})}
     assert _verdict(tmp_path, files, command, output) == verdict
+
+
+def test_a_newer_yarn_runs_no_task_before_or_behind_another(tmp_path: Path) -> None:
+    scripts = {"pregen": "python3 a.py", "gen": "echo x", "postgen": "python3 a.py"}
+    files = {"package.json": json.dumps({"scripts": scripts})}
+    assert _verdict(tmp_path, files, "yarn gen", "x\n") == "did not"
 
 
 _JUST = """
