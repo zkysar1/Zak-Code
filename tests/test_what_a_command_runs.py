@@ -2329,11 +2329,6 @@ def _seen(*commands: str) -> RecipeCursor:
 @pytest.mark.parametrize(
     "command",
     [
-        "cp other/a.py b.py",  # another file of that name
-        "cd other && cp a.py b.py",
-        "cp /x/a.py b.py",
-        "cp ../a.py b.py",
-        "cp x.py b.py",
         "sed -i s/x/y/ a.py && cp a.py b.py",  # the text is new
         "python a.py && sed -i s/x/y/ a.py && cp a.py b.py",
         "cp a.py b.py && sed -i s/x/y/ b.py",
@@ -2343,6 +2338,22 @@ def test_only_the_text_that_ran_speaks_for_a_copy(command: str) -> None:
     cursor = _seen("python a.py", command)
     assert cursor.needs_verification()
     assert cursor.unrun_target() == "b.py"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp other/a.py b.py",  # another file of that name
+        "cd other && cp a.py b.py",
+        "cp /x/a.py b.py",
+        "cp ../a.py b.py",
+        "cp x.py b.py",
+    ],
+)
+def test_the_copy_of_an_older_file_is_no_work_of_the_turn(command: str) -> None:
+    cursor = _seen("python a.py", command)
+    assert not cursor.needs_verification()
+    assert cursor.written_paths == ["/w/a.py"]
 
 
 @pytest.mark.parametrize("doubt", ["mv a.py b.py || true", 'cd "$HOME" && cp a.py b.py'])
@@ -2536,7 +2547,10 @@ def test_the_word_of_the_model_goes_with_the_text() -> None:
 
 
 def test_the_last_copy_to_a_file_tells_its_text() -> None:
-    assert _seen("python a.py", "cp a.py b.py && cp c.py ./b.py").unrun_target() == "./b.py"
+    assert _seen("python a.py", "cp a.py b.py && echo 1 > ./b.py").unrun_target() == "./b.py"
+    cursor = _seen("python a.py", "cp a.py b.py && cp c.py ./b.py")
+    assert cursor.needs_verification()  # an older text took the place of the turn's
+    assert cursor.unrun_target() is None
 
 
 def _wrote(name: str, good: bool = True) -> str:
@@ -2579,7 +2593,7 @@ def test_a_file_of_the_folder_is_not_the_script_of_that_name(
 ) -> None:
     (tmp_path / "b.py").write_text(_BAD, encoding="utf-8")
     commands = (_wrote("lib/b.py"), "{python} lib/b.py", _RUN, "cp b.py c.py")
-    assert _played(tmp_path, streaming, True, commands) == ("recipe_stalled", 2)
+    assert _played(tmp_path, streaming, True, commands) == ("completed", 2)  # c.py is not its work
 
 
 @pytest.mark.parametrize(
@@ -2588,21 +2602,8 @@ def test_a_file_of_the_folder_is_not_the_script_of_that_name(
         # Where one name stands for two files, a copy is a new text.
         (("echo > lib/a.py", "python a.py", "cp a.py b.py"), "b.py"),
         (("echo > lib/b.py", "python lib/b.py", "python a.py", "cp a.py b.py"), "b.py"),
-        (("cd lib && echo > c.py", "python lib/c.py", "cp c.py b.py"), "b.py"),
-        (("(cd lib && echo > c.py)", "python lib/c.py", "cp lib/c.py b.py"), "b.py"),
         (("python a.py", "cp a.py b.py && cp a.py old/b.py"), "old/b.py"),
         (("python a.py", "touch c.py"), "c.py"),  # an older file
-        # The copy is made of c.py in the folder that every command starts in.
-        *(
-            (("cd lib && echo > c.py", "python lib/c.py", copy), "b.py")
-            for copy in (
-                "(cd lib && ls) && cp c.py b.py",
-                "cp c.py b.py && cd lib",
-                "cd lib | cat && cp c.py b.py",
-                "cd lib || true && cp c.py b.py",
-            )
-        ),
-        (("python a.py", 'cd "$X" && cp a.py old/a.py'), "old/a.py"),
         # What moved has its new path, whether it was run or not.
         (("mv a.py old/a.py",), "old/a.py"),
         (("mv a.py old/a.py", "mv old/a.py old/b.py"), "old/b.py"),
@@ -2610,6 +2611,33 @@ def test_a_file_of_the_folder_is_not_the_script_of_that_name(
 )
 def test_a_script_is_known_by_its_whole_path(commands: tuple[str, ...], runs: str) -> None:
     assert _seen(*commands).unrun_target() == runs
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ("(cd lib && echo > c.py)", "python lib/c.py", "cp lib/c.py b.py"),
+        *(
+            ("cd lib && echo > c.py", "python lib/c.py", copy)
+            for copy in (
+                "(cd lib && ls) && cp c.py b.py",
+                "cp c.py b.py && cd lib",
+                "cd lib | cat && cp c.py b.py",
+                "cd lib || true && cp c.py b.py",
+            )
+        ),
+    ],
+)
+def test_the_copy_of_a_file_that_nobody_can_place_is_asked_about(commands: tuple[str, ...]) -> None:
+    cursor = _seen("python a.py", *commands)
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is None
+    assert "wrote b.py, and nothing shows whether it is your work" in cursor.nudge()
+
+
+def test_a_file_that_is_known_to_be_another_one_is_no_work_of_the_turn() -> None:
+    commands = ("cd lib && echo > c.py", "python lib/c.py", "python a.py", "cp c.py b.py")
+    assert not _seen(*commands).needs_verification()
 
 
 @pytest.mark.parametrize(
@@ -2635,8 +2663,9 @@ def test_the_question_names_the_copy_that_may_not_have_been_made() -> None:
 
 
 def test_a_path_that_starts_elsewhere_is_another_file() -> None:
-    cursor = _seen("echo > c.py", "python c.py", "cp other/c.py b.py")
-    assert cursor.unrun_target() == "b.py"
+    cursor = _seen("python a.py", "echo > c.py", "python c.py", "cp other/c.py b.py")
+    assert not cursor.needs_verification()
+    assert "b.py" not in cursor.written_paths
 
 
 def test_the_copy_of_a_script_that_failed_has_failed() -> None:
@@ -2667,7 +2696,7 @@ def test_a_script_that_was_copied_is_still_there() -> None:
 
 
 def test_a_file_that_takes_the_name_of_a_moved_one_gets_its_run() -> None:
-    assert _seen("python a.py", "mv a.py b.py && cp c.py a.py").unrun_target() == "a.py"
+    assert _seen("python a.py", "mv a.py b.py && echo 1 > a.py").unrun_target() == "a.py"
 
 
 def test_a_script_that_was_moved_is_gone() -> None:
@@ -2716,4 +2745,170 @@ def test_what_does_not_change_the_search_leaves_the_proof(front: str) -> None:
     said = "bash: line 1: nosuch: command not found"
     failed = ToolResultBlock(tool_use_id="b", output=said, is_error=True, data={"exit_code": 127})
     cursor.observe([_bash(f"{front}nosuch a.py")], [failed])
+    assert cursor.unrun_target() == "/w/a.py"
+
+
+# ── files that are only there to be read ─────────────────────────────────────────
+
+
+#: Each command leaves a script in the folder whose text is not the turn's. ``old.py`` is older.
+_FETCHED = [
+    "git show HEAD:old.py > got.py",
+    "git show HEAD:old.py > got.py && head -5 got.py",
+    "git show HEAD:old.py > got.py; head -5 got.py",
+    "git show HEAD:old.py >got.py;head -5 got.py",
+    'git show HEAD:old.py > "{here}/got.py" && cat "{here}/got.py"',
+    "git cat-file -p HEAD:old.py > got.py && wc -l got.py",
+    "git show HEAD:old.py | tee got.py",
+    "git show HEAD:old.py | tee got.py | head -3",
+    "git show HEAD:old.py | head -50 > got.py",
+    "echo HEAD:old.py | xargs git show > got.py",
+    "cat old.py > got.py && head got.py",
+    "cat < old.py > got.py",
+    "cp old.py see.py && cp see.py got.py",
+    "cp old.py got.py; echo 1 > old.txt",
+    "cp old.py see.py; cp see.py got.py; echo 1 > see.txt",
+    "cat old.py | tee got.py > /dev/null",
+    "cp old.py got.py && head got.py",
+    "cp -p ./old.py got.py; cat got.py",
+    "mkdir -p see && cp old.py see/got.py && cat see/got.py",
+    "sed -n 1,20p old.py > got.py && cat got.py",
+    "sed -n '/open/,$p' old.py > got.py",
+    "for r in HEAD; do git show $r:old.py > got.py; done; cat got.py",
+]
+#: And here nobody can tell.
+_IN_DOUBT = [
+    'text=$(git show HEAD:old.py); echo "$text" > got.py',
+    'text=$(cat old.py); printf "%s\\n" "$text" > got.py; cat got.py',
+    'echo "$(git show HEAD:old.py)" > got.py',
+    "cat > got.py <<E\n$(git show HEAD:old.py)\nE",
+    "git show HEAD:old.py | sed s/x/y/ > got.py",
+    "sed s/x/y/ old.py > got.py",
+    'read -r text < old.py; echo "$text" > got.py',
+    "sed s/x/y/ old.py > see.py && cp see.py got.py",
+    '"{python}" -c "print(open(\'old.py\').read())" > got.py',
+]
+
+
+def _looked_at(root: Path, streaming: bool, command: str, *more: ToolCall) -> tuple[str, int]:
+    """How a turn with this command ended in a repository that holds ``old.py``, and how often the
+    text of ``old.py`` ran."""
+    (root / "old.py").write_text(f"open({str(root / 'old.log')!r}, 'a').write('x\\n')\n")
+    who = ["-c", "user.name=t", "-c", "user.email=t"]
+    for step in (["init", "-q"], ["add", "old.py"], [*who, "commit", "-qm", "t"]):
+        subprocess.run(["git", *step], cwd=root, check=True)
+    command = command.replace("{here}", root.as_posix()).replace("{python}", sys.executable)
+    return _turn(root, streaming, _bash(command), *more)[0], _marks(root, "old")
+
+
+@BOTH
+@pytest.mark.parametrize("command", _FETCHED)
+def test_the_harness_leaves_a_file_alone_that_was_only_fetched(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    assert _looked_at(tmp_path, streaming, command) == ("completed", 0)
+
+
+@BOTH
+@pytest.mark.parametrize("command", _IN_DOUBT)
+def test_the_harness_does_not_run_a_file_in_doubt(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    assert _looked_at(tmp_path, streaming, command) == ("recipe_stalled", 0)
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "change",
+    [
+        "sed -i 's/^/ /;s/^ //' got.py",
+        ToolCall(
+            id="e",
+            name="Edit",
+            arguments={"file_path": "got.py", "old_string": "'x\\n'", "new_string": "'y\\n'"},
+        ),
+    ],
+    ids=["sed", "Edit"],
+)
+def test_a_fetched_file_that_the_turn_changes_gets_its_run(
+    change: str | ToolCall, streaming: bool, tmp_path: Path
+) -> None:
+    more = _bash(change) if isinstance(change, str) else change
+    ended = _looked_at(tmp_path, streaming, "git show HEAD:old.py > got.py", more)
+    assert ended == ("completed", 1)
+
+
+@BOTH
+def test_a_look_at_the_old_text_of_a_script_leaves_its_proof(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "see").mkdir()
+    new = {"file_path": "old.py", "content": f"open({str(tmp_path / 'new.log')!r}, 'a').write('x')"}
+    calls = (
+        ToolCall(id="r", name="Read", arguments={"file_path": "old.py"}),
+        ToolCall(id="w", name="Write", arguments=new),
+        _bash("python3 old.py"),
+        _bash("git show HEAD:old.py > see/old.py && diff old.py see/old.py | cat"),
+    )
+    assert _looked_at(tmp_path, streaming, "ls", *calls) == ("completed", 0)
+    assert _marks(tmp_path, "new") == 1
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 1 > b.py; ls",
+        "echo 1 >b.py;ls",
+        "(echo 1 > b.py)",
+        "cat > b.py <<'E'\n$(date)\nE\nls",
+        "cat > b.py <<E\nx=$(date)\n\\$(date)\nE\nls",
+        'echo "x=$(date)" > b.py',
+        "cat <<E | tee b.py; ls\n1\nE",
+        "cat <<E | sed s/1/2/ > b.py\n1\nE",
+        "printf '1\\n' > b.py",
+        "x=1; echo $x > b.py",
+        "sed -i s/1/2/ b.py; ls",
+        "cp a.py b.py; ls",
+        "cat a.py x.txt > b.py",
+        "cat > c.py <<E; cp c.py b.py\n1\nE",
+        "mkdir d; cat > d/c.py <<E\n1\nE\ncd e; cp ../d/c.py x.py; cp d/c.py b.py",
+        "sed s/1/2/ a.py > b.py",
+    ],
+)
+def test_a_script_that_the_turn_wrote_in_the_shell_gets_its_run(command: str) -> None:
+    cursor = _seen("python a.py | tail -1", command)
+    assert cursor.unrun_target() in ("b.py", None)
+    assert "b.py" in cursor.written_paths
+    if "cp " not in command and "(" not in command.split("b.py")[0]:  # else it is asked about
+        assert cursor.unrun_target() == "b.py"
+
+
+def test_the_model_may_say_that_a_file_needs_no_run() -> None:
+    for answer, ends in (
+        ("got.py needs no run: yes, I only read it.", True),
+        ("- `got.py` needs no run: yes, it is the text of main.", True),
+        ("got.py needs no run: yes", False),
+        ("got.py worked: yes, I think so.", False),
+        ("Everything works.", False),
+    ):
+        cursor = _seen("python a.py", "sed s/x/y/ old.py > got.py")
+        assert cursor.unrun_target() is None
+        cursor.take_answer(answer)  # it has not been asked
+        assert cursor.needs_verification()
+        asked = cursor.nudge()
+        assert "wrote got.py" in asked
+        assert "`got.py needs no run: yes, ` and then why" in asked
+        assert "Do not finish until" not in asked
+        cursor.take_answer(answer)
+        assert cursor.needs_verification() is not ends
+    # What has run is judged by its run, and a new text is the turn's work.
+    for then in ("python got.py | tail -1; false || true", "echo 1 > got.py"):
+        cursor = _seen("python a.py", "sed s/x/y/ old.py > got.py", then)
+        cursor.nudge()
+        cursor.take_answer("got.py needs no run: yes, I only read it.")
+        assert cursor.needs_verification()
+
+
+def test_a_script_of_the_turn_gets_its_run_before_the_question_about_another_file() -> None:
+    cursor = _seen("sed s/x/y/ old.py > got.py")
     assert cursor.unrun_target() == "/w/a.py"

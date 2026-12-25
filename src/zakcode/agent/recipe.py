@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import fnmatch
 import importlib.util
+import itertools
 import os
 import posixpath
 import re
@@ -33,7 +34,7 @@ import shlex
 import shutil
 import sys
 from collections.abc import Callable, Collection, Iterable, Iterator
-from functools import cache
+from functools import cache, partial
 from typing import NamedTuple
 
 from zakcode.agent.shell import (
@@ -1439,7 +1440,142 @@ def _written_in(command: str) -> list[str]:
         # 4. verbs that write every argument.
         if head in _SHELL_WRITE_ALL_ARGS:
             targets.extend(a for a in args if not a.startswith("-"))
-    return [t.strip().strip("'\"") for t in targets if t.strip()]
+    named = [t.strip().strip("'\"") for t in targets if t.strip()]
+    # ``echo x > a.py; ls`` keeps its ``;`` glued to ``a.py`` there. The grammar knows better.
+    return named + [path for path in _written_by_steps(command) if path not in named]
+
+
+def _written_by_steps(command: str) -> list[str]:
+    """The files that the commands of a line write, as :func:`steps` reads it, each once."""
+    found: dict[str, None] = {}
+    for step in steps(command):
+        if place := _destination(step.words):
+            found[place] = None
+        for path in [*step.writes, *_tees(step.words)]:
+            found[path] = None
+    return [path for path in found if path[:1] != "$"]
+
+
+def _destination(words: list[str]) -> str:
+    """The file that ``cp``, ``mv``, ``install`` or ``sed -i`` writes: the last of its words."""
+    program, given = _program(words[0]), [word for word in words[1:] if word[:1] != "-"]
+    writes = program in _SHELL_WRITE_LAST_ARG and (program != "sed" or _edits_in_place(words))
+    return given[-1] if writes and given else ""
+
+
+def _edits_in_place(words: list[str]) -> bool:
+    return any(re.match(r"-\w*i|--in-place", word) for word in words[1:])
+
+
+def _tees(words: Iterable[str]) -> list[str]:
+    program, *given = words
+    return [word for word in given if word[:1] != "-"] if _program(program) == "tee" else []
+
+
+#: Programs that hand on the text of a file or of a pipe, whole or in part, but no other text.
+_HANDS_ON_TEXT = frozenset(
+    {
+        *("base64", "cat", "cut", "dos2unix", "egrep", "fgrep", "grep", "gunzip", "gzip", "head"),
+        *("iconv", "less", "more", "rg", "strings", "tac", "tail", "tar", "tee", "unzip", "xz"),
+        "zcat",
+    }
+)
+#: Programs that change the text they are given.
+_CHANGES_TEXT = frozenset({"awk", "envsubst", "gawk", "nl", "sed", "sort", "tr", "uniq"})
+#: Programs that get a file from somewhere else.
+_FETCHES = frozenset(
+    {
+        *("aws", "az", "cp", "curl", "docker", "gcloud", "gh", "git", "gsutil", "hg", "install"),
+        *("kubectl", "mv", "podman", "rsync", "scp", "sftp", "ssh", "svn", "wget"),
+    }
+)
+#: What fills a variable with a text that the command does not show.
+_FILLED = re.compile(r"\b(?:mapfile|read|readarray)\b|\$\(|`|<\(")
+#: A line that may be such a text: ``$(git show HEAD:a.py)``, ``"$text"``.
+_FILLED_LINE = re.compile(r"^[ \t]*[\"']?(?:\$[({\w]|`)", re.MULTILINE)
+#: A here-document whose ending is not quoted, or a here-string.
+_FILLS_IN_TEXTS = re.compile(r"<<<|<<-?[ \t]*[^\s'\"\\<-]")
+
+
+def _only_prints(words: list[str]) -> bool:
+    """``sed -n 1,20p``, which changes nothing that it prints."""
+    script = "".join(word for word in words[1:] if word[:1] != "-" and word.endswith("p"))
+    return "-n" in words and bool(re.match(r"[\d,$;p]+$|/[^/]*/", script))
+
+
+def _origins(command: str, whose: Callable[[str], bool | None]) -> Callable[[str], bool | None]:
+    """Tells of each path that a shell command wrote whether the file is work of the turn.
+
+    It is where the command itself gives the text (a here-document, ``echo``), changes the file in
+    place, or takes the text from a script that is the turn's (``whose``). It is not where the text
+    only comes from somewhere else: ``git show main:a.py > a.py``, ``cp old.py a.py``. As far as
+    anybody can tell, such a file is there to be read. None in doubt: ``gen.py > a.py``.
+    """
+    line = steps(command)
+    texts = _HANDS_ON_TEXT | _CHANGES_TEXT
+    writers: dict[str, list[int]] = {}  # the commands of the line that write a file
+    for at, step in enumerate(line):
+        stages = [step.words, *map(list, step.into)]
+        wrote = {*step.writes, _destination(step.words), *itertools.chain(*map(_tees, stages))}
+        if _program(step.words[0]) == "touch":
+            wrote |= set(step.words[1:])
+        for path in wrote:
+            writers.setdefault(path, []).append(at)
+
+    @cache
+    def made(path: str, upto: int) -> bool | None:
+        """What the first commands of the line made of a file. Without one it is what it was."""
+        found: set[bool | None] = set()
+        before = [at for at in writers.get(path, ()) if at < upto]
+        for at in before:
+            step = line[at]
+            into = [list(stage) for stage in step.into]
+            tee = next((i for i, stage in enumerate(into) if path in _tees(stage)), None)
+            here = path in _tees(step.words)
+            if _program(step.words[0]) == "touch" and path in step.words[1:]:
+                return True  # an empty file, or one that is taken up again
+            # ``cat a | tee x.py | sh``: what stands behind it does not matter to ``x.py``.
+            behind = [] if here else into[:tee]
+            if not all(_program(stage[0]) in texts for stage in behind):
+                continue  # only what the last program makes of it goes into the file
+            words = _behind_xargs(step.words)
+            program = _program(words[0]) if words else ""
+            if program == "sed" and _edits_in_place(words):
+                return True
+            given = [word for word in words[1:] if word[:1] != "-" and word != path]
+            copies = program in texts | {"cp", "install", "mv"}
+            sources = {made(word, at) for word in given} if copies else set()
+            prints = program in ("echo", "printf")
+            text = "\n".join(given) if prints else step.reads
+            if prints or (text and program in texts):
+                literal = not prints and not _FILLS_IN_TEXTS.search(command)
+                hidden = not literal and _FILLED.search(command) and _FILLED_LINE.search(text)
+                found.add(None if hidden else True)
+            elif sources - {False}:
+                found |= sources - {False}
+            elif program in _FETCHES:
+                found.add(False)
+            elif program in _HANDS_ON_TEXT or (program == "sed" and _only_prints(words)):
+                # Without a file it hands on what comes through the pipe.
+                found |= {False} if any(not word.isdigit() for word in given) else set()
+            elif program in _CHANGES_TEXT:
+                found.add(None)
+            else:
+                return None
+        if not before:
+            return whose(path)
+        if True in found and False not in found:
+            return True  # ``cat <<E | sed s/x/y/ > a.py``
+        return False if found == {False} else None
+
+    def origin(path: str) -> bool | None:
+        try:
+            # Of a write that the grammar does not see nobody can tell.
+            return made(path, len(line)) if path in writers else whose(path) or None
+        except RecursionError:
+            return None
+
+    return origin
 
 
 class _Copy(NamedTuple):
@@ -1765,14 +1901,19 @@ def _own_lines(text: str) -> list[str]:
 
 
 def _says_it_worked(text: str, base: str) -> bool:
-    """Whether a line of the reply reads ``<script> worked: yes, <what shows it>``.
+    """Whether a line of the reply reads ``<script> worked: yes, <what shows it>``."""
+    return _says(text, base, "worked", "what shows it")
+
+
+def _says(text: str, base: str, what: str, behind: str) -> bool:
+    """Whether a line of the reply reads ``<script> <what>: yes, <behind>``.
 
     Bold and code marks do not matter, and a full stop or a full-width mark will do for the colon:
     models write them now and then. The question's own words are no answer.
     """
     said = (
-        rf"[\s-]*(?:\S*/)?{re.escape(base)}\s+worked\s*[:.：。]\s*yes\b"
-        r"(?!\W*and then what shows it)\W*\w"
+        rf"[\s-]*(?:\S*/)?{re.escape(base)}\s+{what}\s*[:.：。]\s*yes\b"
+        rf"(?!\W*and then {behind})\W*\w"
     )
     return any(re.match(said, re.sub(r"[*`]", "", line), re.I) for line in _own_lines(text))
 
@@ -1821,6 +1962,9 @@ class RecipeCursor:
         self._unseen: set[str] = set()
         #: Those that failed as they now are. Only a run that proves them or a new text ends that.
         self._failed: set[str] = set()
+        #: Those that a command wrote of which nobody can tell whether they are the turn's work. The
+        #: harness runs none of them (ADR-0470).
+        self._doubtful: set[str] = set()
         #: What the gate counted as run before ADR-0455, kept by that rule alone, and what the last
         #: suite that was green to it may have run. Both prove nothing here. They bound the harness:
         #: see :meth:`unrun_target`.
@@ -1930,6 +2074,9 @@ class RecipeCursor:
                 copies = _copies(command, targets)
                 copied: dict[str, _Copy] = {}
                 kept: set[str] = set()
+                doubted = set(self._doubtful)
+                start = _starts_in(command) if targets else None
+                origin = _origins(command, partial(self._whose, start))
                 for written in targets:
                     if not _is_runnable_target(written):
                         continue
@@ -1942,7 +2089,16 @@ class RecipeCursor:
                         continue
                     base = os.path.basename(written)
                     copy = copies.get(written)
-                    if copy and self._knows(copy):
+                    at = None if start is None else posixpath.join(start, written)
+                    known = bool(copy and self._knows(copy))
+                    own = known or origin(written)
+                    if own is False:
+                        if at is not None and self._place(at) not in self._places:
+                            continue  # `git show HEAD:a.py > /tmp/a.py`: there to be read
+                        if base not in self._targets:
+                            continue
+                        own = None  # an older text takes the place of the turn's
+                    if copy and known:
                         if copy.moved and copy.proven:
                             self._places.discard(self._place(copy.source))
                         if _basename_any(copy.source) == base:
@@ -1956,13 +2112,13 @@ class RecipeCursor:
                         copied[base] = copy
                     else:
                         copied.pop(base, None)
-                    start = _starts_in(command)
-                    at = None if start is None else posixpath.join(start, written)
                     self._places.add(f"?/{written}" if at is None else self._place(at))
                     self.wrote_runnable = True
                     self._targets.add(base)
                     self._abs_targets.append(written)
                     self._forget_runs(base)  # a fresh write must be re-verified
+                    if own is None or (copy and known and _basename_any(copy.source) in doubted):
+                        self._doubtful.add(base)
                     self._suite_verified = False  # ...and a prior green suite did not see it
                     self._suite_unscoped = False  # ADR-0141: scoped or not, it predates this
                 if not self.wrote_runnable:
@@ -1989,6 +2145,18 @@ class RecipeCursor:
                 self._verified -= kept & self._unseen
                 for base, copy in copied.items():
                     self._take_over(base, copy, command)
+
+    def _whose(self, start: str | None, path: str) -> bool | None:
+        """Whether ``path`` is a script of the turn, for a command whose paths start in ``start``.
+        None if nobody can tell."""
+        base = _basename_any(path)
+        places = {place for place in self._places if _basename_any(place) == base}
+        if not places or base not in self._targets:
+            return False
+        if start is not None and self._place(posixpath.join(start, path)) in places:
+            return None if base in self._doubtful else True
+        unknown = start is None or any(place.startswith("?/") for place in places)
+        return None if unknown else False
 
     def _place(self, path: str) -> str:
         """The whole path of a file, whose folder may be a link."""
@@ -2112,6 +2280,7 @@ class RecipeCursor:
         self._ran.pop(base, None)
         self._asked.discard(base)
         self._failed.discard(base)
+        self._doubtful.discard(base)
         for task_id, (_, executed, first) in self._background.items():
             self._background[task_id] = (None, executed - {base}, first - {base})
 
@@ -2288,6 +2457,8 @@ class RecipeCursor:
         """
         counted = self._counted_before | self._suite_counted_before
         for path in reversed(self._abs_targets):
+            if os.path.basename(path) in self._doubtful:
+                continue  # nobody asked for that run: the model is asked
             if os.path.basename(path) not in self._verified | self._alive | counted:
                 return None if self.already_ran(path) else path
         return None
@@ -2327,7 +2498,10 @@ class RecipeCursor:
         worked and what shows it (ADR-0455). Any other reply leaves it unverified.
         """
         for base in self._asked - self._verified:
-            if self._may_vouch(base) and _says_it_worked(text, base):
+            unrun = base in self._doubtful and base not in self._ran and self.acceptance is None
+            if unrun and _says(text, base, "needs no run", "why"):
+                self._verified.add(base)
+            elif self._may_vouch(base) and _says_it_worked(text, base):
                 self._verified.add(base)
                 self._unseen.discard(base)
 
@@ -2350,6 +2524,7 @@ class RecipeCursor:
         self.wrote_runnable = False
         self._targets.clear()
         self._abs_targets.clear()
+        self._doubtful.clear()
         self.nudges = 0
         return released
 
@@ -2396,6 +2571,19 @@ class RecipeCursor:
                 message += (
                     " If it did work, say so in your answer, on a line of its own: "
                     f"`{base} worked: yes, ` and then what shows it."
+                )
+        elif target is not None and base in self._doubtful:
+            self._asked.add(base)
+            message = (
+                f"A command wrote {base}, and nothing shows whether it is your work or was only "
+                "there to be read. It has not run. If it is your work and a run does no harm, "
+                f"{self._run_hint(target)}. If it was only there to be read, or a run would do "
+                "harm, do not run it."
+            )
+            if self.acceptance is None:
+                message += (
+                    " Then say so in your answer, on a line of its own: "
+                    f"`{base} needs no run: yes, ` and then why."
                 )
         else:
             message = (

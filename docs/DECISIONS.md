@@ -30441,3 +30441,35 @@ say where the library sends a query: if one of those services answers with a red
 HTTP client follows it, with the address it came from as `Referer`, and `ddgs` offers no switch
 for that. One of the seven is a word the names test keeps out (#730), so the files that list the
 services may spell it.
+
+## ADR-0470: the harness runs only what the turn wrote
+
+Status: accepted. 2026-12-25. Amends ADR-0140 (a shell command can be the write) and ADR-0455 (which
+script the harness runs).
+
+Context. The finish gate took every runnable file that a shell command wrote for the turn's work. So it
+took a file whose text only came from somewhere else, and that was there to be read, and the harness ran
+it when the turn ended. Nobody had asked for that run, and what such a script does, nobody had looked at.
+
+Decision. A file that a shell command writes is one of three things (`_origins`):
+- The turn's work: the command gives the text itself, changes the file in place, or takes the text from a
+  script that is the turn's. It needs its run, as before.
+- There to be read: the text only comes from somewhere else, from another revision, another file or
+  another machine, whole or in part. The gate does not count it, and the harness does not run it. Once
+  the turn changes it, it is the turn's work.
+- In doubt: a program that nobody here knows wrote it, a text was changed on its way, or came through a
+  variable or a substitution. The harness does not run it. The model is asked, and may say in its answer
+  that the file needs no run (`<file> needs no run: yes, ` and why). That settles a file that is in doubt
+  and has not run, and no other.
+
+In doubt the harness runs nothing: a run that is missing costs a question, and a run that nobody wanted
+cannot be taken back.
+
+A second fault went with it: `echo 1 > a.py; ls` hid the write, since the `;` was read as part of the
+name. The grammar of ADR-0460 finds it now (`_written_by_steps`). Alone, that repair would have made the
+first fault more frequent.
+
+What it costs. Of a copy of an older script, `cp old.py new.py`, the gate asks for no run until the turn
+changes the copy. A script that a generator of the turn writes is asked about and not run.
+
+Not seen, as before: a file that a program writes by itself.
