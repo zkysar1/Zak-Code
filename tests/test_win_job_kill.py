@@ -121,15 +121,16 @@ async def test_job_object_kills_git_bash_tree_exec_and_noexec(tmp_path: Path) ->
 
     exec form:    the last command is ``sleep 41.25``; bash replaces itself with sleep.exe.
     no-exec form: ``sleep 43.75; :`` — the trailing ``:`` keeps bash alive as the parent.
+    in pieces:    a command that is too long for one argument of Git Bash (``bash_call``).
 
-    Processes are identified by their unique argument (41.25 / 43.75) via a Windows process
+    Processes are identified by their unique argument (41.25 and so on) via a Windows process
     listing (Get-CimInstance Win32_Process filtered on CommandLine). This avoids depending
     on pid files or Windows parent links — the very thing the fix addresses.
 
     (The wrapper argv comes from background.py BackgroundTasks._spawn: bash -c <script>
-    zakcode-task <command> <output> <exit> <bash>.)
+    zakcode-task <output> <exit> <bash> -c <command>.)
     """
-    from zakcode._subprocess import find_bash
+    from zakcode._subprocess import bash_call, find_bash
 
     bash = find_bash()
     if bash is None:
@@ -140,20 +141,20 @@ async def test_job_object_kills_git_bash_tree_exec_and_noexec(tmp_path: Path) ->
     for label, needle, user_cmd in [
         ("exec", "41.25", "sleep 41.25"),
         ("noexec", "43.75", "sleep 43.75; :"),
+        ("pieces", "45.25", f"sleep 45.25; : {'x' * 9_000}"),
     ]:
         output_file = tmp_path / f"out_{label}"
         exit_file = tmp_path / f"exit_{label}"
         # Reproduce BackgroundTasks._spawn's wrapper argv exactly.
-        script = '"$4" -c "$1" >"$2" 2>&1; printf "%s\\n" "$?" >"$3"'
+        script = '"${@:3}" >"${1# }" 2>&1; printf "%s\\n" "$?" >"${2# }"'
         proc = await create_group_subprocess_exec(
             bash,
             "-c",
             script,
             "zakcode-task",
-            user_cmd,
-            output_file.as_posix(),
-            exit_file.as_posix(),
-            bash,
+            f" {output_file.as_posix()}",
+            f" {exit_file.as_posix()}",
+            *bash_call(bash, user_cmd),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
