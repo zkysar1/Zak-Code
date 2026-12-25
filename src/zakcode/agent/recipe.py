@@ -698,31 +698,45 @@ def _status(step: Step, last: Step, output: str) -> int | None:
     return status
 
 
+#: A frame of Python's traceback: the file's name, and the function that the line stands in, if any.
+_FRAME = re.compile(
+    r'^[ \t]+File "(?:[^"\n]*[/\\])?([^"/\\\n]+)", line \d+(?:, in (?!<module>$)(.+))?',
+    re.MULTILINE,
+)
+
+
+def _scripts_of(words: list[str], targets: set[str]) -> set[str]:
+    """The scripts that one command starts: of the ``targets``, and those that are none."""
+    names = {n for w in words for n in (_basename_any(w), w.rsplit(".", 1)[-1] + ".py")}
+    started, _ = _run_by(words, targets | names)
+    return {base for base in started if base in targets or _is_runnable_target(base)}
+
+
 def _shown_to_fail(command: str, targets: set[str], output: str) -> dict[str, str]:
     """The scripts that failed where ``command`` ended with 0, if ``output`` shows it, and how each
     of them ended: by the number in ``python a.py; echo "rc=$?"``, or by an uncaught error of the
     script at the end of ``python a.py | tail``. A usage line is no failure
     (:func:`_is_usage_refusal`).
 
-    A traceback names the script that was started first, and then what that one has imported. Where
-    its start is cut off, nobody knows which script it was, unless only one can have failed."""
+    An uncaught error's traceback begins in the module's own code of the script that was started, or
+    in that of ``python -c``, and goes on in what that has imported. One that begins in a function
+    was caught there, or it has ended a thread, unless its start is cut off. Then it is held against
+    the last script whose end nobody knows, for what that one printed ends the output."""
     if _is_usage_refusal(output):
         return {}
     found = steps(command)
-    ended = {b: _status(s, found[-1], output) for s in found for b in _run_by(s.words, targets)[0]}
+    ran = [(b, _status(s, found[-1], output)) for s in found for b in _scripts_of(s.words, targets)]
+    ended = dict(ran)
+    failed = {b: f"ended with exit code {status}" for b, status in ended.items() if status}
     error = _uncaught(command, output)
-    whole = error != "" and not error.splitlines()[-1].startswith((" ", "\t"))
-    hidden = [base for base, status in ended.items() if status is None]
-    known = whole and (len(hidden) == 1 or error.startswith("Traceback"))
-    named = re.findall(r'([^"/\\\n]+)", line \d', error) if known else []
-    broken = next((base for base in named if base in ended), None)
-    failed: dict[str, str] = {}
-    for base, status in ended.items():
-        if status:
-            failed[base] = f"ended with exit code {status}"
-        elif status is None and base == broken:
+    if error and not error.splitlines()[-1].startswith((" ", "\t")):
+        frames = _FRAME.findall(error)
+        base, function = next((frame for frame in frames if frame[0] in ended), ("", ""))
+        last = [b for b, status in ran if status is None][-1:]
+        cut = not error.startswith("Traceback") and last == [base]
+        if ended.get(base, 0) is None and (not function or cut or frames[0] == ("<string>", "")):
             failed[base] = "broke off with an uncaught error"
-    return failed
+    return {base: how for base, how in failed.items() if base in targets}
 
 
 def _hides_a_start(command: str, output: str) -> bool:

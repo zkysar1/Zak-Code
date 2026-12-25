@@ -2545,8 +2545,9 @@ if __name__ == "__main__":
     ],
     ids=["ends with 3", "breaks off in the first"],
 )
+@pytest.mark.parametrize("is_there", [False, True], ids=["written too", "is there already"])
 def test_a_script_that_worked_is_not_run_again_because_the_next_one_failed(
-    bad: str, fine: str, line: str, streaming: bool, tmp_path: Path
+    bad: str, fine: str, line: str, is_there: bool, streaming: bool, tmp_path: Path
 ) -> None:
     """What the output says of the second was held against the first, whose traceback may name it
     too. Then only a second run settled the first."""
@@ -2555,6 +2556,9 @@ def test_a_script_that_worked_is_not_run_again_because_the_next_one_failed(
         ToolCall(id="o", name="Write", arguments={"file_path": "next.py", "content": text})
         for text in (bad, fine)
     )
+    if is_there:
+        (tmp_path / "next.py").write_text(bad, encoding="utf-8")
+        first = _bash("ls next.py")
     calls = [_core(_HALVES), first, _bash(line.replace("{}", python)), then]
     word = _says("core.py worked: yes, core.log has its line.")
     stop, _ = _turn(tmp_path, streaming, *calls, _bash(f"{python} next.py"), word)
@@ -2580,12 +2584,55 @@ _IN_ANOTHER = (
             _IN_ANOTHER.replace("\n", '\n  File "<frozen runpy>", line 88, in _run_code\n', 1),
             {"b.py"},
         ),
+        # The script that was started is none of those written, or the command does not name it.
+        (
+            "python a.py | cat; python main.py | tail -20",
+            _IN_ANOTHER.replace("b.py", "main.py"),
+            set(),
+        ),
+        (
+            "python a.py | cat; bash run.sh | tail -20",
+            _IN_ANOTHER.replace("b.py", "main.py"),
+            set(),
+        ),
+        ("python a.py | cat; python main.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], set()),
+        ("python a.py | cat; python -m p.main | tail -3", _IN_ANOTHER.split("\n", 3)[3], set()),
+        # `a.py` is run by what `-c` says, and that broke off.
+        (
+            "python -c 'import a; a.f()' | tail -20",
+            _IN_ANOTHER.replace("/w/b.py", "<string>"),
+            {"a.py"},
+        ),
         # Its start is cut off.
         ("python b.py | tail -5", _IN_ANOTHER.split("\n", 1)[1], {"b.py"}),
         ("python a.py && python b.py | tail -5", _IN_ANOTHER.split("\n", 1)[1], {"b.py"}),
-        ("python a.py | cat; python b.py | tail -5", _IN_ANOTHER.split("\n", 1)[1], set()),
-        ("python a.py | cat; python b.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], set()),
+        ("python a.py | cat; python b.py | tail -5", _IN_ANOTHER.split("\n", 1)[1], {"b.py"}),
         ("python b.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], set()),
+        # What is left begins in a function. It is the last script's own, or one that it imported.
+        ("python b.py | cat; python a.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], {"a.py"}),
+        ("python a.py | tail -3; true", _IN_ANOTHER.split("\n", 3)[3], {"a.py"}),
+        ("python a.py | tail -3; python b.py", _IN_ANOTHER.split("\n", 3)[3], {"a.py"}),
+        ("python a.py | cat; python b.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], set()),
+        (
+            "python a.py | cat; python b.py; python a.py | tail -3",
+            _IN_ANOTHER.split("\n", 3)[3],
+            {"a.py"},
+        ),
+        # Python cannot read `b.py`, and says no more than that.
+        (
+            "python a.py | cat; python b.py 2>&1 | tail -20",
+            '  File "C:\\w\\b.py", line 1\n    x = (\n        ^\nSyntaxError: invalid syntax\n',
+            {"b.py"},
+        ),
+        # An error that a function caught, and one that has ended a thread: both ended with 0.
+        ("python a.py | tail -20", _FRAMES.replace("<module>", "main") + "ValueError: x\n", set()),
+        (
+            "python a.py 2>&1 | tail -20",
+            "Exception in thread Thread-1 (go):\nTraceback (most recent call last):\n"
+            '  File "/usr/lib/python3.12/threading.py", line 1012, in run\n    self._target()\n'
+            '  File "/w/a.py", line 3, in go\n    1 / 0\nZeroDivisionError: division by zero\n',
+            set(),
+        ),
     ],
 )
 def test_a_traceback_begins_with_the_script_that_broke_off(
@@ -2612,6 +2659,16 @@ def test_the_end_of_a_long_output_is_read_at_once(behind: str, output: str) -> N
     """Each took seconds to minutes, in which the server answers nobody."""
     start = time.perf_counter()
     assert _uncaught("python a.py | tail" + behind, output) == ""
+    assert time.perf_counter() - start < 2
+
+
+@pytest.mark.parametrize("piece", ["x", "  ", "x: ", '"/', 'File "a.py", line 3, '])
+def test_a_long_line_in_an_error_is_read_at_once(piece: str) -> None:
+    """One of 60,000 characters took 13 seconds."""
+    line = piece * (100_000 // len(piece))
+    start = time.perf_counter()
+    for error in (f"    {line}\nValueError: x\n", f"ValueError: {line}\n"):
+        assert _shown_to_fail("python a.py | tail", {"a.py"}, _FRAMES + error) != {}
     assert time.perf_counter() - start < 2
 
 
