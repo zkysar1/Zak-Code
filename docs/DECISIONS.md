@@ -29670,7 +29670,8 @@ that they go by.
 | `while read f; do bash $f; done < list`, with an older `list`; the model is asked | 2 / 2 | 1 / 1 |
 | `for f in {a,b}.sh; do bash $f; done`; the model is asked | 2 / 2 | 1 / 1 |
 | `bash a.sh && cat a.sh > c.sh` | 2 / 1 | 1 / 1 |
-| `make x`, with an older `Makefile`, and `xargs -n 1 bash < list` | 2 / 2 | 2 / 2 |
+| `make x`, with an older `Makefile`; since ADR-0467 it is 1 / 1 | 2 / 2 | 2 / 2 |
+| `xargs -n 1 bash < list` | 2 / 2 | 2 / 2 |
 
 What it costs. A script that acts on its own name is not run under the new one. After `touch`, a script that
 failed is still one that failed.
