@@ -29682,6 +29682,17 @@ Amended 2026-12-24, third: a new name is no new text, and a program may be where
   (`. .venv/bin/activate`, `eval`): the program may have been found there, and the script may have ended
   with 127 on its own. The model is asked.
 
+Amended 2026-12-25: a run of one script says nothing about another one of the same name.
+- Of `a/run.py` and `b/run.py`, both written in the turn, a run of one counted for both, so the turn ended
+  `completed` with a script that never ran or had failed. Where two scripts of a turn share a name, a run
+  now counts for the one whose path the command gives, from the folder it starts in (`_meant`). The other
+  one gets its first run, or the model is asked about it by its path. A turn whose scripts all have
+  different names is judged as before.
+- In doubt a run still counts for both: a loop, a variable, `python -m run`, a `cd` that is not the plain
+  start of the command, a link.
+- A script that never ran needs no run if another one of the turn holds the same text and has run, nor if
+  it is gone (`_match_texts`). Only here is the content of the files read.
+
 How often a script runs in all, by the model's command and by the harness, if the model then only says that
 it is done. Whole turns with a scripted model, a real shell and a script that marks each run, the same on
 both loops; a script that passes / one that fails.
@@ -29711,9 +29722,8 @@ What it costs. A script that acts on its own name or folder is not run under the
 `touch`, a script that failed is still one that failed. The model is asked about a copy that a formatter
 left as it was.
 
-Not done. A program that changes a copy without naming it (`black .`, `python fix_all.py`) is not seen, and
-two scripts with one name in two folders are one to this gate, as before: a run of either counts for both. What a file held before the
-command is not read, so the runs of the second table are not seen. The
+Not done. A program that changes a copy without naming it (`black .`, `python fix_all.py`) is not seen.
+What a file held before the command is not read, so the runs of the second table are not seen. The
 harness runs such a script once, where one that fails used to be run three times.
 
 The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last

@@ -24,6 +24,7 @@ rules), and the harness only enforces that a real run happened.
 
 from __future__ import annotations
 
+import filecmp
 import fnmatch
 import importlib.util
 import os
@@ -1743,6 +1744,14 @@ _UNSAID_RE = re.compile(r"(?s)<think>.*?(?:</think>|\Z)|<!--.*?(?:-->|\Z)")
 _FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 
 
+def _same_text(path: str, other: str) -> bool:
+    """Whether two files are there and hold the same."""
+    try:
+        return filecmp.cmp(path, other, shallow=False)
+    except OSError:
+        return False
+
+
 def _own_lines(text: str) -> list[str]:
     """The lines of a reply that are the model's own words, not a code block or a quotation."""
     lines: list[str] = []
@@ -1794,6 +1803,10 @@ class RecipeCursor:
         self._folder = folder  # that each command starts in
         #: The files that the turn wrote, each by its whole path. The rest here goes by names alone.
         self._places: set[str] = set()
+        #: Those of them that no run has shown to work since they were written, with the last
+        #: command that may have run each and how it stands, or None if there was none. Read only
+        #: where two of them share a name (:meth:`_apart`): a run of one says nothing of the other.
+        self._open: dict[str, tuple[str, str] | None] = {}
         self.attempt_cap = max(0, attempt_cap)
         self.acceptance = acceptance  # required substring in the run output, or None
         #: ADR-0141 (amended 2026-09-26): the test files the workspace holds, read on demand —
@@ -1857,7 +1870,7 @@ class RecipeCursor:
         """
         if self._suite_verified or self._suite_alive:
             return True
-        return bool(self._targets) and self._targets <= self._verified | self._alive
+        return bool(self._targets) and self._targets <= self._settled()
 
     @property
     def written_paths(self) -> list[str]:
@@ -1899,7 +1912,9 @@ class RecipeCursor:
                 ):
                     command = call.arguments.get("command")
                     if isinstance(command, str):
-                        self._verified |= _executed_targets(command, self._targets)
+                        refused = _executed_targets(command, self._targets)
+                        self._verified |= refused
+                        self._close(command, refused)
                         self._counted_before |= self._named_before(command)
                 continue
             if call.name in _WRITE_TOOLS:
@@ -1910,6 +1925,7 @@ class RecipeCursor:
                     self._targets.add(base)
                     self._abs_targets.append(path)
                     self._places.add(self._place(path))
+                    self._open[self._place(path)] = None
                     self._forget_runs(base)  # a fresh write must be re-verified
                     # ...and it invalidates a prior green test run: the new/edited code has
                     # not been exercised by the suite yet, so re-require verification.
@@ -1952,6 +1968,8 @@ class RecipeCursor:
                                 self._leave(base, copy)
                                 self._abs_targets.append(written)
                                 self._places.add(self._place(copy.target))
+                                if (was := self._place(copy.source)) in self._open:
+                                    self._open[self._place(copy.target)] = self._open.pop(was)
                             continue  # `touch a.py`, `cp a.py old/a.py`: the text is known
                         copied[base] = copy
                     else:
@@ -1959,6 +1977,8 @@ class RecipeCursor:
                     start = _starts_in(command)
                     at = None if start is None else posixpath.join(start, written)
                     self._places.add(f"?/{written}" if at is None else self._place(at))
+                    if at is not None:
+                        self._open[self._place(at)] = None
                     self.wrote_runnable = True
                     self._targets.add(base)
                     self._abs_targets.append(written)
@@ -1995,6 +2015,82 @@ class RecipeCursor:
         folder, name = os.path.split(os.path.normpath(os.path.join(self._folder, path)))
         return os.path.join(os.path.realpath(folder), name)
 
+    def _apart(self, base: str) -> set[str]:
+        """The scripts of this turn that share the name ``base``, by their whole paths, if there are
+        at least two and each path is known. Else none: then the name says all there is to say."""
+        found = {path for path in self._places if _basename_any(path) == base}
+        return found if len(found) > 1 and not any(p.startswith("?/") for p in found) else set()
+
+    def _meant(self, command: str | None, base: str, *, run: bool) -> set[str]:
+        """Which of the scripts that share a name a command names, or, with ``run``, runs by it.
+        In doubt all of them, as if they were one."""
+        among = {path for path in self._places if _basename_any(path) == base}
+        folder = None if command is None else _starts_in(command)
+        if command is None or not self._apart(base):
+            return among
+        named: set[str] = set()
+        ran: set[str] = set()
+        count = 0
+        for step in steps(command):
+            here = [word for word in step.words if _basename_any(word) == base]
+            count += len(here) + sum(_basename_any(path) == base for path in step.writes)
+            if any("$" in word or "`" in word for word in here):
+                return among
+            if folder is None and not all(map(os.path.isabs, here)):
+                return among
+            paths = {self._place(os.path.join(folder or "", word)) for word in here}
+            named |= paths
+            if _run_by(step.words, {base})[0]:
+                ran |= paths
+        if not named or count < _mentions(command, base) or any(map(os.path.islink, named)):
+            return among  # a loop, a variable or a text names it, or it goes by another name too
+        return (ran if run and ran else named) & among
+
+    def _close(self, command: str | None, bases: Iterable[str]) -> None:
+        """Count the scripts that a command has shown to work, each by its whole path."""
+        for path in {path for base in bases for path in self._meant(command, base, run=True)}:
+            self._open.pop(path, None)
+
+    def _settled(self) -> set[str]:
+        """The names of the scripts that need nothing more. Not one that two scripts share while a
+        run of one of them is missing. One that still runs in the background counts (ADR-0455)."""
+        return {b for b in self._verified if self._open.keys().isdisjoint(self._apart(b))} | (
+            self._alive
+        )
+
+    def _match_texts(self) -> None:
+        """Read what only the files tell of scripts that share a name. One that is gone needs no
+        run. Nor does one, unless it has failed, if a script of the turn with the same text has run:
+        ``cp a/run.py b/run.py``."""
+        for path, state in list(self._open.items()):
+            base = os.path.basename(path)
+            if not self._apart(base):
+                continue
+            if not os.path.exists(path):
+                del self._open[path]
+            if path not in self._open or base not in self._ran:
+                continue
+            for other in sorted(self._places - {path}):
+                name = os.path.basename(other)
+                proven = other not in self._open
+                last = self._ran.get(name) if proven else self._open[other]
+                if last is None or proven and name in self._changed or not _same_text(path, other):
+                    continue
+                if proven and (state is None or base not in self._failed):
+                    del self._open[path]
+                    break
+                self._open[path] = state or last
+
+    def _scripts(self) -> int:
+        """How many scripts the turn wrote."""
+        return sum(len(self._apart(base)) or 1 for base in self._targets)
+
+    def _is_settled(self, path: str) -> bool:
+        """Whether one script needs nothing more: not even if a namesake of it still does."""
+        base, place = os.path.basename(path), self._place(path)
+        waiting = self._open.keys() & self._apart(base)
+        return base in self._settled() or bool(waiting) and place not in waiting
+
     def _knows(self, copy: _Copy) -> bool:
         """Whether a copy has the text of a script of this turn, as far as the command is plain, and
         its two names stand for no other script of the turn. If not, it is a new text."""
@@ -2022,11 +2118,16 @@ class RecipeCursor:
             self._ran[base] = (ran if sure and copy.proven else " ".join(command.split()), stands)
         if old in self._failed:
             self._failed.add(base)
+        if base in self._verified:
+            self._open.pop(self._place(copy.target), None)
+        elif base in self._ran:
+            self._open[self._place(copy.target)] = self._ran[base]
         for task_id, (sent, executed, first) in self._background.items():
             if old in executed:
                 self._background[task_id] = (sent, executed | {base}, first)
         if copy.moved and copy.proven:  # there is no such file any more
             self._targets.discard(old)
+            self._open.pop(self._place(copy.source), None)
             self._leave(old, copy)
 
     def _note_changes(self, command: str, *, well: bool) -> None:
@@ -2066,11 +2167,18 @@ class RecipeCursor:
                 shown = shown or statements
             if shown and not _never_started(statements, base, output, code):
                 ran[base] = (shown[-1], stands)
-        self._ran |= ran
+        self._note_open(command, ran)
         self._asked -= set(ran)
         if result.is_error:
             self._failed |= set(ran)
         return set(ran)
+
+    def _note_open(self, command: str | None, ran: dict[str, tuple[str, str]]) -> None:
+        """Note the last command that may have run each script, by its name and by its path."""
+        self._ran |= ran
+        for base, last in ran.items():
+            for path in self._meant(command, base, run=False) & self._open.keys():
+                self._open[path] = last
 
     def _named_before(self, command: str) -> set[str]:
         """The scripts that the gate before ADR-0455 took for run by ``command``.
@@ -2096,7 +2204,8 @@ class RecipeCursor:
             counted = self._named_before(command)
             self._counted_before |= counted
             for base in counted - set(self._ran):
-                self._ran[base] = (" ".join(command.split()), "ended without an error")
+                last = (" ".join(command.split()), "ended without an error")
+                self._note_open(command, {base: last})
                 self._asked.discard(base)
         if self.acceptance is None and _passed_before(command, output):
             unknown = over and not _SUITE_FAILED.search(output)
@@ -2145,8 +2254,11 @@ class RecipeCursor:
                 if base in never & first:
                     self._ran.pop(base, None)
                     self._counted_before.discard(base)  # it was counted as the command started
+                    for path in self._meant(command, base, run=False) & self._open.keys():
+                        self._open[path] = None
                 elif base in self._ran and code is not None:
-                    self._ran[base] = (self._ran[base][0], f"ended with exit code {code}")
+                    last = (self._ran[base][0], f"ended with exit code {code}")
+                    self._note_open(command, {base: last})
                     if code != 0:
                         self._failed.add(base)
             if not over or code == 0:
@@ -2174,6 +2286,7 @@ class RecipeCursor:
             )
             self._unseen = (self._unseen | (executed - self._verified)) - (executed & seen)
             self._verified |= executed
+            self._close(command, executed)
             self._as_a_copy -= executed
         # A green run of a recognized test runner (this is the success path — is_error
         # is False here) verifies the written modules through their tests even though
@@ -2251,6 +2364,7 @@ class RecipeCursor:
         this is the old ``not (_targets <= _verified)`` plus the green-suite short-circuit.)
         """
         self._judge_background()
+        self._match_texts()
         return self.enabled and self.wrote_runnable and not self.verified
 
     def can_nudge(self) -> bool:
@@ -2267,14 +2381,14 @@ class RecipeCursor:
         Nor is there one when each script left has run and the model has been asked about it
         since: the same question again would only spend the attempts (ADR-0455).
         """
-        return self.nudges < max(self.attempt_cap, len(self._targets)) and (
+        return self.nudges < max(self.attempt_cap, self._scripts()) and (
             self._target_to_ask() is not None or not self._targets
         )
 
     def pending_target(self) -> str | None:
         """The most-recently-written runnable script still needing verification, else None."""
         for path in reversed(self._abs_targets):
-            if os.path.basename(path) not in self._verified | self._alive:
+            if not self._is_settled(path):
                 return path
         return None
 
@@ -2288,8 +2402,13 @@ class RecipeCursor:
         """
         counted = self._counted_before | self._suite_counted_before
         for path in reversed(self._abs_targets):
-            if os.path.basename(path) not in self._verified | self._alive | counted:
-                return None if self.already_ran(path) else path
+            first = self._never_ran(path)
+            if not self._is_settled(path) and (first or os.path.basename(path) not in counted):
+                if not self.already_ran(path):
+                    return path
+                base = os.path.basename(path)
+                if base not in self._asked or not self._apart(base):
+                    return None
         return None
 
     def already_ran(self, path: str) -> bool:
@@ -2298,13 +2417,20 @@ class RecipeCursor:
         ADR-0455: a script may change files each time it runs (a one-time edit, an append), so the
         harness does not run one a second time. The model, which knows what it does, is asked.
         """
-        return os.path.basename(path) in self._ran
+        return os.path.basename(path) in self._ran and not self._never_ran(path)
+
+    def _never_ran(self, path: str) -> bool:
+        """Whether only namesakes of a script have run."""
+        base, place = os.path.basename(path), self._place(path)
+        if base in self._suite_counted_before or place not in self._apart(base):
+            return False
+        return place in self._open and self._open[place] is None
 
     def _target_to_ask(self) -> str | None:
         """The newest unverified script the model still has something to be told about."""
         for path in reversed(self._abs_targets):
-            base = os.path.basename(path)
-            if base not in self._verified | self._alive | self._asked:
+            asked = os.path.basename(path) in self._asked and self.already_ran(path)
+            if not asked and not self._is_settled(path):
                 return path
         return None
 
@@ -2326,9 +2452,12 @@ class RecipeCursor:
         A script the model was asked about counts once the reply says, on a line of its own, that it
         worked and what shows it (ADR-0455). Any other reply leaves it unverified.
         """
-        for base in self._asked - self._verified:
+        for base in self._asked - self._settled():
             if self._may_vouch(base) and _says_it_worked(text, base):
                 self._verified.add(base)
+                for path in self._meant(None, base, run=True):
+                    if self._open.get(path):
+                        del self._open[path]
                 self._unseen.discard(base)
 
     def consume_attempt(self) -> None:
@@ -2350,6 +2479,7 @@ class RecipeCursor:
         self.wrote_runnable = False
         self._targets.clear()
         self._abs_targets.clear()
+        self._open.clear()
         self.nudges = 0
         return released
 
@@ -2382,10 +2512,14 @@ class RecipeCursor:
         if target is not None and self.already_ran(target):
             self._asked.add(base)
             command, stands = self._ran[base]
+            name = base
+            if (place := self._place(target)) in self._apart(base):
+                command, stands = self._open.get(place) or (command, stands)
+                name = target
             if len(command) > 200:
                 command = command[:200] + "..."
             message = (
-                f"{base} may have run, but nothing shows that it worked. The last command that "
+                f"{name} may have run, but nothing shows that it worked. The last command that "
                 f"names it was `{command}`, and it {stands}. Read what it printed and decide: the "
                 "script failed, it did not start, or the exit code is another command's. If it "
                 "failed, fix the file. Then, and only if a second run is safe, "

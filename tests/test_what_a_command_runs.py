@@ -2706,3 +2706,94 @@ def test_what_does_not_change_the_search_leaves_the_proof(front: str) -> None:
     failed = ToolResultBlock(tool_use_id="b", output=said, is_error=True, data={"exit_code": 127})
     cursor.observe([_bash(f"{front}nosuch a.py")], [failed])
     assert cursor.unrun_target() == "/w/a.py"
+
+
+def _namesakes(root: Path, **ends: str) -> list[ToolCall]:
+    """Writes of ``x/run.py`` and ``y/run.py``, which leave a mark and end as they are told."""
+    calls = []
+    for folder, end in ends.items():
+        text = f"open({str(root / folder)!r} + '.log', 'a').write('x\\n')\n{end}\n"
+        path = {"file_path": f"{folder}/run.py", "content": text}
+        calls.append(ToolCall(id=folder, name="Write", arguments=path))
+    return calls
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "run", ["python3 x/run.py", "cd x && python3 run.py", "python3 ./x/run.py && ls y/run.py"]
+)
+def test_the_run_of_one_script_is_none_of_its_namesake(
+    run: str, streaming: bool, tmp_path: Path
+) -> None:
+    writes = _namesakes(tmp_path, x="", y="raise SystemExit(3)")
+    assert _turn(tmp_path, streaming, *writes, _bash(run))[0] == "recipe_stalled"
+    assert _marks(tmp_path, "x") == 1
+
+
+@BOTH
+def test_a_namesake_that_never_ran_gets_its_one_run(streaming: bool, tmp_path: Path) -> None:
+    writes = _namesakes(tmp_path, x="", y="")
+    assert _turn(tmp_path, streaming, *writes, _bash("python3 x/run.py"))[0] == "completed"
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "y")) == (1, 1)
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "runs",
+    [
+        ["python3 x/run.py", "cd y && python3 run.py"],
+        ["python3 y/run.py && python3 x/run.py"],
+        ["cd x && python3 run.py && cd ../y && python3 run.py"],
+    ],
+)
+def test_two_scripts_of_one_name_that_both_ran_do_not_run_again(
+    runs: list[str], streaming: bool, tmp_path: Path
+) -> None:
+    writes = _namesakes(tmp_path, x="", y="")
+    assert _turn(tmp_path, streaming, *writes, *map(_bash, runs))[0] == "completed"
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "y")) == (1, 1)
+
+
+@BOTH
+def test_a_script_that_failed_is_not_proven_by_its_namesake(
+    streaming: bool, tmp_path: Path
+) -> None:
+    writes = _namesakes(tmp_path, x="raise SystemExit(3)", y="")
+    runs = _bash("python3 x/run.py"), _bash("python3 y/run.py")
+    assert _turn(tmp_path, streaming, *writes, *runs)[0] == "recipe_stalled"
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "y")) == (1, 1)
+
+
+def test_the_question_about_a_script_with_a_namesake_gives_its_path(tmp_path: Path) -> None:
+    cursor = RecipeCursor(enabled=True, folder=tmp_path)
+    for path in ("x/run.py", "y/run.py"):
+        (tmp_path / path).parent.mkdir()
+        (tmp_path / path).write_text(path, encoding="utf-8")
+        write = ToolCall(id=path, name="Write", arguments={"path": path})
+        cursor.observe([write], [ToolResultBlock(tool_use_id=path, output="ok")])
+    failed = ToolResultBlock(tool_use_id="b", output="", is_error=True, data={"exit_code": 3})
+    cursor.observe([_bash("python x/run.py")], [failed])
+    ran = ToolResultBlock(tool_use_id="b", output="", data={"exit_code": 0})
+    cursor.observe([_bash("python y/run.py")], [ran])
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is None
+    message = cursor.nudge()
+    assert message.startswith("x/run.py may have run")
+    assert "`python x/run.py`, and it ended with exit code 3" in message
+
+
+@BOTH
+def test_a_copy_beside_a_namesake_has_run_with_its_text(streaming: bool, tmp_path: Path) -> None:
+    """``x/run.py`` never ran by its path, but ``y/run.py`` holds its text and did."""
+    writes = _namesakes(tmp_path, x="", y="")
+    copy = _bash("cp x/run.py y/run.py")
+    assert _turn(tmp_path, streaming, *writes, copy, _bash("python3 y/run.py"))[0] == "completed"
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "y")) == (1, 0)
+
+
+@BOTH
+def test_a_namesake_that_is_gone_holds_no_turn(streaming: bool, tmp_path: Path) -> None:
+    writes = _namesakes(tmp_path, x="", y="")
+    run = _bash("rm x/run.py && python3 y/run.py")
+    assert _turn(tmp_path, streaming, *writes, run)[0] == "completed"
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "y")) == (0, 1)
