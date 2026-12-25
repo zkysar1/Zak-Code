@@ -24,7 +24,7 @@ These mirror [`CLAUDE.md`](CLAUDE.md) / [`docs/GUARDRAILS.md`](docs/GUARDRAILS.m
 Requires [`uv`](https://docs.astral.sh/uv/) (manages the Python toolchain for you).
 
 ```bash
-uv sync --extra dev
+uv sync --extra dev --extra server
 uv run zakcode info        # sanity check
 ```
 

@@ -30186,7 +30186,7 @@ minutes. Each log names both tests and shows where the second one hung. `tests/t
 adds three tests, and each fails without this change. The only other new ones are the two cases of ADR-0363
 below, and no test was taken out.
 
-What a busy machine brought out, and what was repaired:
+What running the whole suite many times brought out, and what was repaired:
 
 - The server answered a page that asked for a chat just as its turn ended with the chat from before the
   turn. ADR-0363 has the repair. Before it, a test of that decision failed in one of the Windows runs.
@@ -30195,6 +30195,13 @@ What a busy machine brought out, and what was repaired:
   the server saves the chat just after it has sent that end. On a busy machine the list came back in its old
   order. The page asks again every 10 s, which the test never let happen. Now it does. With the save held
   back by 0.3 s, the test failed every time before the repair and passes after it.
+- `test_the_clocks_ending_holds_the_world_too` failed in one of six rounds of the whole suite on Windows.
+  It has nothing to do with the workers. Its scripted model had 60 steps and makes about 50 in the second
+  that the test needs. On Windows a sleep can end early, and then the steps ran out first. It has 300 now.
+- One failure is not explained. In one Windows run, a script named into a `while read` loop left no mark
+  (`test_the_model_is_asked_about_a_run_that_no_word_shows`). It did not come back in 350 repeats of that
+  command, nor in the six rounds. Every test of that file that runs a turn now prints the turn, so the next
+  failure shows what the shell answered.
 
 Not verified: the suite on a machine with less than 16 GB of memory. On one with 16 GB, the eight workers and
 the programs their tests start took 4.6 GB at most.

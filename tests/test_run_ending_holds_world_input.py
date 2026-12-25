@@ -38,8 +38,9 @@ from zakcode.wakeup import Wakeup
 
 STOP_LINE = "/stop probe"
 SAVES = 3
-#: More steps than any scenario needs: a run that never ends stops here instead of hanging.
-MAX_STEPS = 60
+#: More steps than any scenario needs: a run that never ends stops here instead of hanging. The
+#: second before the clock's ending takes about 50, and more where a sleep ends early (Windows).
+MAX_STEPS = 300
 
 
 class _Step(Tool):
