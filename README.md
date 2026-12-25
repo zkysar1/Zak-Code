@@ -178,7 +178,7 @@ policy, the update path — see [`docs/DEPLOY.md`](docs/DEPLOY.md).
 - **Tools** — `Read`, `Write`, `Edit`, `LS`, `Glob`, `Grep`, `Bash` (Claude Code's names, since
   ADR-0190 — the snake_case `read_file`/`bash`/… spellings remain silent aliases), and **`powershell`** (Windows-first; uses `pwsh`/`powershell.exe`) — all scoped to the
   workspace, with path-escape protection — plus **`WebSearch`** and **`WebFetch`**: a
-  vendor-agnostic search backend (DuckDuckGo by default — free, no key; Tavily/SearXNG opt-in
+  vendor-agnostic search backend (`ddgs` by default — free, no key; Tavily/SearXNG opt-in
   via `ZAKCODE_SEARCH_BACKEND`) and an SSRF-guarded page fetcher (install with `[web]` extra).
 - **Vendor-agnostic providers** — litellm; Ollama + OpenAI are first-class and live-tested.
 - **Streaming + rich TUI** — token-by-token output, tool calls, and usage in the terminal.
@@ -289,7 +289,7 @@ return a clean "install the web extra" message rather than failing.
 
 | Backend | Free? | Setup |
 | --- | --- | --- |
-| `ddgs` *(default)* | yes, no key | nothing — DuckDuckGo via the `ddgs` library |
+| `ddgs` *(default)* | yes, no key | nothing — the `ddgs` library, asking only DuckDuckGo, Google, Startpage, Brave, Yahoo, Mojeek and Wikipedia |
 | `tavily` | 1,000 searches/mo free | `export TAVILY_API_KEY=...` (cleaner, LLM-optimized results) |
 | `searxng` | yes (self-hosted) | `ZAKCODE_SEARXNG_URL=http://localhost:8080` (enable the JSON format) |
 

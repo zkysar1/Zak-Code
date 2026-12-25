@@ -363,7 +363,7 @@ The small-model fan-out engine (`src/zakcode/quality/`) wired into the loop (inc
 
 | Field | Env var | Default | Meaning |
 | --- | --- | --- | --- |
-| `search_backend` | `ZAKCODE_SEARCH_BACKEND` | `ddgs` | `ddgs` (free, no key) \| `tavily` (needs `TAVILY_API_KEY`) \| `searxng`. |
+| `search_backend` | `ZAKCODE_SEARCH_BACKEND` | `ddgs` | `ddgs` (free, no key; a query goes only to DuckDuckGo, Google, Startpage, Brave, Yahoo, Mojeek and Wikipedia) \| `tavily` (needs `TAVILY_API_KEY`) \| `searxng`. |
 | `searxng_url` | `ZAKCODE_SEARXNG_URL` | unset | Self-hosted SearXNG base URL (when `search_backend=searxng`). |
 | `web_allowed_domains` | `ZAKCODE_WEB_ALLOWED_DOMAINS` | `[]` | When non-empty, `WebFetch` may only reach these domains (+ subdomains), enforced per redirect hop. |
 | `web_fetch_confirm` | `ZAKCODE_WEB_FETCH_CONFIRM` | `false` | Escalate every `WebFetch` to a confirmation prompt (denied outright in `deny`/`autonomous`). |

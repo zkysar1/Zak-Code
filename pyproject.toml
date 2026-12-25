@@ -57,7 +57,7 @@ mcp = ["mcp>=1.0"]
 # `ddgs` brings `brotli` (`brotlicffi` on PyPy) without a lowest version, so an update would keep
 # an old one. The two lines here name it.
 web = [
-  "ddgs>=9.0",
+  "ddgs>=9.14.4",  # older releases can send a search to services the call does not name
   "httpx>=0.27",
   "brotli>=1.2.1; platform_python_implementation == 'CPython'",
   "brotlicffi>=1.2.1.0; platform_python_implementation != 'CPython'",
@@ -80,6 +80,7 @@ dev = [
   "poethepoet>=0.27",
   "ruff>=0.5",
   "mypy>=1.10",
+  "ddgs>=9.14.4",  # the web search tests run the installed library
 ]
 all = ["zakcode[server,mcp,web,google,dev]"]
 
@@ -96,6 +97,7 @@ dev = [
   "poethepoet>=0.27",
   "ruff>=0.5",
   "mypy>=1.10",
+  "ddgs>=9.14.4",  # the web search tests run the installed library
 ]
 
 [project.scripts]
