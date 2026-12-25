@@ -207,6 +207,7 @@ def extract_acceptance(user_text: str) -> str | None:
     return value
 
 
+@functools.lru_cache(maxsize=10_000)  # a long command asks for the same few names, step by step
 def _basename_any(token: str) -> str:
     """Last path component of ``token``, splitting on BOTH separators (``/`` and ``\\``).
 
@@ -447,6 +448,27 @@ _PUTS_BACK = frozenset(
 )
 
 
+def _git_moves(step: Step) -> str:
+    """Whether git may take the texts of the turn "away" here, as ``git stash`` does, put them
+    "back", as ``git stash pop`` does, or "either": ``git checkout main``. Or it writes no file."""
+    words = _handed_on(step.words) or step.words
+    does = "patch" if _program(words[0]) == "patch" else _git_does(words)
+    told = words[[word.lower() for word in words].index(does) + 1 :] if does in words else []
+    options, names = {*told}, [word for word in told if not word.startswith("-")]
+    if does == "stash":
+        kind = told[0] if told and not told[0].startswith("-") else "push"
+        kept = kind not in ("push", "save") or {"-k", "--keep-index"} & options
+        others = {"pop": "back", "apply": "back", "branch": "either"}
+        return others.get(kind, "") if kept else "away"
+    if does in ("apply", "patch"):
+        return "away" if {"-R", "--reverse"} & options else "back"
+    if does == "reset":
+        return "either" if {"--hard", "--keep", "--merge"} & options else ""
+    if {"-b", "-B", "-c", "-C", "--create", "--orphan"} & options and len(names) < 2:
+        return ""  # a new branch from what is there
+    return "either" if does in _PUTS_BACK else ""
+
+
 def _git_does(words: list[str]) -> str:
     """What git is told: ``stash`` for ``git -C a stash pop``. Nothing for any other program."""
     rest = iter(words[1:] if _program(words[0]) == "git" else ())
@@ -478,7 +500,7 @@ def _may_change(step: Step) -> str:
     if tool in _FORMATTERS or tool == "git commit":
         return "formatter"
     if _git_does(words) in _PUTS_BACK:
-        return "git"
+        return "git" if _git_moves(step) else ""
     named = not any(_UNREAD.search(path) for path, _ in _writes(step))
     checks = _checks_only(tool, _behind_options(words[1:], tool)[0])  # `bash -n a.sh`
     return "" if named and (checks or tool in _READERS | _WRITERS) else "program"
@@ -1779,6 +1801,14 @@ def _read(path: str) -> str | None:
         return None
 
 
+def _stamp(path: str) -> int:
+    """When a file was last written, to the nanosecond, or 0 if it is not there."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except (OSError, ValueError):
+        return 0
+
+
 def _when(path: str | None) -> float:
     """When a file was last written, or 0 if it is not there."""
     try:
@@ -2066,6 +2096,8 @@ class _Script:
     lent: bool = False
     #: When a program last named it behind git or behind its run: that may have written it.
     named_at: int = 0
+    #: When its file was last written, as the clock says, or 0: the gate has not seen that yet.
+    stamp: int = 0
     #: When it was there no more, if it is not.
     left_at: int = 0
     #: How it stood before the calls that are being observed.
@@ -2082,6 +2114,7 @@ def _copy_of(script: _Script, path: str, text: str | None, born: int) -> _Script
         verified_at=0 if script.unseen else script.verified_at,
         runs=[*script.runs],
         doubts=[*script.doubts],
+        stamp=0,
     )
 
 
@@ -2231,6 +2264,13 @@ class RecipeCursor:
         self._started_at = self._tested_at = self._stirred_at = 0
         self._formatted_at = 0  # ...and one that only lays them out anew,
         self._put_back_at = 0  # ...and git put a text there that it holds.
+        #: How git may have taken the texts of the turn away since ``_started_at``. And what may
+        #: have written files, when and which: git (:func:`_git_moves`) or a "program" any, and a
+        #: step the one that it names.
+        self._gits: list[str] = []
+        self._writers: list[tuple[int, str, str | None]] = []
+        #: When the command that is read last ran another text of a script, or (None) a suite did.
+        self._apart: dict[_Script | None, int] = {}
         #: When a suite last ran that was green before ADR-0455, and whether the harness leaves its
         #: Python test files alone too: see :meth:`_count_as_before`.
         self._spared_at = 0
@@ -2283,6 +2323,7 @@ class RecipeCursor:
         if not self.enabled:
             return
         self._started_at = self._now
+        self._gits = []
         for script in self._scripts:
             script.earlier = replace(script, earlier=None)
         by_id = {r.tool_use_id: r for r in results}
@@ -2300,6 +2341,8 @@ class RecipeCursor:
                     self._now += 1
                     self._write(path, "", text=text if isinstance(text, str) else None)
         self._look_again()
+        for script in self._scripts:
+            script.stamp = _stamp(script.path)
         self._looked_at = time.time() - 2
 
     def _observe_command(self, command: str, result: ToolResultBlock, rest: list[Step]) -> None:
@@ -2335,6 +2378,7 @@ class RecipeCursor:
         for script in [*self._past, *self._scripts]:
             script.runs, script.doubts = [], []
         self._made, self._lost = [], []
+        self._apart = {}
         before = self._now
 
         @functools.cache  # once for all its steps
@@ -2354,7 +2398,14 @@ class RecipeCursor:
         def folders() -> set[str | None]:
             return self._folders([step for step, _ in found])
 
-        only_git = self._where_only_git([*(step for step, _ in found), *rest])
+        steps = [*(step for step, _ in found), *rest]
+        only_git, gits = self._where_only_git(steps), [_git_moves(step) for step in steps]
+        moves = bool(self._gits) or any(gits)
+        ends = {
+            self._at(path, step.folder): at
+            for at, step in enumerate(steps if moves else ())
+            for path, _ in _writes(step)
+        }
         for at, (step, ours) in enumerate(found):
             self._now += 1
             if step.words[0] == "mkdir":
@@ -2373,7 +2424,13 @@ class RecipeCursor:
                 self._write(
                     path, folder, source, text, sure=sure, ours=new, over=over, by=by, back=back
                 )
-            self._note_a_run(step, in_line, over=over)
+                self._writers.append((self._now, "name", self._at(path, folder)))
+            behind = [*filter(None, gits[at + 1 :])] if self._gits else []
+            later = {path for path, i in ends.items() if i > at} if self._gits else set()
+            away = self._away(behind, later, over=over)
+            self._note_a_run(step, in_line, over=over, away=away)
+            if gits[at]:
+                self._gits = [] if gits[at] == "back" else [*self._gits, gits[at]]
         ran = [step for step, _ in found]
         self._follow(ran, line, before, named)
         self._now += 1  # when it was over, or left to itself
@@ -2452,13 +2509,44 @@ class RecipeCursor:
                 behind[at] = files
         return behind
 
+    def _away(
+        self, behind: list[str], later: set[str | None], *, over: bool
+    ) -> dict[_Script, bool]:
+        """The scripts that may have had another text during a step which git took them away before,
+        and whether that is certain: ``git stash && pytest && git stash pop``. ``behind`` has what
+        git does behind the step (:func:`_git_moves`), and ``later`` the files that are written
+        there. For ``over`` see :meth:`_meant`.
+
+        It shows by a file that was written anew, and surely if it holds the same text again."""
+        away: dict[_Script, bool] = {}
+        back = bool(behind) and behind[0] != "away"
+        for script in self._scripts if self._gits else ():
+            if not back and script.path not in later:
+                continue
+            if not (over and script.stamp):  # nobody knows whether git wrote it
+                if "away" in self._gits:
+                    away[script] = False
+            elif script.stamp != _stamp(script.path):
+                pair = self._gits == ["away"] and behind == ["back"]
+                away[script] = pair and script.text == self._digest(script.path)
+        return away
+
     def _note_a_run(
-        self, step: Step, in_line: Callable[[str], tuple[set[str], bool]], *, over: bool
+        self,
+        step: Step,
+        in_line: Callable[[str], tuple[set[str], bool]],
+        *,
+        over: bool,
+        away: dict[_Script, bool],
     ) -> None:
         """Mark the scripts that ``step`` runs or may run. ``in_line`` asks :func:`_names_in` of its
-        command, with the text of the scripts that it runs. For ``over`` see :meth:`_meant`."""
+        command, with the text of the scripts that it runs. For ``over`` see :meth:`_meant`, and
+        :meth:`_away` for those that are ``away``."""
         if _is_a_suite(step.words):
-            self._tested_at = self._now
+            if away:
+                self._apart[None] = self._now
+            else:
+                self._tested_at = self._now
         changer = _may_change(step)
         if changer == "formatter":
             self._formatted_at = self._now
@@ -2466,6 +2554,8 @@ class RecipeCursor:
             self._put_back_at = self._now
         elif changer:
             self._stirred_at = self._now
+        if by := _git_moves(step) or ("program" if changer == "program" else ""):
+            self._writers.append((self._now, by, None))
         bare = _handed_on(step.words) == step.words
         for name in _run_by(step.words, step.reads)[0]:
             named = self._meant(name, step.folder, sure=True, over=over)
@@ -2478,8 +2568,11 @@ class RecipeCursor:
                 step.proven and not (bare and name in step.words and not os.path.isabs(name))
             )
             for script in meant:
+                if away.get(script):
+                    self._apart[script] = self._now
+                    continue
                 script.ran_at = self._now
-                if seen and (copies or len(meant) == 1):
+                if seen and (copies or len(meant) == 1) and script not in away:
                     script.runs.append(step)
                     script.surely_at = self._now
                     if _is_named_behind_its_run(step, _basename_any(script.path)):
@@ -2498,7 +2591,7 @@ class RecipeCursor:
         words = _handed_on(step.words)
         for script in self._scripts if words and not _is_a_handler(_tool(words)) else ():
             # What a step prints into a file is there once the step is over: it has not run that.
-            earlier = max(script.born, script.ran_at) < self._now
+            earlier = max(script.born, script.ran_at) < self._now and not away.get(script)
             if earlier and self._may_run(step, words, script, in_line):
                 script.ran_at = self._now
                 script.doubts.append(step)
@@ -2519,7 +2612,7 @@ class RecipeCursor:
 
         for script in self._scripts:
             at = last.get(base := _basename_any(script.path), -1)
-            later = before + 1 + at > max(script.born, script.ran_at)
+            later = before + 1 + at > max(script.born, script.ran_at, self._apart.get(script, 0))
             if at >= 0 and later and self._is_named(script, named, found):
                 script.ran_at = before + 1 + at
                 script.doubts.append(found[at])
@@ -2572,6 +2665,7 @@ class RecipeCursor:
                 behind = sent.steps[max(script.born - sent.began_at, 0) :]
                 if (
                     script.ran is None
+                    and script not in self._apart
                     and _basename_any(script.path) in seen
                     and not _only_handles(behind)
                     and self._is_named(script, named, behind)
@@ -2579,6 +2673,7 @@ class RecipeCursor:
                     script.ran = sent.said
                     sent.runs.append(_Run(script, [], [], None, at=0, before=True))
         passed = passed and self.acceptance is None and not _only_handles(sent.steps)
+        passed = passed and (sent.tested_at > 0 or None not in self._apart)
         if passed and _passed_before(sent.command, output):
             self._spared_at = sent.tested_at or self._now
             self._suites.append(self._spared_at)
@@ -2837,25 +2932,25 @@ class RecipeCursor:
         """Look for what a command wrote that is over, where it is not in the folder that the words
         led to: a ``cd`` may have failed, and what is there be older. If it is nowhere, it never
         came to be written."""
-        for script in sent.writes:
-            if script.text is None:
-                step = sent.steps[script.born - sent.began_at - 1]
-                folders = self._folders(sent.steps)
-                for path, source in _writes(step):
-                    # Else only its name is known because it was moved: `mv a.py "$D"`.
-                    doubted = script.path == path and not self._may_be_in(step.folder)
-                    if doubted or script.path == self._at(path, step.folder):
-                        since = sent.looked_at if source is None else self._since
-                        there = self._written_in({step.folder}, path, script.says, since)
-                        if there is None:
-                            there = self._written_in(folders, path, script.says, since)
-                        places = [self._at(path, folder) for folder in folders]
-                        nowhere = [p for p in places if p and self._digest(p) is None]
-                        gone = self._digest(script.path) is None
-                        if gone and there is None and None not in folders and nowhere:
-                            script.path = min(nowhere)
-                        else:
-                            script.path = self._at(path, there) or script.path
+        unseen = [script for script in sent.writes if script.text is None]
+        folders = self._folders(sent.steps) if unseen else set()
+        for script in unseen:
+            step = sent.steps[script.born - sent.began_at - 1]
+            for path, source in _writes(step):
+                # Else only its name is known because it was moved: `mv a.py "$D"`.
+                doubted = script.path == path and not self._may_be_in(step.folder)
+                if doubted or script.path == self._at(path, step.folder):
+                    since = sent.looked_at if source is None else self._since
+                    there = self._written_in({step.folder}, path, script.says, since)
+                    if there is None:
+                        there = self._written_in(folders, path, script.says, since)
+                    places = [self._at(path, folder) for folder in folders]
+                    nowhere = [p for p in places if p and self._digest(p) is None]
+                    gone = self._digest(script.path) is None
+                    if gone and there is None and None not in folders and nowhere:
+                        script.path = min(nowhere)
+                    else:
+                        script.path = self._at(path, there) or script.path
 
     def _write(
         self,
@@ -2952,6 +3047,12 @@ class RecipeCursor:
         new.renamed = bool(origin)
         if by == "sed" and not before:  # it may have changed nothing: then this text has run
             new.doubts = [s for old in self._past for s in old.runs if old.path == place]
+        elif source is not None and source != path and not origin:
+            was = self._at(source, folder)
+            for old in self._past:  # `cp old.py a.py && rm old.py`: nobody can read now what ran
+                again = any(at > old.ran_at and p == was for at, _, p in self._writers)
+                if old.path == was and old.text is None and not (again or os.path.exists(was)):
+                    new.doubts, new.ran, new.ran_at = [*old.runs], old.ran, old.ran_at
         if not (sure or before or origin) and (by == "sed" or source is not None):
             self._lost.append(new)
         self._take(new, before)
@@ -3007,12 +3108,31 @@ class RecipeCursor:
             ended = self._judge_background()
         since = min([self._started_at, *(sent.began_at for sent in ended)])
         stirred = self._stirred_at > since
-        formatted = not stirred and self._formatted_at > since
         # Not so where a program has to show an output: then the file has to, whoever wrote it.
         put_back = self._put_back_at > since and self.acceptance is None
         changed_at = self._stirred_at if stirred else self._now
+        wrote = [writer for writer in self._writers if writer[0] > since]
         if put_back:
-            changed_at = self._put_back_at
+            changed_at, moved, _ = [w for w in wrote if w[1] not in ("name", "program")][-1]
+        # Behind `git commit -am x && git checkout main` it is not what the hook laid out.
+        formatted = not stirred and self._formatted_at > (changed_at if put_back else since)
+
+        def ran_too(old: _Script, new: _Script) -> None:
+            """Note for ``new``, which came into the place of ``old``, the run of that, if the new
+            text may have been there already. It surely was not before all that may have written
+            the file, nor before a ``git stash pop``, unless git may have moved it earlier too."""
+            first = since
+            if put_back:
+                no = ("name", "program") if moved == "back" else ()
+                first = next(at for at, by, p in wrote if by not in no and p in (None, new.path))
+            if old.ran_at <= first:
+                return
+            new.ran, new.ran_at, new.failed = old.ran, old.ran_at, old.failed
+            new.refuted = old.failed
+            own = old.verified_at >= old.surely_at >= changed_at > since
+            if own and old.surely_at > old.named_at:
+                new.verified_at = old.verified_at
+
         for sent in ended:
             self._find(sent)
         unfinished = {script for sent in self._background.values() for script in sent.writes}
@@ -3021,6 +3141,8 @@ class RecipeCursor:
             back = _Script(path, self._digest(path), None, changed_at)
             back.was = self._known(back) if path not in held else None
             if back.was is not None:  # `git stash -u`, and later `git stash pop`
+                for older in [s for s in self._past if s.path == path and not s.born]:
+                    ran_too(older, back)  # as one that the turn did not write
                 self._scripts.append(back)
                 self._go_on(back)
         for script in list(self._scripts):
@@ -3051,13 +3173,8 @@ class RecipeCursor:
             if put_back and at == changed_at and self._known(new) is None:
                 new = replace(script, text=text, says=None, lent=True)
                 self._goes_on_in(script, new)
-            elif script.ran_at > (changed_at if put_back else since):
-                # It ran as well. If a program changed it, that was before the change or after it.
-                new.ran, new.ran_at, new.failed = script.ran, script.ran_at, script.failed
-                new.refuted = script.failed
-                own = script.verified_at >= script.surely_at >= changed_at > since
-                if own and script.surely_at > script.named_at:
-                    new.verified_at = script.verified_at
+            else:
+                ran_too(script, new)
             self._let_go([script], at)
             self._scripts.append(new)
             self._go_on(new)

@@ -30094,9 +30094,9 @@ real files with a scripted provider. ADR-0455 bounds the second runs since, and 
   `sed` that changed nothing was run again. So was one that a shell script runs, by its name, in a loop or
   through a variable, and each script whose name a command puts together: `for i in 1 2; do python step$i.py;
   done`.
-- What ran or was tested while `git stash` held the turn's change away counted for the change. So a change
-  that fails, and that nobody had tried, ended `completed`. So did a script that a command wrote, moved and
-  then ran without success.
+- What ran or was tested while `git stash` held the turn's change away counted for the change, and ADR-0138
+  advises to run a failing test just so. So a change that fails, and that nobody had tried, ended `completed`.
+  So did a script that a command wrote, moved and then ran without success.
 - A probe that a command wrote, ran and removed held the turn, and so did a script that was never written, or a
   backup of one that had failed, long after it was removed and the script was mended.
 - `python a.py | tail` and `python a.py || true` counted with a traceback in the output, and `python a.py;
@@ -30129,6 +30129,15 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   program that comes behind git and names the script, `git checkout a.py && python fix.py a.py`, may have changed
   it, and so may one whose own text names it. Then what is there is a new text. So is a patch (`git apply`), and
   where an exact output is asked for any text that git brings.
+- **What git does within one command.** After `git stash && pytest && git stash pop` the file is as it was. Its
+  date shows that it was written anew, and the words say what each step may do with the turn's texts: take them
+  away (`git stash`, `git apply -R`), bring them back (`git stash pop`), do either (`git checkout main`), or leave
+  them (`git checkout -b x`, `git stash list`, `git reset x`). Where one step took a text away and the next one
+  brought it back, what ran in between was another text, and the turn's gets its first run. Where git did more
+  than that, or nobody can know it yet (in the background, or for a script from the same answer), the model is
+  asked. So it is about a run between two steps that may each have brought the text: `git stash pop && python
+  a.py && git checkout side`. Behind `git commit -am x && git checkout main` stands git's older text, not what
+  the hook of the commit laid out.
 - **What arms the gate.** Not a script from before the turn that is only touched, or that `git mv` moves (both
   amend ADR-0140). Nor one that a command copied, moved or gave to `sed -i` before it failed, for nothing says
   that its text is another now. If the command also ran it after that, the gate holds it. A script of the turn
@@ -30138,8 +30147,9 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   model gets ADR-0455's question instead of a second run. So it does where a program loads a script and names it
   again behind that, `import a; open("a.py", "w")`, and the text is another one afterwards. So it does where a
   script from before the turn ran and a `sed -i` behind it may have changed nothing, and where the command does
-  not say what it runs: `bash $x`, `ls | xargs bash`. ADR-0460 follows a script's name through copies, patterns, variables and texts.
-  Here the files tell which script such a name means, and only what ran behind the script's last write counts.
+  not say what it runs: `bash $x`, `ls | xargs bash`. ADR-0460 follows a script's name through copies, patterns,
+  variables and texts. Here the files tell which script such a name means, and only what ran behind the
+  script's last write counts.
   "command not found" proves that nothing started, for `uv run a.py` too where there is no `uv`, and the
   harness gives the script its run. It proves nothing behind a file that the shell sources, for the file can
   change where a program is found, nor where another command of the line may have run the script:
@@ -30165,7 +30175,8 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   its place: it asks where it is, imports from beside it, or is a test and the original is not. In the same way
   the run of another file with the script's text counts for the script, and so does that of a script from before
   the turn for its copy and its new name. If nobody saw how any of its runs ended, the model is asked. So it is
-  about a script that is written again as it was behind such a run.
+  about a script that is written again as it was behind such a run, and about the copy of one that is gone by
+  the time that the gate looks, for then nobody can read what ran: `python old.py && cp old.py c.py && rm old.py`.
 - **A script that is not there** holds no turn, unless a run of it failed and none since shows that it works.
   The same text in another place, or what came of it there, answers for it: `cp a.py old.py`, and `rm old.py`
   once `a.py` is mended. A failure is not made good by a move to where nobody sees the script any more, in one
@@ -30203,7 +30214,7 @@ Measured with a scripted provider and real files, with each of the three decisio
 | Of 1,000 random turns: `completed`, though the last text of a script had failed or never run | 106 | 96 | 1 |
 | Of these turns: the harness ran a text that had run | 11 | 4 | 0 |
 | Of these turns: `recipe_stalled`, though all was well | 57 | 59 | 57 |
-| Their model calls behind the last of the work | 2,490 | 2,475 | 2,592 |
+| Their model calls behind the last of the work | 2,490 | 2,475 | 2,591 |
 | Of 1,050 commands that ran a good script: the run counts | 386 | 537 | 634 |
 | Of these commands: the model is asked | 521 | 513 | 416 |
 | Of these commands: the harness would run the script again | 143 | 0 | 0 |
@@ -30220,7 +30231,7 @@ and the repair of scripts whose failure went unseen before.
 What it costs. One read of each written script after each answer. A file over 5 MB is not read. A question
 where a run was in doubt and used to count. No question any more where a script is gone and nobody could see
 how its run ended: a probe that fails without a word in `python probe.py; rm probe.py` leaves the turn
-`completed`. More first runs by the harness, 1,072 in the 1,000 turns instead of 839, all of texts that had
+`completed`. More first runs by the harness, 1,071 in the 1,000 turns instead of 839, all of texts that had
 never run. Scripts that start scripts are read five deep, and they, the functions of a line and the texts that
 it prints add up to 2,000 commands each: where each starts the next one twice, there is no end. Behind that,
 the model is asked.
@@ -30231,6 +30242,8 @@ Not done.
 - A text that has worked once counts, as before, also where a later run of it fails: a script that makes a
   folder can do so only once. The same now holds for its copy.
 - A change that the turn leaves in `git stash` or on another branch counts as if it was still there, as before.
+- Where the file system's dates are so coarse that a stash and its pop have the same one (two seconds on FAT), a
+  run between them in one command counts, as before.
 - `make x` and `npm run x` are not read, so what they run is not seen. (Since ADR-0467 they are.)
 - A script that a Python program starts is seen where the program names it or is given it. The model is asked
   then. A module that a script imports is run once more by the harness, as before.
@@ -30257,7 +30270,7 @@ Not done.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
 background processes, each rule by itself. The rows of its longest tables, which differ in the commands only,
-go one of the two paths by turns. Of its 944 whole turns 525 fail with ADR-0455, 520 with ADR-0460, and 466
+go one of the two paths by turns. Of its 1,062 whole turns 589 fail with ADR-0455, 587 with ADR-0460, and 533
 with the third amendment of ADR-0455, which came into `dev` before this record.
 `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random lines with
 every way their commands can end. What `bash` runs with its options is measured in the same way: 3,090 command
