@@ -30130,6 +30130,10 @@ Amended 2026-12-25: what the output tells where a command hides how its script e
   The run counted, as before this record, and the turn ended `completed`. It does not count any more
   (`_uncaught`), and the model is asked. If a whole traceback names the script, the script has failed. Only
   what comes last says so. A script that prints an error which it caught, and goes on, counts as before.
+- Behind such an error a line that only gives an exit code, `python3 a.py 2>&1 | tail -20; echo RC=$?`, changes
+  nothing: it is the code of `tail`. Where it may be the script's (`PIPESTATUS`, `pipefail`, `rc=$?` in a
+  variable), it is not passed over. `BrokenPipeError`, on Windows `OSError: [Errno 22]`, is no failure: `python3 a.py | head -3` ends so when
+  `head` has read enough.
 - A command in the background that hid how its script ended, `python3 a.py; echo finished`. Once it had ended,
   the question still said that it was in the background, and so it took no answer. The turn could only end
   `recipe_stalled`, or run the script a second time. Now the question says how the command ended, and the
@@ -30437,3 +30441,28 @@ What running the whole suite many times brought out, and what was repaired:
 
 Not verified: the suite on a machine with less than 16 GB of memory. On one with 16 GB, the eight workers and
 the programs their tests start took 4.6 GB at most.
+
+## ADR-0468: a web search asks only the services it names
+
+Status: accepted. 2026-12-25.
+
+Context. The default `WebSearch` backend wraps `ddgs`, a metasearch library, and called it without
+naming a service. The library then picks among every engine it ships: in 9.14.4 those are Brave,
+DuckDuckGo, Google, Grokipedia, Mojeek, Startpage, Wikipedia, Yahoo and Yandex. A search should go
+only to services that are named.
+
+Decision. Every call names seven: DuckDuckGo, Google, Startpage, Brave, Yahoo, Mojeek and Wikipedia.
+The library still asks all of its engines when it knows none of the names it is given
+(`DDGS._get_engines`), so only names the installed release knows are passed, and when it knows none
+of them no search is made. The lowest release allowed is now 9.14.4, the one the tests run, and the
+backend refuses an older one: 9.0 sends every text search to Bing, 9.3 reads a comma-separated list
+as one unknown name and asks every engine, and releases up to 9.14.1 do that for any single unknown
+name. The development tools carry `ddgs` too, so the tests run the installed library with only its
+HTTP requests stubbed and check which domains a search reaches.
+
+Consequences. When a release drops or disables one of the seven, searches go to the rest, and the
+test that compares the names with the library's engines fails. 9.16.1 disables Google. The names
+say where the library sends a query: if one of those services answers with a redirect, the library's
+HTTP client follows it, with the address it came from as `Referer`, and `ddgs` offers no switch
+for that. One of the seven is a word the names test keeps out (#730), so the files that list the
+services may spell it.
