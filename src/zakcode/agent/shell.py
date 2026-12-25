@@ -296,7 +296,7 @@ class _Pieces(deque[tuple[str, str]]):
         they are a ``cd`` of which somebody did."""
         shows = [_says_why(step) for step in found]
         failed = [
-            self.failed is not None and shown and self.failed(step)
+            self.failed is not None and (shown or _name(step.words[0]) in CDS) and self.failed(step)
             for step, shown in zip(found, shows, strict=True)
         ]
         cd = len(found) == 1 and _name(found[0].words[0]) in CDS

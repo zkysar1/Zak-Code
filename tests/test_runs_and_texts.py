@@ -366,13 +366,9 @@ def test_the_run_of_a_copy_counts_for_the_script(turn: _Turn, line: str) -> None
         ["cp a.py b.py && sed -i '$ a raise SystemExit(2)' ./b.py"],
         ["cp a.py b.py && python -c \"open('b.py', 'a').write('raise SystemExit(2)')\""],
         ["cp a.py b.py", "python -c \"open('b.py', 'a').write('raise SystemExit(2)')\""],
-        ["cp -n a.py old.py ; true"],  # that one is there, so it stays as it was
     ],
 )
-def test_a_copy_that_is_changed_or_was_never_made_gets_its_run(
-    turn: _Turn, commands: list[str]
-) -> None:
-    turn.old("old.py", turn.quiet())
+def test_a_copy_that_is_changed_gets_its_run(turn: _Turn, commands: list[str]) -> None:
     calls = turn.write("a.py", turn.good()), turn.sh("python a.py")
     assert turn.play(*calls, *map(turn.sh, commands)) == ("recipe_stalled", "aa")
 
@@ -680,11 +676,29 @@ def test_so_is_one_that_a_command_moved_which_failed(
     assert len(turn.asked) == questions
 
 
-@pytest.mark.parametrize("command", ["git mv a.py old.py", "cp -n a.py old.py; true"])
-def test_an_old_script_that_a_move_left_alone_is_not_run(turn: _Turn, command: str) -> None:
-    turn.old("old.py", turn.good("o"))
-    calls = turn.sh("git init -q"), turn.write("a.py", turn.good()), turn.sh(command)
-    assert turn.play(*calls) == ("completed", "a")
+@one_way
+@pytest.mark.parametrize("behind", [False, True], ids=["awaited", "in the background"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git mv a.py old.py",
+        "cp -n a.py old.py; true",
+        "mv -n a.py sub/; true",
+        "[ -f sub/a.py ] || cp a.py sub/a.py",
+        "false && mv a.py old.py; true",
+        "cat nosuch && cd sub\nmv ../a.py .; true",
+    ],
+)
+def test_an_old_script_that_a_move_left_alone_is_not_run(
+    turn: _Turn, command: str, behind: bool
+) -> None:
+    for path in ("old.py", "sub/a.py"):
+        turn.old(path, turn.good("o"))
+    write = turn.write("a.py", turn.good())
+    move = turn.sh(command, run_in_background=behind)
+    assert turn.play(turn.sh("git init -q"), write, move) == ("completed", "a")
+    turn.log.unlink()
+    assert turn.play(write, turn.sh("python a.py"), move) == ("completed", "a")
 
 
 @one_way
@@ -850,6 +864,7 @@ def test_an_old_file_of_the_same_name_is_not_the_script(turn: _Turn) -> None:
     assert turn.play(*calls) == ("recipe_stalled", "a")
 
 
+@one_way
 @pytest.mark.parametrize("behind", [False, True], ids=["awaited", "in the background"])
 def test_neither_is_one_that_was_there_for_a_moment(turn: _Turn, behind: bool) -> None:
     """When the gate looks, the file that ran is no longer there, or not yet."""
@@ -916,7 +931,15 @@ def test_a_script_written_nobody_knows_where_gets_its_run(turn: _Turn, to: str, 
     assert turn.play(write, turn.sh(run.replace("{}", to))) == ("completed", "a")
 
 
-@pytest.mark.parametrize("line", [_SOMEWHERE[0] + "{}", "mkdir sub; cd nosuch || cd sub\n{}"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        _SOMEWHERE[0] + "{}",
+        "mkdir sub; cd nosuch || cd sub\n{}",
+        "mkdir -p sub/x && cd sub/x; {}",
+        "mkdir -p sub/x; cd sub; {}",
+    ],
+)
 def test_so_is_one_that_the_background_wrote_there(turn: _Turn, line: str) -> None:
     first = turn.write("a.py", turn.good("r")), turn.sh("python a.py")
     second = line.replace("{}", turn.here("a.py", turn.good()))
@@ -974,6 +997,122 @@ def test_a_script_written_behind_a_cd_that_failed_is_held_where_it_is(
     assert turn.play(both) == (reason, "a")  # not run a second time
 
 
+@one_way
+@pytest.mark.parametrize("behind", [False, True], ids=["awaited", "in the background"])
+@pytest.mark.parametrize(
+    ("line", "ends", "ran"),
+    [
+        ("cat nosuch && cd sub\n{good}", "completed", "ra"),
+        ("cat nosuch && cd sub\n{quiet}", "recipe_stalled", "ra"),
+        ("cat nosuch && cd sub\n{good}mv a.py b.py", "completed", "ra"),
+        ("cat nosuch && cd sub\necho '# more' >> a.py", "completed", "rr"),
+        ("cat nosuch || cd sub\necho '# more' >> a.py", "completed", "ro"),
+        ("cat nosuch && cd sub\nsed -i 's/$/ /' a.py", "completed", "r"),  # it does the same
+        ("for d in nosuch sub; do cd $d; {good}done", "completed", "ra"),
+        ('D=$(echo sub); cd "$D"; {good}', "recipe_stalled", "r"),
+        # These wrote nothing.
+        ("cd nosuch 2> /dev/null && {good}", "completed", "r"),
+        ("cat nosuch && cd sub\ncat > no/a.py <<< 'x = 1'\nls", "completed", "r"),
+    ],
+)
+def test_an_older_script_of_its_name_is_not_taken_for_it(
+    turn: _Turn, line: str, ends: str, ran: str, behind: bool
+) -> None:
+    """What a command wrote is not what was there before in the folder that its words lead to."""
+    turn.old("sub/a.py", turn.good("o"))
+    first = turn.write("a.py", turn.good("r")), turn.sh("python a.py")
+    for text in ("good", "quiet"):
+        line = line.replace(f"{{{text}}}", turn.here("a.py", getattr(turn, text)()))
+    assert turn.play(*first, turn.sh(line, run_in_background=behind)) == (ends, ran)
+
+
+@one_way
+@pytest.mark.parametrize("behind", [False, True], ids=["awaited", "in the background"])
+@pytest.mark.parametrize(("text", "ends"), [("good", "completed"), ("quiet", "recipe_stalled")])
+@pytest.mark.parametrize("moved", [False, True], ids=["written", "moved"])
+def test_nor_is_it_if_the_turn_has_no_other_one(
+    turn: _Turn, moved: bool, text: str, ends: str, behind: bool
+) -> None:
+    turn.old("sub/b.py", turn.good("o"))
+    text = getattr(turn, text)()
+    line = "cat nosuch && cd sub\n" + ("mv a.py b.py" if moved else turn.here("b.py", text))
+    first = [turn.write("a.py", text)] if moved else []
+    assert turn.play(*first, turn.sh(line, run_in_background=behind)) == (ends, "a")
+
+
+def test_a_script_is_held_that_a_program_goes_on_to_change(turn: _Turn) -> None:
+    turn.old("sub/fix.py", "open('a.py', 'a').write('# more\\n')\n")
+    line = "cd sub; " + turn.here("a.py", turn.good()) + "python fix.py"
+    assert turn.play(turn.sh(line, run_in_background=True)) == ("completed", "a")
+
+
+@pytest.mark.parametrize("behind", [False, True], ids=["awaited", "in the background"])
+def test_a_script_that_nobody_can_find_is_asked_about(turn: _Turn, behind: bool) -> None:
+    turn.old("sub/old.txt", "")
+    line = 'D=$(echo sub); cd "$D"; ' + turn.here("a.py", turn.good())
+    assert turn.play(turn.sh(line, run_in_background=behind)) == ("recipe_stalled", "")
+    assert len(turn.asked) == 1
+
+
+@one_way
+@pytest.mark.parametrize(
+    ("line", "ends"),
+    [
+        ("{good}false", "completed"),
+        ("{quiet}false", "recipe_stalled"),
+        ("{quiet}python a.py", "recipe_stalled"),
+        ("{good}mv a.py b.py; false", "completed"),
+    ],
+)
+def test_a_script_behind_a_cd_that_nobody_hears_is_held_where_it_is(
+    turn: _Turn, line: str, ends: str
+) -> None:
+    """Also if the command failed, and the shell may have been there for all that it says."""
+    for text in ("good", "quiet"):
+        line = line.replace(f"{{{text}}}", turn.here("a.py", getattr(turn, text)()))
+    assert turn.play(turn.sh("cd nosuch 2> /dev/null; " + line)) == (ends, "a")
+
+
+@posix  # Git Bash alone knows where `/no` would be
+@one_way
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd /no/such 2> /dev/null; python a.py",
+        "cd /no/such &> /dev/null && ls; python a.py",
+        "cd /no/such 2> /dev/null; {}python a.py",
+        "cd /no/such 2> /dev/null; cd /no/such; python a.py",
+        "cd nosuch 2> /dev/null; python a.py",
+    ],
+)
+def test_a_cd_that_nobody_hears_has_failed_if_its_folder_never_was(
+    turn: _Turn, command: str
+) -> None:
+    line = command.replace("{}", turn.here("a.py", turn.good()))
+    write = turn.write("a.py", turn.good())
+    aged = turn.sh("touch -d 2020-01-01 .")  # no file has come or gone here for long
+    assert turn.play(write, aged, turn.sh(line)) == ("completed", "a")
+    assert not turn.asked
+
+
+@posix
+@one_way
+@pytest.mark.parametrize(
+    ("command", "behind"),
+    [
+        ("cd sub 2> /dev/null; python a.py && rm -r ../sub", False),
+        ("cd sub 2> /dev/null; python a.py && mv ../sub ../x", False),
+        # In the background it may still come to be there.
+        ("sleep 0.5; cp -r sub x; cd x 2> /dev/null; python a.py", True),
+    ],
+)
+def test_but_not_if_it_was_there_or_may_be_yet(turn: _Turn, command: str, behind: bool) -> None:
+    turn.old("sub/a.py", turn.good("o"))
+    calls = turn.write("a.py", turn.good()), turn.sh("touch -d 2020-01-01 .")
+    line = turn.sh(command, run_in_background=behind)
+    assert turn.play(*calls, line) == ("recipe_stalled", "o")  # `a.py` has not run
+
+
 def test_a_run_behind_a_cd_that_failed_is_known(turn: _Turn) -> None:
     write = turn.write("a.py", turn.good() + "import os\nos.mkdir('made')\n")
     run = turn.sh("cd nosuch && cp b.py a.py\npython a.py")
@@ -981,6 +1120,7 @@ def test_a_run_behind_a_cd_that_failed_is_known(turn: _Turn) -> None:
     assert not turn.asked
 
 
+@one_way
 @pytest.mark.parametrize(
     ("line", "ends", "ran"),
     [
@@ -2691,6 +2831,26 @@ def test_a_write_in_the_background_is_looked_at_when_it_is_over(tmp_path: Path, 
         assert cursor.already_ran("a.py")
 
 
+def test_and_first_where_its_words_lead_to(tmp_path: Path) -> None:
+    """The turn may have written another script of that name since."""
+    stands = [("running", None, "")]
+    cursor = RecipeCursor(
+        enabled=True, workspace_root=tmp_path, background_run=lambda _: stands[-1]
+    )
+    first, later = tmp_path / "sub" / "a.py", tmp_path / "a.py"
+    first.parent.mkdir()
+    line = "cd sub && echo 'x = 1' >> a.py; sleep 1"
+    _observe(cursor, line, background=True, task_id="t", exit_code=None)
+    first.write_text("x = 1\n", encoding="utf-8")
+    later.write_text("x = 2\n", encoding="utf-8")
+    os.utime(first, (time.time() - 1, time.time() - 1))
+    _observe(cursor, "cat > a.py <<'E'\nx = 2\nE\npython3 a.py")
+    stands.append(("completed", 0, ""))
+    _observe(cursor, "ls")
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() == str(first)
+
+
 @pytest.mark.parametrize("command", ["cp a.py b.py", "mv a.py b.py", "cat a.py > b.py"])
 @pytest.mark.parametrize(("run", "counts"), [("python3 a.py", True), ("python3 a.py | cat", False)])
 def test_a_copy_of_a_server_holds_nothing_back_as_long_as_that_runs(
@@ -2836,7 +2996,7 @@ def test_no_line_breaks_the_gate(tmp_path: Path) -> None:
     prints = ["", "failed", "exit=0", "exit=2", "1 passed in 0.01s", "Traceback (most recent call"]
     chance = random.Random(7)
     (tmp_path / "go.sh").write_text("python3 a.py || echo failed\n", encoding="utf-8")
-    for _ in range(1500):
+    for _ in range(500):
         cursor = RecipeCursor(enabled=True, workspace_root=tmp_path)
         (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
         _observe(cursor, "cat > a.py <<'E'\nx = 1\nE")

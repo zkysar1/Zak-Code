@@ -414,7 +414,8 @@ def test_a_command_runs_where_each_cd_before_it_leads(line: str, folders: list[s
         ("bash <<E\ncd no\nt\nE\necho 'cd no; t' | bash; pwsh -Command cd no; t", [""] * 3),
         ("{ cd no; cd a; }; t", ["a"]),  # that they ended well says nothing of the first
         ("{ cd a; cd no; } || t", [None]),
-        ("cd no 2> /dev/null; t", ["no"]),  # what it complains about is another one's
+        ("cd no 2> /dev/null; t", [""]),  # it can be known by the folder
+        ("ls no 2> /dev/null && cd a; t", [None]),  # what `ls` complains about is another one's
         ("pwsh -Command 'cd no; t'; bash -e -c 'cd no || true; t'", [""] * 2),
     ],
 )
