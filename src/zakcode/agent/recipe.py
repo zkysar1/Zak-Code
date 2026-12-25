@@ -675,7 +675,7 @@ def _learn(known: dict[str, list[str] | None], text: str) -> None:
     """Add to ``known`` the values that ``text`` gives a variable in so many words: ``f=./a.sh``,
     ``for f in *.sh``. It is None for one that gets another value too: ``f=$(ls)``, ``f++``."""
     for match in _FILLS.finditer(text):
-        name, value = match[1] or match[3], match[2] or match[4]
+        name, value = match[1] or match[3], match[2] or match[4] or ""  # `for f in; do`
         words = value.split() if match[1] else re.split(r"[;&|)]", value)[:1]
         held = known.setdefault(name, [])
         if re.search(r"[$`\\]", value):
@@ -815,7 +815,8 @@ def _may_have_run(found: list[Step], line: str, targets: set[str]) -> dict[str, 
     held: dict[str, set[str]] = {}
     texts = dict.fromkeys([line, *(printed(step) or step.reads for step in found)])
     for match in (match for text in texts for match in _FILLS.finditer(text)):
-        held.setdefault(f"${match[1] or match[3]}", set()).update(_names([match[2] or match[4]]))
+        values = _names([match[2] or match[4] or ""])
+        held.setdefault(f"${match[1] or match[3]}", set()).update(values)
 
     room = MOST_ADDED
 
