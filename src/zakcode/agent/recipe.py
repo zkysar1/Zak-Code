@@ -1488,7 +1488,8 @@ def _copies(command: str, written: list[str]) -> dict[str, _Copy]:
             for path, copy in found.items():  # `mv b.py a.py && cp c.py b.py`: b.py is there again
                 if _basename_any(copy.source) == _basename_any(names[1]):
                     found[path] = copy._replace(moved=False)
-            found[names[1]] = _Copy(*given, program == "mv", step.proven, placed)
+            source, target = given
+            found[names[1]] = _Copy(source, target, program == "mv", step.proven, placed)
     once = {path for path in found if written.count(path) == 1}
     changed = {_basename_any(path) for path in written if path not in once}
     return {
@@ -2021,9 +2022,9 @@ class RecipeCursor:
             self._ran[base] = (ran if sure and copy.proven else " ".join(command.split()), stands)
         if old in self._failed:
             self._failed.add(base)
-        for task_id, (command, executed, first) in self._background.items():
+        for task_id, (sent, executed, first) in self._background.items():
             if old in executed:
-                self._background[task_id] = (command, executed | {base}, first)
+                self._background[task_id] = (sent, executed | {base}, first)
         if copy.moved and copy.proven:  # there is no such file any more
             self._targets.discard(old)
             self._leave(old, copy)
