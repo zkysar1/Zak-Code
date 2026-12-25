@@ -1850,9 +1850,15 @@ def test_nor_by_a_command_that_moves_and_removes_it(turn: _Turn, bad: str, line:
     assert (reason, len(turn.asked)) == ("recipe_stalled", 1)
 
 
-@pytest.mark.parametrize("line", _AWAY)
+@pytest.mark.parametrize(
+    "line",
+    [
+        *(f"python a.py; {line}" for line in _AWAY),
+        "mkdir out && mv a.py out; python out/a.py; rm -r out",  # `out` was a folder
+    ],
+)
 def test_nor_by_the_command_that_ran_it(turn: _Turn, line: str) -> None:
-    reason, ran = turn.play(turn.write("a.py", turn.loud()), turn.sh(f"python a.py; {line}"))
+    reason, ran = turn.play(turn.write("a.py", turn.loud()), turn.sh(line))
     assert (reason, ran, len(turn.asked)) == ("recipe_stalled", "a", 1)
 
 
