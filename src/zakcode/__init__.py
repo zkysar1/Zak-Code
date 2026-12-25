@@ -2428,7 +2428,8 @@ class Agent:
         """Run one user turn asynchronously. ``written_by`` is who wrote ``user_text`` (ADR-0432).
 
         Seam B: when the turn STALLS and ``best_of_attempts > 1`` with a ``verify_command`` set, fan
-        out best-of-N isolated retries and adopt (diff-apply) the first that verifies.
+        out best-of-N isolated retries and adopt (diff-apply) the first that verifies. Not after an
+        operator's finished stop: what it left open stays open (ADR-0464).
         """
         self.refresh_settings_hooks()  # ADR-0079: a hook registered since last turn fires now
         self._begin_skill_turn()  # new top-level turn: refill the skills budget, forget loads
@@ -2440,6 +2441,7 @@ class Agent:
             self.settings.best_of_attempts > 1
             and self.settings.verify_command
             and result.stop_reason in _STALL_STOPS
+            and not self.loop._stop_is_done()
         ):
             from zakcode.agent.best_of_attempts import run_best_of_attempts
 
