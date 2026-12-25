@@ -106,13 +106,26 @@ TOKEN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 # a home: the test below fails once the file no longer needs its place.
 EXEMPT: set[str] = set()
 
+# Files that may spell one kept-out word, by its digest. The web search backend names the services
+# it may ask, one by one, and one of those names is a word kept out above. It is allowed only where
+# it stands alone, so the longer names built on it stay out. Every other word and pattern still
+# applies to these files, and like EXEMPT an entry is a ratchet: the test below fails once its file
+# no longer needs it.
+SEARCH_SERVICE_NAME = "a7a4ded2d5035adb"
+ALLOWED: dict[str, str] = {
+    "docs/CONFIG.md": SEARCH_SERVICE_NAME,
+    "docs/DECISIONS.md": SEARCH_SERVICE_NAME,
+    "src/zakcode/search/ddgs_backend.py": SEARCH_SERVICE_NAME,
+    "tests/test_web_tools.py": SEARCH_SERVICE_NAME,
+}
+
 
 def _digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()[:16]
 
 
 @cache
-def _is_blocked(token: str) -> bool:
+def _is_blocked(token: str, allowed: str | None = None) -> bool:
     """Whether a run of consecutive parts of ``token``, joined with ``-`` or ``_``, is stored.
 
     ``a-b_c`` tries ``a``, ``b``, ``c``, ``a-b``, ``a_b``, ``b-c``, ``b_c``, ``a-b-c`` and
@@ -120,6 +133,8 @@ def _is_blocked(token: str) -> bool:
     consecutive parts of the token, one of these spells it exactly. Cached, because the same
     tokens recur in every file and a long one has many runs to hash.
     """
+    if _digest(token) == allowed:
+        return False
     parts = re.split(r"[-_]", token)
     return any(
         _digest(sep.join(parts[i:j])) in BLOCKED
@@ -129,13 +144,13 @@ def _is_blocked(token: str) -> bool:
     )
 
 
-def findings(text: str) -> list[tuple[int, str]]:
-    """(line number, what) for each line that names the host."""
+def findings(text: str, allowed: str | None = None) -> list[tuple[int, str]]:
+    """(line number, what) for each line that names the host, a lone ``allowed`` word aside."""
     out = []
     for n, line in enumerate(text.splitlines(), 1):
         low = line.lower()
         for tok in TOKEN.findall(low):
-            if _is_blocked(tok):
+            if _is_blocked(tok, allowed):
                 out.append((n, "a blocked word"))
                 break
         out.extend((n, what) for what, rx in PATTERNS.items() if rx.search(low))
@@ -164,7 +179,7 @@ def test_no_file_names_the_host() -> None:
         if rel in EXEMPT:
             continue
         text = p.read_text(encoding="utf-8", errors="replace")
-        bad.extend(f"{rel}:{n}: {what}" for n, what in findings(text))
+        bad.extend(f"{rel}:{n}: {what}" for n, what in findings(text, ALLOWED.get(rel)))
     assert not bad, "name the host generically:\n" + "\n".join(bad[:50])
 
 
@@ -177,12 +192,27 @@ def test_each_exemption_is_still_needed() -> None:
         )
 
 
+def test_each_allowed_word_is_still_needed() -> None:
+    for rel, word in sorted(ALLOWED.items()):
+        p = ROOT / rel
+        assert p.is_file(), f"{rel} is gone; drop it from ALLOWED"
+        text = p.read_text(encoding="utf-8", errors="replace")
+        assert findings(text) != findings(text, word), (
+            f"{rel} no longer spells its allowed word; drop it from ALLOWED"
+        )
+
+
 def test_the_scan_sees_a_planted_name() -> None:
     assert findings(f"a line with {CANARY} in it") == [(1, "a blocked word")]
     assert findings(f"compound {CANARY}_file too") == [(1, "a blocked word")]
     assert findings("see g-000-00 there") == [(1, "a record id")]
     assert findings("ran on zc-00") == [(1, "a machine name")]
     assert findings("a host framework, a worker machine, ADR-0236, PR #706") == []
+    # An allowance covers its own word only, and only where that word stands alone.
+    canary = _digest(CANARY)
+    assert findings(f"a line with {CANARY} in it", canary) == []
+    assert findings(f"compound {CANARY}_file too", canary) == [(1, "a blocked word")]
+    assert findings(f"a line with {CANARY} in it", SEARCH_SERVICE_NAME) == [(1, "a blocked word")]
 
 
 @pytest.mark.parametrize(

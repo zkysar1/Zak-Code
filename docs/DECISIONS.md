@@ -30416,3 +30416,28 @@ What running the whole suite many times brought out, and what was repaired:
 
 Not verified: the suite on a machine with less than 16 GB of memory. On one with 16 GB, the eight workers and
 the programs their tests start took 4.6 GB at most.
+
+## ADR-0468: a web search asks only the services it names
+
+Status: accepted. 2026-12-25.
+
+Context. The default `WebSearch` backend wraps `ddgs`, a metasearch library, and called it without
+naming a service. The library then picks among every engine it ships: in 9.14.4 those are Brave,
+DuckDuckGo, Google, Grokipedia, Mojeek, Startpage, Wikipedia, Yahoo and Yandex. A search should go
+only to services that are named.
+
+Decision. Every call names seven: DuckDuckGo, Google, Startpage, Brave, Yahoo, Mojeek and Wikipedia.
+The library still asks all of its engines when it knows none of the names it is given
+(`DDGS._get_engines`), so only names the installed release knows are passed, and when it knows none
+of them no search is made. The lowest release allowed is now 9.14.4, the one the tests run, and the
+backend refuses an older one: 9.0 sends every text search to Bing, 9.3 reads a comma-separated list
+as one unknown name and asks every engine, and releases up to 9.14.1 do that for any single unknown
+name. The development tools carry `ddgs` too, so the tests run the installed library with only its
+HTTP requests stubbed and check which domains a search reaches.
+
+Consequences. When a release drops or disables one of the seven, searches go to the rest, and the
+test that compares the names with the library's engines fails. 9.16.1 disables Google. The names
+say where the library sends a query: if one of those services answers with a redirect, the library's
+HTTP client follows it, with the address it came from as `Referer`, and `ddgs` offers no switch
+for that. One of the seven is a word the names test keeps out (#730), so the files that list the
+services may spell it.
