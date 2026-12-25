@@ -481,6 +481,32 @@ def test_a_script_that_ran_is_not_run_again_for_what_git_puts_there(
     assert turn.play(*calls) == ("completed", ran)
 
 
+@one_way
+@pytest.mark.parametrize(
+    ("commands", "ends", "ran"),
+    [
+        (["cp a.py b.py; git checkout -q ."], "completed", "a"),
+        (["mv a.py b.py && git checkout -q b.py"], "completed", "a"),
+        (["cp a.py b.py", "git stash"], "completed", "a"),
+        (["cp a.py b.py; python b.py; git stash"], "completed", "aa"),
+        # Git leaves a file alone that it does not know, so another program's text may be there.
+        (["cp a.py n.py; python gen.py; git stash"], "recipe_stalled", "a"),
+        (["cp a.py n.py; python n.py; python gen.py; git stash"], "recipe_stalled", "aa"),
+        (["cp a.py n.py; python gen.py n.py; git stash"], "recipe_stalled", "a"),
+        (["cp a.py n.py; git stash; python gen.py"], "recipe_stalled", "a"),
+    ],
+)
+def test_what_git_puts_back_behind_a_copy_is_not_run(
+    turn: _Turn, commands: list[str], ends: str, ran: str
+) -> None:
+    """The commands are one answer's. What git brings is from before the turn."""
+    turn.old("b.py", turn.good("o"))
+    turn.old("gen.py", "open('n.py', 'w').write('raise SystemExit(2)')\n")
+    turn.commit()
+    calls = turn.write("a.py", turn.good()), turn.sh("python a.py"), [*map(turn.sh, commands)]
+    assert turn.play(*calls) == (ends, ran)
+
+
 @pytest.mark.parametrize("ends", [0, 1])
 def test_a_script_that_the_hook_of_a_commit_lays_out_anew_keeps_its_run(
     turn: _Turn, ends: int

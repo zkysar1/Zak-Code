@@ -469,6 +469,18 @@ def _tool(words: list[str]) -> str:
     return does if does in _READERS else program
 
 
+def _may_change(step: Step) -> str:
+    """What may change a file here that the step does not name: a ``formatter``, also as a hook of
+    ``git commit``, ``git`` by what it puts back, or any other ``program``. Or nothing does."""
+    tool = _tool(step.words)
+    if tool in _FORMATTERS or tool == "git commit":
+        return "formatter"
+    if _git_does(_handed_on(step.words) or step.words) in _PUTS_BACK:
+        return "git"
+    named = not any(_UNREAD.search(path) for path, _ in _writes(step))
+    return "" if tool in _READERS | _WRITERS and named else "program"
+
+
 def _can_start(words: list[str]) -> bool:
     """Whether a program that handles files can start one of them here."""
     program = _tool(words)
@@ -2289,7 +2301,8 @@ class RecipeCursor:
         def folders() -> set[str | None]:
             return self._folders([step for step, _ in found])
 
-        for step, ours in found:
+        only_git = self._where_only_git([*(step for step, _ in found), *rest])
+        for at, (step, ours) in enumerate(found):
             self._now += 1
             if step.words[0] == "mkdir":
                 self._made += [self._at(word, step.folder) for word in step.words[1:]]
@@ -2302,7 +2315,11 @@ class RecipeCursor:
                     folder = folder if over and there is None else there
                 new = ours and (source in (None, path) or path in moved())
                 by = _program(step.words[step.words[:2] == ["git", "mv"]])
-                self._write(path, folder, source, text, sure=sure, ours=new, over=over, by=by)
+                files = only_git.get(at, ())
+                back = files is None or self._at(path, folder) in files
+                self._write(
+                    path, folder, source, text, sure=sure, ours=new, over=over, by=by, back=back
+                )
             self._note_a_run(step, in_line, over=over)
         ran = [step for step, _ in found]
         self._follow(ran, line, before, named)
@@ -2364,19 +2381,37 @@ class RecipeCursor:
         for script in self._past:
             self._share(script)
 
+    def _where_only_git(self, steps: list[Step]) -> dict[int, set[str | None] | None]:
+        """Behind which of the ``steps`` git had the last word on a file, and nobody else another
+        one: on any file, or on these scripts, which only ran there themselves."""
+        behind: dict[int, set[str | None] | None] = {}
+        files: set[str | None] | None = None
+        for at, step in reversed([*enumerate(steps)]):
+            changer = _may_change(step)
+            if changer == "git":
+                behind[at] = files
+            elif changer:
+                ran = {self._at(name, step.folder) for name in _run_by(step.words, step.reads)[0]}
+                files = ran if files is None else files & ran
+                if not (behind and files):
+                    break
+            if behind:
+                behind[at] = files
+        return behind
+
     def _note_a_run(
         self, step: Step, in_line: Callable[[str], tuple[set[str], bool]], *, over: bool
     ) -> None:
         """Mark the scripts that ``step`` runs or may run. ``in_line`` asks :func:`_names_in` of its
         command, with the text of the scripts that it runs. For ``over`` see :meth:`_meant`."""
-        tool = _tool(step.words)
         if _is_a_suite(step.words):
             self._tested_at = self._now
-        if tool in _FORMATTERS or tool == "git commit":  # its hooks do so
+        changer = _may_change(step)
+        if changer == "formatter":
             self._formatted_at = self._now
-        elif _git_does(_handed_on(step.words) or step.words) in _PUTS_BACK:
+        elif changer == "git":
             self._put_back_at = self._now
-        elif tool not in _READERS | _WRITERS or any(_UNREAD.search(p) for p, _ in _writes(step)):
+        elif changer:
             self._stirred_at = self._now
         bare = _handed_on(step.words) == step.words
         for name in _run_by(step.words, step.reads)[0]:
@@ -2732,13 +2767,15 @@ class RecipeCursor:
         ours: bool = True,
         over: bool = True,
         by: str = "",
+        back: bool = False,
     ) -> None:
         """Note that a tool, or a command in ``folder``, wrote ``path``: a new ``text``, whose runs
         are still to come, or that of the script ``source`` in a new place. ``by`` is its program.
 
         It is not ``sure`` that a command which failed got as far, and while it is not ``over`` the
         file does not tell. What is not ``ours``, a script that the turn did not write wrote it say,
-        is new to the gate only if it is, or was, a script of the turn.
+        is new to the gate only if it is, or was, a script of the turn. If a copy holds another text
+        by now, git may have put that ``back`` behind it.
         """
         origin = self._meant(source, folder) if source is not None else []
         origin = [script for script in origin if not script.lent]
@@ -2799,6 +2836,8 @@ class RecipeCursor:
             new.says = holds
             new.doubts = ran
         elif len(origin) == 1 and self._root is not None:
+            if back:  # what is there now is git's: _look_again sees to that
+                now = holds or now
             if not self._works_alike(origin[0].path, new.path):
                 pass
             elif now in (origin[0].text or now, origin[0].says):
