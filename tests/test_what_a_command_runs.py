@@ -2143,6 +2143,12 @@ def test_the_question_says_how_a_suite_in_the_background_ended(command: str, cod
         ("python a.py; echo 'rc=$?'", "rc=$?\n", False),
         ('python a.py; echo "$X rc=$?"', "5 rc=0\n", False),
         ('python a.py; echo "rc=$?"', "rc=0\n[... the output is 90,000 characters ...]\n", False),
+        # It is the number of something that ends well whatever became of the script.
+        ("python -m cProfile -s time a.py; echo $?", "0\n", False),
+        ("uv run python -m trace -t a.py; echo $?", "0\n", False),
+        ("python3.12 -u -i a.py < /dev/null; echo $?", "0\n", False),
+        ("python -I a.py -i trace; echo $?", "0\n", True),
+        ("python -m coverage run a.py; echo $?", "0\n", True),
     ],
 )
 def test_a_run_counts_by_the_exit_status_that_was_printed(
@@ -2193,16 +2199,47 @@ def test_the_word_of_the_model_settles_a_command_that_ended_in_the_background(
 
 
 @BOTH
+@pytest.mark.parametrize("then", ["", pytest.param(" && cp other.py third.py", marks=posix)])
 @pytest.mark.parametrize("good", [True, False], ids=["good", "bad"])
 def test_another_script_that_is_written_meanwhile_leaves_a_command_its_end(
-    good: bool, streaming: bool, tmp_path: Path
+    good: bool, then: str, streaming: bool, tmp_path: Path
 ) -> None:
     core = _project(tmp_path, good=good)
     line = f'"{sys.executable}" core.py; echo "rc=$?"'
     other = ToolCall(id="o", name="Write", arguments={"file_path": "other.py", "content": "1\n"})
     calls = [core, _bash(line, run_in_background=True), ITS_END, other]
-    stop, _ = _turn(tmp_path, streaming, *calls, _bash(f'"{sys.executable}" other.py'))
+    stop, _ = _turn(tmp_path, streaming, *calls, _bash(f'"{sys.executable}" other.py{then}'))
     assert stop == ("completed" if good else "recipe_stalled")
+    assert _marks(tmp_path, "core") == 1
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("good", [True, False], ids=["good", "bad"])
+@pytest.mark.parametrize("name", ["cp core.py other.py", "mv core.py other.py"])
+def test_what_runs_in_the_background_runs_for_its_copy_too(
+    name: str, good: bool, streaming: bool, tmp_path: Path
+) -> None:
+    start = _bash(f'"{sys.executable}" core.py', run_in_background=True)
+    calls = [_project(tmp_path, good=good), start, ITS_END, _bash(name)]
+    stop, answers = _turn(tmp_path, streaming, *calls)
+    assert stop == ("completed" if good else "recipe_stalled")
+    assert answers == 5 or not good  # nothing was asked about the one that works
+    assert _marks(tmp_path, "core") == 1
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("line", ["{} fix.py && {} core.py", "{} core.py && {} fix.py"])
+def test_a_script_that_one_command_changes_runs_and_moves_in_the_background_is_asked_about(
+    line: str, streaming: bool, tmp_path: Path
+) -> None:
+    """Whether the text that has the new name ever ran, only the model can tell."""
+    fix = "open('core.py', 'a').write('# more\\n')\n"
+    (tmp_path / "fix.py").write_text(fix, encoding="utf-8")
+    line = line.replace("{}", f'"{sys.executable}"') + " && mv core.py other.py"
+    calls = [_project(tmp_path, good=True), _bash(line, run_in_background=True), ITS_END]
+    assert _turn(tmp_path, streaming, *calls)[0] == "recipe_stalled"
     assert _marks(tmp_path, "core") == 1
 
 

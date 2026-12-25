@@ -644,10 +644,18 @@ def _uncaught(output: str) -> str:
     return error[0] if error else ""
 
 
+#: A Python that ends well whatever became of the script it is given: a profiler, or one that goes
+#: on to read commands.
+_ENDS_WELL = re.compile(
+    r"(?:^| )-m ?(?:cProfile|pdb|profile|trace)(?: |$)"
+    r"|(?:^|[ /\\])py(?:thon[\d.]*)?(?:\.exe)? (?:-\S+ )*-\w*i(?: |$)"
+)
+
+
 def _status(step: Step, last: Step, output: str) -> int | None:
     """What ``step`` ended with, if its line ended with 0: that where the line speaks for it, and
     else what the ``echo`` printed that is the ``last`` of the line. None if nobody knows."""
-    if step.proven or not step.told:
+    if step.proven or not step.told or _ENDS_WELL.search(" ".join(step.words)):
         return 0 if step.proven else None
     lines = [line for line in _EXIT_CODE_LINE.sub("", output).splitlines() if line.strip()]
     text = " ".join(word for word in last.words[1:] if word not in ("-e", "-n"))
@@ -1887,7 +1895,8 @@ class RecipeCursor:
         self._suite_counted_before: set[str] = set()
         #: Commands sent to the background, by task id: the command (None once a script was written
         #: that it names or, if it runs a suite, any: it started before that, so it cannot speak for
-        #: it), the basenames its end can prove, and those of them that no earlier command had run.
+        #: it. None too once one that it runs got another name), the basenames its end can prove,
+        #: and those of them that no earlier command had run.
         self._background: dict[str, tuple[str | None, set[str], set[str]]] = {}
         #: What those that still run hold up for now, read afresh each time the turn wants to end.
         self._alive: set[str] = set()
@@ -2083,6 +2092,8 @@ class RecipeCursor:
             self._failed.add(base)
         for task_id, (sent, executed, first) in self._background.items():
             if old in executed:
+                # An earlier command names the old one only, but its end speaks for both.
+                sent = sent if sent == command else None
                 self._background[task_id] = (sent, executed | {base}, first)
         if copy.moved and copy.proven:  # there is no such file any more
             self._targets.discard(old)
