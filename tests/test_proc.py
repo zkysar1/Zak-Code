@@ -8,14 +8,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import random
+import re
+import shlex
 import shutil
+import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from zakcode._subprocess import new_group_kwargs, terminate_process_tree
+from zakcode._subprocess import bash_call, new_group_kwargs, terminate_process_tree
 from zakcode.tools.builtins._proc import CommandTimeout, run_capturing
 
 
@@ -200,6 +206,108 @@ async def test_shell_commands_run_under_real_bash(tmp_path) -> None:
     )
     assert code == 0
     assert "real-bash" in out
+
+
+#: Without a space, which is all that Python looks at when it puts an argument in quotes.
+WITHOUT_A_SPACE = [":>one\n:>two", ":>'one'\n:>two", ":>one;:>two"]
+
+
+@pytest.mark.parametrize("command", WITHOUT_A_SPACE)
+async def test_a_command_without_a_space_runs_whole(command: str, tmp_path: Path) -> None:
+    out, code = await run_capturing(shell_command=command, cwd=str(tmp_path), timeout=10.0)
+    assert (out, code) == ("", 0)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["one", "two"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["a\\\\b", "a\\b\\\\\\c\\\\", 'a\\\\"b\\"', "C:\\\\x", "*.py {a,b} ~ ä🙂", "ab " * 7_000],
+)
+async def test_a_text_in_a_command_is_not_changed(text: str, tmp_path: Path) -> None:
+    out, code = await run_capturing(
+        shell_command=f"printf %s '{text}'; exit 3", cwd=str(tmp_path), timeout=10.0
+    )
+    assert (out, code) == (text, 3)
+
+
+def _some_text(length: int, letters: random.Random) -> str:
+    """Letters that mean something to a shell, to a pattern or to a command line."""
+    return "".join(letters.choices('a1 \\\\\\""\'\n\t$`*?[]{},()~@%^&|<>é🙂', k=length))
+
+
+@pytest.mark.parametrize("length", [5, 60, 3_900, 9_000])
+async def test_no_text_in_a_command_is_changed(length: int, tmp_path: Path) -> None:
+    letters = random.Random(length)
+    for text in [_some_text(length, letters) for _ in range(5)]:
+        out, code = await run_capturing(
+            shell_command=f"printf %s {shlex.quote(text)}", cwd=str(tmp_path), timeout=10.0
+        )
+        assert (out, code) == (text, 0)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the limit of Windows")
+async def test_a_command_that_is_too_long_is_an_error(tmp_path: Path) -> None:
+    with pytest.raises(OSError):
+        await run_capturing(shell_command=f": {'a' * 40_000}", cwd=str(tmp_path), timeout=10.0)
+
+
+def _as_git_bash_reads_it(line: str) -> list[str]:
+    """The arguments that Git Bash makes of a command line from another Windows program: it splits
+    at white space outside of quotes, knows both kinds of them, takes a backslash off in front of a
+    double quote or a backslash, and leaves of each argument about 8,190 characters (ADR-0191)."""
+    quoted = r'"(?:\\["\\]|\\(?!["\\])|[^"\\])*"'
+    return [
+        re.sub(quoted, lambda text: re.sub(r'\\(["\\])', r"\1", text[0][1:-1]), word)[:8_183]
+        for word in re.findall(rf"(?:[^\s\"']|{quoted}|'[^']*')+", line)
+    ]
+
+
+@pytest.fixture
+def git_bash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A Git Bash, as far as :func:`bash_call` looks, on Windows."""
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "usr" / "bin").mkdir(parents=True)
+    (tmp_path / "usr" / "bin" / "msys-2.0.dll").touch()
+    monkeypatch.setattr(sys, "platform", "win32")
+    return str(tmp_path / "usr" / "bin" / "bash.exe")
+
+
+@pytest.mark.parametrize("length", [0, 1, 2, 3, 5, 8, 40, 3_999, 4_000, 4_001, 9_000, 20_000])
+def test_git_bash_gets_a_command_as_it_is_written(length: int, git_bash: str) -> None:
+    letters = random.Random(length)
+    for _ in range(300 if length < 100 else 5):
+        command = _some_text(length, letters)
+        line = subprocess.list2cmdline(bash_call(git_bash, command)[1:])
+        option, *pieces = _as_git_bash_reads_it(line)
+        assert option == "-c"
+        if length > 4_000:
+            _script, _name, *pieces = pieces
+        assert pieces and all(piece.startswith(" ") for piece in pieces)
+        assert "".join(piece[1:] for piece in pieces) == command
+
+
+@pytest.mark.skipif(os.name == "nt", reason="there the tests above start it for real")
+@pytest.mark.parametrize("times", [1, 300, 2_000])
+def test_bash_puts_the_pieces_of_a_command_together(times: int, git_bash: str) -> None:
+    text = 'a\\\\b "c" $x\n' * times
+    line = subprocess.list2cmdline(bash_call(git_bash, f"printf %s '{text}'; exit 3")[1:])
+    done = subprocess.run(
+        ["bash", *_as_git_bash_reads_it(line)], capture_output=True, text=True, check=False
+    )
+    assert (done.stdout, done.stderr, done.returncode) == (text, "", 3)
+
+
+def test_only_a_bash_on_that_runtime_gets_it_so(
+    git_bash: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Others, a port of busybox say, take a command line apart as Python puts it together."""
+    command = r"cat a\\b;" * 600
+    starter = str(tmp_path / "bin" / "bash.exe")  # Git's own, which starts the one in usr/bin
+    assert bash_call(starter, command)[1:] == bash_call(git_bash, command)[1:]
+    other = str(tmp_path / "other" / "bin" / "bash.exe")
+    assert bash_call(other, command) == [other, "-c", f" {command}"]
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert bash_call(git_bash, command) == [git_bash, "-c", command]
 
 
 async def test_workspace_env_hook_extends_path(tmp_path) -> None:

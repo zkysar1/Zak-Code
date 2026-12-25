@@ -447,8 +447,9 @@ def test_a_piped_suite_run_does_not_hand_the_gate_the_pipes_exit_code() -> None:
     assert _recipe._suite_exit_belongs_to_the_runner("cd sub && uv run pytest -q") is True
     assert _recipe._suite_exit_belongs_to_the_runner("uv run pytest 2>&1 | tail -10") is False
     assert _recipe._suite_exit_belongs_to_the_runner("uv run pytest | head -5") is False
-    # `||` is not a pipe, and a pipeline ENDING in the runner keeps its own status.
-    assert _recipe._suite_exit_belongs_to_the_runner("make setup || uv run pytest") is True
+    # `||` is not a pipe, but no test has run where `make setup` succeeds (ADR-0460).
+    assert _recipe._suite_exit_belongs_to_the_runner("make setup || uv run pytest") is False
+    # A pipeline ENDING in the runner keeps its own status.
     assert _recipe._suite_exit_belongs_to_the_runner("echo hi | uv run pytest") is True
 
     # When the status is not the runner's, the verdict is read from the TEXT.
@@ -1744,18 +1745,18 @@ def test_the_harness_runs_an_older_script_that_never_ran(tmp_path: Path, streami
     assert (tmp_path / "b.txt").read_text() == "line\n"
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        "bash <<'E'\n{run}\nE",
-        "sh -s <<-E\n\t{run}\n\tE",
-        "cat <<'E' | bash\n{run}\nE",
-        "cat <<'E' | tee c.txt | bash\n{run}\nE",
-        "bash /dev/stdin <<'E'\n{run}\nE",
-    ],
-)
+_HERE_DOCUMENTS = [
+    "bash <<'E'\n{run}\nE",
+    "sh -s <<-E\n\t{run}\n\tE",
+    "cat <<'E' | bash\n{run}\nE",
+    "cat <<'E' | tee c.txt | bash\n{run}\nE",
+    "bash /dev/stdin <<'E'\n{run}\nE",
+]
+
+
+@pytest.mark.parametrize("command", _HERE_DOCUMENTS)
 @pytest.mark.parametrize("streaming", [False, True])
-def test_a_script_that_a_here_document_ran_is_asked_about(
+def test_a_script_that_a_here_document_ran_is_not_run_again(
     tmp_path: Path, streaming: bool, command: str
 ) -> None:
     run = _python_or_skip()
@@ -1763,8 +1764,41 @@ def test_a_script_that_a_here_document_ran_is_asked_about(
     ran = _c("r1", "bash", command=command.format(run=run))
     reason, said = _play(tmp_path, streaming, write, ran)
     assert (tmp_path / "log.txt").read_text() == "line\n"
+    assert reason == "completed"  # its exit status is the command's (ADR-0460)
+    assert said == []
+
+
+@pytest.mark.parametrize("command", _HERE_DOCUMENTS)
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_script_whose_end_a_here_document_hides_is_asked_about(
+    tmp_path: Path, streaming: bool, command: str
+) -> None:
+    run = _python_or_skip()
+    write = _c("w1", "write_file", path="edit.py", content=_APPEND)
+    ran = _c("r1", "bash", command=command.format(run=f"{run}\necho done"))
+    reason, said = _play(tmp_path, streaming, write, ran)
+    assert (tmp_path / "log.txt").read_text() == "line\n"
     assert reason == "recipe_stalled"
     assert not any("I ran the file" in text for text in said)
+    # Asked once, as one that may have run. "Run it now" alone would have the model run it twice.
+    assert len(said) == 1
+    assert "edit.py may have run" in said[0]
+    assert "only if a second run is safe" in said[0]
+    assert "have not run it" not in said[0]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_script_rewritten_after_its_run_gets_a_run_from_the_harness(
+    tmp_path: Path, streaming: bool
+) -> None:
+    """What the model ran was the old text, by the rule before ADR-0455 too."""
+    run = _python_or_skip()
+    write = _c("w1", "write_file", path="edit.py", content=_APPEND)
+    ran = _c("r1", "bash", command=run)
+    rewrite = _c("w2", "write_file", path="edit.py", content=_APPEND.replace("line", "new"))
+    reason, _ = _play(tmp_path, streaming, write, ran, rewrite)
+    assert reason == "completed"
+    assert (tmp_path / "log.txt").read_text() == "line\nnew\n"
 
 
 def test_the_harness_runs_no_script_that_it_did_not_run_before_adr_0455() -> None:
@@ -1888,9 +1922,7 @@ def test_only_a_program_that_is_not_there_proves_that_nothing_started(
         _observe(cursor, command, is_error=True, output=output, exit_code=code)
     assert cursor.needs_verification() is True
     assert cursor.already_ran("edit.py") is not proven
-    # In the background the rule before ADR-0455 counted it at once, but not on a second line.
-    counted = background and "\n" not in command
-    assert cursor.unrun_target() == ("edit.py" if proven and not counted else None)
+    assert cursor.unrun_target() == ("edit.py" if proven else None)
 
 
 def test_a_pipe_hides_a_start_only_when_something_was_not_found() -> None:
@@ -2365,7 +2397,7 @@ def test_an_answer_needs_an_ending_that_is_known(code: int | None, settled: bool
 
 
 def test_an_answer_settles_a_script_that_only_the_older_rule_saw_run() -> None:
-    cursor = _asked("bash <<'E'\npython3 edit.py\nE", exit_code=0)
+    cursor = _asked("python3 gen.py <<'E'\npython3 edit.py\nE", exit_code=0)
     cursor.take_answer("edit.py worked: yes, it printed 3")
     assert cursor.needs_verification() is False
 

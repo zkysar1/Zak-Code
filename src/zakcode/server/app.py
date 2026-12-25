@@ -1165,8 +1165,9 @@ def create_app(
         marker names. Every page watching the conversation it replaces gets a
         ``session_rotated`` frame and follows. 404 for an unknown id. 409 while a turn runs or a
         say or a suggestion is queued: a turn reads the marker as it starts, and a queued message
-        was written for the conversation on screen. Async on purpose: the say consumer runs on
-        the event loop, so no turn can start between the check and the change.
+        was written for the conversation on screen. A suggestion held for the next run is not
+        queued for this one (ADR-0463). Async on purpose: the say consumer runs on the event loop,
+        so no turn can start between the check and the change.
         """
         with current_lock:
             refusal = _switch_refusal()
@@ -1590,6 +1591,9 @@ def create_app(
         end_on_quota = getattr(loop, "end_turn_on_quota_refusal", None)
         if client_waits and end_on_quota is not None:
             end_on_quota()
+        hold_world_input = getattr(loop, "hold_world_input_while", None)
+        if hold_world_input is not None:
+            hold_world_input(_run_is_ending)
         return agent
 
     async def _release_turn_agent(agent: AgentLike | None, session_id: str) -> None:
@@ -2092,8 +2096,9 @@ def create_app(
     def _switch_refusal(then: str = "switch") -> str | None:
         """Why the current conversation cannot change now, or None when it can (ADR-0319): a
         turn running here or in another process on this workspace, or a say or a suggestion
-        queued for the conversation on screen. ``then`` names what to do once it can: deleting
-        the current chat changes it too (ADR-0358)."""
+        queued for the conversation on screen. A suggestion that waits for the next run, because
+        this one is ending, does not count (ADR-0463). ``then`` names what to do once it can:
+        deleting the current chat changes it too (ADR-0358)."""
         workspace = resolved_settings.workspace_root
         if inflight:
             # The chat the turn runs in, not "this chat": the page asks from whichever chat it
@@ -2825,7 +2830,9 @@ def create_app(
         woke = False
         wake_attempted = False
         delivered: bool | None = None
-        if request.kind in WAKING_KINDS:
+        # A run that is ending is not woken for the world: the frame stays staged for the next run
+        # (ADR-0463).
+        if request.kind in WAKING_KINDS and not _run_is_ending():
             try:
                 hooks = _observation_hook_manager()
                 if hooks.has_lifecycle_hooks(HookEvent.OBSERVATION_RECEIVED):
@@ -3095,10 +3102,13 @@ def create_app(
         """Consume a queued viewer nudge (POST /nudge), returning its framed preamble.
 
         Read-then-delete, same exactly-once discipline as the say slot; empty string
-        when nothing is queued or the read fails (a lost nudge must never block a turn).
+        when nothing is queued or the read fails (a lost nudge must never block a turn), and
+        while the run is ending, which leaves the slot for the next run (ADR-0463).
         The slot is read through :func:`read_nudge`, so this and the loop's mid-turn
         delivery share one definition of the slot's contract.
         """
+        if _run_is_ending():
+            return ""
         queued = read_nudge(nudge_path(resolved_settings.workspace_root))
         return NUDGE_FRAME.format(text=queued) if queued else ""
 
@@ -3116,6 +3126,8 @@ def create_app(
         failure. The peek shares the slot's one definition (``nudge_pending``), so the
         write-then-check contract cannot drift between the endpoint and this reader.
         """
+        if _run_is_ending():  # it waits for the next run (ADR-0463)
+            return False
         return nudge_pending(nudge_path(resolved_settings.workspace_root))
 
     #: Whether this server restarts into a newer build installed under it (ADR-0333). Never on a
@@ -3718,6 +3730,14 @@ def create_app(
     def _ending_window_open() -> bool:
         """True while the ending has an open window."""
         return run_ending_until is not None
+
+    def _run_is_ending() -> bool:
+        """True from the moment any ending of the run begins, and for good (ADR-0463).
+
+        Every door is covered: ``/run/stop`` and the spend gate set ``run_stopping``, the cap
+        and the idle bound open the window, and a cap with no ending configured ends the run.
+        """
+        return run_stopping.is_set() or run_ending_until is not None or run_ended.is_set()
 
     def _ending_window_closed() -> bool:
         """True once the ending's time is up. A window of no length bounds nothing by itself."""

@@ -11343,6 +11343,35 @@ them.
 **Amended 2026-12-23 (ADR-0459).** Point 4 reports a task only if the model has not yet read how it
 ended in a `TaskOutput` or `TaskStop` result.
 
+**Amended 2026-12-24 (on Windows a command arrives in one piece).** Point 3's wrapper gets the command
+as an argument. On Windows a child gets one string and splits it itself. Python puts quotes around an
+argument only if it holds a space or a tab, and Git Bash also splits at a line end. So a command of
+three lines without a space arrived as three arguments, and the wrapper took the second and the third
+for the files that it writes to. Seen on the Windows CI runner: no line of `:>one`, `pwd>&2` and
+`echo>two` ran, the tool reported no error, and two files with the names of the last two lines were
+left in the workspace. `bash_argument` puts a space in front of a command that holds none, which gets
+it the quotes and means nothing to a shell. Tests:
+`test_a_command_of_several_lines_without_a_space_runs_whole` in `tests/test_background_bash.py`, and
+two in `tests/test_proc.py`.
+
+**Amended 2026-12-24 (on Windows a command arrives as it was written).** Git Bash does more to a
+command than to split it. Its runtime takes each argument that another Windows program gives it for a
+pattern of file names. So two backslashes in a row arrived as one, and only about the first 8,190
+characters of an argument arrived at all. Seen on the Windows CI runner: a here-document of 2,000
+lines left a file that ends in the middle of line 920, nothing behind it ran, and the tool reported no
+error. And where the path of a task's output file held an apostrophe and no space, that took the next
+argument with it. `bash_call`, which replaces `bash_argument`, doubles backslashes in a row and hands
+a command of more than 4,000 characters over in pieces, which a line of bash puts together. The two
+paths get the space in front as well. A bash that does not stand on that runtime, a port of busybox
+say, reads a command line as Python writes it, so it gets the space and no more.
+
+Checked with the runtime's public source: of 40,000 random commands 32,984 arrived whole before, and
+all do now. One limit stays: Windows starts no program with a command line of more than 32,767
+characters. That is an error which the model sees. Tests:
+`test_a_text_in_a_command_arrives_as_it_was_written` and
+`test_a_command_runs_where_the_path_holds_an_apostrophe` in `tests/test_background_bash.py`, and six
+in `tests/test_proc.py`.
+
 ## ADR-0192: a skill that fits is delivered whole — paging and the seeded skeleton are the shape of a body that cannot
 
 **Status:** Accepted (2026-09-18)
@@ -29857,6 +29886,136 @@ The proof. `tests/test_background_end_told_once.py`, with a real shell, on both 
 real server. Of its 39 tests of whole turns, 24 fail without this change. The others hold what must
 still be reported.
 
+## ADR-0460: a run counts if the shell made it, and a green suite if something says it was green
+
+Status: accepted. 2026-12-24. Amends ADR-0455 (which runs a command proves), ADR-0139 (whose exit status it
+is), ADR-0136 and ADR-0140.
+
+Context. The gate for written scripts lets a turn end once each script, or a test suite, has run without
+an error. ADR-0455 made it read a command statement by statement, and the harness never runs a script a
+second time since. Which program a statement runs was still read off its words. That went wrong both ways.
+- What ran nothing counted as a run. `chmod +x ./a.sh`, `cat ./a.py`, `bash -n a.sh`, `python -m
+  py_compile a.py` and `pytest --collect-only` each let a script that fails, or a red suite, end
+  `completed`. So did writing a README that says `setup && pytest`.
+- A red suite counted as green behind `; echo done`, a new line, `|| true`, `&` and `> out.txt; tail
+  out.txt`. ADR-0139 reads the text of a piped run, and took `;` for safe. But the exit status of `pytest;
+  echo done` is that of `echo`.
+- What ran was not seen: `nice python a.py`, `(cd app && ./a.sh)`, `timeout 60 pytest`, `npx jest`. The model
+  was asked about a run that had worked, and the turn ended `recipe_stalled`. A suite was run again by its
+  file, and `node a.test.js` cannot stand in for `npx jest`.
+- A script that a here-document starts by a detour ran twice. Before ADR-0455 each line of such a text
+  counted as a command. It is only text, as that ADR says, but a shell may still get to run it: by
+  `cat <<E | sed 1d | bash`, by a loop that reads it, or by the script or `Makefile` that it is written to.
+
+Measured with ADR-0455 in place. Of 125 commands around a script or a suite, held against a real shell, 78 ran
+it and 31 of those were not seen, while 37 of the 47 that did not run it counted. In whole turns, 13 of 23
+spellings of a red suite ended `completed`, and 19 of 38 spellings of a good run ended `recipe_stalled`. With
+the real mocha, jest, vitest, ava, rspec, `node --test` and `bun test`, 10 of 10 turns with a green suite did.
+
+Decision. `agent/shell.py` reads a command line as the shell does: which commands it is made of, and which
+of them its exit status speaks for. One it speaks for is proven: it has run and has ended with 0 when the
+line has. `a && b` speaks for both, a list for its last entry (behind `set -e` for each), a pipe for its
+last stage, `a || b` for neither, `a &` for nothing. `a || exit 1` still speaks for `a`.
+- A script counts if a proven command runs it, whatever stands in front. One that is only named, checked,
+  or handed to a program that is known to do something else with it does not (`uv run mypy a.py`). It counts
+  where it did before if the command hides its own exit status (`./a.sh | tail`), or behind a program or an
+  option that nobody knows (`strace ./a.sh`).
+- A suite counts if every run of it in the command is proven, and none says that it tested nothing: no test
+  was found, or each was skipped. Otherwise its text decides, as ADR-0139 has it for pipes. It has to say
+  that tests passed, and must not say that one failed, that the run was stopped or that its tests cover too
+  little. It is read by the whole lines that the runners print, so the name of a test is no verdict. Those of
+  unittest, `node --test`, `bun test`, ava, rspec, mocha, cargo and Go are read now too.
+- What a command cuts off such a text may be what went wrong. Only what the text goes through can cut it: a
+  pipe, or a file that something shows later. An `ls` on the next line cannot. So it matters how much of the
+  text is left:
+  - All of it, as in `npm test; echo done`, or behind a `| tail -20` that shows fewer lines: its summary
+    counts.
+  - Its end, as in `npx jest | tail -8`: its summary counts if the text begins above it, and for jest and
+    vitest only if the line that counts the files is there too. Those of ava, cargo and Go do not count
+    then. They speak for a part of the run, or leave what went wrong to a line far above.
+  - Anything else, as behind `| head` and `| grep passed`: a summary counts where it did before and nowhere
+    else. That holds for shorter ends too, so `npm test | tail -4` is still enough for a green suite of
+    pytest, jest or vitest (`3 passed`).
+- A summary speaks for one run. If a command starts several, each has to sum up, and all of the text has to be
+  there. Of a loop nobody knows how many there are. A package's script may start several too, and go on with
+  something else: `npm test` in a workspace, `mocha && tsc`. So there all of the text is needed as well, and
+  behind the last summary nothing may say that something went wrong. What npm, pnpm and yarn say of a script
+  that failed is red wherever it stands.
+- Of an output of more than 30,000 characters the gate gets the start only. That cannot say that nothing was
+  tested: one package of several may have no tests. A small context window cuts the middle out of a result,
+  and the gate is now told of that cut too.
+- A test file that a hidden suite run names no longer counts by itself. Nor does one whose tests the command
+  left out (`jest a.test.js -t name`). One whose tests skip themselves does.
+- A suite in the background is judged once it has ended, by its exit code and by the output it has then.
+  While it runs, and if nobody saw it end, it counts where it did before. A script that still runs counts, as
+  ADR-0455 has it: it may be a server.
+- What a here-document holds writes no script, unless a shell reads it or it goes into a script.
+- The commands that a shell is given are read like the rest: with `-c`, behind `<<<`, in a here-document
+  (`bash <<'EOF'`, `cat <<'EOF' | bash`), by `echo ./a.sh |` or by `cat a.sh |`, and behind `bash -e` as behind
+  `set -e`. So is what PowerShell is given. A script that failed in there has run, so the harness does not run
+  it again.
+- Where a script may have run and no word says so, the model is asked, as ADR-0455 has it. For that, names are
+  followed to where they go. A file or a variable that the command fills stands for the names in what fills
+  it, and a text that goes there for the scripts that it runs. So these ask:
+  - a copy or a link (`cp a.sh tool; ./tool`), a pattern (`bash *.sh`), a loop (`for f in *.sh; do sh $f; done`)
+    and a variable;
+  - a pipe into a shell, into `xargs` or `find -exec`, or into a loop that runs what it reads, and what runs
+    only for its text (`diff <(./a.sh) want`);
+  - a script, a `Makefile`, a git hook or a `package.json` that the command writes and runs, whether by a
+    here-document or by `echo`, and a text in Python, Node, Ruby and the like that starts programs and
+    names a shell, `./a.sh` or its own interpreter (`[sys.executable, "a.py"]`). The script's name may stand
+    lines away from the start: `s = "a.sh"`, then `run(["bash", s])`. An import is no start.
+  A program that is known to do something else with a script still runs none: `ls *.sh | xargs wc -l`. Nor does
+  a README that names one, next to a script that is run.
+- The rule from before ADR-0455 still bounds the harness, as that record was amended: what it took for run the
+  harness does not run again, whatever this rule makes of the command. So a way of starting a script that nobody
+  thought of costs a question, not a second run. In three places the harness runs a script all the same, and in
+  none of them for a second time:
+  - The older rule took a script for run if `./a.sh` stood anywhere in the command, or on a line of a README.
+    Where each program in the command is known to run no file (`chmod +x ./a.sh`, `cat ./a.py`), the script gets
+    its first run. `git`, `rsync -e` and `awk '{system($0)}'` are not among them: they can start one.
+  - An older script gets its first run once each newer one has provably run: `lib.py` behind `timeout 20 python3
+    main.py`. The older rule does not see that run, so it kept `lib.py` waiting.
+  - Where the older rule had a green suite and this one sees no verdict (`pytest > out.txt; echo done`), a Python
+    test file is run by its name. It is made to be run again, and a green run of it settles the turn. The scripts
+    that the suite may have run are left alone.
+
+With this, each of the 78 runs is seen and none of the 47 others counts. No red suite of the 23 ends
+`completed`. 13 of the 38 good runs end `recipe_stalled`: they are asked about, and none is run again. With
+the real runners, the 10 green suites end `completed` at once, and none of 16 commands does that ran a red
+suite, tested nothing or only listed the tests. Seen through 36,660 command lines, what the runners print at a
+red end never counts where it did not before. Of 201 more commands that run a script by a detour, through a
+copy, a loop, a pipe or a here-document, 45 had it run twice before this change, and 1 does now. Of 46 that
+only list it, copy it or name it in a text, 33 were asked about, and 13 are now. The gate's limits, its attempts
+and its permissions are as they were.
+
+What it costs. Where the exit status is hidden and the text shows no verdict (`pytest > out.txt; echo
+done`), a green suite no longer counts, nor does one that skipped each of its tests. If the turn wrote no
+Python test file that the harness can run then, or the runner is jest or vitest, the model is asked, and the
+turn ends `recipe_stalled` if it has nothing to add. Where it is asked about a script, the answer that
+ADR-0455 names settles that script (`a.sh worked: yes, <what shows it>`). A text that starts some program and
+also reads a script asks too, though the script has not run. `make setup || pytest` did count, and one line of a test
+said so. It does not any more: where `make setup` succeeds, no test has run.
+
+Not done.
+- Where a cut text counted before, it can still hide what went wrong. `| tail -1` and `| grep passed` do that
+  to a pytest run that was stopped or whose tests cover too little, `npm test | tail -4` to a jest suite with
+  a file that did not load, and `cargo test | head` to its last part.
+- A runner whose tests end the process with 0 has passed, as far as its exit status goes. So has a text in
+  which the code under test prints a runner's own summary line.
+- A script that hides its own exit status counts where it did before, also when it failed. Where it did not,
+  as in a loop, a condition, a glob, a variable, `eval` or on an earlier line, the model is asked once.
+- What a file holds that was there before the command is not read. So a script that `make x`, `npm run x` or
+  `while read f; do sh $f; done < list` starts from one still runs twice. So does one that is named by
+  `{a,b}.sh`, or that a loop of PowerShell starts by its `FullName`.
+- The end of a package's own tests is not enough unless it says `3 passed`: `npm test | tail -5` with mocha,
+  rspec or `node --test` is asked about, as before.
+
+The proof. `tests/test_what_a_command_runs.py`. The reading is held against bash: 120 random lines, each
+with every way its commands can end, and 87 commands around a real script. What the runners print was
+captured from them. Whole turns run on both turn paths, with real files. 124 of those 226 turns end
+otherwise on the gate before this change.
+
 ## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
 
 Status: accepted. 2026-12-23. Amends ADR-0446 (what an ending whose window closed reaches), follows ADR-0336
@@ -29920,6 +30079,60 @@ window through each door and with each clock alone; a stop without a window; no 
 second stop after each kind of first one, up to the restart; a stop asked for twice, while the turn ends and
 after it; a chat that starts while the file is meant for another turn; a chat's prompt that finds the file while
 a say turn works; and a disk that takes no file, for good and for a while.
+
+## ADR-0463: a run that is ending takes nothing more from the world
+
+Status: accepted. 2026-12-23, amended 2026-12-25. Amends ADR-0264 (what reaches the turn that ends a run),
+ADR-0271 and ADR-0454 (when a perception and a viewer suggestion are delivered), ADR-0270 (when the wake hook
+runs), and ADR-0319 and ADR-0457 (what keeps a person from changing chats).
+
+Context. A served run ends by a line in the say inbox (ADR-0264), and the turn that reads it does the host's
+stop: it saves what the run learned. The vessel does not know when that turn is done, so it goes on sending
+perceptions, and the loop folded each into the turn at its next boundary. That is new input, so the model
+answered it, and the run is over only when the turn that read the line ends. Measured on development homes over
+three days: 35 stops of homes with one Mind reached the last step of their save. 143 perceptions entered these
+turns before that step. After it one came in 19 of them, and in 18 the model went on with tools: 22 s (median)
+to the end, against 11 s without one, and at most 287 s against 17 s. Homes with a Mind per character: 69 such
+stops, 4 with a perception after the save, and all 4 went on.
+
+Decision.
+
+1. From the moment any ending of the run begins, perceptions, urgent events and viewer suggestions stay in their
+   inboxes. `/run/stop`, the spend gate's soft trip, the cap and the idle bound all count, and it holds for the
+   rest of the process. The server gives each turn's loop the question (`hold_world_input_while`), and the loop
+   asks it at every boundary before it reads an inbox, and again after the wait of an urgent delivery.
+2. The server's own uses of a suggestion follow the same rule: it opens no turn on an idle server, it is not
+   folded in front of a turn, and it does not hold the chats. While a run is ending, a person can open, start
+   or delete a chat with a suggestion waiting, which ADR-0319 and ADR-0457 otherwise refuse. The suggestion
+   names no chat, so the next run reads it in the chat that is current then.
+3. `POST /observe` still stages and answers `accepted`, but runs no `ObservationReceived` hook: `wake` reads
+   `not-attempted`.
+4. Nothing is deleted. What was accepted before the stop and not yet read, and what comes later, waits for the
+   next run on the workspace, under the rules each inbox has always had: a newer frame replaces an older one, the
+   parts marked `keepUntilRead` ride along, urgent events queue up to 32, one suggestion fills its slot.
+5. The run's own work is not held. A say is delivered, since the ending is one. A wake-up the session armed and
+   the note of a finished background command still open a turn inside the window, because after a turn that failed
+   they can be what finishes the save.
+
+Rejected: a hold in the environment server that sends the frames. It has several senders, a frame can be on its
+way when the stop is accepted, and it does not see the endings this process starts by itself. Here every ending
+passes one place, for a home with one Mind and for one with a Mind per character, where each has its own server.
+Rejected: refusing `POST /observe` while the run ends. A body's last report is sent once, and a refusal loses it.
+Rejected: deleting what is staged. It would lose what was accepted before the stop.
+Rejected: keeping the chats still for a waiting suggestion, by reading its inbox itself. A run that ended on
+its duration cap and is started again on the same boot starts ended (ADR-0256): it reads no suggestion and
+takes no other, and no route withdraws one, so a person could not change chats while it stays ended.
+
+Consequences. A suggestion sent while a run ends is read by the next one, and a second is refused (429) until
+then. A Mind may read in its next run what was said to it after the stop, with the time it was observed.
+
+Left open. A stop command typed as a say, with no `/run/stop`, is not an ending the server knows of, so
+perceptions still reach that turn. A say that arrives after the ending line is delivered as before.
+
+The proof. `tests/test_run_ending_holds_world_input.py`, with the real loop and routes and a scripted model that
+answers whatever reaches it: input at every model call of the ending; input staged before the stop and unread,
+and the next run that reads it; input after the run's end; two servers of which one is stopped; the cap; a stop
+during the wait of an urgent delivery; the wake hook; and a wake-up that finishes a failed save.
 
 ## ADR-0466: the test suite runs in eight workers, a whole test file to each
 
