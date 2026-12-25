@@ -639,7 +639,7 @@ _NOT_A_FILE = frozenset({"-", "-c", "<stdin>", "<string>"})
 #: tool that only reads or lists a file words its own "No such file" and is not matched.
 _SCRIPT_NOT_RUN_RES = (
     re.compile(
-        r"(?m)^(?:[\w.\-/]*/)?(?:bash|sh): (?:line \d+: )?([^\s:'\"]+\.(?:sh|bash|py)): "
+        r"(?m)^(?:[\w.\-/]*/)?(?:bash|sh): (?:(?:line )?\d+: )?([^\s:'\"]+\.(?:sh|bash|py)): "
         r"(?:No such file or directory|(?:command )?not found)"
     ),
     re.compile(r"can't open file '([^']+\.py)': \[Errno 2\]"),

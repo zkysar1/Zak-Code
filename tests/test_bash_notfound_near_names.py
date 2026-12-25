@@ -162,7 +162,13 @@ async def test_a_skill_script_the_shell_could_not_open_is_named_as_a_skill(tmp_p
     """With no interpreter and directory in the command there is nothing to check up front, so
     the shell fails and the hint after the run names the skill."""
     ctx = ToolContext(workspace_root=tmp_path, skill_resolver=_Skills())
-    for command in ("verify-unit.sh", "bash verify-unit.sh", "./verify-unit.sh"):
+    # `sh` is dash on Linux, whose not-found line numbers the line without saying "line"
+    for command in (
+        "verify-unit.sh",
+        "bash verify-unit.sh",
+        "./verify-unit.sh",
+        "sh -c verify-unit.sh",
+    ):
         res = await BashTool().execute({"command": command}, ctx)
         assert res.is_error
         assert res.fix is not None and 'Skill(skill="verify-unit")' in res.fix, command
