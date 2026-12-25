@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -705,6 +706,9 @@ def test_a_script_may_have_run_where_no_word_says_so(command: str, may: bool) ->
         ("text = open('./a.py').read()\nprint('%x' % len(text))", False),
         ("const s = readFileSync('a.js', 'utf8');\nconst found = /x+/.exec(s);", False),
         ("const { exec } = require('child_process');\nexec('ls a.js');", False),
+        ("p = Path('a.py')\nsubprocess.run([sys.executable, '-m', 'py_compile', str(p)])", False),
+        ("class Worker(Thread):\n    size = len(open('a.py').read())\nWorker(3).start()", False),
+        ("const s = resolve('a.js');\nexecFileSync(process.execPath, ['--check', s]);", False),
     ],
 )
 def test_a_driver_may_start_a_script_without_a_word_for_the_interpreter(
@@ -2238,3 +2242,467 @@ def test_a_failing_script_that_was_only_looked_at_does_not_pass(
 def test_a_readme_with_commands_in_it_is_only_a_readme(streaming: bool, tmp_path: Path) -> None:
     readme = "cat > README.md <<'E'\nFirst:\nsetup && cp config.example.py config.py\nE"
     assert _turn(tmp_path, streaming, _bash(readme)) == ("completed", 2)
+
+
+# ── a script that ran under another name ─────────────────────────────────────────
+
+_RUN = "{python} core.py"
+#: Whole turns whose script ran once and then got another name, or only another date.
+MOVED = [
+    (_RUN, "mv core.py done.py"),
+    (_RUN, "cp core.py copy.py"),
+    (_RUN, "cp -p ./core.py copy.py && ls"),
+    (_RUN, "touch core.py"),
+    (_RUN, "mkdir old && cp core.py old/core.py"),
+    (_RUN, "mv core.py b.py && mv b.py c.py"),
+    (_RUN, 'cd "{here}" && mv core.py done.py'),
+    (_RUN + " && mv core.py done.py",),
+    (_RUN + " && cp core.py copy.py",),
+    (_RUN + " && touch core.py",),
+    ("cp core.py copy.py && " + _RUN,),
+]
+
+
+def _played(root: Path, streaming: bool, good: bool, commands: Iterable[str]) -> tuple[str, int]:
+    """Why a turn ended that writes ``core.py`` and gives these commands, and how often it ran."""
+    write = _project(root, good=good)
+    given = {"python": f'"{sys.executable}"', "here": root.as_posix()}
+    calls = [_bash(command.format(**given)) for command in commands]
+    return _turn(root, streaming, write, *calls)[0], _marks(root, "core")
+
+
+@BOTH
+@pytest.mark.parametrize("commands", MOVED)
+def test_a_script_that_ran_is_not_run_again_under_a_new_name(
+    commands: tuple[str, ...], streaming: bool, tmp_path: Path
+) -> None:
+    assert _played(tmp_path, streaming, True, commands) == ("completed", 1)
+
+
+@BOTH
+@pytest.mark.parametrize("commands", MOVED)
+def test_nor_is_one_that_failed(commands: tuple[str, ...], streaming: bool, tmp_path: Path) -> None:
+    assert _played(tmp_path, streaming, False, commands) == ("recipe_stalled", 1)
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ("mv core.py done.py",),  # it has not run under either name
+        (_RUN, "cp core.py new.py && echo '#' >> new.py"),  # another text
+        (
+            _RUN,
+            "mkdir old && echo \"open('core.log', 'a').write('y')\" > old/core.py",
+        ),
+    ],
+)
+def test_a_text_that_has_not_run_still_gets_its_run(
+    commands: tuple[str, ...], streaming: bool, tmp_path: Path
+) -> None:
+    assert _played(tmp_path, streaming, True, commands) == ("completed", len(commands))
+
+
+def _seen(*commands: str) -> RecipeCursor:
+    """What the gate knows after ``a.py`` was written in ``/w`` and these commands ended well."""
+    cursor = RecipeCursor(enabled=True, folder="/w")
+    write = ToolCall(id="w", name="Write", arguments={"file_path": "/w/a.py", "content": ""})
+    done = ToolResultBlock(tool_use_id="w", output="", data={"path": "/w/a.py"})
+    cursor.observe([write], [done])
+    for command in commands:
+        ended = ToolResultBlock(tool_use_id="b", output="", data={"exit_code": 0})
+        cursor.observe([_bash(command)], [ended])
+    return cursor
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp other/a.py b.py",  # another file of that name
+        "cd other && cp a.py b.py",
+        "cp /x/a.py b.py",
+        "cp ../a.py b.py",
+        "cp x.py b.py",
+        "sed -i s/x/y/ a.py && cp a.py b.py",  # the text is new
+        "python a.py && sed -i s/x/y/ a.py && cp a.py b.py",
+        "cp a.py b.py && sed -i s/x/y/ b.py",
+    ],
+)
+def test_only_the_text_that_ran_speaks_for_a_copy(command: str) -> None:
+    cursor = _seen("python a.py", command)
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() == "b.py"
+
+
+@pytest.mark.parametrize("doubt", ["mv a.py b.py || true", 'cd "$HOME" && cp a.py b.py'])
+def test_a_file_that_may_not_be_a_copy_is_asked_about(doubt: str) -> None:
+    cursor = _seen("python a.py", "echo > b.py", doubt)
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is None
+    assert "b.py may have run" in cursor.nudge()
+
+
+#: Another text than the one that ran, which fails.
+_BAD = "raise SystemExit(3)"
+
+
+@BOTH
+@pytest.mark.parametrize(
+    ("commands", "end"),
+    [
+        # A write that the gate sees, however the path is spelled: the new text gets its run.
+        ((f"cp core.py new.py && echo '{_BAD}' > ./new.py",), ("recipe_stalled", 1)),
+        ((f"cp core.py new.py && echo '{_BAD}' > \"{{here}}/new.py\"",), ("recipe_stalled", 1)),
+        ((f"cp core.py ./new.py && echo '{_BAD}' > new.py",), ("recipe_stalled", 1)),
+        (("cp core.py new.py && sed -i 's/(0)/(3)/' ./new.py",), ("recipe_stalled", 2)),
+        (("cp core.py new.py && echo '#' >> ./new.py",), ("completed", 2)),
+        # Another program that is given the file: the model is asked.
+        (
+            (f"cp core.py new.py && {{python}} -c \"open('new.py','w').write('{_BAD}')\"",),
+            ("recipe_stalled", 1),
+        ),
+        (
+            (f"cp core.py new.py && {{python}} - <<E\nopen('new.py','w').write('{_BAD}')\nE",),
+            ("recipe_stalled", 1),
+        ),
+        (
+            ("cp core.py new.py", f"{{python}} -c \"open('new.py','w').write('{_BAD}')\""),
+            ("recipe_stalled", 1),
+        ),
+        (
+            (f"{{python}} -c \"open('core.py','w').write('{_BAD}')\"", "cp core.py new.py"),
+            ("recipe_stalled", 1),
+        ),
+    ],
+)
+def test_a_copy_that_got_another_text_does_not_count_as_run(
+    commands: tuple[str, ...], end: tuple[str, int], streaming: bool, tmp_path: Path
+) -> None:
+    assert _played(tmp_path, streaming, True, (_RUN, *commands)) == end
+
+
+@BOTH
+def test_a_file_that_no_copy_replaced_does_not_count_as_run(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "old.py").write_text(_BAD, encoding="utf-8")
+    commands = (_RUN, "cp -n core.py old.py")
+    assert _played(tmp_path, streaming, True, commands) == ("recipe_stalled", 1)
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ("cp a.py b.py && perl -pi -e s/x/y/ b.py",),
+        ("cp a.py b.py", "perl -pi -e s/x/y/ b.py"),
+        ("cp a.py b.py", "perl -pi -e s/x/y/ ./b.py; false || true"),
+        ("cp a.py b.py", "perl -pi -e s/x/y/ *.py"),
+        ("cp a.py b.py", "perl -pi -e s/x/y/ {b,c}.py"),
+        ("cp a.py b.py", "f=b.py; perl -pi -e s/x/y/ $f"),
+        ("cp a.py b.py", "for f in *.py; do sed -i s/x/y/ $f; done"),
+        ("cp a.py b.py", "ls b.py | xargs perl -pi -e s/x/y/"),
+        ("cp a.py b.py", "echo b.py > list; xargs perl -pi -e s/x/y/ < list"),
+        ("cp a.py b.py", "sed -i s/x/y/ b.py c.txt"),
+        ("cp a.py b.py", "cp other/b.py ."),
+        ("cp a.py b.py", "ls b.py | xargs cp"),
+        ("cp a.py b.py", "git checkout b.py"),
+        ("cp a.py b.py", "black b.py"),
+        ("cp a.py b.py", "python fix.py b.py"),
+        ("cp a.py b.py", "python b.py | tail -1; perl -pi -e s/x/y/ b.py"),
+        ("perl -pi -e s/x/y/ a.py", "cp a.py b.py"),
+        ("perl -pi -e s/x/y/ a.py", "python a.py || true", "cp a.py b.py"),
+        ('python -c \'import a; open("a.py", "a").write("#")\'', "cp a.py b.py"),
+        ("perl -pi -e s/x/y/ a.py && cp a.py b.py",),
+        ("cp a.py b.py && mv b.py c.py && perl -pi -e s/x/y/ c.py",),
+        ("cp -n a.py b.py",),
+        ("cp -u a.py b.py",),
+        ("cp -i a.py b.py",),
+        ("mv --no-clobber a.py b.py",),
+        ("cp a.py b.py || true",),
+        ("cp a.py old/a.py && perl -pi -e s/x/y/ old/a.py",),
+        ("touch a.py && perl -pi -e s/x/y/ a.py",),
+        ("perl -pi -e s/x/y/ a.py && cp a.py old/a.py",),
+        ("perl -pi -e s/x/y/ a.py", "touch a.py"),
+    ],
+)
+def test_the_model_is_asked_about_a_copy_that_may_have_another_text(
+    commands: tuple[str, ...],
+) -> None:
+    cursor = _seen("python a.py", *commands)
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is None  # and nothing runs twice
+    assert "may have run" in cursor.nudge()
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["perl -pi -e s/x/y/ b.py; false", "cp c.py b.py && false", "echo '#' >> b.py && false"],
+)
+def test_a_copy_is_asked_about_after_a_command_that_failed_too(command: str) -> None:
+    cursor = _seen("python a.py", "cp a.py b.py")
+    failed = ToolResultBlock(tool_use_id="b", output="", is_error=True, data={"exit_code": 1})
+    cursor.observe([_bash("ls b.py nosuch")], [failed])
+    assert not cursor.needs_verification()
+    cursor.observe([_bash(command)], [failed])
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is None
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ("cp a.py b.py", "ls -l b.py | wc -l; cat ./b.py 2>/dev/null; wc -l *.py"),
+        ("cp a.py b.py", "cat > README.md <<'E'\nRun b.py now.\nE"),
+        ("cp a.py b.py", "cat b.py 2>/dev/null; ls b.py 2>/dev/null"),
+        ("cp a.py b.py", "python -c 'import b'"),
+        ("cp a.py b.py", "git add b.py && git commit -m 'Add b.py'"),
+        ("cp a.py b.py", "python -m py_compile b.py; mypy b.py; sed -n 1,9p b.py"),
+        ("cp a.py b.py", "rm b.py"),
+        ("echo > a.sh", "bash a.sh", "cp a.sh b.sh", "bash -n b.sh"),
+        ("cp a.py b.py", "find . -name b.py; ls b.py | xargs cat"),
+        ("cp a.py b.py", "chmod +x b.py && python fix.py"),
+        ("cp a.py b.py", "perl -pi -e s/x/y/ b.py", "python b.py"),
+        ("cp a.py b.py", "perl -pi -e s/x/y/ b.py && python b.py"),
+        ("perl -pi -e s/x/y/ a.py", "python a.py", "cp a.py b.py"),
+        ("cat > a.py <<E\nx\nE\npython a.py", "cp a.py b.py"),
+        ("rm -f b.py; cp a.py b.py",),
+        ("cp -pv a.py b.py",),
+        ("cp --preserve=all a.py b.py",),
+        ("mv -f a.py b.py",),
+        # What it was run for itself holds as it always did.
+        ("perl -pi -e s/x/y/ a.py",),
+        ("cp a.py b.py", "python b.py", "perl -pi -e s/x/y/ b.py"),
+        ("cp a.py b.py", "echo > b.py && python b.py", "perl -pi -e s/x/y/ b.py"),
+    ],
+)
+def test_a_copy_that_has_the_text_that_ran_counts(commands: tuple[str, ...]) -> None:
+    assert not _seen("python a.py", *commands).needs_verification()
+
+
+#: The script fails, and the command hides it.
+HIDDEN = [
+    (_RUN + " | tail -3", "cp core.py new.py"),
+    (_RUN + " | tail -3", "mv core.py new.py"),
+    (_RUN + " | tail -3", "touch core.py"),
+    (_RUN + " | tail -3", "mkdir old && cp core.py old/core.py"),
+    (_RUN + " || true", "mv core.py new.py"),
+    (_RUN + " | tail -3 && mv core.py new.py",),
+    (_RUN + " | tail -3 && touch core.py",),
+    (_RUN + "; true", "mv core.py b.py && mv b.py new.py"),
+]
+
+
+@BOTH
+@pytest.mark.parametrize("commands", HIDDEN)
+def test_a_failure_that_nobody_saw_does_not_count_under_a_new_name(
+    commands: tuple[str, ...], streaming: bool, tmp_path: Path
+) -> None:
+    assert _played(tmp_path, streaming, False, commands) == ("recipe_stalled", 1)
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ("python a.py", "python a.py | tail -3", "mv a.py b.py"),  # one run was seen to work
+        ("python a.py | tail -3", "python a.py", "mv a.py b.py"),
+        ("python a.py | tail -3",),  # as before
+        ("python a.py | tail -3", "cp a.py b.py", "python b.py"),
+        ("python a.py | tail -3", "echo > a.py", "python a.py", "mv a.py b.py"),
+    ],
+)
+def test_a_run_that_was_seen_to_work_counts_under_a_new_name(commands: tuple[str, ...]) -> None:
+    assert not _seen(*commands).needs_verification()
+
+
+def test_the_word_of_the_model_goes_with_the_text() -> None:
+    cursor = _seen("python a.py | tail -3", "touch a.py")
+    assert cursor.needs_verification()
+    cursor.nudge()
+    cursor.take_answer("a.py worked: yes, it printed the sum")
+    ended = ToolResultBlock(tool_use_id="b", output="", data={"exit_code": 0})
+    cursor.observe([_bash("mv a.py b.py")], [ended])
+    assert not cursor.needs_verification()
+
+
+def test_the_last_copy_to_a_file_tells_its_text() -> None:
+    assert _seen("python a.py", "cp a.py b.py && cp c.py ./b.py").unrun_target() == "./b.py"
+
+
+def _wrote(name: str, good: bool = True) -> str:
+    """A command that writes a script, which notes in one log for all that it ran."""
+    text = f"open('core.log', 'a').write('{name}\\n')\nraise SystemExit({0 if good else 3})"
+    return f"mkdir -p draft lib && cat > {name} <<'E'\n{text}\nE"
+
+
+@BOTH
+@pytest.mark.parametrize("way", ["cp", "mv"])
+@pytest.mark.parametrize("first", [True, False])
+def test_a_file_of_the_same_name_brings_another_text(
+    way: str, first: bool, streaming: bool, tmp_path: Path
+) -> None:
+    drafts = (_wrote("draft/core.py", good=False),)
+    commands = (*drafts[: not first], _RUN, *drafts[:first], f"{way} draft/core.py core.py")
+    assert _played(tmp_path, streaming, True, commands) == ("recipe_stalled", 2)
+
+
+@BOTH
+@pytest.mark.parametrize("good", [True, False])
+def test_a_script_that_moves_to_a_folder_gets_its_first_run_there(
+    good: bool, streaming: bool, tmp_path: Path
+) -> None:
+    end = "completed" if good else "recipe_stalled"
+    assert _played(tmp_path, streaming, good, ("mkdir pkg && mv core.py pkg/core.py",)) == (end, 1)
+
+
+@BOTH
+def test_a_script_that_ran_is_not_run_again_in_another_folder(
+    streaming: bool, tmp_path: Path
+) -> None:
+    commands = (_RUN, "mkdir pkg && mv core.py pkg/core.py", "cd pkg && mv core.py b.py")
+    assert _played(tmp_path, streaming, True, commands) == ("completed", 1)
+
+
+@BOTH
+def test_a_file_of_the_folder_is_not_the_script_of_that_name(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "b.py").write_text(_BAD, encoding="utf-8")
+    commands = (_wrote("lib/b.py"), "{python} lib/b.py", _RUN, "cp b.py c.py")
+    assert _played(tmp_path, streaming, True, commands) == ("recipe_stalled", 2)
+
+
+@pytest.mark.parametrize(
+    ("commands", "runs"),
+    [
+        # Where one name stands for two files, a copy is a new text.
+        (("echo > lib/a.py", "python a.py", "cp a.py b.py"), "b.py"),
+        (("echo > lib/b.py", "python lib/b.py", "python a.py", "cp a.py b.py"), "b.py"),
+        (("cd lib && echo > c.py", "python lib/c.py", "cp c.py b.py"), "b.py"),
+        (("(cd lib && echo > c.py)", "python lib/c.py", "cp lib/c.py b.py"), "b.py"),
+        (("python a.py", "cp a.py b.py && cp a.py old/b.py"), "old/b.py"),
+        (("python a.py", "touch c.py"), "c.py"),  # an older file
+        # The copy is made of c.py in the folder that every command starts in.
+        *(
+            (("cd lib && echo > c.py", "python lib/c.py", copy), "b.py")
+            for copy in (
+                "(cd lib && ls) && cp c.py b.py",
+                "cp c.py b.py && cd lib",
+                "cd lib | cat && cp c.py b.py",
+                "cd lib || true && cp c.py b.py",
+            )
+        ),
+        (("python a.py", 'cd "$X" && cp a.py old/a.py'), "old/a.py"),
+        # What moved has its new path, whether it was run or not.
+        (("mv a.py old/a.py",), "old/a.py"),
+        (("mv a.py old/a.py", "mv old/a.py old/b.py"), "old/b.py"),
+    ],
+)
+def test_a_script_is_known_by_its_whole_path(commands: tuple[str, ...], runs: str) -> None:
+    assert _seen(*commands).unrun_target() == runs
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ("python a.py", "cd /w && cp a.py b.py"),
+        ("python a.py", 'cd "$X" && touch a.py'),
+        ("python a.py", "cd lib && cp ../a.py b.py", "cd lib && mv b.py c.py"),
+        ("python a.py", "echo > b.py", "python b.py | tail -1", "cp a.py b.py", "mv b.py c.py"),
+    ],
+)
+def test_a_copy_is_found_again_by_its_whole_path(commands: tuple[str, ...]) -> None:
+    assert not _seen(*commands).needs_verification()
+
+
+def test_a_script_that_moved_to_a_folder_has_left_its_old_path() -> None:
+    assert _seen("mv a.py old/a.py").written_paths == ["old/a.py"]
+    assert _seen("mv a.py old/a.py || true").written_paths == ["/w/a.py", "old/a.py"]
+
+
+def test_the_question_names_the_copy_that_may_not_have_been_made() -> None:
+    assert "names it was `cp -n a.py b.py`" in _seen("python a.py", "cp -n a.py b.py").nudge()
+
+
+def test_a_path_that_starts_elsewhere_is_another_file() -> None:
+    cursor = _seen("echo > c.py", "python c.py", "cp other/c.py b.py")
+    assert cursor.unrun_target() == "b.py"
+
+
+def test_the_copy_of_a_script_that_failed_has_failed() -> None:
+    cursor = _seen()
+    failed = ToolResultBlock(tool_use_id="b", output="", is_error=True, data={"exit_code": 1})
+    cursor.observe([_bash("python a.py")], [failed])
+    ended = ToolResultBlock(tool_use_id="b", output="", data={"exit_code": 0})
+    for command in ("mv a.py b.py", "mypy b.py"):
+        cursor.observe([_bash(command)], [ended])
+    assert "worked: yes" not in cursor.nudge()  # the model's word is not enough
+    cursor.take_answer("b.py worked: yes, mypy says so")
+    assert cursor.needs_verification()
+
+
+def test_the_copy_of_a_server_that_runs_holds_nothing_back() -> None:
+    cursor = RecipeCursor(enabled=True, background_run=lambda _: ("running", None, ""))
+    ended = ToolResultBlock(tool_use_id="b", output="", data={"exit_code": 0})
+    started = ToolResultBlock(tool_use_id="b", output="", data={"background": True, "task_id": "1"})
+    cursor.observe([_bash("echo > a.py")], [ended])
+    cursor.observe([_bash("python a.py", run_in_background=True)], [started])
+    cursor.observe([_bash("cp a.py b.py")], [ended])
+    assert not cursor.needs_verification()
+
+
+def test_a_script_that_was_copied_is_still_there() -> None:
+    for command in ("cp a.py b.py", "mv a.py b.py || true"):
+        assert _seen(command).written_paths == ["/w/a.py", "b.py"]
+
+
+def test_a_file_that_takes_the_name_of_a_moved_one_gets_its_run() -> None:
+    assert _seen("python a.py", "mv a.py b.py && cp c.py a.py").unrun_target() == "a.py"
+
+
+def test_a_script_that_was_moved_is_gone() -> None:
+    cursor = _seen("mv a.py b.py")
+    assert cursor.unrun_target() == "b.py"
+    assert cursor.written_paths == ["b.py"]
+    ran = ToolResultBlock(tool_use_id="b", output="", data={"exit_code": 0})
+    cursor.observe([_bash("python b.py")], [ran])
+    assert not cursor.needs_verification()
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        'export PATH="$PWD/tools:$PATH"; pyx core.py',
+        "PATH=$PWD/tools:$PATH\npyx core.py",
+        ". ./activate && pyx core.py",
+        "source ./activate; pyx core.py",
+        "cd . && . ./activate\npyx core.py",
+        'eval "$(cat activate)"; pyx core.py',
+        "if true; then . ./activate; fi; pyx core.py",
+    ],
+)
+def test_a_program_that_only_the_command_finds_has_run_the_script(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    """The script fails, and says and ends as if the shell had not found its program."""
+    (tmp_path / "tools").mkdir()
+    program = tmp_path / "tools" / "pyx"
+    program.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8", newline="\n")
+    program.chmod(program.stat().st_mode | stat.S_IXUSR)
+    (tmp_path / "activate").write_text('PATH="$PWD/tools:$PATH"\n', encoding="utf-8", newline="\n")
+    text = (
+        "import sys\nopen('core.log', 'a').write('x\\n')\n"
+        "print('bash: line 1: pyx: command not found', file=sys.stderr)\nraise SystemExit(127)\n"
+    )
+    write = ToolCall(id="w", name="Write", arguments={"file_path": "core.py", "content": text})
+    assert _turn(tmp_path, streaming, write, _bash(command))[0] == "recipe_stalled"
+    assert _marks(tmp_path, "core") == 1
+
+
+@pytest.mark.parametrize("front", ["ls .; ", "cd . && ", "X_PATH=1; ", "find . -name x; "])
+def test_what_does_not_change_the_search_leaves_the_proof(front: str) -> None:
+    cursor = _seen()
+    said = "bash: line 1: nosuch: command not found"
+    failed = ToolResultBlock(tool_use_id="b", output=said, is_error=True, data={"exit_code": 127})
+    cursor.observe([_bash(f"{front}nosuch a.py")], [failed])
+    assert cursor.unrun_target() == "/w/a.py"
