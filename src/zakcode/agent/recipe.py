@@ -549,7 +549,7 @@ def _may_have_run(command: str, targets: set[str]) -> set[str]:
     for line in (line for text in texts for line in _statements(text)):
         for match in _FILLS.finditer(line):
             held.setdefault(f"${match[1] or match[3]}", set()).update(
-                _names([match[2] or match[4]])
+                _names([match[2] or match[4] or ""])  # `for f in ; do` holds nothing
             )
 
     @cache  # each command of a loop reads the same text
