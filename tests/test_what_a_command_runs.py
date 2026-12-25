@@ -398,6 +398,12 @@ def test_a_command_runs_where_each_cd_before_it_leads(line: str, folders: list[s
     assert [step.folder for step in steps(line) if step.words == ["t"]] == folders
 
 
+def test_a_cd_leads_out_of_the_folder_that_a_command_starts_in(tmp_path: Path) -> None:
+    found = steps("t; cd ../b && t; cd c && t; cd ../.. && t", str(tmp_path / "a"))
+    folders = [Path(step.folder or "") for step in found if step.words == ["t"]]
+    assert folders == [tmp_path / "a", tmp_path / "b", tmp_path / "b" / "c", tmp_path]
+
+
 @pytest.mark.parametrize(
     ("line", "folders"),
     [
