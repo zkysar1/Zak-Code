@@ -37,8 +37,8 @@ Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before making structural cha
 ## Conventions
 
 - **Python 3.11+**, `src/` layout, package name `zakcode`.
-- **Env / deps:** [`uv`](https://docs.astral.sh/uv/). `uv sync --extra dev` to set up. Run
-  tools via `uv run …`.
+- **Env / deps:** [`uv`](https://docs.astral.sh/uv/). `uv sync --extra dev --extra server` to set
+  up. Run tools via `uv run …`.
 - **Tests:** New behavior ships with tests. Prefer **deterministic, offline** behavior tests
   (scripted providers + the `evals/` probe suite, no API) — see
   [`docs/TESTING.md`](docs/TESTING.md) for the two-tier (fast control-flow vs real-model

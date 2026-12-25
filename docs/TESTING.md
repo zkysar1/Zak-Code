@@ -7,7 +7,7 @@ default** — it is where almost all iteration should happen.
 | --- | --- | --- |
 | Where | `tests/` (`pytest`) + `src/zakcode/evals/` probes | `bench/` |
 | Model | **scripted, in-memory** (no network) | a **real** provider/model (costs money) |
-| Speed | the whole suite runs in ~45s | minutes per task; non-deterministic |
+| Speed | the whole suite runs in about 4 minutes on four CPUs | minutes per task; non-deterministic |
 | Determinism | total — same input, same result | none — same prompt varies run to run |
 | Catches | **control-flow** regressions (does the loop route / gate / recover / stop correctly?) | **output-quality** regressions (did the model actually solve the task well?) |
 | Runs in CI | yes, on every push | no (opt-in, key-gated — see `#6` / `docs/ROADMAP.md`) |
@@ -55,6 +55,22 @@ async def _probe_doom_loop_recovery(workspace: str) -> str:
 
 To add a probe: write the `async def _probe_*` function, then register an `EvalCase` in
 `build_default_suite` and a one-line `test_probe_*` in `tests/test_evals_probes.py`.
+
+### Test files run side by side
+
+CI and `uv run poe check` run the suite in eight workers, a whole file to each (ADR-0466). The tests
+of one file run in order in one process, so they may share things. Two files may not:
+
+- **A port.** Bind port 0 and read which one you got.
+- **A file outside `tmp_path`**, such as a fixed name in the system's temp folder.
+- **An order.** Another file's tests may run before yours, after them, or not at all in your process.
+
+The workers share the CPUs, so a step can take ten times as long as it does alone. Wait for the thing the
+test needs, not for a pause that was long enough on a quiet machine.
+
+`uv run pytest tests/test_loop.py` runs one file in one process, which is quicker for a single file
+and what `--pdb` and `-s` need. A test that hangs fails after 120 s and ends the run; the log has the
+stack of every thread from 20 s before that.
 
 ## Tier 2: the real-model bench
 
