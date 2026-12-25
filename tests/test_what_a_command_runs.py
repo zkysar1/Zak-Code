@@ -1808,20 +1808,22 @@ def test_a_line_in_a_document_writes_no_script() -> None:
 class _Model(Provider):
     """Makes one call per answer, then only says that it is done."""
 
-    def __init__(self, *calls: ToolCall, word: str) -> None:
+    def __init__(self, *calls: ToolCall) -> None:
         self._calls = list(calls)
-        self._word = word
         self.answers = 0
 
     async def acomplete(self, messages: list[Message], **_: Any) -> LLMResult:
         self.answers += 1
         if not self._calls:
-            return LLMResult(text=self._word)
+            return LLMResult(text="Everything works.")
         call = self._calls.pop(0)
         if call.name == "TaskOutput":  # about the command that was started last
             (last,) = (b for b in messages[-1].blocks if isinstance(b, ToolResultBlock))
             arguments = {**call.arguments, "task_id": (last.data or {})["task_id"]}
             call = call.model_copy(update={"arguments": arguments})
+        if call.name == "says":  # no call, but its word from here on
+            self._calls.append(call)
+            return LLMResult(text=call.arguments["word"])
         return LLMResult(tool_calls=[call])
 
     def count_tokens(self, messages: list[Message], *, system: str | None = None) -> int:
@@ -1831,11 +1833,9 @@ class _Model(Provider):
         return Capabilities(supports_tools=True, context_window=8192)
 
 
-def _turn(
-    root: Path, streaming: bool, *calls: ToolCall, word: str = "Everything works."
-) -> tuple[str, int]:
+def _turn(root: Path, streaming: bool, *calls: ToolCall) -> tuple[str, int]:
     """Why a turn that makes these calls ended, and how often the model answered."""
-    model = _Model(*calls, word=word)
+    model = _Model(*calls)
     loop = AgentLoop(
         model,
         default_registry(),
@@ -1872,6 +1872,10 @@ def _project(root: Path, *, good: bool, says: str = "", runner: str = "pytest") 
 
 def _bash(command: str, **arguments: Any) -> ToolCall:
     return ToolCall(id="b", name="Bash", arguments={"command": command, **arguments})
+
+
+def _says(word: str) -> ToolCall:
+    return ToolCall(id="s", name="says", arguments={"word": word})
 
 
 def _marks(root: Path, name: str) -> int:
@@ -2178,7 +2182,7 @@ def test_a_script_whose_exit_status_was_printed_is_not_asked_about_if_it_is_0(
     write = _project(tmp_path, good=good)
     line = command.replace("{}", f'"{sys.executable}" core.py')
     runs = [_bash(line, run_in_background=True), ITS_END] if behind else [_bash(line)]
-    stop, answers = _turn(tmp_path, streaming, write, *runs, word="core.py worked: yes, I saw it.")
+    stop, answers = _turn(tmp_path, streaming, write, *runs, _says("core.py worked: yes, I saw it"))
     if good:
         assert (stop, answers) == ("completed", 2 + len(runs))
     else:
@@ -2196,7 +2200,7 @@ def test_the_word_of_the_model_settles_a_command_that_ended_in_the_background(
     write = _project(tmp_path, good=True)
     start = _bash(command.replace("{}", f'"{sys.executable}" core.py'), run_in_background=True)
     word = "core.py worked: yes, core.log has its line."
-    assert _turn(tmp_path, streaming, write, start, ITS_END, word=word) == ("completed", 5)
+    assert _turn(tmp_path, streaming, write, start, ITS_END, _says(word)) == ("completed", 5)
     assert _marks(tmp_path, "core") == 1
 
 
