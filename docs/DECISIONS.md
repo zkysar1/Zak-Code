@@ -30119,6 +30119,27 @@ with every way its commands can end, and 87 commands around a real script. What 
 captured from them. Whole turns run on both turn paths, with real files. 124 of those 226 turns end
 otherwise on the gate before this change.
 
+Amended 2026-12-25: what the output tells where a command hides how its script ended.
+- `python3 a.py; echo "rc=$?"`. The model was asked about it, as behind any `;`. But the number is what the
+  script ended with. With 0 the run is proven (`Step.told`, `_status`). With any other the script has failed,
+  and the model's word cannot settle it. This holds for an `echo` that ends the line, and for what stands
+  right in front of it. It does not hold in `bash -c "python3 a.py; echo $?"`: there the shell around it fills
+  in the number before the script runs.
+- An uncaught error at the end of the output, behind `| tail -5`, `| head -5`, `| cat` or `|| true`: a
+  traceback, whole or cut off, the one line that `| tail -1` leaves of it, or the line that Node ends with.
+  The run counted, as before this record, and the turn ended `completed`. It does not count any more
+  (`_uncaught`), and the model is asked. If a whole traceback names the script, the script has failed. Only
+  what comes last says so. A script that prints an error which it caught, and goes on, counts as before.
+- A command in the background that hid how its script ended, `python3 a.py; echo finished`. Once it had ended,
+  the question still said that it was in the background, and so it took no answer. The turn could only end
+  `recipe_stalled`, or run the script a second time. Now the question says how the command ended, and the
+  model's word settles the script.
+
+A script that fails without a word behind `| tail` or `|| true` still counts. A script that works, and ends
+with the text of an uncaught error, is asked about. Of 1,076 commands around a script that works, 537 counted
+before and 543 do now. A printed status is held against bash as well: 120 more random lines, each with every way
+its commands can end.
+
 ## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
 
 Status: accepted. 2026-12-23. Amends ADR-0446 (what an ending whose window closed reaches), follows ADR-0336
