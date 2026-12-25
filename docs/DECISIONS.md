@@ -30230,7 +30230,7 @@ and the repair of scripts whose failure went unseen before.
 What it costs. One read of each written script after each answer. A file over 5 MB is not read. A question
 where a run was in doubt and used to count. No question any more where a script is gone and nobody could see
 how its run ended: a probe that fails without a word in `python probe.py; rm probe.py` leaves the turn
-`completed`. More first runs by the harness, 1,072 in the 1,000 turns instead of 839, all of texts that had
+`completed`. More first runs by the harness, 1,071 in the 1,000 turns instead of 839, all of texts that had
 never run. Scripts that start scripts are read five deep, and they, the functions of a line and the texts that
 it prints add up to 2,000 commands each: where each starts the next one twice, there is no end. Behind that,
 the model is asked.
