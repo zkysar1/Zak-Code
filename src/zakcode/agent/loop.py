@@ -10348,6 +10348,7 @@ class AgentLoop:
             # the whole suite. Read on demand, only when a scoped green run is recorded.
             test_file_census=lambda: workspace_test_files(self.workspace_root),
             background_run=self._background_run,
+            folder=self.workspace_root,
         )
         # Project-verifier gate (R1): inert unless a verify command is configured; arms only when
         # this turn actually changes code, then requires the project's checks to pass before
@@ -12193,6 +12194,7 @@ class AgentLoop:
                 # the whole suite. Read on demand, only when a scoped green run is recorded.
                 test_file_census=lambda: workspace_test_files(self.workspace_root),
                 background_run=self._background_run,
+                folder=self.workspace_root,
             )
             # Project-verifier gate (R1): inert unless a verify command is configured; arms only
             # when this turn actually changes code, then requires the project's checks to pass

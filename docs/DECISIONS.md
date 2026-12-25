@@ -29630,8 +29630,10 @@ Amended 2026-12-24, third: a new name is no new text, and a program may be where
 - `mv`, `cp` and `touch` counted as a write. So a script that had run was run again by the harness under
   its new name, or after a `touch`. What is known about a script now goes with its text (`_copies`,
   `_take_over`): that it ran, that a run proved it, that it failed. With `mv` the old name is gone. This
-  holds only if the source is a script of this turn. If the command also writes one of the two files,
-  under any spelling of its path, the copy is a new text and gets its own run.
+  holds only if the source is a script of this turn, by its whole path (`_knows`), and neither of the two
+  names stands for another file that the turn wrote: `cp draft/a.py a.py` brings a new text if the turn
+  wrote both. If the command also writes one of the two files, under any spelling of its path, that is a
+  new text too. A new text gets its own run. A script that moves to another folder is run there.
 - A copy counts as proven only while its text is known to be the one that ran (`_is_changed`). Once a
   command names either file and is not known to leave files as they are (`cat`, `git add`, `mypy`), that
   is in doubt: `perl -pi`, `python -c "open('b.py', 'w')…"`, a formatter, `sed -i … *.py`, in the same
@@ -29675,7 +29677,7 @@ What it costs. A script that acts on its own name or folder is not run under the
 left as it was.
 
 Not done. A program that changes a copy without naming it (`black .`, `python fix_all.py`) is not seen, and
-two scripts with one name in two folders are one to this gate, as before. What a file held before the
+two scripts with one name in two folders are one to this gate, as before: a run of either counts for both. What a file held before the
 command is not read, so the runs of the second table are not seen. The
 harness runs such a script once, where one that fails used to be run three times.
 

@@ -2303,7 +2303,7 @@ def test_a_text_that_has_not_run_still_gets_its_run(
 
 def _seen(*commands: str) -> RecipeCursor:
     """What the gate knows after ``a.py`` was written in ``/w`` and these commands ended well."""
-    cursor = RecipeCursor(enabled=True)
+    cursor = RecipeCursor(enabled=True, folder="/w")
     write = ToolCall(id="w", name="Write", arguments={"file_path": "/w/a.py", "content": ""})
     done = ToolResultBlock(tool_use_id="w", output="", data={"path": "/w/a.py"})
     cursor.observe([write], [done])
@@ -2464,7 +2464,6 @@ def test_a_copy_is_asked_about_after_a_command_that_failed_too(command: str) -> 
         ("perl -pi -e s/x/y/ a.py", "python a.py", "cp a.py b.py"),
         ("cat > a.py <<E\nx\nE\npython a.py", "cp a.py b.py"),
         ("rm -f b.py; cp a.py b.py",),
-        ("cp a.py b.py && cp a.py old/b.py",),
         ("cp -pv a.py b.py",),
         ("cp --preserve=all a.py b.py",),
         ("mv -f a.py b.py",),
@@ -2525,6 +2524,101 @@ def test_the_word_of_the_model_goes_with_the_text() -> None:
 
 def test_the_last_copy_to_a_file_tells_its_text() -> None:
     assert _seen("python a.py", "cp a.py b.py && cp c.py ./b.py").unrun_target() == "./b.py"
+
+
+def _wrote(name: str, good: bool = True) -> str:
+    """A command that writes a script, which notes in one log for all that it ran."""
+    text = f"open('core.log', 'a').write('{name}\\n')\nraise SystemExit({0 if good else 3})"
+    return f"mkdir -p draft lib && cat > {name} <<'E'\n{text}\nE"
+
+
+@BOTH
+@pytest.mark.parametrize("way", ["cp", "mv"])
+@pytest.mark.parametrize("first", [True, False])
+def test_a_file_of_the_same_name_brings_another_text(
+    way: str, first: bool, streaming: bool, tmp_path: Path
+) -> None:
+    drafts = (_wrote("draft/core.py", good=False),)
+    commands = (*drafts[: not first], _RUN, *drafts[:first], f"{way} draft/core.py core.py")
+    assert _played(tmp_path, streaming, True, commands) == ("recipe_stalled", 2)
+
+
+@BOTH
+@pytest.mark.parametrize("good", [True, False])
+def test_a_script_that_moves_to_a_folder_gets_its_first_run_there(
+    good: bool, streaming: bool, tmp_path: Path
+) -> None:
+    end = "completed" if good else "recipe_stalled"
+    assert _played(tmp_path, streaming, good, ("mkdir pkg && mv core.py pkg/core.py",)) == (end, 1)
+
+
+@BOTH
+def test_a_script_that_ran_is_not_run_again_in_another_folder(
+    streaming: bool, tmp_path: Path
+) -> None:
+    commands = (_RUN, "mkdir pkg && mv core.py pkg/core.py", "cd pkg && mv core.py b.py")
+    assert _played(tmp_path, streaming, True, commands) == ("completed", 1)
+
+
+@BOTH
+def test_a_file_of_the_folder_is_not_the_script_of_that_name(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "b.py").write_text(_BAD, encoding="utf-8")
+    commands = (_wrote("lib/b.py"), "{python} lib/b.py", _RUN, "cp b.py c.py")
+    assert _played(tmp_path, streaming, True, commands) == ("recipe_stalled", 2)
+
+
+@pytest.mark.parametrize(
+    ("commands", "runs"),
+    [
+        # Where one name stands for two files, a copy is a new text.
+        (("echo > lib/a.py", "python a.py", "cp a.py b.py"), "b.py"),
+        (("echo > lib/b.py", "python lib/b.py", "python a.py", "cp a.py b.py"), "b.py"),
+        (("cd lib && echo > c.py", "python lib/c.py", "cp c.py b.py"), "b.py"),
+        (("(cd lib && echo > c.py)", "python lib/c.py", "cp lib/c.py b.py"), "b.py"),
+        (("python a.py", "cp a.py b.py && cp a.py old/b.py"), "old/b.py"),
+        (("python a.py", "touch c.py"), "c.py"),  # an older file
+        # The copy is made of c.py in the folder that every command starts in.
+        *(
+            (("cd lib && echo > c.py", "python lib/c.py", copy), "b.py")
+            for copy in (
+                "(cd lib && ls) && cp c.py b.py",
+                "cp c.py b.py && cd lib",
+                "cd lib | cat && cp c.py b.py",
+                "cd lib || true && cp c.py b.py",
+            )
+        ),
+        (("python a.py", 'cd "$X" && cp a.py old/a.py'), "old/a.py"),
+        # What moved has its new path, whether it was run or not.
+        (("mv a.py old/a.py",), "old/a.py"),
+        (("mv a.py old/a.py", "mv old/a.py old/b.py"), "old/b.py"),
+    ],
+)
+def test_a_script_is_known_by_its_whole_path(commands: tuple[str, ...], runs: str) -> None:
+    assert _seen(*commands).unrun_target() == runs
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ("python a.py", "cd /w && cp a.py b.py"),
+        ("python a.py", 'cd "$X" && touch a.py'),
+        ("python a.py", "cd lib && cp ../a.py b.py", "cd lib && mv b.py c.py"),
+        ("python a.py", "echo > b.py", "python b.py | tail -1", "cp a.py b.py", "mv b.py c.py"),
+    ],
+)
+def test_a_copy_is_found_again_by_its_whole_path(commands: tuple[str, ...]) -> None:
+    assert not _seen(*commands).needs_verification()
+
+
+def test_a_script_that_moved_to_a_folder_has_left_its_old_path() -> None:
+    assert _seen("mv a.py old/a.py").written_paths == ["old/a.py"]
+    assert _seen("mv a.py old/a.py || true").written_paths == ["/w/a.py", "old/a.py"]
+
+
+def test_the_question_names_the_copy_that_may_not_have_been_made() -> None:
+    assert "names it was `cp -n a.py b.py`" in _seen("python a.py", "cp -n a.py b.py").nudge()
 
 
 def test_a_path_that_starts_elsewhere_is_another_file() -> None:

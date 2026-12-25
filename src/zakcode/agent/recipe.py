@@ -1447,6 +1447,7 @@ class _Copy(NamedTuple):
     the other one is gone. ``touch a.py`` leaves ``a.py`` the text it has."""
 
     source: str
+    target: str
     moved: bool
     #: Whether that has happened when the command ended without an error.
     proven: bool
@@ -1454,28 +1455,40 @@ class _Copy(NamedTuple):
     placed: bool
 
 
+def _starts_in(command: str) -> str | None:
+    """The folder that the relative paths of a command start in, from the one that every command
+    starts in: ``src`` for ``cd src && cp a.py b.py``. None where that is not plain to see."""
+    found = steps(command)
+    moves = [step for step in found if _program(step.words[0]) in ("cd", "popd", "pushd")]
+    if not moves:
+        return ""
+    first, given = moves[0], moves[0].words[1:]
+    plain = (
+        moves == found[:1] and first.proven and not first.into and _program(first.words[0]) == "cd"
+    )
+    if not plain or len(given) != 1 or given[0].startswith("-") or "(" in without_texts(command):
+        return None
+    return given[0] if set("$`~").isdisjoint(given[0]) else None
+
+
 def _copies(command: str, written: list[str]) -> dict[str, _Copy]:
     """Those of the ``written`` paths (:func:`_shell_write_targets`) that only get the text of one
     other file, which the command does not write itself."""
     found: dict[str, _Copy] = {}
-    folder, known = "", True
+    folder = _starts_in(command)
+    placed = folder is not None
     for step in steps(command):
         program = _program(step.words[0])
-        given = [word for word in step.words[1:] if not word.startswith("-")]
-        if program in ("cd", "pushd"):
-            known = known and len(given) == 1 and set("$`~").isdisjoint(given[0])
-            folder = posixpath.join(folder, *given) if known else ""
-        elif program == "touch":
-            found |= {
-                path: _Copy(posixpath.join(folder, path), False, step.proven, known)
-                for path in given
-            }
+        given = [posixpath.join(folder or "", w) for w in step.words[1:] if not w.startswith("-")]
+        names = [word for word in step.words[1:] if not word.startswith("-")]
+        if program == "touch":
+            for name, path in zip(names, given, strict=True):
+                found[name] = _Copy(path, path, False, step.proven, placed)
         elif program in ("cp", "mv") and len(given) == 2:
-            source = posixpath.join(folder, given[0])
             for path, copy in found.items():  # `mv b.py a.py && cp c.py b.py`: b.py is there again
-                if _basename_any(copy.source) == _basename_any(given[1]):
+                if _basename_any(copy.source) == _basename_any(names[1]):
                     found[path] = copy._replace(moved=False)
-            found[given[1]] = _Copy(source, program == "mv", step.proven, known)
+            found[names[1]] = _Copy(*given, program == "mv", step.proven, placed)
     once = {path for path in found if written.count(path) == 1}
     changed = {_basename_any(path) for path in written if path not in once}
     return {
@@ -1570,14 +1583,6 @@ def _is_changed(command: str, base: str, before: bool, *, well: bool) -> bool:
                     changed = not (well and step.proven)
         changed = changed or base in fills
     return changed or _mentions(command, base) > named
-
-
-def _same_file(one: str, other: str) -> bool:
-    """Whether two paths can name one file, where a relative one may start in any folder."""
-    one, other = (posixpath.normpath(path.replace("\\", "/")) for path in (one, other))
-    longer, shorter = sorted((one, other), key=len, reverse=True)
-    rooted = longer.startswith("/") or longer[1:2] == ":"
-    return one == other or (rooted and longer.endswith(f"/{shorter}"))
 
 
 def _is_runnable_target(path: str) -> bool:
@@ -1782,8 +1787,12 @@ class RecipeCursor:
         acceptance: str | None = None,
         test_file_census: Callable[[], Collection[str] | None] | None = None,
         background_run: Callable[[str], tuple[str, int | None, str] | None] | None = None,
+        folder: str | os.PathLike[str] = "",
     ) -> None:
         self.enabled = enabled
+        self._folder = folder  # that each command starts in
+        #: The files that the turn wrote, each by its whole path. The rest here goes by names alone.
+        self._places: set[str] = set()
         self.attempt_cap = max(0, attempt_cap)
         self.acceptance = acceptance  # required substring in the run output, or None
         #: ADR-0141 (amended 2026-09-26): the test files the workspace holds, read on demand —
@@ -1899,6 +1908,7 @@ class RecipeCursor:
                     base = os.path.basename(path)
                     self._targets.add(base)
                     self._abs_targets.append(path)
+                    self._places.add(self._place(path))
                     self._forget_runs(base)  # a fresh write must be re-verified
                     # ...and it invalidates a prior green test run: the new/edited code has
                     # not been exercised by the suite yet, so re-require verification.
@@ -1931,14 +1941,23 @@ class RecipeCursor:
                         continue
                     base = os.path.basename(written)
                     copy = copies.get(written)
-                    if copy and any(_same_file(copy.source, path) for path in self.written_paths):
+                    if copy and self._knows(copy):
+                        if copy.moved and copy.proven:
+                            self._places.discard(self._place(copy.source))
                         if _basename_any(copy.source) == base:
                             self._as_a_copy.add(base)
                             kept.add(base)
+                            if copy.moved:
+                                self._leave(base, copy)
+                                self._abs_targets.append(written)
+                                self._places.add(self._place(copy.target))
                             continue  # `touch a.py`, `cp a.py old/a.py`: the text is known
                         copied[base] = copy
                     else:
                         copied.pop(base, None)
+                    start = _starts_in(command)
+                    at = None if start is None else posixpath.join(start, written)
+                    self._places.add(f"?/{written}" if at is None else self._place(at))
                     self.wrote_runnable = True
                     self._targets.add(base)
                     self._abs_targets.append(written)
@@ -1968,9 +1987,28 @@ class RecipeCursor:
                     self._credit(command, executed, output, cut=cut)
                 self._verified -= kept & self._unseen
                 for base, copy in copied.items():
-                    self._take_over(base, copy)
+                    self._take_over(base, copy, command)
 
-    def _take_over(self, base: str, copy: _Copy) -> None:
+    def _place(self, path: str) -> str:
+        """The whole path of a file, whose folder may be a link."""
+        folder, name = os.path.split(os.path.normpath(os.path.join(self._folder, path)))
+        return os.path.join(os.path.realpath(folder), name)
+
+    def _knows(self, copy: _Copy) -> bool:
+        """Whether a copy has the text of a script of this turn, as far as the command is plain, and
+        its two names stand for no other script of the turn. If not, it is a new text."""
+        old, new = _basename_any(copy.source), _basename_any(copy.target)
+        source, target = self._place(copy.source), self._place(copy.target)
+        named = {path for path in self._places if _basename_any(path) in (old, new)}
+        plain = copy.placed or old != new or source == target  # in doubt the model is asked
+        return plain and source in named and named <= {source, *([target] if old != new else [])}
+
+    def _leave(self, old: str, copy: _Copy) -> None:
+        """Forget the path that a file was moved away from."""
+        if copy.moved and copy.proven:
+            self._abs_targets = [p for p in self._abs_targets if os.path.basename(p) != old]
+
+    def _take_over(self, base: str, copy: _Copy, command: str) -> None:
         """A script was copied or moved to ``base``: its text is not new, so what is known about it
         still holds. A script that ran under its old name is not run again under the new one."""
         old = _basename_any(copy.source)
@@ -1979,7 +2017,8 @@ class RecipeCursor:
             self._verified.add(base)
             self._as_a_copy.add(base)
         if old in self._ran:
-            self._ran[base] = self._ran[old]
+            ran, stands = self._ran[old]
+            self._ran[base] = (ran if sure and copy.proven else " ".join(command.split()), stands)
         if old in self._failed:
             self._failed.add(base)
         for task_id, (command, executed, first) in self._background.items():
@@ -1987,7 +2026,7 @@ class RecipeCursor:
                 self._background[task_id] = (command, executed | {base}, first)
         if copy.moved and copy.proven:  # there is no such file any more
             self._targets.discard(old)
-            self._abs_targets = [p for p in self._abs_targets if os.path.basename(p) != old]
+            self._leave(old, copy)
 
     def _note_changes(self, command: str, *, well: bool) -> None:
         """Note which scripts hold another text than the one that ran, or may, behind a command."""
@@ -2068,6 +2107,7 @@ class RecipeCursor:
         self._counted_before.discard(base)
         self._suite_counted_before = set()
         self._verified.discard(base)
+        self._unseen.discard(base)
         self._ran.pop(base, None)
         self._asked.discard(base)
         self._failed.discard(base)
