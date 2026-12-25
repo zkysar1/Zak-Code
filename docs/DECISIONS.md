@@ -11343,6 +11343,17 @@ them.
 **Amended 2026-12-23 (ADR-0459).** Point 4 reports a task only if the model has not yet read how it
 ended in a `TaskOutput` or `TaskStop` result.
 
+**Amended 2026-12-25 (a command that ends while its status is read is not lost).** `task_status`
+looked for the exit code first and for the process second. A command that ended between these two
+looks had no code yet, and then no process any more. So it read `lost`, although its code stood in
+the file by then. The door reported that for good, and the harness ran a project check that had passed
+in the background a second time. It is rare: of 400 short commands whose status was asked for without a
+pause 42 read `lost`, and none of 3,000 with the 0.2 s that a `TaskOutput` leaves between two looks. One
+run of the whole test suite met it. When the process is gone, `task_status` now reads the file once more.
+Tests: `test_a_task_that_ends_while_its_status_is_read_is_not_lost` in `tests/test_background_bash.py`,
+and the whole turn `test_a_check_that_ends_while_its_status_is_read_is_not_run_again` in
+`tests/test_project_check_evidence.py`.
+
 **Amended 2026-12-24 (on Windows a command arrives in one piece).** Point 3's wrapper gets the command
 as an argument. On Windows a child gets one string and splits it itself. Python puts quotes around an
 argument only if it holds a space or a tab, and Git Bash also splits at a line end. So a command of
@@ -20652,6 +20663,24 @@ fails if Windows lets the rename through. Two sabotages were each run green, red
 `os.replace` put back turned the first test red with `PermissionError`; the helper's retry disabled turned it red together
 with `test_atomic_write.py`'s retried-to-success and 50-attempt cases, so both writers rename through the one helper. The
 Windows test runs only on CI's `windows-latest` cell and was not run against a sabotage. `uv run poe check` green.
+
+**Amended (2026-12-25): a read waits as well.** Windows refuses the other direction too. In the moment a chat's file is
+being replaced it doesn't open, and the refusal is the same `PermissionError`. Seen twice in a row on CI's `windows-latest`
+cell: `GET /sessions/{id}/transcript` answered 500 as a turn's end was being saved, and another test of
+`test_reply_so_far.py` failed each time. By the code, `POST /chat` answers the same, the chat lists leave the chat out of
+that answer, and a turn whose reader has gone takes the refusal for "somebody else has this chat".
+
+* `atomic_write.read_text_retrying(path)` is the same retry, with the same bound, around the read. `SessionStore.load` reads
+  through it, so everything that loads a chat takes it. POSIX is unchanged.
+* The cost: a chat that another program keeps shut for good on Windows is refused half a second later each time. The say
+  consumer, which opens a new chat for a waiting message after 30 s of beats that couldn't read the old one (ADR-0457), takes
+  about a minute for that.
+
+The proof. `tests/test_session_edge.py`: a load that is refused twice and then let through returns the chat; a refusal that
+stays is raised after 50 tries, or at once where nothing is retried (every platform, with a stand-in for `Path.read_text`);
+and one thread reads a chat while another saves it 200 times, which only on Windows meets refusals that are Windows' own.
+The tests went to CI alone first (`e9d313c`). There the `windows-latest` cell refused 9 of 282 such reads, and the first two
+failed on every cell.
 
 ## ADR-0327: the saved conversation hands over at a turn's own user line, Stop ends the turn the chat on screen runs, a POST /chat turn reaches the page, a gone chat is not asked for again, and idle buses go
 
@@ -30640,3 +30669,28 @@ Not done.
 
 The proof. `tests/test_what_a_task_runs.py` holds each rule against what the real runners printed, and plays
 whole turns with `poe` and `make` on both turn paths.
+
+## ADR-0468: a web search asks only the services it names
+
+Status: accepted. 2026-12-25.
+
+Context. The default `WebSearch` backend wraps `ddgs`, a metasearch library, and called it without
+naming a service. The library then picks among every engine it ships: in 9.14.4 those are Brave,
+DuckDuckGo, Google, Grokipedia, Mojeek, Startpage, Wikipedia, Yahoo and Yandex. A search should go
+only to services that are named.
+
+Decision. Every call names seven: DuckDuckGo, Google, Startpage, Brave, Yahoo, Mojeek and Wikipedia.
+The library still asks all of its engines when it knows none of the names it is given
+(`DDGS._get_engines`), so only names the installed release knows are passed, and when it knows none
+of them no search is made. The lowest release allowed is now 9.14.4, the one the tests run, and the
+backend refuses an older one: 9.0 sends every text search to Bing, 9.3 reads a comma-separated list
+as one unknown name and asks every engine, and releases up to 9.14.1 do that for any single unknown
+name. The development tools carry `ddgs` too, so the tests run the installed library with only its
+HTTP requests stubbed and check which domains a search reaches.
+
+Consequences. When a release drops or disables one of the seven, searches go to the rest, and the
+test that compares the names with the library's engines fails. 9.16.1 disables Google. The names
+say where the library sends a query: if one of those services answers with a redirect, the library's
+HTTP client follows it, with the address it came from as `Referer`, and `ddgs` offers no switch
+for that. One of the seven is a word the names test keeps out (#730), so the files that list the
+services may spell it.
