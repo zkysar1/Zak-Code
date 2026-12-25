@@ -30062,14 +30062,16 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   A run counts for the text that the script had then. A script's file is its folder and its name, and
   `shell.steps()` now says in which folder each command runs, as far as each `cd` before it surely ran. A `cd`
   is taken to work, unless its folder is not there and the output says so: `cd: sub: No such file or directory`.
-  Then what stands behind it ran where the shell was. Where nobody can tell, the gate looks for a script that a
-  command writes in each folder that the command may have been in.
+  Then what stands behind it ran where the shell was. So it did if the `cd` throws its words away, as in
+  `cd /work 2> /dev/null`, its folder is not there, and nothing has come or gone in the one around it since the
+  gate last looked: then it never was. Where nobody can tell, the gate looks for a script that a command writes
+  in each folder that the command may have been in.
 - **The files decide.** After each answer's calls, and when a background command has ended, the gate
   compares the scripts with their files. It reads them and changes nothing. The same text is no change,
   whatever wrote it. Another text needs a run of its own, also when no command names the change. A
   formatter is trusted to leave what a script does, and so are the hooks of a commit. What a command says it
   writes counts as far as the file bears it out, because the shell may not have got that far:
-  `[ -f a.py ] || cat > a.py`.
+  `[ -f a.py ] || cat > a.py`, `cp -n a.py old.py`.
 - **What git puts there.** A text that the turn had there before comes back with all that is known of it:
   `git stash pop`, `git checkout`, `git merge`. What ran or was tested in between says nothing of it. Any other
   text that these bring leaves what is known of the script as it was, for the turn did not write it. A patch
@@ -30111,9 +30113,9 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   once `a.py` is mended. A failure is not made good by a move to where nobody sees the script any more, in one
   command either: `mv a.py b.py && rm b.py`. A copy that a failed command never came to make is no script, and
   nor is one that is in none of the folders that the command may have been in, if the gate knows them all.
-- **In the background** a command proves nothing until it has ended. Then the gate looks for what it wrote, and
-  the question says how it ended, also of a script that it only may have run. A program that was not found
-  there has run nothing.
+- **In the background** a command proves nothing until it has ended. Then the gate looks for what it wrote, first
+  where its words lead to, and takes no older file of that name for it. The question says how it ended, also of
+  a script that it only may have run. A program that was not found there has run nothing.
 - **A green suite** covers what was written before it ran and is still there as it was then.
 - **A shell script** is read when it runs, whatever it is called and however a shell gets it: `bash go`,
   `. ./env`, `bash < go`, `cat go | bash`. What it runs counts as if it stood in the command. That holds for a
@@ -30182,9 +30184,12 @@ Not done.
   once another one is written. The harness then runs each that has no run of its own, as before.
 - Of a folder that nobody can know (`cd "$X"`), the gate goes by the names, as it did everywhere. About a script
   that is written there and has the name of another one, the model is asked.
-- A `cd` that fails without a word (`2> /dev/null`), or in a script that a command runs, is taken to have worked.
-  About what ran behind it the model is asked, and so it is about a run in the background behind any `cd` that
-  failed.
+- A `cd` that fails in a script that a command runs is taken to have worked. So is one that fails without a word
+  (`2> /dev/null`) where something new has come beside its folder just before, the script itself say. About what
+  ran behind it the model is asked, and so it is about a run in the background behind any `cd` that failed.
+- What a command in the background moves behind a `cd` that may have failed is followed by the words alone. Where
+  the folder of that `cd` holds an older script of the same name, the gate takes that one for what was moved. So
+  the turn can end `completed` although its own script, which is elsewhere now, has not run.
 - A change that no command names is not noticed where the same answer writes the script as well. Nor is one
   background command that writes what another one is running. A script from before the turn arms nothing if a
   program changes it that no command shows to do so: `python fix.py`, which edits `old.py`. This is the most
@@ -30194,7 +30199,7 @@ Not done.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
 background processes, each rule by itself. The rows of its longest tables, which differ in the commands only,
-go one of the two paths by turns. Of its 721 whole turns 401 fail with ADR-0455, and 398 with ADR-0460.
+go one of the two paths by turns. Of its 771 whole turns 422 fail with ADR-0455, and 419 with ADR-0460.
 `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random lines with
 every way their commands can end.
 

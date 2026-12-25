@@ -2507,13 +2507,16 @@ class RecipeCursor:
             return sum(name.search(line) is not None for line in lines)
 
         def failed(step: Step) -> bool:
-            """Whether the ``output`` says so. A ``cd`` led to a folder that is not there then."""
+            """Whether the ``output`` says so. A ``cd`` led to a folder that is not there then, and
+            if nobody hears what it says, to one that never was."""
             if (program := _program(step.words[0]).lower()) not in CDS:
                 return complaints(re.escape(program)) > 0
             to = folder_behind(step)
             place = None if to is None else self._at(to, "")
             if place is not None and os.path.isdir(place):
                 return False
+            if "/dev/null" in step.writes:
+                return over and place is not None and self._never_was(place)
             cds[name := _basename_any(place or step.words[-1])] += 1
             return place is not None and complaints("|".join(CDS), name) > 0
 
@@ -2667,6 +2670,15 @@ class RecipeCursor:
                     return been | {None}
         return been
 
+    def _never_was(self, place: str) -> bool:
+        """Whether the folder ``place``, which is not there, was not there for the last command
+        either: else the one around it would have changed since the gate last looked."""
+        while place != (around := os.path.dirname(place)):
+            if os.path.isdir(around):
+                return _when(around) < self._looked_at
+            place = around
+        return False
+
     def _written_in(
         self, folders: set[str | None], path: str, says: str | None, since: float
     ) -> str | None:
@@ -2684,9 +2696,10 @@ class RecipeCursor:
 
     def _find(self, sent: _Sent) -> None:
         """Look for what a command wrote that is over, where it is not in the folder that the words
-        led to: a ``cd`` may have failed. If it is nowhere, it never came to be written."""
+        led to: a ``cd`` may have failed, and what is there be older. If it is nowhere, it never
+        came to be written."""
         for script in sent.writes:
-            if script.text is None and self._digest(script.path) is None:
+            if script.text is None:
                 step = sent.steps[script.born - sent.began_at - 1]
                 folders = self._folders(sent.steps)
                 for path, source in _writes(step):
@@ -2694,10 +2707,13 @@ class RecipeCursor:
                     doubted = script.path == path and not self._may_be_in(step.folder)
                     if doubted or script.path == self._at(path, step.folder):
                         since = sent.looked_at if source is None else self._since
-                        there = self._written_in(folders, path, script.says, since)
+                        there = self._written_in({step.folder}, path, script.says, since)
+                        if there is None:
+                            there = self._written_in(folders, path, script.says, since)
                         places = [self._at(path, folder) for folder in folders]
                         nowhere = [p for p in places if p and self._digest(p) is None]
-                        if there is None and None not in folders and nowhere:
+                        gone = self._digest(script.path) is None
+                        if gone and there is None and None not in folders and nowhere:
                             script.path = min(nowhere)
                         else:
                             script.path = self._at(path, there) or script.path
@@ -2761,7 +2777,10 @@ class RecipeCursor:
                 )
                 self._scripts.append(self._lost[-1])
             return
-        if not before and self._was_there(place, now, says):
+        holds = says  # ...if the command got as far as that
+        if len(origin) == 1 and source != path:
+            holds = origin[0].text or origin[0].says
+        if not before and self._was_there(place, now, holds):
             return
         touched = before == origin and self._root is not None
         if before and (touched or same):
@@ -2774,6 +2793,7 @@ class RecipeCursor:
         ran = [step for script in origin for step in (*script.runs, *script.doubts)]
         if not over:
             new.was = next(iter(before), None)
+            new.says = holds
             new.doubts = ran
         elif len(origin) == 1 and self._root is not None:
             if not self._works_alike(origin[0].path, new.path):
@@ -2992,7 +3012,8 @@ class RecipeCursor:
 
     def _was_there(self, path: str | None, now: str | None, says: str | None) -> bool:
         """Whether a command never got as far as to write what it ``says``, for the file holds
-        another text and is older than the turn: ``[ -f a.py ] || cat > a.py <<E``."""
+        another text and is older than the turn: ``[ -f a.py ] || cat > a.py <<E``, or
+        ``cp -n b.py a.py``."""
         return now is not None and says not in (None, now) and not self._is_new(path)
 
     def _may_run(
