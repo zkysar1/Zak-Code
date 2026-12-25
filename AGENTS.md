@@ -12,4 +12,4 @@ The five non-negotiable rules, in brief:
 4. **Secrets** — never log/print/commit API keys.
 5. **Docs travel with code** — update `docs/` in the same change as behavior.
 
-Setup: `uv sync --extra dev`. Verify: `uv run ruff check . && uv run mypy && uv run pytest`.
+Setup: `uv sync --extra dev --extra server`. Verify: `uv run poe check`.
