@@ -593,7 +593,7 @@ RUNS_NOTHING = [
     "bash -nc ./a.sh",
     "bash -eo noexec -c ./a.sh",
     "bash /dev/null -c ./a.sh",
-    "bash -m --init-file x /dev/null ./a.sh",
+    "bash --init-file x -m /dev/null ./a.sh",
     "bash --rcfile x /dev/null ./a.sh",
     "command -v python3 a.py || true",
     "cat <<'E'\npython3 a.py\n./a.sh\nE",
