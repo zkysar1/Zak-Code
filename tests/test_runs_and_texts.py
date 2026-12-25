@@ -642,6 +642,297 @@ def test_what_runs_in_front_of_the_command_that_puts_it_back_was_the_other_text(
     assert turn.play(*calls) == ("completed", "oa")  # its first run, by the harness
 
 
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ["git stash && python a.py && git stash pop"],
+        ["git stash push -q; python a.py | tail -3; git stash pop -q"],
+        ["git stash -q; for f in a.py; do python $f; done; git -C . stash apply -q"],
+        ["git diff > x.diff; git apply -R x.diff && python a.py && git apply x.diff"],
+        [["git stash -q", "python a.py", "git stash pop -q"]],
+    ],
+)
+@pytest.mark.parametrize("works", [True, False])
+def test_what_runs_in_one_command_while_git_holds_the_turns_text_says_nothing_of_it(
+    turn: _Turn, commands: list[Any], works: bool
+) -> None:
+    """The file is as it was when the command is over, so only what git was told shows it."""
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    text = turn.good() if works else turn.quiet()
+    lines = [turn.sh(c) if isinstance(c, str) else [*map(turn.sh, c)] for c in commands]
+    ends = "completed" if works else "recipe_stalled"
+    assert turn.play(turn.write("a.py", text), *lines) == (ends, "oa")  # by the harness
+
+
+@one_way
+@pytest.mark.parametrize("joint", [" && ", "; "])
+@pytest.mark.parametrize("works", [True, False])
+@pytest.mark.parametrize("by", ["git", "hand"])
+def test_a_suite_that_runs_while_git_holds_a_test_says_nothing_of_it(
+    turn: _Turn, joint: str, works: bool, by: str
+) -> None:
+    turn.old("test_a.py", "def test_it():\n    pass\n")
+    turn.commit()
+    away, back = "git stash", "git stash pop"
+    if by == "hand":
+        away, back = "cp test_a.py x.txt; git checkout -q test_a.py", "cp x.txt test_a.py"
+    calls = (
+        turn.write("test_a.py", f"def test_it():\n    assert {works}\n"),
+        turn.sh(joint.join([away, SUITE, back])),
+    )
+    assert turn.play(*calls)[0] == ("completed" if works else "recipe_stalled")
+
+
+@pytest.mark.parametrize("joint", [" && ", "; "])
+def test_a_suite_under_a_stash_leaves_a_script_its_first_run(turn: _Turn, joint: str) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.old("test_a.py", "def test_it():\n    pass\n")
+    turn.commit()
+    line = joint.join(["git stash", SUITE, "git stash pop"])
+    assert turn.play(turn.write("a.py", turn.good()), turn.sh(line)) == ("completed", "a")
+    assert not turn.asked
+
+
+def test_a_program_may_have_written_what_runs_between_a_stash_and_its_pop(turn: _Turn) -> None:
+    turn.old("gen.py", f"open('a.py', 'w').write({turn.good('t')!r})\n")
+    turn.old("x.txt", "1\n")
+    turn.commit()
+    line = "git stash push x.txt && python gen.py && python a.py && git stash pop"
+    calls = turn.write("a.py", turn.good()), turn.write("x.txt", "2\n"), turn.sh(line)
+    assert turn.play(*calls) == ("recipe_stalled", "t")
+    assert "a.py may have run, but" in turn.asked[0]
+
+
+@one_way
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ["git commit -qam x", "git checkout -q side && python a.py && git checkout -q main"],
+        ["git commit -qam x && git switch -q side && python a.py && git switch -q main"],
+        ["git commit -qam x", "git reset -q --hard HEAD~1; python a.py; git reset -q --hard @{1}"],
+        ["git stash && git checkout side && python a.py && git checkout main && git stash pop"],
+        ["cp a.py x.txt; git checkout -q a.py && python a.py; cp x.txt a.py"],
+        ["cp a.py x.txt; git restore a.py && python a.py; mv x.txt a.py"],
+        ["git stash", "git checkout -q side && python a.py && git stash pop"],
+        [["cp a.py x.txt; git checkout -q a.py", "python a.py", "cp x.txt a.py"]],
+        ["git diff > x.diff; git checkout -q a.py && python a.py; git apply x.diff"],
+        ["git stash && python a.py && git checkout side && git stash pop"],
+        ["git stash && python a.py && git checkout side", "git checkout main && git stash pop"],
+    ],
+)
+def test_a_run_of_which_git_may_have_changed_the_text_is_asked_about(
+    turn: _Turn, commands: list[Any]
+) -> None:
+    """In the commands of the turn above git did so for certain."""
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    subprocess.run(["git", "branch", "side"], cwd=turn.root, check=True)
+    lines = [turn.sh(c) if isinstance(c, str) else [*map(turn.sh, c)] for c in commands]
+    calls = turn.write("a.py", turn.quiet()), *lines
+    assert turn.play(*calls) == ("recipe_stalled", "o")
+    assert "a.py may have run, but" in turn.asked[0]
+
+
+@pytest.mark.parametrize("how", ["same answer", "same command", "background"])
+def test_nobody_knows_yet_whether_git_took_that_text_away(turn: _Turn, how: str) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    write, line = turn.write("a.py", turn.good()), "git stash && python a.py && git stash pop"
+    calls: dict[str, list[Any]] = {
+        "same answer": [[write, turn.sh(line)]],
+        "same command": [turn.sh(turn.here("a.py", turn.good()) + line)],
+        "background": [write, turn.sh(line, run_in_background=True), turn.sh("sleep 1")],
+    }
+    assert turn.play(*calls[how]) == ("recipe_stalled", "o")
+    assert "a.py may have run, but" in turn.asked[0]
+
+
+@pytest.mark.parametrize("copy", ["cp", "cp -p"])
+def test_nobody_knows_that_of_a_copy_from_the_same_command_either(turn: _Turn, copy: str) -> None:
+    """It is a new file, which git leaves there."""
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    line = f"{copy} a.py b.py && git stash && python b.py && git stash pop"
+    calls = turn.write("a.py", turn.good()), turn.sh(line)
+    assert turn.play(*calls) == ("recipe_stalled", "a")
+    assert "b.py may have run, but" in turn.asked[0]
+
+
+@one_way
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ["git checkout -q side && python a.py && git checkout -q main"],
+        ["git checkout -q -b x && python a.py && git checkout -q main"],
+        ["git checkout -q side && python a.py && git stash -q && git stash pop -q"],
+        ["git stash && git stash pop && python a.py && git stash && git stash pop"],
+        ["git stash && git stash pop && python a.py && git checkout -q side"],
+        ["git stash push -q x.txt", "touch a.py && python a.py && git stash pop"],
+        ["git stash push -q x.txt && python a.py && git stash pop -q"],
+        ["git add . && git stash -k && python a.py && git reset -q --hard && git stash pop"],
+        ["git stash list && python a.py && git stash list"],
+        ["git stash -q", "git stash pop -q && python a.py && git checkout -q -b x"],
+        ["git stash -q", "git stash apply -q && python a.py && git stash drop -q"],
+        ["git stash -q", "git stash pop -q && python a.py && git reset -q"],
+        ["git diff a.py >x.diff; git checkout a.py", "git apply x.diff && python a.py && git log"],
+        ["git diff a.py >x.diff; git checkout a.py", "patch -p1 <x.diff && python a.py && git log"],
+    ],
+)
+def test_a_run_of_the_turns_text_counts_whatever_git_does_around_it(
+    turn: _Turn, commands: list[str]
+) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.old("x.txt", "1\n")
+    turn.commit()
+    subprocess.run(["git", "branch", "side"], cwd=turn.root, check=True)
+    calls = turn.write("x.txt", "2\n"), turn.write("a.py", turn.good()), *map(turn.sh, commands)
+    assert turn.play(*calls) == ("completed", "a")
+    assert not turn.asked
+
+
+def test_a_run_counts_between_two_branches_if_the_script_came_with_the_same_answer(
+    turn: _Turn,
+) -> None:
+    """A switch leaves a text alone that is not committed, and a stash may take it."""
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    subprocess.run(["git", "branch", "side"], cwd=turn.root, check=True)
+    line = "git checkout -q side && python a.py && git checkout -q main"
+    calls = [turn.write("a.py", turn.good()), turn.sh(line)]
+    assert turn.play(calls) == ("completed", "a")
+    assert not turn.asked
+
+
+@pytest.mark.parametrize("works", [True, False])
+@pytest.mark.parametrize("joint", [" && ", None], ids=["one command", "three"])
+def test_the_text_behind_a_commit_and_a_checkout_is_not_the_one_committed(
+    turn: _Turn, works: bool, joint: str | None
+) -> None:
+    """The hook of a commit may lay a script out anew. But then git put the older one there, and
+    the run of that says nothing of the turn's, which is on the other branch."""
+    turn.old("a.py", turn.good("o"))
+    turn.commit()
+    lines = ["git checkout -q -b y", "git commit -q -a -m y", "git checkout -q main"]
+    lines = lines if joint is None else [joint.join(lines)]
+    lines += ["python a.py", "git checkout -q y"]
+    text = turn.good() if works else turn.quiet()
+    calls = turn.write("a.py", text), *map(turn.sh, lines)
+    assert turn.play(*calls) == ("completed" if works else "recipe_stalled", "oa")
+
+
+@pytest.mark.parametrize("behind", ["", "git checkout -q -b x", "git stash list"])
+@pytest.mark.parametrize(
+    ("away", "back"),
+    [
+        ("git stash -q -u", "git stash pop -q"),
+        ("git checkout -q -b y && git add . && git commit -q -m y && git checkout -q main", "y"),
+        ("mv a.py x.txt", "mv x.txt a.py"),
+        ("tar -cf x.tar a.py && rm a.py", "tar -xf x.tar"),
+    ],
+)
+def test_a_new_script_that_comes_back_and_runs_in_one_command_has_run(
+    turn: _Turn, away: str, back: str, behind: str
+) -> None:
+    turn.old("x.txt", "")
+    turn.commit()
+    back = "git checkout -q y" if back == "y" else back
+    line = " && ".join(filter(None, [back, "python a.py", behind]))
+    calls = turn.write("a.py", turn.good()), turn.sh(away), turn.sh(line)
+    assert turn.play(*calls) == ("completed", "a")
+    assert not turn.asked
+    turn.log.unlink()
+    turn.root = turn.root.with_name("other")
+    turn.root.mkdir()
+    turn.old("x.txt", "")
+    turn.commit()
+    calls = turn.write("a.py", turn.quiet()), turn.sh(away), turn.sh(line.replace(" && ", "; "))
+    assert turn.play(*calls) == ("recipe_stalled", "a")
+
+
+@one_way
+@pytest.mark.parametrize(
+    ("away", "line"),
+    [
+        ("git stash -q -u", "git stash pop -q && python a.py && git checkout -q side"),
+        ("mv a.py x.txt", "cp x.txt a.py; python a.py; git checkout -q side"),
+        ("tar -cf x.tar a.py && rm a.py", "tar -xf x.tar && python a.py && git switch -q side"),
+    ],
+)
+def test_a_run_between_two_steps_that_may_have_brought_the_text_is_not_repeated(
+    turn: _Turn, away: str, line: str
+) -> None:
+    """Nobody knows whether ``a.py`` came with the first, or is on the other branch."""
+    turn.old("x.txt", "")
+    turn.commit()
+    subprocess.run(["git", "branch", "side"], cwd=turn.root, check=True)
+    calls = turn.write("a.py", turn.good()), turn.sh(away), turn.sh(line)
+    assert turn.play(*calls) == ("recipe_stalled", "a")
+    assert "a.py may have run, but" in turn.asked[0]
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        # The text of the turn came with the stash, whatever ran before that.
+        ["git stash", "python b.py; python a.py; git stash pop"],
+        # And here with the other branch, for the copy has another name.
+        [
+            "git checkout -b y && git commit -qam y && git checkout main",
+            "cp b.py c.py && python a.py && git checkout y",
+        ],
+    ],
+)
+def test_what_ran_in_front_of_the_only_step_that_can_have_brought_the_text_is_another_one(
+    turn: _Turn, lines: list[str]
+) -> None:
+    turn.old("a.py", turn.good("o"))
+    turn.old("b.py", "print(1)\n")
+    turn.commit()
+    calls = turn.write("a.py", turn.good()), *map(turn.sh, lines)
+    assert turn.play(*calls) == ("completed", "oa")
+
+
+@pytest.mark.parametrize(
+    ("command", "moves"),
+    [
+        ("git stash", "away"),
+        ("git stash -u -m 'my stash'", "away"),
+        ("git -C a stash push x.py", "away"),
+        ("git stash save x", "away"),
+        ("env A=1 git stash", "away"),
+        ("git apply -R x.diff", "away"),
+        ("patch --reverse -p1 -i x.diff", "away"),
+        ("git stash pop", "back"),
+        ("git stash apply stash@{1}", "back"),
+        ("git apply x.diff", "back"),
+        ("patch -p1 -i x.diff", "back"),
+        ("git stash branch x", "either"),
+        ("git checkout main", "either"),
+        ("git checkout -- a.py", "either"),
+        ("git checkout -b x origin/main", "either"),
+        ("git switch -", "either"),
+        ("git restore a.py", "either"),
+        ("git reset --hard", "either"),
+        ("git merge x", "either"),
+        ("git pull", "either"),
+        ("git stash -k", ""),
+        ("git stash list", ""),
+        ("git stash drop", ""),
+        ("git checkout -q -b x", ""),
+        ("git switch -c x", ""),
+        ("git reset HEAD~1", ""),
+        ("git status", ""),
+        ("git", ""),
+        ("ls stash", ""),
+    ],
+)
+def test_what_a_step_of_git_may_do_to_the_texts_of_the_turn(command: str, moves: str) -> None:
+    [step] = steps(command)
+    assert recipe._git_moves(step) == moves
+    assert not moves or recipe._may_change(step)
+
+
 def test_a_suite_does_not_count_for_a_text_that_the_turn_writes_again(
     cursor: RecipeCursor, tmp_path: Path
 ) -> None:

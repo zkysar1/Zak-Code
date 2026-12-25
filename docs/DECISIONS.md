@@ -30093,9 +30093,9 @@ real files with a scripted provider. ADR-0455 bounds the second runs since, and 
   `sed` that changed nothing was run again. So was one that a shell script runs, by its name, in a loop or
   through a variable, and each script whose name a command puts together: `for i in 1 2; do python step$i.py;
   done`.
-- What ran or was tested while `git stash` held the turn's change away counted for the change. So a change
-  that fails, and that nobody had tried, ended `completed`. So did a script that a command wrote, moved and
-  then ran without success.
+- What ran or was tested while `git stash` held the turn's change away counted for the change, and ADR-0138
+  advises to run a failing test just so. So a change that fails, and that nobody had tried, ended `completed`.
+  So did a script that a command wrote, moved and then ran without success.
 - A probe that a command wrote, ran and removed held the turn, and so did a script that was never written, or a
   backup of one that had failed, long after it was removed and the script was mended.
 - `python a.py | tail` and `python a.py || true` counted with a traceback in the output, and `python a.py;
@@ -30128,6 +30128,15 @@ Decision. What is known of a run belongs to one text of one script: a file, and 
   program that comes behind git and names the script, `git checkout a.py && python fix.py a.py`, may have changed
   it, and so may one whose own text names it. Then what is there is a new text. So is a patch (`git apply`), and
   where an exact output is asked for any text that git brings.
+- **What git does within one command.** After `git stash && pytest && git stash pop` the file is as it was. Its
+  date shows that it was written anew, and the words say what each step may do with the turn's texts: take them
+  away (`git stash`, `git apply -R`), bring them back (`git stash pop`), do either (`git checkout main`), or leave
+  them (`git checkout -b x`, `git stash list`, `git reset x`). Where one step took a text away and the next one
+  brought it back, what ran in between was another text, and the turn's gets its first run. Where git did more
+  than that, or nobody can know it yet (in the background, or for a script from the same answer), the model is
+  asked. So it is about a run between two steps that may each have brought the text: `git stash pop && python
+  a.py && git checkout side`. Behind `git commit -am x && git checkout main` stands git's older text, not what
+  the hook of the commit laid out.
 - **What arms the gate.** Not a script from before the turn that is only touched, or that `git mv` moves (both
   amend ADR-0140). Nor one that a command copied, moved or gave to `sed -i` before it failed, for nothing says
   that its text is another now. If the command also ran it after that, the gate holds it. A script of the turn
@@ -30230,6 +30239,8 @@ Not done.
 - A text that has worked once counts, as before, also where a later run of it fails: a script that makes a
   folder can do so only once. The same now holds for its copy.
 - A change that the turn leaves in `git stash` or on another branch counts as if it was still there, as before.
+- Where the file system's dates are so coarse that a stash and its pop have the same one (two seconds on FAT), a
+  run between them in one command counts, as before.
 - `make x` and `npm run x` are not read, so what they run is not seen.
 - A script that a Python program starts is seen where the program names it or is given it. The model is asked
   then. A module that a script imports is run once more by the harness, as before.
