@@ -17,10 +17,11 @@ name: agent-bench
 # nothing to do.
 #
 # NOTE: a real-model run costs money. The schedule is nightly per the project owner's request — to
-# spend less, change the cron to weekly ("0 7 * * 1") or simply remove the OPENAI_API_KEY /
-# OPENAI_API_KEY repo secret (the gate step then skips every run). Trigger ad-hoc any time via the
-# "Run workflow" button (workflow_dispatch), optionally narrowing the task set or overriding the
-# model — run it twice with different models to compare (e.g. N-small fan-out vs one big model).
+# spend less, change the cron to weekly ("0 7 * * 1") or simply remove the OPENAI_API_KEY repo
+# secret (the gate step then skips every run). Trigger ad-hoc any time via the "Run workflow"
+# button (workflow_dispatch), optionally narrowing the task set. The `model` input does not pick
+# the model: it sets ZAKCODE_DEFAULT_MODEL, and bench/run_task.py always routes with zakpick
+# (ZBENCH_DEEP_MODEL is what swaps the coding model there).
 
 on:
   schedule:

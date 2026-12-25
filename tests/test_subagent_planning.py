@@ -1,4 +1,8 @@
-"""Tests for the planner-role decomposition (R4) and structured sub-agent handoff (R6)."""
+"""Tests for the planner-role decomposition (R4) and structured sub-agent handoff (R6).
+
+The read-only plan sub-agent may call ``update_plan``, and can be given a model of its own. Every
+sub-agent's prompt asks for a final message its parent can use without seeing the work behind it.
+"""
 
 from __future__ import annotations
 

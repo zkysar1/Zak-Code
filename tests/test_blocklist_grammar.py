@@ -1,4 +1,9 @@
-"""Tests for the operator deny-rule grammar (compile_deny_patterns + extra patterns)."""
+"""Tests for the operator deny-rule grammar (compile_deny_patterns + extra patterns).
+
+An operator's patterns are added to the built-in list of dangerous commands. A match makes an
+allowed command a question (a refusal in ``deny`` mode) and never loosens a built-in rule. A
+pattern that does not compile is skipped.
+"""
 
 from __future__ import annotations
 

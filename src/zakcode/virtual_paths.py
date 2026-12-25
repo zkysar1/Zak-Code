@@ -5,6 +5,7 @@ A framework Mind names its files with two virtual prefixes: ``world/…`` is the
 path belongs to the workspace. The framework's own hook rewrites the prefix before its file
 tools run; this is the same rewrite for zakcode's, so a path the framework hands the model
 (``retrieve.sh`` answers with ``world/knowledge/tree/…``) opens on the first try.
+Cross-repo: that hook is the framework's ``core/scripts/read-path-resolve-hook.py``.
 
 Pure string math, no filesystem call: the permission floor uses it too (ADR-0031), and a
 policy decision stays pure.

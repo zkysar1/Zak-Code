@@ -30336,6 +30336,45 @@ answers whatever reaches it: input at every model call of the ending; input stag
 and the next run that reads it; input after the run's end; two servers of which one is stopped; the cap; a stop
 during the wait of an urgent delivery; the wake hook; and a wake-up that finishes a failed save.
 
+## ADR-0464: a reply that ends an operator's finished stop is not sent back to work
+
+Status: accepted. 2026-12-23. Goes on from ADR-0265 (no fresh-eyes review once an operator-only command arrives
+mid-turn), uses the cancel of ADR-0094, and leaves the TURN_END hook of ADR-0244 and ADR-0264 as it is.
+
+Context. A stop command runs in the turn that takes it. When the host's stop has saved, it stands the loop down
+and the model says goodbye. That reply was judged like any other finish. The stop's own page seeds plan steps
+the model seldom ticks off (ADR-0062), and a farewell names what is left for next time, so the plan gate, the
+deferral rail and the rail that runs a written file sent the model back to work on a run that was over. Measured
+on development homes over 14 days, 166 stops reached the last step of their save. After it, finish gates sent 51
+replies back, 38 of them after the cancel described below, in 31 stops. From the first of these to the end took
+9 s (median) in homes with one Mind and 7 s with a Mind per character; the longest took 278 s.
+
+Decision.
+
+1. A finish is the end of a stop when, in this turn, an operator-only command opened the turn or arrived in it,
+   a `ScheduleWakeup` call with `stop: true` then ran without an error, and no wake-up is held. That cancel is
+   what a host makes last: it takes down the wake-up that would bring the loop back.
+2. No finish gate sends such a reply back. The TURN_END hook is asked as before, so a host whose loop still runs
+   keeps its say. The trace says `stop_done`.
+3. A person who speaks after the cancel, with a say or a suggestion, is owed an answer: the gates are back.
+
+Before the cancel every gate works as it did. That matters: over the same 14 days the gates sent 12 stops back
+before the last step of their save, and 9 of those then finished it.
+
+Rejected: no gates from the moment the stop command arrives. It would leave a save undone when a model ends its
+turn halfway. Rejected: reading the host's own state files. The engine does not know the host's layout.
+
+Left open. A model may make the cancel too early: 16 did in those 14 days, and one of them ended its turn before
+its save was done and was sent back. Such a reply now ends the turn, so a host should refuse the cancel while its
+stop is still at work. A stop that never makes the cancel is judged as before. Hints given in the middle of a
+turn, to a model that is still calling tools, still come. A model that goes on by itself after its stop is not
+held back here.
+
+The proof. `tests/test_finished_stop_is_not_sent_back.py`, on both turn paths: a farewell and an empty reply after
+the cancel; a turn the command opened; a stop that ended early and is asked for its steps; a refused cancel, a
+wake-up armed again, a say, a suggestion and a turn with no command, all judged as before; the next turn; and the
+hook that sends the reply back once.
+
 ## ADR-0465: a run that is over starts no new chat turn
 
 Status: accepted. 2026-12-24. Closes what ADR-0446 and ADR-0462 list as not covered.

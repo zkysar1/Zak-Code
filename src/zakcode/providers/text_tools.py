@@ -919,16 +919,16 @@ class TextToolCallingProvider(Provider):
         here do not reflect. Adding the most recent protocol's token cost keeps the
         compactor's estimate from under-counting and silently overrunning num_ctx. The
         overhead is 0 on the native path and before the first text-mode call, so this is a
-        pure pass-through there (and the loop is always preceded by an ``acomplete``).
+        pure pass-through there.
         """
         return self.inner.count_tokens(messages, system=system) + self._text_overhead_tokens
 
     def capabilities(self) -> Capabilities:
         """Report the wrapped model's capabilities unchanged.
 
-        The loop reads only ``context_window`` from this; the wrapper does not
-        rewrite ``supports_tools`` (it makes tools *work* via text but does not
-        change what the underlying model natively is).
+        The loop budgets with ``context_window`` and ``max_output`` and reads the thinking
+        flags; the wrapper does not rewrite ``supports_tools`` (it makes tools *work* via
+        text but does not change what the underlying model natively is).
         """
         return self.inner.capabilities()
 

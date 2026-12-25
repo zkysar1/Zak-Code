@@ -1,4 +1,8 @@
-"""Tests for Word/Excel artifact producer tools."""
+"""Tests for the Word and Excel tools (``zakcode.tools.builtins.office``): create and read.
+
+Created files are opened again with python-docx and openpyxl, so the tests check the document and
+not only the tool's answer.
+"""
 
 from __future__ import annotations
 

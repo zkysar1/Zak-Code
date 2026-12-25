@@ -195,9 +195,10 @@ def install_transcript_logging(console: Console) -> None:
 
     Replaces whatever the console-script entry configured (the daemon's stdout shape) with
     the two handlers a transcript wants: the full record, scrubbed, into
-    ``~/.zakcode/logs/zakcode.log`` (2 MB × 3), and the compact scrubbed line into the
-    console as a grey ``·`` row. A home directory that cannot be written costs the file,
-    never the session. ``ZAKCODE_LOG_LEVEL=WARNING`` hides the per-call line.
+    ``~/.zakcode/logs/zakcode.log`` (2 MB, with three older files kept), and the compact
+    scrubbed line into the console as a grey ``·`` row. A home directory that cannot be
+    written costs the file, never the session. ``ZAKCODE_LOG_LEVEL=WARNING`` hides the
+    per-call line.
     """
     root = logging.getLogger()
     root.setLevel(log_level_from_env())

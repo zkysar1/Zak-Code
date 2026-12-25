@@ -5,6 +5,10 @@ contract), and the real wiring on the ``Agent`` — that ``use_skill`` is regist
 skills are enabled (default tool surface unchanged), that a tool-driven load fires
 ``ON_SKILL_SELECTED`` with ``source="tool"``, defangs the body, and — the safety property —
 NEVER mutates the session (the body rides back as the tool result, not a mid-turn message).
+
+The later parts cover sub-agents and chained skills, the per-turn budget, the loads the harness
+makes itself, and when a skill asked for again is answered with a pointer instead of its body
+(the same turn, after a Stop-hook veto, after work, with the body still in context).
 """
 
 from __future__ import annotations

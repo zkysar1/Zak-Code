@@ -1,10 +1,12 @@
 #!/usr/bin/env python
-"""Diagnostic probe: capture the RAW Groq ``tool_use_failed`` body (``failed_generation``)
-that the deep_code model (gpt-oss-120b) emits, to root-cause the malformed tool call.
+"""Diagnostic probe: how often does the zakpick ``deep_code`` model answer a file-creation
+prompt with a malformed tool call (a provider's ``tool_use_failed``) or with no call at all?
 
-Calls ``litellm.acompletion`` DIRECTLY (bypassing ``_map_error``, which scrubs the body)
-with the agent's REAL tool schema + a file-creation prompt that reliably triggers a tool
-call. Runs N attempts (the failure is semi-intermittent) and prints each failed_generation.
+Calls ``acomplete`` on the provider the agent resolves for ``deep_code``, with the agent's REAL
+tool schema and a prompt that reliably triggers a tool call. Runs N attempts (the failure is
+semi-intermittent) and prints the calls it parsed, the raw text when there were none, or the
+error. The provider layer (``LiteLLMProvider._map_error``) keeps the ``tool_use_failed`` marker
+and drops the response body, so a native-mode reject prints without its ``failed_generation``.
 
 Usage: ./.venv/Scripts/python.exe bench/probe_tool_use_failed.py [N]
 """

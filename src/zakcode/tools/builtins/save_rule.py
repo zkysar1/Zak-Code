@@ -1,18 +1,16 @@
 """The ``save_rule`` tool — let the model record a rule it learned by experience.
 
-The write counterpart to ``read_rule``. Until now the rules lane was read-only from a
-turn's side: ``read_rule`` fetches a rule body by name, but nothing let a turn WRITE one,
-so the only way a project rule could change was an out-of-band human edit of the rules
-directory. That made "a changed world rule is learned through experience rather than
-pushed" unachievable by construction — an agent could perceive that a rule had changed and
-had nowhere to put what it learned.
+The write counterpart to ``read_rule``. Without it the only way a project rule could change
+is an out-of-band human edit of the rules directory, and "a changed world rule is learned
+through experience rather than pushed" would be unachievable by construction: an agent could
+perceive that a rule had changed and would have nowhere to put what it learned.
 
-The gap was not "no durable write exists". ``save_skill`` is durable and turn-callable, but
+``save_skill`` does not fill that need. It is durable and turn-callable, but
 it is PROCEDURE-shaped: name / description / body / tools resolving to an *invocable*
 skill, read back by ``use_skill``, which expects to EXECUTE what it reads. A knowledge
 record executed as a procedure is a real failure mode, not a hypothetical, so routing
 learned facts through that lane would overload it. Rules are the fact-shaped store, and
-they already have a reader; this adds the missing half rather than a new store.
+``read_rule`` reads them back.
 
 Like ``save_skill``, the tool only *stores*. A newly-authored rule becomes available on the
 **next** session: rule discovery and the rendered rules index are cache-stable per session,

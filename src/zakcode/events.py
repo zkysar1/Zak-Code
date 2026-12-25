@@ -1,15 +1,15 @@
 """Client-facing streaming events emitted by the agent loop (M1).
 
 :meth:`AgentLoop.astream_turn` yields a stream of :data:`AgentEvent` so a client
-(CLI now, HTTP/SSE/WebSocket later) can render a turn incrementally — token by
-token, tool call by tool call — instead of waiting for the whole turn to finish.
+(the CLI, or one reading the server's SSE stream) can render a turn incrementally —
+token by token, tool call by tool call — instead of waiting for the whole turn to finish.
 
 This is the **loop/client** contract. It sits one level above the provider-level
 :data:`~zakcode.providers.base.ProviderStreamEvent`: the loop consumes the raw
 provider token stream, drives tools and the iteration cycle, and re-emits this
 higher-level, transport-friendly stream. Every event is a small pydantic model
-discriminated on ``event`` so the whole stream round-trips through JSON unchanged
-— the property the future server serializes to SSE/WS frames.
+discriminated on ``event`` so the whole stream round-trips through JSON unchanged:
+the server sends each one as an SSE frame (:mod:`zakcode.server.wire`).
 
 Design note: the non-streaming :class:`~zakcode.agent.loop.TurnResult` remains the
 return value of :meth:`AgentLoop.arun_turn`; this event stream is the *incremental*
@@ -146,8 +146,8 @@ class AgentDone(BaseModel):
     iterations: int
     usage: Usage = Field(default_factory=Usage)
     #: Thin "this turn struggled" roll-up (mirrors ``TurnResult.degraded``): True when the
-    #: turn engaged failure-recovery (a stuck nudge/narrow) or ended non-cleanly
-    #: (stuck / doom_loop / degenerated / recipe_stalled). False on a clean turn.
+    #: turn engaged failure-recovery (a stuck-ladder step, a reply cut at the output limit) or
+    #: ended non-cleanly (the loop's ``_DEGRADED_STOP_REASONS``). False on a clean turn.
     degraded: bool = False
     #: Mirrors ``TurnResult.open_steps`` (ADR-0115): plan steps still owing work when the turn
     #: ended. Non-zero = the model stopped mid-plan; a client says so beside the stop label.

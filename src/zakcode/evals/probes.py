@@ -174,7 +174,7 @@ async def _probe_plan_mode_readonly(workspace: str) -> str:
 async def _probe_doom_loop_halt(workspace: str) -> str:
     """A model that repeats one tool call forever is halted with ``doom_loop``."""
     target = Path(workspace) / "scratch.txt"
-    # Always request the SAME write_file call with identical args → identical signature.
+    # Always request the SAME Write call with identical args → identical signature.
     provider = ScriptedProvider([call_tool("Write", {"path": str(target), "content": "x"})])
     agent = make_agent(provider, workspace_root=workspace)
     result = await agent.arun_turn("keep writing")

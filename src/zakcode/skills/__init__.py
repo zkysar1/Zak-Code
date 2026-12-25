@@ -20,7 +20,8 @@ a markdown body:
   calls (no special machinery here; they're just files in the skill dir).
 
 Discovery mirrors plugins: scan a bundled dir + user (`~/.config/zakcode/skills`) +
-project (`.zakcode/skills`) roots, one subdirectory per skill. Parsing is defensive
+project (`.zakcode/skills`, then `.claude/skills`) roots, one subdirectory per skill; a later
+root wins a name clash. Parsing is defensive
 — a malformed ``SKILL.md`` is recorded and skipped, never raised. The frontmatter
 parser is a hand-rolled minimal subset (``key: value`` lines + simple lists), so the
 core takes on no YAML dependency.

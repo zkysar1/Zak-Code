@@ -3,7 +3,7 @@
 The harness fires registered context hooks before every model completion
 (``HookManager.gather_context`` -> the loop folds the returned text in as an
 ephemeral, fenced, untrusted tail message). This module is the *deterministic*
-gatherer that hangs on that seam: each turn it
+gatherer that hangs on that seam: each time it
 
 1. collects candidate context from a set of deterministic ``Collector``s,
 2. ranks them by relevance through a swappable ``RelevanceClassifier`` seam, and

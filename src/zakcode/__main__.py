@@ -1,4 +1,4 @@
-"""Enable ``python -m zakcode`` as an alias for the CLI entry point."""
+"""Let ``python -m zakcode`` start the CLI, the same entry point as the ``zakcode`` command."""
 
 from zakcode.cli import main
 

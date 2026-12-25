@@ -1,4 +1,8 @@
-"""Tooling contracts (audit P2-2 / P2-5): version sync + config-docs completeness."""
+"""Tooling contracts (audit P2-2 / P2-5): version sync + config-docs completeness.
+
+``docs/CONFIG.md`` must name every ``Settings`` field and no ``ZAKCODE_*`` variable that is not
+one, and ``zakcode.__version__`` must be the version in ``pyproject.toml``.
+"""
 
 from __future__ import annotations
 

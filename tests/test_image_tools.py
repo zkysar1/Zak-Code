@@ -1,4 +1,8 @@
-"""Tests for image artifact production and Word embedding."""
+"""Tests for image artifact production and Word embedding.
+
+The tools of ``zakcode.tools.builtins.images`` (save an image, inspect one, draw a chart) and
+``CreateDocxTool`` placing a saved image in a document.
+"""
 
 from __future__ import annotations
 

@@ -1,4 +1,7 @@
-"""Smoke tests for the scaffold: version, config defaults, CLI wiring, secret safety."""
+"""Smoke tests for the scaffold: version, config defaults, CLI wiring, secret safety.
+
+They need no model and no server. ``zakcode info`` must say whether a key is set and never show it.
+"""
 
 from __future__ import annotations
 
