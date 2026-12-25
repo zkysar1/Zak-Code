@@ -2775,6 +2775,10 @@ _FETCHED = [
     "sed -n 1,20p old.py > got.py && cat got.py",
     "sed -n '/open/,$p' old.py > got.py",
     "for r in HEAD; do git show $r:old.py > got.py; done; cat got.py",
+    "cp old.py got.py && touch got.py; ls",
+    "cp old.py got.txt; mv got.txt got.py",
+    "mkdir see; cp -t see old.py; mv see/old.py got.py",
+    'cp old.py got.py; "{python}" -c "print(open(\'got.py\').read())"',
 ]
 #: And here nobody can tell.
 _IN_DOUBT = [
@@ -2786,6 +2790,13 @@ _IN_DOUBT = [
     "sed s/x/y/ old.py > got.py",
     'read -r text < old.py; echo "$text" > got.py',
     "sed s/x/y/ old.py > see.py && cp see.py got.py",
+    # What was fetched and is then changed by a command.
+    "git show HEAD:old.py > got.py && sed -i 's/^/ /;s/^ //' got.py",
+    "cp old.py got.py; sed -i 's/^/ /;s/^ //' got.py; ls",
+    "cp old.py got.py; perl -pi -e 's/^/ /;s/^ //' got.py; ls",
+    "cp old.py got.py; echo '#' >> got.py",
+    'text=$(cat old.py); echo "#" > got.py; echo "$text" >> got.py; head -1 got.py',
+    "cp old.py got.py; \"{python}\" -c \"open('got.py', 'a').write('#')\"",
     '"{python}" -c "print(open(\'old.py\').read())" > got.py',
 ]
 
@@ -2821,16 +2832,16 @@ def test_the_harness_does_not_run_a_file_in_doubt(
 @pytest.mark.parametrize(
     "change",
     [
-        "sed -i 's/^/ /;s/^ //' got.py",
+        "cat > got.py <<'E'\nopen('old.log', 'a').write('y\\n')\nE",
         ToolCall(
             id="e",
             name="Edit",
             arguments={"file_path": "got.py", "old_string": "'x\\n'", "new_string": "'y\\n'"},
         ),
     ],
-    ids=["sed", "Edit"],
+    ids=["cat", "Edit"],
 )
-def test_a_fetched_file_that_the_turn_changes_gets_its_run(
+def test_a_fetched_file_that_the_turn_writes_gets_its_run(
     change: str | ToolCall, streaming: bool, tmp_path: Path
 ) -> None:
     more = _bash(change) if isinstance(change, str) else change
@@ -2907,6 +2918,162 @@ def test_the_model_may_say_that_a_file_needs_no_run() -> None:
         cursor.nudge()
         cursor.take_answer("got.py needs no run: yes, I only read it.")
         assert cursor.needs_verification()
+
+
+@pytest.mark.parametrize(
+    ("answer", "ends"),
+    [
+        ("got.py was only there to be read, so it needs no run.", True),
+        ("I fetched `got.py` to read it. It needs no run.", True),
+        ("No run is needed for got.py, which is the text of main.", True),
+        ("see.py and got.py need no run: I only read them.", True),
+        ("got.py doesn't need to be run, it is an old text.", True),
+        ("got.py needs no run: yes, it only checks if x is set.", True),
+        ("got.py needs no run.", False),
+        ("If got.py was only there to be read, it needs no run.", False),
+        ("I am not sure that got.py needs no run at all.", False),
+        ("got.py is mine, and see.py needs no run because I only read it.", False),
+        ("got.py needs no run: yes, and then why.", False),
+        ("got.py needs a run.", False),
+    ],
+)
+def test_a_plain_sentence_says_that_a_file_needs_no_run(answer: str, ends: bool) -> None:
+    cursor = _seen("python a.py", "sed s/x/y/ old.py > got.py")
+    cursor.nudge()
+    cursor.take_answer(answer)
+    assert cursor.needs_verification() is not ends
+
+
+def _done() -> ToolResultBlock:
+    return ToolResultBlock(tool_use_id="b", output="", data={"exit_code": 0})
+
+
+_NO_RUN = "a.py needs no run: yes, I only read it."
+
+
+def _failed(*commands: str) -> RecipeCursor:
+    """A turn whose ``a.py`` ran and failed, and these commands behind it."""
+    cursor = _seen()
+    broke = ToolResultBlock(tool_use_id="b", output="boom", is_error=True, data={"exit_code": 1})
+    cursor.observe([_bash("python a.py")], [broke])
+    for command in commands:
+        cursor.observe([_bash(command)], [_done()])
+    return cursor
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ("mkdir -p bak && cp -t bak a.py",),
+        ("cp --target-directory=bak a.py",),
+        ("cp --target-directory bak a.py",),
+        ("install -vt bak a.py",),
+        ("sed 's/3/3/' a.py > a.tmp", "mv a.tmp a.py"),
+        ("mv a.py a.bak", "cp a.bak a.py"),
+        ("echo 1 > a.new", "mv a.new a.py"),
+        ("git show HEAD:a.py > a.py",),
+        ("echo 1 > a.py", "git show HEAD:a.py > a.py"),
+        ("./gen > a.py",),
+        ("cp a.py b.py", "./gen > b.py", "cp b.py a.py"),
+    ],
+)
+def test_no_word_settles_a_script_that_ran_and_failed(commands: tuple[str, ...]) -> None:
+    cursor = _failed(*commands)
+    assert cursor.needs_verification()
+    assert "needs no run" not in cursor.nudge()
+    cursor.take_answer(_NO_RUN)
+    assert cursor.needs_verification()
+
+
+def test_a_failed_script_that_was_renamed_is_still_held_to_a_run() -> None:
+    cursor = _failed("mv a.py b.py", "git show HEAD:b.py > b.py")
+    assert "needs no run" not in cursor.nudge()
+    cursor.take_answer(_NO_RUN.replace("a.py", "b.py"))
+    assert cursor.needs_verification()
+
+
+def test_a_script_that_works_again_is_no_longer_held_to_a_run() -> None:
+    cursor = _failed("echo 1 > a.py", "python a.py", "git show HEAD:a.py > a.py")
+    assert "needs no run" in cursor.nudge()
+    cursor.take_answer(_NO_RUN)
+    assert not cursor.needs_verification()
+
+
+@pytest.mark.parametrize(
+    "command", ["cp -t bak a.py", "./gen a.py > a.py", 'x=$(cat b.txt); echo "$x" > a.py']
+)
+def test_no_word_settles_a_script_of_the_turn_that_has_not_run(command: str) -> None:
+    cursor = _seen(command)
+    assert "needs no run" not in cursor.nudge()
+    cursor.take_answer(_NO_RUN)
+    assert cursor.needs_verification()
+
+
+def test_where_the_task_names_an_output_no_word_settles_a_file() -> None:
+    cursor = RecipeCursor(enabled=True, acceptance="42", folder="/w")
+    cursor.observe([_bash("sed s/x/y/ old.py > got.py")], [_done()])
+    assert "needs no run" not in cursor.nudge()
+    cursor.take_answer("got.py needs no run: yes, I only read it.")
+    assert cursor.needs_verification()
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "cat > core.py.new <<'E'\n{text}E",
+        "cat <<'E' | tee core.new\n{text}E",
+        ToolCall(id="n", name="Write", arguments={"file_path": "core.txt", "content": "{text}"}),
+    ],
+    ids=["cat", "tee", "Write"],
+)
+@pytest.mark.parametrize("take", ["mv {} core.py", "cp {} core.py", "cat {} > core.py; ls"])
+def test_a_script_that_was_written_under_another_name_gets_its_run(
+    take: str, stage: str | ToolCall, streaming: bool, tmp_path: Path
+) -> None:
+    log = str(tmp_path / "core.log")
+    name, text = "core.txt", f"open({log!r}, 'a').write('x\\n')\n"
+    if isinstance(stage, str):
+        name = "core.py.new" if "core.py.new" in stage else "core.new"
+        first = _bash(stage.replace("{text}", text))
+    else:
+        first = ToolCall(id="n", name="Write", arguments={"file_path": name, "content": text})
+    assert _turn(tmp_path, streaming, first, _bash(take.format(name)))[0] == "completed"
+    assert _marks(tmp_path, "core") == 1
+
+
+@pytest.mark.parametrize(
+    ("commands", "runs", "asks"),
+    [
+        (("echo 1 > n.txt; mv n.txt b.py",), "b.py", ""),
+        (("cat > n.txt <<'E'\n1\nE\nmv n.txt b.py",), "b.py", ""),
+        (("echo 1 > n.txt", "git show HEAD:x > n.txt", "cp n.txt b.py"), "", ""),
+        (("./gen > n.txt", "cp n.txt b.py"), None, "b.py"),
+        (
+            ("sed s/1/2/ old.py > c.py", "cp c.py b.py"),
+            None,
+            "b.py",
+        ),  # as much in doubt as its source
+        (("cp old.py b.py", "patch b.py < x.diff"), None, "b.py"),
+        (("cp old.py b.py", "sed -i s/1/2/ b.py"), None, "b.py"),
+        (("cp old.py b.py", "sed -i s/1/2/ b.py", "sed -i s/2/3/ b.py"), None, "b.py"),
+        (("cp old.py b.py", "echo 1 >> b.py", "touch b.py"), None, "b.py"),
+        (("cp old.py b.py", "echo 1 > b.py"), "b.py", ""),
+        (("cp old.py b.py", "touch b.py"), "", ""),
+        (("cp old.py b.py", "python b.py"), "", ""),
+        (("git show HEAD:x.py | sed s/1/2/ > b.py",), None, "b.py"),
+        (("cat a.py old.py > b.py",), "b.py", ""),
+        (("cat n.txt > b.py; cat >> b.py <<'E'\n1\nE",), None, "b.py"),
+    ],
+)
+def test_a_file_holds_the_text_that_was_put_into_it(
+    commands: tuple[str, ...], runs: str | None, asks: str
+) -> None:
+    cursor = _seen("python a.py", *commands)
+    assert cursor.needs_verification() is (runs != "")
+    assert (cursor.unrun_target() or "") == (runs or "")
+    if asks:
+        assert f"wrote {asks}, and nothing shows whether it is your work" in cursor.nudge()
 
 
 def test_a_script_of_the_turn_gets_its_run_before_the_question_about_another_file() -> None:

@@ -30451,16 +30451,24 @@ Context. The finish gate took every runnable file that a shell command wrote for
 took a file whose text only came from somewhere else, and that was there to be read, and the harness ran
 it when the turn ended. Nobody had asked for that run, and what such a script does, nobody had looked at.
 
-Decision. A file that a shell command writes is one of three things (`_origins`):
-- The turn's work: the command gives the text itself, changes the file in place, or takes the text from a
-  script that is the turn's. It needs its run, as before.
-- There to be read: the text only comes from somewhere else, from another revision, another file or
-  another machine, whole or in part. The gate does not count it, and the harness does not run it. Once
-  the turn changes it, it is the turn's work.
+Decision. The gate keeps for every file that the turn writes, script or not, whose text it holds
+(`RecipeCursor._texts`). A copy, a move or a filter passes that on. A script is run or not by it:
+- The turn's text: a tool or the command itself gives it, or it comes from a file that holds the turn's
+  text, whatever that file is called: `app.py.new`, then `mv app.py.new app.py`. Changing a file in place
+  that nobody fetched counts too. The script needs its run, as before.
+- Fetched: the text only comes from somewhere else, from another revision, another file or another
+  machine, whole or in part. It is there to be read. The gate does not count it, and the harness does not
+  run it. Once the turn writes a text of its own over it, it is the turn's.
 - In doubt: a program that nobody here knows wrote it, a text was changed on its way, or came through a
-  variable or a substitution. The harness does not run it. The model is asked, and may say in its answer
-  that the file needs no run (`<file> needs no run: yes, ` and why). That settles a file that is in doubt
-  and has not run, and no other.
+  variable or a substitution. So is a fetched file that a command changes: `sed -i`, `>>`, `patch`,
+  `perl -pi`, or code that names the file and writes one. The harness does not run it, and the model is
+  asked.
+
+The model may answer that a file in doubt needs no run. The question asks for `<file> needs no run: yes, `
+and why, but a plain sentence that names the file and gives a reason will do: the harness does not run such
+a file in any case, so the exact form would protect nothing. That settles no script that ran and failed in
+this turn and has not worked since, whatever was written over it, no script of the turn that a program
+wrote over, and none where the task names an output to show.
 
 In doubt the harness runs nothing: a run that is missing costs a question, and a run that nobody wanted
 cannot be taken back.
@@ -30471,5 +30479,6 @@ first fault more frequent.
 
 What it costs. Of a copy of an older script, `cp old.py new.py`, the gate asks for no run until the turn
 changes the copy. A script that a generator of the turn writes is asked about and not run.
+So is a template that a command copies and then changes.
 
-Not seen, as before: a file that a program writes by itself.
+Not seen, as before: a file that a program writes by itself, and what `cp a.py folder/` makes.
