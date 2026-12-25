@@ -30213,7 +30213,7 @@ Measured with a scripted provider and real files, with each of the three decisio
 | Of 1,000 random turns: `completed`, though the last text of a script had failed or never run | 106 | 96 | 1 |
 | Of these turns: the harness ran a text that had run | 11 | 4 | 0 |
 | Of these turns: `recipe_stalled`, though all was well | 57 | 59 | 57 |
-| Their model calls behind the last of the work | 2,490 | 2,475 | 2,592 |
+| Their model calls behind the last of the work | 2,490 | 2,475 | 2,591 |
 | Of 1,050 commands that ran a good script: the run counts | 386 | 537 | 634 |
 | Of these commands: the model is asked | 521 | 513 | 416 |
 | Of these commands: the harness would run the script again | 143 | 0 | 0 |
