@@ -11343,6 +11343,17 @@ them.
 **Amended 2026-12-23 (ADR-0459).** Point 4 reports a task only if the model has not yet read how it
 ended in a `TaskOutput` or `TaskStop` result.
 
+**Amended 2026-12-25 (a command that ends while its status is read is not lost).** `task_status`
+looked for the exit code first and for the process second. A command that ended between these two
+looks had no code yet, and then no process any more. So it read `lost`, although its code stood in
+the file by then. The door reported that for good, and the harness ran a project check that had passed
+in the background a second time. It is rare: of 400 short commands whose status was asked for without a
+pause 42 read `lost`, and none of 3,000 with the 0.2 s that a `TaskOutput` leaves between two looks. One
+run of the whole test suite met it. When the process is gone, `task_status` now reads the file once more.
+Tests: `test_a_task_that_ends_while_its_status_is_read_is_not_lost` in `tests/test_background_bash.py`,
+and the whole turn `test_a_check_that_ends_while_its_status_is_read_is_not_run_again` in
+`tests/test_project_check_evidence.py`.
+
 **Amended 2026-12-24 (on Windows a command arrives in one piece).** Point 3's wrapper gets the command
 as an argument. On Windows a child gets one string and splits it itself. Python puts quotes around an
 argument only if it holds a space or a tab, and Git Bash also splits at a line end. So a command of
