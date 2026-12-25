@@ -2097,7 +2097,6 @@ print("went on")
         ("quiet", 'python -m cProfile a.py; echo "exit=$?"', "recipe_stalled"),
         ("quiet", 'find a.py -exec python ./{} \\;; echo "exit=$?"', "recipe_stalled"),
         # The shell around it fills in the number, before the script has run.
-        ("quiet", 'bash -c "python a.py; echo exit=$?"', "recipe_stalled"),
         ("quiet", "bash <<E\npython a.py\necho exit=$?\nE", "recipe_stalled"),
         ("quiet", "cat <<E | sh\npython a.py; echo $?\nE", "recipe_stalled"),
     ],
@@ -3153,6 +3152,7 @@ def test_the_run_behind_a_cd_counts_if_the_shell_says_that_it_went_nowhere(
         ("(find . -name a.sh -exec ./a.sh \\;)", "fine\n", False),
         ("coproc ./a.sh; echo exit=$?", "exit=0\n", False),
         ('powershell -Command "./a.sh; echo exit=$?"', "exit=0\n", False),
+        ('bash -c "./a.sh; echo exit=$?"', "exit=0\n", False),
         ("./b || coproc ./a.sh", "fine\n", False),
         ("(nohup ./a.sh)", "fine\n", True),
     ],
