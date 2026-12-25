@@ -1,4 +1,9 @@
-"""Tests for the deterministic context-gatherer (zakcode.context)."""
+"""Tests for the deterministic context-gatherer (zakcode.context).
+
+Before a model call the gatherer collects candidate files (recently changed ones, ones the message
+names), ranks them and injects the best within a budget. The file also covers the optional rankers
+(a small model, trained weights) and the signal log those weights are trained from.
+"""
 
 from __future__ import annotations
 

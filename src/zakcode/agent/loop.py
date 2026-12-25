@@ -1,17 +1,17 @@
 """The ReAct agent loop.
 
 :meth:`AgentLoop.arun_turn` drives one user turn: it repeatedly asks the provider
-for a completion, executes any requested tools sequentially, feeds the results
-back, and stops when the model emits no further tool calls (or a stop condition
-fires — the iteration budget, a doom loop, or cancellation).
+for a completion, executes any requested tools (one at a time; a batch of only
+read-only tools runs concurrently), feeds the results back, and stops when the model
+emits no further tool calls (or a stop condition below fires, or the turn is cancelled).
 
 :meth:`AgentLoop.astream_turn` is the *incremental* view of the same turn: it
 consumes the provider's token stream (:meth:`Provider.astream`) instead of one
 buffered completion and yields a sequence of :data:`~zakcode.events.AgentEvent`
 (live text deltas, tool calls, tool results, a cumulative usage event, and a
 terminal ``AgentDone``). It reuses every other piece of the buffered path — the
-system-prompt build, sequential tool execution, the doom-loop guard, the
-iteration budget, persistence, and the cancellation contract — so its
+system-prompt build, the gated tool execution (here always one call at a time), the
+doom-loop guard, the iteration budget, persistence, and the cancellation contract — so its
 stop-reason / iteration semantics match :meth:`arun_turn` exactly.
 
 The loop is provider- and tool-agnostic: it speaks only the frozen contracts in
@@ -84,6 +84,19 @@ Stop conditions
   model does changes that, so the turn ends loudly here instead of continuing without the
   instructions (ADR-0066); the tool result the model sees says the same. Non-vetoable, and
   an operator problem — a bigger window or a smaller skill.
+* ``"budget_unpriced"`` — a cost ceiling is set but a call could not be priced (the model is
+  absent from the price map), so the ceiling cannot be enforced. Non-vetoable.
+* ``"recipe_stalled"`` — the turn wrote a file and could not show that it runs within the
+  recipe gate's attempts (:mod:`zakcode.agent.recipe`).
+* ``"verification_failed"`` — the turn changed code and the project checks
+  (``Settings.verify_command``) did not pass within the gate's attempts
+  (:mod:`zakcode.agent.verify`).
+* ``"awaiting_user"`` — the model asked for something only the user can answer; the plan stays
+  as it stands, so the answer resumes it (ADR-0121).
+* ``"restart"`` — a newer Zak Code build is installed and the turn reached a skill call; the
+  client restarts into it and the same call is made again (ADR-0101).
+* ``"veto_stall"`` — TURN_END hooks kept vetoing the end of a turn that made no headway
+  (ADR-0187, ADR-0422).
 
 A ``finish_reason`` of ``length``/``max_tokens`` on a final (no-tool-calls) answer is
 auto-continued up to ``_MAX_LENGTH_CONTINUATIONS`` times rather than mis-reported as a
@@ -95,6 +108,22 @@ True when the turn engaged failure-recovery or ended in a non-clean terminal.
 Cancellation (``asyncio.CancelledError``) is never treated as a normal stop: it
 propagates out of the turn after the session has been persisted in a consistent
 state, so a cancelled turn never leaves a half-written/corrupt session.
+
+Parts of this file, roughly in order: the constants, the messages the harness injects and the
+helpers that read an assistant's text for a claim (module level); :class:`TurnResult`; then
+:class:`AgentLoop`: trace and persistence (``_note``, ``_dump_trace``, ``_persist``); compaction
+and context overflow (``_summarize_for_compaction``, ``_maybe_compact``, ``compact_now``,
+``_recover_context``); building a model call (``_tool_specs``, ``_build_system``,
+``_messages_for_call``); the plan (``_anchor_request``, ``_plan_reminder``, ``_plan_gate_nudge``);
+skills in the plan and skill paging (``_seed_skill_skeleton``, ``_turn_skill_pages``,
+``_restore_dropped_sections``); provider calls and retries (``_call_provider``,
+``_complete_with_retry``); tool execution (``_execute_tool_call``, ``_execute_batch``); the checks
+before a finish (``_try_harness_verify``, ``_try_project_verify``, ``_completion_critic``,
+``_judged_plan_critique``, ``_quality_gate``); hooks and their transcript (``_flush_transcript``,
+``_fire_turn_end``); what arrives mid-turn (``_deliver_midturn_say``, ``_deliver_midturn_nudge``,
+``_deliver_observation``, ``_deliver_urgent``); and the two turn bodies, ``_run_turn`` (behind
+:meth:`arun_turn`) and :meth:`astream_turn`. They are twins: a change to a turn's rules belongs in
+both.
 """
 
 from __future__ import annotations
@@ -469,11 +498,11 @@ _REJECTION_RETRY_TEMP_STEP = 0.3
 #: overflow of a 142-minute turn found the per-turn count spent and ended the session.
 _MAX_CONTEXT_RECOVERY = 2
 
-#: Send the messages being summarized RAW in one summarize call while they fit this fraction
-#: of the summarizer's window (headroom for the instruction + the summary itself). Above it,
-#: the summarize call would risk the very overflow compaction exists to fix — the reactive
-#: recovery path fires only AFTER an overflow, so its input is oversized BY CONSTRUCTION —
-#: Slice budget for the chunked summarize path, as a fraction of the summarizer's window.
+#: Slice budget for the chunked summarize path, as a fraction of the summarizer's window. A
+#: transcript within it is summarized in one call, with headroom for the instruction and the
+#: summary itself; a longer one is cut into slices, because one call would risk the very overflow
+#: compaction exists to fix (the reactive recovery path fires only AFTER an overflow, so its
+#: input is oversized BY CONSTRUCTION).
 _SUMMARY_CHUNK_FRACTION = 0.5
 #: Conservative chars-per-token floor for slicing rendered text without a tokenizer pass
 #: (id-dense code/markdown measures ~2.5 bytes/token; prose ~4 — 2 never overshoots).
@@ -494,13 +523,6 @@ _FOLD_PROMPT = "Fold these part-summaries of one conversation into a single cohe
 #: How the transcript is handed to the summarizer (ADR-0082): one user message of labeled
 #: plain text, so the model summarizes a document instead of continuing a dialogue.
 _SUMMARY_PROMPT = "Conversation transcript to summarize (each turn is labeled by role):\n\n"
-#: What closes every transcript the summarizer reads, whole or a part (ADR-0242): the
-#: instruction, where the model starts writing. Measured 2026-09-23 on a local pod (a 27B
-#: model, three worker sessions, 34 compactions): 9 responses were not summaries but a status
-#: line, the transcript's next turn, a first-person plan or a tool call, and each resumed
-#: on the harness note and its kept tail alone. The instruction sat only in the system prompt,
-#: above some 40,000 tokens of agent turns. ``{words}`` is the summary's word budget, and an
-#: earlier summary is named as history to condense (ADR-0330).
 #: How every summary is asked to be laid out (ADR-0369): what the next step needs first, so a reply
 #: the output limit cuts off, or a summary held to its line, loses the oldest history and not the
 #: unfinished work. Named headings because a small model keeps an outline better than a word count,
@@ -510,6 +532,13 @@ _SUMMARY_ORDER = (
     "and state; Unfinished work and next step; Decisions and key facts; Older history. A summary "
     "can be cut off, and only its start is sure to be kept."
 )
+#: What closes every transcript the summarizer reads, whole or a part (ADR-0242): the
+#: instruction, where the model starts writing. Measured 2026-09-23 on a local pod (a 27B
+#: model, three worker sessions, 34 compactions): 9 responses were not summaries but a status
+#: line, the transcript's next turn, a first-person plan or a tool call, and each resumed
+#: on the harness note and its kept tail alone. The instruction sat only in the system prompt,
+#: above some 40,000 tokens of agent turns. ``{words}`` is the summary's word budget, and an
+#: earlier summary is named as history to condense (ADR-0330).
 _SUMMARY_CLOSE = (
     "\n\n[end of transcript]\n\nThe transcript stops here. You are not in it: do not continue "
     "it, reply to anyone in it, or call a tool. Summarize it now, in the third person and in at "
@@ -1962,10 +1991,10 @@ _CHALLENGE_RAIL = (
 
 #: Mid-turn say delivery (ADR-0051): the frame around a user message consumed from the
 #: workspace say inbox at an iteration boundary. The say contract's original consumers sit
-#: BETWEEN turns (the REPL's idle wait, the serve driver) — but an autonomous deployment's
-#: whole session is ONE turn (one /start, then Stop-hook vetoes without end), so a message
-#: waiting on a turn boundary starves forever (measured 2026-08-27: an operator directive
-#: sat unconsumed in a served workspace's inbox for 3 days while the loop worked on).
+#: BETWEEN turns (the REPL's idle wait, the server's say consumer) — but an autonomous
+#: deployment's whole session is ONE turn (one /start, then Stop-hook vetoes without end), so
+#: a message waiting on a turn boundary starves forever (measured 2026-08-27: an operator
+#: directive sat unconsumed in a served workspace's inbox for 3 days while the loop worked on).
 #: Delivering at the iteration boundary is what the reference harness does with input
 #: typed mid-turn.
 _MIDTURN_SAY_FRAME = (
@@ -2021,6 +2050,7 @@ _SAY_HELD_STATUS = (
 #: perception-reaction rule and its checker key on it. Line 2 is the envelope id, which
 #: the framework cites in its reaction line so the delivery can be joined to what the
 #: framework did about it.
+#: Cross-repo: the checker is the framework's ``core/scripts/perception_reaction.py``.
 _OBSERVATION_FRAME = (
     "[perception — from your vessel, not from a person]\nenvelope={envelope_id}\n{text}"
 )
@@ -2400,6 +2430,8 @@ def _composed_skill_body(text: str) -> str:
 #: ``Skill(<worker-skill>)`` / ``Skill(skill='<loop-skill>', args='loop')``, and the
 #: pre-0190 ``use_skill(name='<loop-skill>', args='loop')``. The name may be bare or
 #: quoted; the args ride ``with args=`` or the keyword.
+#: Cross-repo: the framework's ``core/scripts/stop-hook.sh`` writes the reasons that this pattern
+#: and the negated one below read.
 _SKILL_REENTRY_RE = re.compile(
     r"\b(?:Skill|use_skill)\(\s*(?:(?:name|skill)\s*=\s*)?['\"]?(?P<name>[A-Za-z0-9][A-Za-z0-9_.-]*)['\"]?"
     r"\s*(?:,\s*args\s*=\s*['\"](?P<kw>[^'\"]*)['\"])?\s*\)"
@@ -3112,8 +3144,8 @@ _SKILL_BOUNDARY_COMPANIONS = frozenset({"update_plan"}) | _WAKEUP_TOOLS
 #: (:func:`zakcode.quality.judge.binary_judge`) over the request + the claimed result; it sees no
 #: transcript, so it cannot be talked out of a gap by the work that produced it. Only a flagged
 #: unmet requirement sends the turn back. Bounded by ``completion_review_attempts``. (The verdict
-#: schema, judge prompt, and json_object trap-avoidance now live in the quality engine — this is
-#: the first consumer of the judge substrate; an N-judge vote + a dedicated small model are next.)
+#: schema, the judge prompt and the json_object trap-avoidance live in the quality engine,
+#: ``zakcode.quality.judge``.)
 
 
 def _critic_nudge(issues: str) -> str:
@@ -3228,14 +3260,15 @@ class TurnResult(BaseModel):
     #: Human-readable failure detail when ``stop_reason == "provider_error"`` (already
     #: secret-redacted by the provider's error mapping); empty on every other stop.
     error: str = ""
-    #: True when the turn engaged failure-recovery machinery or ended in a non-clean
-    #: terminal (stuck / doom_loop / degenerated / recipe_stalled, or any stuck-ladder
-    #: nudge/narrow/step-back fired). A thin "this turn struggled" roll-up; clean turns
-    #: leave it False.
+    #: True when the turn engaged failure-recovery machinery (a stuck-ladder step, a reply cut
+    #: at the output limit, plan steps left open past the nudge cap) or ended in one of
+    #: ``_DEGRADED_STOP_REASONS``. A thin "this turn struggled" roll-up; clean turns leave it
+    #: False.
     degraded: bool = False
     #: Plan steps still owing work when the turn ended (ADR-0115) — 0 with no plan, a finished
-    #: one, or only blocked steps. Non-zero means the model stopped mid-plan (it is ``degraded``
-    #: by construction) and a client should say so beside the stop, not print a bare "done".
+    #: one, or only blocked steps. Non-zero means the turn ended mid-plan, and a client should
+    #: say so beside the stop, not print a bare "done". It is not always ``degraded`` too: a
+    #: finish that waits on a wake-up it armed keeps its open steps (ADR-0452).
     open_steps: int = 0
     #: Under zakpick, the task category the MAIN turn ended on (``"quick_code"`` /
     #: ``"deep_code"``); ``None`` when zakpick is off. With ``routed_escalated`` it lets a client
@@ -3305,9 +3338,10 @@ class AgentLoop:
         # model and accounts the spend.
         self._sampler = sampler
         # Skills seam (M7): the resolver the use_skill tool calls to load a skill's instructions
-        # by name. Threaded into every ToolContext; ``None`` (skills disabled, or a sub-agent)
-        # makes use_skill return a clean "not enabled" error. The Agent wires it to the session's
-        # skill registry and fires ON_SKILL_SELECTED (source="tool") on each load.
+        # by name. Threaded into every ToolContext; ``None`` (skills disabled) makes use_skill
+        # return a clean "not enabled" error. The Agent wires it to the session's skill registry
+        # and fires ON_SKILL_SELECTED (source="tool") on each load; a sub-agent's loop gets its
+        # parent's resolver.
         self._skill_resolver = skill_resolver
         self._trace_label = trace_label
         #: The highest turn number this session's trace directory already held for this
@@ -3615,8 +3649,9 @@ class AgentLoop:
             key: set(pages) for key, pages in session.skill_pages_settled.items()
         }
         # The session's one scheduled wake-up (ADR-0094): the schedule_wakeup tool arms it
-        # through the tool context; the REPL's idle wait takes it once due. Persisted on
-        # every change so the held wake-up outlives the turn — and the process.
+        # through the tool context; an idle wait (the REPL's, or the server's say consumer)
+        # takes it once due. Persisted on every change so the held wake-up outlives the turn
+        # — and the process.
         self.wakeup_slot = WakeupSlot(session, on_change=self._persist)
         # The session's background commands (ADR-0191): Bash(run_in_background=true) starts
         # one through the tool context; the idle doors report the ones that exited. Output
@@ -3709,8 +3744,8 @@ class AgentLoop:
         # Delegation seam (M4): placed in every ToolContext so the ``task`` tool can
         # launch sub-agents. Child sub-agent loops get spawner=None (one-level nesting).
         self.spawner = spawner
-        # M8: optional context compactor. When set, the loop auto-compacts the session
-        # before each turn once it exceeds the provider's context-window threshold.
+        # M8: optional context compactor. When set, the loop auto-compacts the session before
+        # any model call that finds it over the provider's context-window threshold.
         self.compactor = compactor
         #: What the last compaction did, in words (ADR-0083) — the overflow recovery and
         #: the ``/compact`` command surface it, so a failed summarizer is never silent.
@@ -3898,7 +3933,7 @@ class AgentLoop:
             # spawner labels each child; the root loop keeps the bare turn_N name.
             prefix = f"{self._trace_label}_turn_" if self._trace_label else "turn_"
             # Turn numbers also restart with every LOOP, and a session outlives its loops:
-            # `zakcode serve` builds a fresh Agent for every served turn and a `--resume`
+            # `zakcode webapp` builds a fresh Agent for every served turn and a `--resume`
             # is a new process, so each of those wrote turn_1 over the last one — measured
             # 2026-09-18, a five-turn served run left one trace file. This loop numbers on
             # from what the session already has on disk, read once, at its first dump.
@@ -4813,7 +4848,9 @@ class AgentLoop:
     def _count_tokens_anchored(self, messages: list[Message]) -> int:
         """The pre-call token count: the provider's estimate, floored by what it last MEASURED.
 
-        ``count_tokens`` is chars/4; id-dense tool output runs ~2.5 chars per token, so the
+        ``count_tokens`` is an estimate: litellm's counter, which need not hold the served
+        model's own tokenizer, or chars/4 where that counter fails. Id-dense tool output runs
+        ~2.5 chars per token, so the
         estimate sat ~25k under the truth on a 131k window and the threshold check read
         "fine" at 129k real (served workspace, 2026-08-28 — the compaction fired 2k
         under the window, and the turn before it died at 131,297). The anchor is the
@@ -4837,8 +4874,9 @@ class AgentLoop:
     def _tail_tokens(self, messages: list[Message]) -> int:
         """Tokens in a slice of the transcript, for the compaction tail budget (ADR-0132).
 
-        The provider's estimate is chars/4 and sits ~1.6x under the truth on id-dense tool
-        output — the reason the prompt anchor exists (``_count_tokens_anchored``), but an
+        The provider's estimate can sit well under the truth on id-dense tool output (~1.6x
+        where it is chars/4) — the reason the prompt anchor exists
+        (``_count_tokens_anchored``), but an
         anchor measures the whole prefix, not a slice. The seam clamp's 3-chars/token
         density is the floor here too, so a budget that trusted the estimate could not
         keep a fat tail with a smaller number on it.
@@ -4914,10 +4952,12 @@ class AgentLoop:
     async def compact_now(self, *, trigger: str = "manual") -> bool:
         """Force a compaction regardless of threshold.
 
-        Two callers: the ``/compact`` command (default ``trigger="manual"``) and the
+        Three callers: the ``/compact`` command (default ``trigger="manual"``), the
         in-turn :class:`ContextWindowExceeded` recovery (``trigger="auto"`` — for a
         PreCompact hook, an overflow recovery is an automatic compaction, not an operator
-        request). Returns True if the transcript was compacted; False when no compactor
+        request), and the CLI's resume of a session that another build saved or whose last
+        turn collapsed (``trigger="resume"``).
+        Returns True if the transcript was compacted; False when no compactor
         is set or nothing could be shrunk. A failed summarizer is no longer a False by
         itself: its old tool outputs are elided instead (ADR-0083), and
         :attr:`last_compaction` says which happened. Never raises.
@@ -7019,9 +7059,9 @@ class AgentLoop:
 
         The window is the CURRENT (prior/startup) provider's, measured before the iteration's
         category re-select may swap models — so when the quick and deep coders have different
-        windows the denominator can be the "other" model's. Harmless with the shipped Groq
-        defaults (quick + deep both 128K), self-corrects from iteration 2, and the soft latch
-        repairs a too-cheap route; routing on a stale window is never a correctness issue.
+        windows the denominator can be the "other" model's. Harmless with the shipped defaults
+        (one model serves both), self-corrects from iteration 2, and the soft latch repairs a
+        too-cheap route; routing on a stale window is never a correctness issue.
         """
         try:
             window = self.provider.capabilities().context_window
@@ -7136,10 +7176,10 @@ class AgentLoop:
         """Run one collected completion under the loop's ONE retry policy (audit P0-4).
 
         ``complete(call_kw)`` performs the request; ``call_kw`` carries the raised
-        temperature of a rejection retry (empty otherwise). Every model call the loop
-        awaits as one result goes through here — the buffered conversation call and the
-        compaction summarizer (streamed, then collected: ADR-0251) alike (ADR-0083): the
-        summarizer used to call the provider
+        temperature of a rejection retry (empty otherwise). The buffered conversation call
+        and the compaction summarizer (streamed, then collected: ADR-0251) both go through
+        here (ADR-0083); the judges' side calls do not, the quality engine makes them itself
+        and a failed one never blocks the turn. The summarizer used to call the provider
         directly, so the first 429 of a busy pod failed the compaction outright while the
         very same 429 on the main call would have been waited out. Measured 2026-08-29
         (served workspace, five agents on four engines): "summarizer failed (RateLimited: …)".
@@ -8083,8 +8123,9 @@ class AgentLoop:
     def _harness_shell_call(self, command: str, call_id: str) -> ToolCall | None:
         """A synthetic shell ``ToolCall`` for a harness-issued run that won't raise a prompt.
 
-        Prefers ``bash`` — its cmd.exe / POSIX-sh invocation matches how the run commands
-        (``resolve_run_command`` / ``verify_command``) are quoted — and falls back to
+        Prefers ``bash`` — the shell behind it (a real bash where one is found, else cmd.exe
+        or /bin/sh) takes the run commands (``resolve_run_command`` / ``verify_command``) as
+        they are quoted — and falls back to
         ``powershell`` only when ``bash`` would prompt or is unregistered, e.g. a
         powershell-preferred Windows host that granted ``powershell`` but not ``bash``.
         Without the fallback the harness auto-run is suppressed and the gate can only nudge
@@ -8302,7 +8343,7 @@ class AgentLoop:
     def _is_mutating(self, call: ToolCall) -> bool:
         """Whether ``call`` would change the workspace/system (not a READ_ONLY-tier tool).
 
-        Used by the opt-in plan-first gate (R5): read-only investigation is never gated, only the
+        Used by the plan-first gate (R5): read-only investigation is never gated, only the
         first write/edit/shell action. An unknown tool is treated as mutating (fail-closed for the
         gate's purpose — better to ask for a plan than to wave through an unrecognized call)."""
         tool = self.registry.get(call.name)
@@ -8408,6 +8449,8 @@ class AgentLoop:
         if not network.context.request:
             self._anchor_request(user_text)
         step = Task(
+            # Cross-repo: the env-server's ``SseTextRunGate`` knows this step by the form of its
+            # title. Change both together.
             title=clip(network.context.request or user_text, 100),
             status="in_progress",
             anchor=True,
@@ -8523,9 +8566,10 @@ class AgentLoop:
         effects, and — being READ_ONLY tier — never escalated to a permission
         prompt) runs concurrently via :func:`asyncio.gather`; anything else (a
         write, a shell command, an unknown tool, a single call) runs sequentially.
-        Result order matches call order either way. This is where the long-declared
-        :class:`ConcurrencyClass` finally gates real parallelism. ``restrict_to`` (a stuck
-        NARROW step) is forwarded so a withheld tool is rejected at the single execution seam.
+        Result order matches call order either way. This is the one place where
+        :class:`ConcurrencyClass` decides about parallelism; a streaming turn runs its calls one
+        at a time. ``restrict_to`` (a stuck NARROW step) is forwarded so a withheld tool is
+        rejected at the single execution seam.
         """
         if len(calls) > 1 and all(self._is_read_only_safe(c) for c in calls):
             blocks = list(
@@ -8754,8 +8798,7 @@ class AgentLoop:
         The judge is FAIL-OPEN (any error → approved), so a flaky side-call never traps a finished
         turn, and runs in json_object mode (Groq json_schema->tools-safe). Its spend is accounted on
         the session + shared budget here. The provider is the loop's own — the independence is the
-        FRESH CONTEXT, not a different model; routing to a dedicated small model and fanning out to
-        an N-judge vote (the full small-model fan-out) is the next increment of the quality engine.
+        FRESH CONTEXT, not a different model, and one judge answers, not an N-judge vote.
 
         ``gate`` names the caller (``"completion_review"`` or ``"plan_review"``) on the ``review``
         event this notes on the turn's trace (ADR-0431).
@@ -8808,8 +8851,8 @@ class AgentLoop:
         )
 
     def _judge_provider(self) -> Provider:
-        """The provider for quality-engine calls (seam A) — today the loop's own (fresh context,
-        like the critic). Routing ``model_roles['judge']`` to a small model is the next seam.
+        """The provider for quality-engine calls (seam A): the loop's own (fresh context, like
+        the critic). ``Settings.model_roles`` accepts a ``judge`` entry, but no call goes to it.
 
         Its calls carry the session's affinity key (ADR-0257), which is right only while this is
         the loop's own model: the pod pins a key to one engine of one model, so a call on another
@@ -8821,10 +8864,9 @@ class AgentLoop:
     async def _judged_plan_critique(self) -> str:
         """Judge a freshly-(re)structured plan against the turn's goal; ``""`` when it holds up.
 
-        Wires the quality engine's judged decomposition (:func:`zakcode.quality.score_plan` —
-        built in increment 5, never called from the loop until now) into the moment the
-        production HTN planner's dual planner proved judgment matters: right after a candidate
-        decomposition is produced, before work proceeds on it. The deterministic structural
+        Runs the quality engine's judged decomposition (:func:`zakcode.quality.score_plan`) at
+        the moment the production HTN planner's dual planner proved judgment matters: right after
+        a candidate decomposition is produced, before work proceeds on it. The structural
         score (:meth:`~zakcode.tasks.TaskNetwork.quality`, the ``evaluate_candidate`` port)
         rides every edit for free; this is its semantic complement — coverage / granularity /
         ordering / soundness need the GOAL text, which structure cannot see. At most once per
@@ -9109,8 +9151,8 @@ class AgentLoop:
         # source mirrors Claude Code's SessionStart `source`: a session already carrying prior
         # history at first-turn time was resumed; an empty one is a fresh startup. (Fires before the
         # turn's new user message is added, so messages == prior history.) CC's third value
-        # "compact" fires separately, right after each compaction — see _maybe_compact and
-        # compact_now — never from this once-latch.
+        # "compact" fires separately, right after each compaction — see _install_compaction —
+        # never from this once-latch.
         source = "resume" if self.session.messages else "startup"
         self._session_start_said = await self._fire_lifecycle(
             HookEvent.SESSION_START, source=source
@@ -10369,7 +10411,7 @@ class AgentLoop:
         self._say_prev_finished = self.session.task_network.progress()[0]  # ADR-0052 seam baseline
         self._observation_delivered_at = None  # mid-turn perception bound (ADR-0271): per turn
         self._turn_did_work = False  # command-turn perception hold (ADR-0273): per turn
-        plan_first_nudges = 0  # plan-first gate withholds spent this turn (R5, opt-in)
+        plan_first_nudges = 0  # plan-first gate withholds spent this turn (R5, bounded)
         cursor = RecipeCursor(
             enabled=True,  # always on; self-arms only when a runnable script is written
             attempt_cap=self.attempt_cap,
@@ -12021,9 +12063,12 @@ class AgentLoop:
 
         Event order per turn:
 
-        * a live ``AgentTextDelta`` for each streamed text chunk;
+        * an ``AgentTaskUpdate`` whenever the plan differs from the last one sent;
+        * a live ``AgentThinkingDelta`` for each chunk of the model's reasoning and
+          a live ``AgentTextDelta`` for each streamed text chunk;
         * one ``AgentToolCall`` then one ``AgentToolResult`` for each tool the
-          model requested, in order;
+          model requested, in order; between the two, one ``AgentToolProgress``
+          for each step of a sub-agent the call runs;
         * possibly an ``AgentStatus`` notice (e.g. the doom-loop stop);
         * always a final ``AgentUsage`` (cumulative) immediately followed by an
           ``AgentDone`` carrying the same usage plus ``stop_reason``/``iterations``.
@@ -12239,7 +12284,7 @@ class AgentLoop:
             self._say_prev_finished = self.session.task_network.progress()[0]
             self._observation_delivered_at = None  # mid-turn perception bound (ADR-0271): per turn
             self._turn_did_work = False  # command-turn perception hold (ADR-0273): per turn
-            plan_first_nudges = 0  # plan-first gate withholds spent this turn (R5, opt-in)
+            plan_first_nudges = 0  # plan-first gate withholds spent this turn (R5, bounded)
             cursor = RecipeCursor(
                 enabled=True,  # always on; self-arms only when a runnable script is written
                 attempt_cap=self.attempt_cap,
@@ -12280,6 +12325,8 @@ class AgentLoop:
                     shown = (
                         delivered_say if len(delivered_say) <= 200 else delivered_say[:200] + "…"
                     )
+                    # Cross-repo: the env-server's ``SseTextRunGate`` knows this status by its
+                    # words. Change both together.
                     yield AgentStatus(message=f"user message delivered mid-turn: {shown}")
                 elif self._say_waited == 1:
                     # The hold just began (the counter is 1 only on a hold's first boundary):

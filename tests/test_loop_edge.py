@@ -344,7 +344,7 @@ async def test_skill_turn_silence_past_the_bound_still_gives_up(tmp_path: Path) 
 
 @pytest.mark.asyncio
 async def test_stream_skill_turn_empty_completion_after_text_is_nudged(tmp_path: Path) -> None:
-    # The STREAMING twin of the ADR-0042 case — the path `zakcode serve` actually runs (say
+    # The STREAMING twin of the ADR-0042 case — the path `zakcode webapp` actually runs (say
     # consumer + /chat/stream). #244 rail'd only arun_turn; measured 2026-08-27 (Vinheim boot
     # D): the served /start went silent and got the GENERIC nudge (via not turn_saw_text) —
     # after prior text it would have ended "completed" half-run, exactly the boot-B shape.

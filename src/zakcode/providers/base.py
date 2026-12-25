@@ -6,8 +6,8 @@ it never imports ``litellm`` or any vendor SDK. Concrete providers (see
 ``litellm_provider.py``) translate the canonical shape to a backend and normalize the
 response back. Swapping providers is therefore a configuration change, not a code change.
 
-M0 implements the non-streaming path (:meth:`Provider.acomplete`); streaming
-(:meth:`Provider.astream`) and its flat event model arrive in M1 (see ``docs/ROADMAP.md``).
+A completion is either buffered (:meth:`Provider.acomplete`) or streamed
+(:meth:`Provider.astream`, a flat sequence of :data:`ProviderStreamEvent`).
 """
 
 from __future__ import annotations
@@ -165,10 +165,10 @@ class Capabilities(BaseModel):
 
 
 # ── Streaming events (yielded by Provider.astream) ───────────────────────────
-# Added in M1. These describe the *provider*-level token stream; the agent loop
-# consumes them and re-emits its own client-facing AgentEvent stream (see
-# zakcode.events). Discriminated on ``event`` so a heterogeneous stream is
-# trivially (de)serializable for the future HTTP/SSE transport.
+# These describe the *provider*-level token stream; the agent loop consumes them and
+# re-emits its own client-facing AgentEvent stream (see zakcode.events), the one the
+# HTTP/SSE server sends. Discriminated on ``event`` so a heterogeneous stream is
+# trivially (de)serializable.
 
 
 class StreamTextDelta(BaseModel):

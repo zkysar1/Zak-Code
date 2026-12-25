@@ -1,15 +1,16 @@
 #!/usr/bin/env python
 """Bench experiment: does the quality gate earn its tokens? — the activation evidence (increment 6e).
 
-The answer to *"when does flipping the engine on win?"*. For ONE task it runs the agent twice on a
-SMALL model — gate **OFF** (today's baseline) vs gate **ON** (seam A, the quality engine) — grades
-both with the held-out ``verify.py``, and reports the delta: pass, $/task, wall-clock. Run it across
-the suite and the pattern shows where quality-on raises pass-rate per dollar — i.e. *when an operator
-should flip it on*. That's the data the small-model preset (the activation story) gets baked from.
+The answer to *"when does flipping the engine on win?"*. For ONE task it runs the agent several times
+per condition on a SMALL model — gate **OFF** (the default) vs gate **ON** (seam A, the quality
+engine) — grades every run with the held-out ``verify.py``, and reports the delta: pass-rate, $/run,
+wall-clock. Run it across the suite and the pattern shows where quality-on raises pass-rate per dollar
+— i.e. *when an operator should flip it on*.
 
 Config (env, optional):
     ZBENCH_SMALL_MODEL        default groq/qwen/qwen3-32b   the model under test (the bet: small)
     ZBENCH_QUALITY_THRESHOLD  default 0.8                   the gate's ship threshold
+    ZBENCH_RUNS               default 3                     runs per condition
 
 Usage (from the repo root, with the repo venv):
     ./.venv/Scripts/python.exe bench/run_quality.py bench/tasks/04-todo-cli

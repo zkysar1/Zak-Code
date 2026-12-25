@@ -1,4 +1,9 @@
-"""Tests for IterationBudget.refund (Tier-2 shared-budget refunds)."""
+"""Tests for IterationBudget.refund (Tier-2 shared-budget refunds).
+
+An agent and its sub-agents draw iterations from one budget, and an iteration that did no work is
+given back. A refund never returns more than was consumed. ``test_loop_concurrency.py`` checks when
+the loop asks for one.
+"""
 
 from __future__ import annotations
 

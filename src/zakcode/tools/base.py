@@ -12,9 +12,9 @@ Design rules (see ``docs/ARCHITECTURE.md`` / ``docs/GUARDRAILS.md``):
   tool call can never crash the loop — the model sees the error and can recover.
 * **Idempotent where sensible.** A repeated call that finds the desired state already holds
   SHOULD return a benign success (a no-op), not an error — small models retry on timeouts or
-  confusion, so "already done" must not read as failure (e.g. ``edit_file`` whose edit is
-  already applied, or ``remember`` of an existing note). Genuine errors (wrong path, ambiguous
-  match, differing content) still error. Inherently stateful tools (``bash`` / ``powershell``)
+  confusion, so "already done" must not read as failure (e.g. ``Edit`` whose edit is
+  already applied). Genuine errors (wrong path, ambiguous
+  match, differing content) still error. Inherently stateful tools (``Bash`` / ``powershell``)
   are exempt — re-running an arbitrary command yields a real result, not a contract violation.
 * **Structured I/O.** Input is a validated ``dict``; results carry optional structured
   ``data``. No lossy round-trips through strings.
@@ -48,7 +48,7 @@ logger = logging.getLogger("zakcode.tools")
 def _match_skill_name(raw: str, skill_names: list[str]) -> str | None:
     """Canonical skill name matching ``raw`` (case-insensitive, leading slash
     stripped), or ``None``. Same normalization as the skill trigger-matcher
-    (``skills/__init__.py`` ``_by_trigger``), so ``Start``/``/start``/``start`` all match.
+    (``SkillRegistry.resolve``), so ``Start``/``/start``/``start`` all match.
     """
     lowered = raw.strip().lstrip("/").lower()
     for n in skill_names:
@@ -67,11 +67,12 @@ if TYPE_CHECKING:
 class ConcurrencyClass(StrEnum):
     """How a tool may be scheduled relative to others in the same turn.
 
-    Used by the loop (from M1 on) to parallelize independent work safely:
+    The buffered turn runs a batch in parallel when every call in it is ``READ_ONLY_SAFE``;
+    any other batch, and every batch of a streaming turn, runs one call at a time:
 
-    * ``READ_ONLY_SAFE`` — no side effects; may run concurrently with anything.
-    * ``PATH_SCOPED`` — mutates paths; may run in parallel only with calls whose paths
-      do not overlap (conflicting subtrees are serialized).
+    * ``READ_ONLY_SAFE`` — no side effects; may run concurrently with others of its class.
+    * ``PATH_SCOPED`` — mutates only the paths it names. The loop does not compare paths, so
+      it schedules this like ``NEVER_PARALLEL``.
     * ``NEVER_PARALLEL`` — interactive/stateful; always runs sequentially.
     """
 
@@ -288,7 +289,7 @@ class ToolContext(BaseModel):
     Carries the workspace root so file tools can scope and validate paths against it
     (see ``docs/GUARDRAILS.md`` §4) and, when delegation is enabled, a
     :class:`SubAgentSpawner` the ``task`` tool uses to launch sub-agents. ``spawner``
-    is ``None`` for ordinary turns and for every sub-agent (one-level nesting).
+    is ``None`` when delegation is off and for every sub-agent (one-level nesting).
 
     ``extra_workspace_roots`` (M-3 multi-root sandbox) extends the sandbox to
     additional trusted filesystem roots. When non-empty, file tools accept paths
@@ -303,7 +304,7 @@ class ToolContext(BaseModel):
     workspace_root: Path
     extra_workspace_roots: list[Path] = Field(default_factory=list)
     #: The directory each host-framework virtual prefix (``world``, ``meta``) stands for, read
-    #: from the workspace's ``agents/*/local-paths.conf`` (ADR-0282). Read/Edit/Write rewrite a
+    #: from the workspace's ``agents/*/local-paths.conf`` (ADR-0282). The file tools rewrite a
     #: path that opens with one before confining it. Empty for a workspace that declares none.
     virtual_roots: dict[str, Path] = Field(default_factory=dict)
     spawner: SubAgentSpawner | None = None
@@ -390,8 +391,9 @@ class ToolContext(BaseModel):
     #: finished-plan rail for a loop (ADR-0392). ``None`` for a bare context: no loop.
     loop_skill: Callable[[], str] | None = None
     #: The session's one scheduled wake-up (ADR-0094) — the seam the ``schedule_wakeup``
-    #: tool arms and cancels through; the REPL's idle wait fires it. ``None`` for a bare
-    #: loop that holds no session, so the tool returns a clean error rather than crashing.
+    #: tool arms and cancels through; the REPL's idle wait or the server's say consumer fires it.
+    #: ``None`` for a bare loop that holds no session, so the tool returns a clean error rather
+    #: than crashing.
     wakeup_slot: WakeupSlot | None = None
     #: The session's background commands (ADR-0191): ``Bash(run_in_background=true)`` starts
     #: one here; ``TaskOutput`` / ``TaskStop`` read and kill them. ``None`` where no session

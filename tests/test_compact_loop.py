@@ -7,6 +7,11 @@ summarize call itself carried the oversized history in one request (an overflow 
 the very path that exists to fix overflows), the PreCompact payload said ``manual`` for
 an automatic recovery, and no post-compact event existed for a framework to restore
 serialized state (Claude Code fires ``SessionStart(source="compact")``).
+
+The later parts each name the ADR they pin. Roughly in order: what a compaction costs, a
+summary asked for again, the summary's budget and the ask that condenses it, a summarizer
+with thinking off, a summary tag that never opens, a reply cut at the limit, the history
+carried past the next compaction, and a summary that repeats its own lines.
 """
 
 from __future__ import annotations

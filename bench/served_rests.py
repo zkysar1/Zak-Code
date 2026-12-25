@@ -26,6 +26,9 @@ from pathlib import Path
 STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d{3}) ")
 ENDED = re.compile(r"zakcode\.agent\.loop turn ended: stop_reason=(\w+) iterations=(\d+)")
 BOOT = "zakcode zakpick: routing per task category"
+#: Logged by ``session/framework_stop.py``, a module ADR-0374 removed. The server's ending logs
+#: ``run ending: queued the configured line`` instead, so in the log of a later run this reader finds
+#: no stop request and counts the teardown as part of the run.
 STOP = "zakcode.session.framework_stop framework stop requested"
 LAUNCH = re.compile(r"^\[run\] (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})Z zakcode source=(\S+)")
 

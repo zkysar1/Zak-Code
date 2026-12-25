@@ -1,4 +1,10 @@
-"""Factory for the default tool registry (all built-in tools, pre-registered)."""
+"""The default tool registry: every built-in tool under its name and its aliases.
+
+:func:`default_registry` builds it. :func:`hide_on_request_tools` then takes the rarely needed
+tools (:data:`ON_REQUEST_TOOLS`) out of the list the model sees until ``tool_search`` loads one,
+and puts a document reader back when the workspace holds a file of its type
+(:func:`workspace_doc_readers`).
+"""
 
 from __future__ import annotations
 

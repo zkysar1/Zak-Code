@@ -1,4 +1,8 @@
-"""Tests for the exact-string edit tool (:class:`EditFileTool`)."""
+"""Tests for the exact-string edit tool (:class:`EditFileTool`).
+
+The old text must occur exactly once unless ``replace_all`` is set. A refused edit leaves the file
+as it was, and an accepted one leaves every other byte alone, line endings included.
+"""
 
 from __future__ import annotations
 

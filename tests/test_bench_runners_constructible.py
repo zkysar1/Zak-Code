@@ -11,7 +11,7 @@ The bug: ``Settings.model_copy(update={"workspace_root": str(ws)})``. ``model_co
 does NOT re-validate, so the ``str`` defeats the ``workspace_root: Path`` annotation
 and survives to ``load_settings_permissions``, which does ``workspace_root / ".claude"``
 and raises ``TypeError: unsupported operand type(s) for /: 'str' and 'str'`` — before a
-single model call. ``run_task.py`` documents the trap in a nine-line comment and is the
+single model call. ``run_task.py`` documents the trap in a comment and is the
 one runner that avoided it.
 
 This test READS the bench sources; it never imports or executes them, so the harness

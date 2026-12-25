@@ -1,4 +1,9 @@
-"""Tests for operator-authored agent identity (self.md) discovery."""
+"""Tests for operator-authored agent identity (self.md) discovery.
+
+``load_identity`` takes the first ``self.md`` it finds: in ``.zakcode/``, at the workspace root, or
+in the user's ``~/.config/zakcode/``. Front matter is dropped and the text is cut at
+``MAX_IDENTITY_CHARS``.
+"""
 
 from __future__ import annotations
 

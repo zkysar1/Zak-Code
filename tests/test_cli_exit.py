@@ -1,4 +1,8 @@
-"""A clean /exit leaves the process with exit code 0, whoever holds its stdin (ADR-0353)."""
+"""A clean /exit leaves the process with exit code 0, whoever holds its stdin (ADR-0353).
+
+Each test starts a real ``zakcode cli`` process: one on a pipe that stays open, one on a
+pseudo-terminal.
+"""
 
 from __future__ import annotations
 

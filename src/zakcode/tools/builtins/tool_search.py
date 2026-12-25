@@ -1,15 +1,15 @@
 """The ``tool_search`` tool — surface lazily-registered tools on demand (M5).
 
-When many tools are available (e.g. several MCP servers), exposing every schema to
-the model bloats the prompt and degrades quality. So beyond a budget those tools are
-registered *inactive* (hidden). ``tool_search`` lets the model find hidden tools by
-keyword and **activate** them, so their schemas appear on the next turn — just-in-time
-discovery instead of preloading.
+Exposing every schema to the model bloats the prompt and degrades quality. So the rarely
+needed built-ins (``ON_REQUEST_TOOLS`` in :mod:`~zakcode.tools.builtins.default_registry`) and
+the MCP tools beyond a budget are registered but *inactive* (hidden). ``tool_search`` lets the
+model find hidden tools by keyword and **activate** them, so their schemas appear on the next
+step — just-in-time discovery instead of preloading.
 
 The tool holds a reference to the live :class:`~zakcode.tools.base.ToolRegistry`
-(the facade constructs it with the same registry the loop uses) and activates within
-a budget so the exposed set stays small. It is itself always active, read-only, and
-never raises.
+(the facade constructs it with the same registry the loop uses). A hidden built-in always
+loads; MCP tools load within a budget so the exposed set stays small. It is itself always
+active, read-only, and never raises.
 """
 
 from __future__ import annotations

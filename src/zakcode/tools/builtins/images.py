@@ -1,4 +1,10 @@
-"""Save raster image bytes as downloadable workspace artifacts."""
+"""The image tools: ``save_image``, ``create_chart_image`` and ``inspect_image``.
+
+``save_image`` writes base64 or data-URL bytes to the workspace once the bytes prove to be the
+image type they claim. ``create_chart_image`` draws a bar, line or pie chart with Pillow
+(:func:`render_chart_png`, which ``create_docx`` uses too). ``inspect_image`` reports format and
+size, never the pixels. Files are written atomically and returned as downloadable artifacts.
+"""
 
 from __future__ import annotations
 
