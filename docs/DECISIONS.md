@@ -20664,6 +20664,24 @@ fails if Windows lets the rename through. Two sabotages were each run green, red
 with `test_atomic_write.py`'s retried-to-success and 50-attempt cases, so both writers rename through the one helper. The
 Windows test runs only on CI's `windows-latest` cell and was not run against a sabotage. `uv run poe check` green.
 
+**Amended (2026-12-25): a read waits as well.** Windows refuses the other direction too. In the moment a chat's file is
+being replaced it doesn't open, and the refusal is the same `PermissionError`. Seen twice in a row on CI's `windows-latest`
+cell: `GET /sessions/{id}/transcript` answered 500 as a turn's end was being saved, and another test of
+`test_reply_so_far.py` failed each time. By the code, `POST /chat` answers the same, the chat lists leave the chat out of
+that answer, and a turn whose reader has gone takes the refusal for "somebody else has this chat".
+
+* `atomic_write.read_text_retrying(path)` is the same retry, with the same bound, around the read. `SessionStore.load` reads
+  through it, so everything that loads a chat takes it. POSIX is unchanged.
+* The cost: a chat that another program keeps shut for good on Windows is refused half a second later each time. The say
+  consumer, which opens a new chat for a waiting message after 30 s of beats that couldn't read the old one (ADR-0457), takes
+  about a minute for that.
+
+The proof. `tests/test_session_edge.py`: a load that is refused twice and then let through returns the chat; a refusal that
+stays is raised after 50 tries, or at once where nothing is retried (every platform, with a stand-in for `Path.read_text`);
+and one thread reads a chat while another saves it 200 times, which only on Windows meets refusals that are Windows' own.
+The tests went to CI alone first (`e9d313c`). There the `windows-latest` cell refused 9 of 282 such reads, and the first two
+failed on every cell.
+
 ## ADR-0327: the saved conversation hands over at a turn's own user line, Stop ends the turn the chat on screen runs, a POST /chat turn reaches the page, a gone chat is not asked for again, and idle buses go
 
 Status: accepted. 2026-10-27. Amends ADR-0325 (layer 2's cut, and five of the faults it left open).
