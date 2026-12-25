@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+import codecs
 from pathlib import Path
 
-from zakcode.session.say_inbox import read_say, requeue_say, say_path, say_pending, write_say
+import pytest
+
+from zakcode.session.say_inbox import (
+    peek_say,
+    read_say,
+    requeue_say,
+    say_path,
+    say_pending,
+    write_say,
+)
 
 
 def test_write_then_read_is_exactly_once(tmp_path: Path) -> None:
@@ -47,6 +57,47 @@ def test_empty_file_reads_as_no_say(tmp_path: Path) -> None:
     inbox = say_path(tmp_path)
     inbox.write_text("\n", encoding="utf-8")
     assert read_say(inbox) is None
+    assert not inbox.exists()
+
+
+@pytest.mark.parametrize(
+    ("mark", "encoding"),
+    [
+        (b"", "utf-8"),
+        (codecs.BOM_UTF8, "utf-8"),
+        (codecs.BOM_UTF16_LE, "utf-16-le"),
+        (codecs.BOM_UTF16_BE, "utf-16-be"),
+    ],
+)
+def test_a_message_is_read_as_a_shell_on_windows_writes_it(
+    tmp_path: Path, mark: bytes, encoding: str
+) -> None:
+    inbox = say_path(tmp_path)
+    inbox.write_bytes(mark + "grüße\r\nzwei Zeilen\r\n".encode(encoding))
+    assert read_say(inbox) == "grüße\nzwei Zeilen"
+    assert not inbox.exists()
+
+
+def test_a_carriage_return_alone_ends_a_line(tmp_path: Path) -> None:
+    say_path(tmp_path).write_bytes(b"one\rtwo\r")
+    assert read_say(say_path(tmp_path)) == "one\ntwo"
+
+
+@pytest.mark.parametrize(("raw", "text"), [(b"\xef\xbb\xbfhello\r\n", "hello"), (b" \n", "")])
+def test_a_look_leaves_the_message_there(tmp_path: Path, raw: bytes, text: str) -> None:
+    inbox = say_path(tmp_path)
+    assert peek_say(inbox) is None
+    inbox.write_bytes(raw)
+    assert peek_say(inbox) == text
+    assert inbox.read_bytes() == raw
+
+
+@pytest.mark.parametrize("raw", [b"\xffhello", b"\xff\xfeh\x00\x00\xd8", b"\xc3"])
+def test_no_file_stays_in_the_slot_because_it_is_no_text(tmp_path: Path, raw: bytes) -> None:
+    """One that did would close the slot for good: nobody could send another message."""
+    inbox = say_path(tmp_path)
+    inbox.write_bytes(raw)
+    assert read_say(inbox)
     assert not inbox.exists()
 
 

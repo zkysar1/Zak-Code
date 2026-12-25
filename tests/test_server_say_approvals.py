@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from zakcode.permissions import PermissionOutcome, PermissionRequest, PermissionTier
-from zakcode.server.app import SayInboxPrompter
+from zakcode.server.app import SayInboxPrompter, _requeue_held_says
 from zakcode.session.say_inbox import (
     interrupt_path,
     read_say,
@@ -68,6 +68,27 @@ def test_non_answer_say_is_held_and_requeued_after_resolution(tmp_path: Path) ->
         return outcome
 
     assert asyncio.run(run()) is PermissionOutcome.ALLOW_ONCE
+
+
+def test_a_held_message_waits_for_a_disk_that_takes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused: list[str] = []
+
+    def writes(path: Path, text: str) -> bool:
+        if len(refused) < 2:
+            refused.append(text)
+            raise OSError("no space left on device")
+        return write_say(path, text)
+
+    monkeypatch.setattr("zakcode.session.say_inbox.write_say", writes)
+
+    async def run() -> None:
+        await _requeue_held_says(say_path(tmp_path), ["one"], poll=0.01, max_wait=5.0)
+
+    asyncio.run(run())
+    assert refused == ["one", "one"]
+    assert read_say(say_path(tmp_path)) == "one"
 
 
 def test_interrupt_file_denies_and_is_consumed(tmp_path: Path) -> None:
