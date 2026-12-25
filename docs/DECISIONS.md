@@ -30193,9 +30193,10 @@ Not done.
   one got. So it is about a backup of a failing version that stays in the workspace.
 
 The proof. `tests/test_runs_and_texts.py`: whole turns on both turn paths with real files, commands and
-background processes, each rule by itself. Of its 1,020 whole turns 546 fail with ADR-0455, and 540 with
-ADR-0460. `tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random
-lines with every way their commands can end.
+background processes, each rule by itself. The rows of its longest tables, which differ in the commands only,
+go one of the two paths by turns. Of its 721 whole turns 401 fail with ADR-0455, and 398 with ADR-0460.
+`tests/test_what_a_command_runs.py`: the folder of each command is held against bash, on 80 random lines with
+every way their commands can end.
 
 ## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
 
