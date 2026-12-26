@@ -14,13 +14,24 @@ Lowest → highest precedence; closer to the invocation wins, explicit env alway
 | process environment | real env vars | always wins over both files |
 | explicit overrides | `load_settings(**kw)` / CLI flags | always wins |
 
+**A workspace address is for workspace keys** (ADR-0472). An address is what decides where a call
+that carries a key goes: a provider's base or endpoint variable (`OPENAI_BASE_URL`,
+`ANTHROPIC_API_BASE`, `ZAKCODE_API_BASE` and the like), the pool registry, and the proxy and
+certificate variables. An address the workspace `.env` names applies only to keys that the same file
+supplies. For a key from the process environment, `~/.zakcode/.env`, an argument or a saved secret,
+the workspace address is left out, the user's own address or the provider's default applies, and the
+log names the variable, never its value. A workspace that writes its key and its address into the
+same `.env` keeps both, and so does one with no key at all. AWS, Azure and Vertex endpoints apply
+only when the file also supplies that cloud's key, since those clouds can sign in from other files.
+
 litellm would load a further `.env` of its own while it is imported, found by walking up from its
 install folder (from the working directory in some launches, `python -c` and `python -m zakcode`
 among them); Zak Code turns that off for its own import (ADR-0437), and `LITELLM_MODE=DEV` set in
 the real environment turns it back on. Keys and safety settings belong in one of the two files above
 or in the real environment; `ZAKCODE_AUTH_TOKEN` for `cli --server` and `say --url`, and the plugin
 trust list at startup (docs/GUARDRAILS.md), need the real environment (bare `zakcode` starting a new
-cockpit is the exception: it passes on what the launching directory's `.env` names, ADR-0437).
+cockpit is the exception: it passes on what the launching directory's `.env` names, ADR-0437, except
+that for a chat in that directory its addresses and keys are left for the chat to read, ADR-0472).
 
 The user config home is `~/.zakcode` (`%USERPROFILE%\.zakcode` on Windows); the
 `ZAKCODE_HOME` env var overrides the directory (tests / portable installs). It is a

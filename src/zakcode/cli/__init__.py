@@ -95,6 +95,7 @@ from zakcode.config import (
     PermissionTier,
     Settings,
     drop_dotenv_exports,
+    drop_folder_key_exports,
     env_source,
     load_settings,
     zakcode_home,
@@ -3705,6 +3706,10 @@ def chat(
         from zakcode.cli.cockpit import launch_cockpit
 
         root = Path(workspace).resolve() if workspace else load_settings().workspace_root
+        if Path(root).resolve() == Path.cwd().resolve():
+            # The chat the cockpit starts reads this folder's .env itself. Taking back its addresses
+            # and keys lets the chat see that the folder supplied them (ADR-0472).
+            drop_folder_key_exports()
         launch_cockpit(Path(root))
         return
     if obstacle == "no-tmux":
