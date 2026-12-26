@@ -29682,6 +29682,34 @@ Amended 2026-12-24, third: a new name is no new text, and a program may be where
   (`. .venv/bin/activate`, `eval`): the program may have been found there, and the script may have ended
   with 127 on its own. The model is asked.
 
+Amended 2026-12-25: a run of one script says nothing about another one of the same name.
+- Of `a/run.py` and `b/run.py`, both written in the turn, a run of one counted for both, so the turn ended
+  `completed` with a script that never ran or had failed. Where two scripts of a turn share a name, a run
+  now counts for the one whose path the command gives, from the folder it starts in (`_meant`). The other
+  one gets its first run, or the model is asked about it by its path.
+- In doubt a run still counts for both: a loop, a variable, `python -m run`, a `cd` that may have failed
+  unseen, a link.
+- So that this starts no text a second time, the gate remembers which texts ran, each by a hash of the file
+  (`_ran_texts`). It looks at the files after each call of an answer, before the next one runs, so no later
+  call can pass its text off for the one that ran, by whatever name it reaches the file. A command that puts
+  another text there once it has run the script, `python3 a.py && cp x a.py`, has shown nothing about that
+  text (`_reopen`): it needs a run of its own, or the model is asked if that text is not the turn's
+  (ADR-0470). A script whose text is known to work is not run, in any turn, nor in another folder with other
+  files beside it. A write to a link is one to the script behind it (`_same`). ADR-0470 too judges each of
+  two scripts of one name by its own path (`_in_doubt`). Where scripts share a name, the model is asked about a text that ran without a proof, and
+  a script that is gone holds no turn (`_match_texts`).
+- Judged by its path, a script can look as if it had never run while a command has put another text there in
+  a way that the gate does not read. So the gate also keeps a hash of each text that the turn wrote
+  (`_note_own`), and of scripts that share a name the harness runs only one that still holds such a text.
+  A text that a command wrote is only kept if it stands in the command, in a here-document say, or if
+  nothing else in the command can have put another one there. An edit of a fetched file is no such text.
+  About any other the model is asked, also if it was a formatter of the turn that changed it.
+- A run in the background counts for the text that the file held when it was started (`_ran_text`).
+- Not done: a write to one script of a name still drops what is known of a background run of the other, so
+  the model is asked about that one; and a run that is still going when the turn ends counts for both.
+- The harness runs a file that a command wrote behind a `cd` where it is. It used to look for it in the
+  folder that every command starts in.
+
 How often a script runs in all, by the model's command and by the harness, if the model then only says that
 it is done. Whole turns with a scripted model, a real shell and a script that marks each run, the same on
 both loops; a script that passes / one that fails.
@@ -29711,9 +29739,8 @@ What it costs. A script that acts on its own name or folder is not run under the
 `touch`, a script that failed is still one that failed. The model is asked about a copy that a formatter
 left as it was.
 
-Not done. A program that changes a copy without naming it (`black .`, `python fix_all.py`) is not seen, and
-two scripts with one name in two folders are one to this gate, as before: a run of either counts for both. What a file held before the
-command is not read, so the runs of the second table are not seen. The
+Not done. A program that changes a copy without naming it (`black .`, `python fix_all.py`) is not seen.
+What a file held before the command is not read, so the runs of the second table are not seen. The
 harness runs such a script once, where one that fails used to be run three times.
 
 The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last
