@@ -2155,17 +2155,43 @@ def _own_lines(text: str) -> list[str]:
     return lines
 
 
+#: The subject that can open the words after a "worked: yes" (``_ERROR_EVIDENCE_RE``).
+_EVIDENCE_SUBJECT = r"(?:it|the\s+(?:script|run|program|command))\s+(?:ran\s+(?:and|but)\s+)?"
+
+#: Words after "worked: yes" that open by naming an error. Only the opening is read: later words
+#: often name an error that the script handles, and a right answer must not stall the turn.
+_ERROR_EVIDENCE_RE = re.compile(
+    r"(?:(?:but|and)\s+)?(?:"
+    rf"{_EVIDENCE_SUBJECT}(?:"
+    r"(?:raised|threw)\s+(?:an?\s+)?\w*(?:error|exception|exit)s?"
+    r"|(?:ended|exited|finished|stopped|died)\s+with\s+(?:an?\s+)?\w*(?:error|exception|traceback)s?"
+    r"|(?:crashed|failed)(?!\s*(?:\d|no\b|none\b|nothing\b|zero\b))"
+    r")\b"
+    r"|traceback\s*[(:]"
+    rf"|(?:{_EVIDENCE_SUBJECT})?(?:with\s+)?exit(?:ed)?\s*(?:with\s+)?(?:(?:code|status)\s*)?"
+    r"[:=]?\s*[1-9]"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def _says_it_worked(text: str, base: str) -> bool:
     """Whether a line of the reply reads ``<script> worked: yes, <what shows it>``.
 
     Bold and code marks do not matter, and a full stop or a full-width mark will do for the colon:
-    models write them now and then. The question's own words are no answer.
+    models write them now and then. The question's own words are no answer, and neither are words
+    that open by naming an error ("yes, it raised KeyError", "yes, exit code 1").
     """
     said = (
         rf"[\s-]*(?:\S*/)?{re.escape(base)}\s+worked\s*[:.：。]\s*yes\b"
-        r"(?!\W*and then what shows it)\W*\w"
+        r"(?!\W*and then what shows it)\W*(?=\w)"
     )
-    return any(re.match(said, re.sub(r"[*`]", "", line), re.I) for line in _own_lines(text))
+    for line in _own_lines(text):
+        plain = re.sub(r"[*`]", "", line)
+        answer = re.match(said, plain, re.I)
+        if answer and not _ERROR_EVIDENCE_RE.match(plain, answer.end()):
+            return True
+    return False
 
 
 #: How a reply says that a file needs no run, and what makes that no plain word.
