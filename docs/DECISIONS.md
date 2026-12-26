@@ -30119,6 +30119,11 @@ with every way its commands can end, and 87 commands around a real script. What 
 captured from them. Whole turns run on both turn paths, with real files. 124 of those 226 turns end
 otherwise on the gate before this change.
 
+Amended 2026-12-25: three more spellings of a command that only looks at a script do not count as a run
+of it. Behind `true ||` or `: ||` nothing runs, so no command there counts for a script; what a suite
+prints is read as before. Python's `-m` and `-c` are read with their value in the same word and behind
+other flags (`-mpy_compile`, `-Bc'print(1)'`). And `bash -o noexec` checks like `bash -n`.
+
 ## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
 
 Status: accepted. 2026-12-23. Amends ADR-0446 (what an ending whose window closed reaches), follows ADR-0336

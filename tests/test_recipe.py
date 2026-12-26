@@ -2374,9 +2374,41 @@ def test_an_answer_does_not_settle_what_failed_or_must_print_or_was_not_asked() 
         ("python3 -c \"import ast; ast.parse(open('edit.py').read())\"", False),
         ("for i in 1; do ./edit.py; done", False),
         ("python3 edit.py; echo done", False),
+        # Each of these only LOOKS at the script (a compiler, a type checker, a syntax check),
+        # runs a snippet that ignores its name, or stands behind `true ||`, where nothing runs:
+        # the script has not run, so its failure stands.
+        ("python3 -m py_compile edit.py", False),
+        ("bash -n edit.py", False),
+        ("python3 -m mypy edit.py", False),
+        ("true || ./edit.py", False),
+        ("python3 -m compileall edit.py", False),
+        ("python3 -c 'print(1)' edit.py", False),
+        # Other spellings of the same: the module or the snippet glued to its flag, and behind
+        # other flags; `n` among other letters, and `-o noexec`.
+        ("python3 -mpy_compile edit.py", False),
+        ("python3 -Bmpy_compile edit.py", False),
+        ("python3 -W ignore -m py_compile edit.py", False),
+        ("python3 -c'print(1)' edit.py", False),
+        ("bash -nx edit.py", False),
+        ("bash -xn edit.py", False),
+        ("bash -o noexec edit.py", False),
+        ("true ||\n./edit.py", False),
         # The first proves it; the second writes it anew before a run that may be one.
         ("python3 edit.py", True),
         ("echo > edit.py\nfor i in 1; do ./edit.py; done", True),
+        # A `-c` or `-m` behind the script's name is the script's own argument, and a `-m`
+        # module that runs the file (coverage, cProfile, trace, pdb) runs it. So does what
+        # follows `|| exit 1`, `|| echo` or `false ||`.
+        ("cd . || exit 1; python3 edit.py", True),
+        ("[ -f edit.py ] || echo missing; python3 edit.py", True),
+        ("false || ./edit.py", True),
+        ("true || ./edit.py && python3 edit.py", True),
+        ("python3 edit.py -c config.yaml", True),
+        ("python3 edit.py -m fast", True),
+        ("python3 -m coverage run edit.py", True),
+        ("python3 -m cProfile edit.py", True),
+        ("python3 -m trace -t edit.py", True),
+        ("python3 -m pdb -c c edit.py", True),
     ],
 )
 @pytest.mark.parametrize("background", [False, True])
@@ -2393,6 +2425,43 @@ def test_a_failure_stands_until_a_run_proves_the_script_or_it_is_written_anew(
         cursor.nudge()
     cursor.take_answer("edit.py worked: yes, it printed 3")
     assert cursor.needs_verification() is not settled
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "then",
+    [
+        "{python} -m py_compile edit.py",
+        "bash -n edit.py",
+        "{python} -m mypy edit.py",
+        "true || ./edit.py",
+        "{python} -m compileall edit.py",
+        "{python} -c 'print(1)' edit.py",
+    ],
+)
+def test_a_turn_does_not_end_completed_on_a_look_at_a_script_that_failed(
+    tmp_path: Path, then: str, streaming: bool
+) -> None:
+    """The script fails. The command after it ends well and runs nothing of it."""
+    if os.name == "nt":
+        pytest.skip("needs a POSIX shell")
+    python = f'"{sys.executable}"'
+    script = [
+        LLMResult(tool_calls=[_c("w1", "write_file", path="edit.py", content="assert 0\n")]),
+        LLMResult(tool_calls=[_c("r1", "bash", command=f"{python} edit.py")]),
+        LLMResult(tool_calls=[_c("r2", "bash", command=then.format(python=python))]),
+        LLMResult(text="done"),
+    ]
+    loop = _loop(_ScriptedProvider(script), tmp_path)
+    if streaming:
+        events = _drain_stream(loop, "make edit.py")
+        ended = next(e for e in events if isinstance(e, AgentDone)).stop_reason
+    else:
+        ended = asyncio.run(loop.arun_turn("make edit.py")).stop_reason
+    blocks = [b for m in loop.session.messages for b in m.blocks]
+    failed = [b.is_error for b in blocks if isinstance(b, ToolResultBlock)]
+    assert failed[:3] == [False, True, False]  # written, the run failed, the look ended well
+    assert ended == "recipe_stalled"
 
 
 @pytest.mark.parametrize(("code", "settled"), [(0, True), (None, False)])

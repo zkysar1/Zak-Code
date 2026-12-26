@@ -677,6 +677,7 @@ def _executed_targets(
 
     A suite in the background that nobody saw end (not ``over``) has shown nothing: the files that
     it names count where they did before ADR-0460. A script that still runs counts, as a server.
+    A command that cannot have run, as behind ``true ||``, is no run.
 
     With ``seen``, only the runs that the exit status speaks for.
     """
@@ -684,7 +685,7 @@ def _executed_targets(
         return set()
     proven: set[str] = set()
     before: set[str] = set()
-    for words, spoken_for in ((step.words, step.proven) for step in steps(command)):
+    for words, spoken_for in ((s.words, s.proven) for s in steps(command) if not s.never):
         suite = _is_a_suite(words)
         tested = cut or _tested_something(output) or _runs_whole_files(words)
         if suite and over and not (spoken_for and tested):
@@ -710,11 +711,11 @@ _PRELOAD_OPTIONS = frozenset(
 )
 #: Interpreters' options that check a script and run nothing.
 _CHECK_OPTIONS = {
-    "bash": re.compile(r"-\w*n\w*"),
+    "bash": re.compile(r"-\w*n\w*|noexec"),  # ``noexec`` is the value of ``-o``
     "node": re.compile(r"-c|--check"),
     "ruby": re.compile(r"-\w*c"),
-    "sh": re.compile(r"-\w*n\w*"),
-    "zsh": re.compile(r"-\w*n\w*"),
+    "sh": re.compile(r"-\w*n\w*|noexec"),
+    "zsh": re.compile(r"-\w*n\w*|noexec"),
 }
 #: Programs that run a script behind the word ``run``, and take its name without it too.
 _RUN_SCRIPTS = frozenset({"bun", "coverage", "deno"})
@@ -726,9 +727,24 @@ _SCRIPT_MODULES = frozenset({"cprofile", "coverage", "doctest", "pdb", "profile"
 _PYTHONS = frozenset({"py", "python"})
 
 
+#: python's ``-m`` or ``-c`` behind other flags, with its value in the same word: ``-Bmpytest``.
+_GLUED = re.compile(r"-[bBdEhiIOPqRsSuvVx]*([mc])(.*)", re.DOTALL)
+
+
 def _program(word: str) -> str:
     """:func:`_interpreter_name`, and ``python`` for ``python3.12``."""
     return re.sub(r"^python[\d.]+$", "python", _interpreter_name(word))
+
+
+def _unglued(program: str, words: list[str]) -> list[str]:
+    """What ``program`` is given, with a python's ``-mx`` written as ``-m x`` and ``-cx`` as
+    ``-c x``."""
+    if program in _PYTHONS:
+        for at, word in enumerate(_behind_options(words)[0]):
+            if glued := _GLUED.fullmatch(word):
+                given = [f"-{glued[1]}", *filter(None, [glued[2]])]
+                return [*words[:at], *given, *words[at + 1 :]]
+    return words
 
 
 def _behind_options(words: list[str]) -> tuple[list[str], list[str]]:
@@ -820,7 +836,8 @@ def _only_handles(command: str) -> bool:
 def _tool(words: list[str]) -> str:
     """The program that does the work of a command: ``ruff`` for ``uv run ruff``, ``black`` for
     ``python -m black``."""
-    program, rest = _program(words[0]), words[1:]
+    program = _program(words[0])
+    rest = _unglued(program, words[1:])
     if program in _RUNNERS and rest[:1] == ["run"]:
         inner = behind_the_front(_behind_options(rest[1:])[1])
         return _tool(inner) if inner else program
@@ -840,7 +857,8 @@ def _run_by(words: list[str], targets: set[str]) -> tuple[set[str], bool]:
     And whether that is sure. Of ``deno run --config x a.ts``, ``x`` may be what runs, or the value
     of an option that nothing here knows, and then it is ``a.ts``.
     """
-    program, rest = _program(words[0]), words[1:]
+    program = _program(words[0])
+    rest = _unglued(program, words[1:])
     if program in _RUNNERS and rest[:1] == ["run"]:
         options, inner = _behind_options(rest[1:])
         inner = ["python", "-m", *inner] if options[-1:] == ["-m"] else behind_the_front(inner)

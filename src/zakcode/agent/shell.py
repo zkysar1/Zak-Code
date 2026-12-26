@@ -4,8 +4,8 @@ speaks for (ADR-0460).
 A finish gate sees one number for a whole command line. When that is 0, the commands it speaks for
 have run and ended with 0 themselves. ``a && b`` speaks for both, a list for its last entry (behind
 ``set -e`` for each) and a pipe for its last stage. ``a || b`` speaks for neither, ``a &`` for
-nothing. A command that is quoted, substituted or written into a here-document is text here, unless
-a shell is given it to run: ``bash -c "a"``, ``bash <<E``.
+nothing. Behind ``true ||`` nothing runs. A command that is quoted, substituted or written into a
+here-document is text here, unless a shell is given it to run: ``bash -c "a"``, ``bash <<E``.
 
 This reads the grammar that ``sh``, ``bash``, ``zsh`` and PowerShell share. Of what it does not
 follow, a loop, a condition or a function, it says that the exit status does not speak for it. No
@@ -37,6 +37,8 @@ class Step(NamedTuple):
     writes: tuple[str, ...] = ()
     #: Whether it may run more than once, or never: in a loop, or in a function.
     again: bool = False
+    #: Whether it cannot have run: it stands behind ``true ||`` or ``: ||``.
+    never: bool = False
 
 
 #: What may stand in front of a command, runs it as it is and ends with its exit status, with those
@@ -217,7 +219,8 @@ def steps(command: str) -> list[Step]:
         parts = [[_bare(word) for word in part.split()] for part in _OPERATOR.split(command)]
         return [Step(words, False) for part in parts if (words := behind_the_front(part))]
     for i, step in enumerate(found):
-        if step.words[0] in _EXITS and step.words != ["exec"] and not _fails(step):
+        exits = step.words[0] in _EXITS and step.words != ["exec"] and not _fails(step)
+        if exits and not step.never:
             if step.words[0] == "exec":
                 step = Step(behind_the_front(step.words[1:]) or step.words, step.proven)
             return [*found[:i], step, *_unproven(found[i + 1 :])]  # `exit 0; pytest`
@@ -263,6 +266,16 @@ _Pieces = deque[tuple[str, str]]  # its kind and its text
 def _fails(step: Step) -> bool:
     """Whether ``step`` cannot end with 0: ``exit 1``."""
     return bool(re.fullmatch(r"(?:exit|return) [1-9]\d*|false", " ".join(step.words)))
+
+
+def _cannot_fail(found: list[Step]) -> bool:
+    """Whether ``found`` is a bare ``true`` or ``:``, which can end only with 0."""
+    return (
+        len(found) == 1
+        and found[0].proven
+        and not found[0].writes  # a redirect can fail
+        and found[0].words in (["true"], [":"])
+    )
 
 
 def _next_is(pending: _Pieces, *operators: str) -> bool:
@@ -328,16 +341,22 @@ def _list(pending: _Pieces, *, outermost: bool) -> list[Step]:
 
 def _and_or(pending: _Pieces) -> tuple[bool, list[Step]]:
     """Whether it is only one pipe, and its commands. ``a && b`` needs both sides. With ``a || b``
-    nobody knows which side it was, unless the other one cannot end with 0: ``a || exit 1``."""
+    nobody knows which side it was, unless the other one cannot end with 0: ``a || exit 1``. Or
+    unless ``a`` cannot fail: behind ``true ||`` nothing runs."""
     group = pending[0] == ("word", "{")  # it may end with such a list: `{ a; b && c; }`
     found = _pipe(pending)
     one = bool(found) and not group
+    sure = _cannot_fail(found)  # whether the list up to here ends with 0, whatever happens in it
     while _next_is(pending, "&&", "||"):
         one = False
         either = pending.popleft()[1] == "||"
         other = _pipe(pending)
         if either and not any(step.proven and _fails(step) for step in other):
             found = _unproven(found)
+        if either and sure:
+            other = [step._replace(never=True) for step in other]
+        else:
+            sure = _cannot_fail(other) and (either or sure)
         found += _unproven(other) if either else other
     return one, found
 
