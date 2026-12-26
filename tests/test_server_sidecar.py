@@ -1,8 +1,8 @@
 """Tests for the sidecar read-only surface: GET /workspace/summary (P0-4) + /sidecar/health (P0-5).
 
-Both endpoints read artifacts a SEPARATE component writes into the loop workspace
-(research/journal.md, research/findings*, .current-session) and MUST degrade gracefully when
-they are absent — the surface is safe to poll before the agent loop has produced anything.
+Both endpoints read files that other code writes into the workspace (research/journal.md and
+research/findings*, by the agent; .current-session, by the server) and MUST degrade gracefully
+when they are absent — the surface is safe to poll before the agent loop has produced anything.
 These are plain JSON GETs (no streaming), so Starlette's TestClient drives them directly (unlike
 the /watch SSE tail, which needs a real server). Auth: _AUTH_EXEMPT_PATHS is the EXACT string
 "/health", so BOTH endpoints — including /sidecar/health — require the bearer token when one is
@@ -272,7 +272,7 @@ def test_sidecar_health_suppresses_a_prior_sessions_ending(tmp_path: Path) -> No
     otherwise ("so no clear-on-start hook is needed and a missed clear cannot strand the
     next run"). It self-invalidates across session rotation inside a LIVING server only.
     Across a reboot of the same persistent workspace both halves come back matching —
-    ``.current-session`` is persistent and only advances at the driver's next iteration —
+    ``.current-session`` is persistent and changes only when another chat is made current —
     so the comparison below is stale-to-stale and passes. That ended
     a production world 5.1 minutes after boot. The reboot case is covered by
     ``test_sidecar_health_drops_a_prior_runs_ending_across_a_reboot`` and by the
@@ -302,8 +302,8 @@ def test_sidecar_health_drops_a_prior_runs_ending_across_a_reboot(
     """A marker that survived a REBOOT must not end the run that just started.
 
     The session fence cannot catch this on its own, and the gap took down a production
-    world. ``.current-session`` is persistent and only advances at the driver's NEXT
-    iteration, so at boot it still names the session the PREVIOUS run ended on: marker
+    world. ``.current-session`` is persistent and changes only when another chat is made
+    current, so at boot it still names the session the PREVIOUS run ended on: marker
     session and current session agree, the fence passes on a stale-to-stale comparison,
     and the first ``/sidecar/health`` poll of a brand-new run reports ``duration_cap``.
     Env debc47de died 5.1 minutes after boot on a day whose cap was 7080s.

@@ -1,16 +1,18 @@
 #!/usr/bin/env python
-"""Cross-agent determinism arm: run ONE bench task through Claude Code N times, compare outputs.
+"""Cross-agent determinism arm: run ONE bench task N times through Claude Code or zakcode and
+compare the files each run leaves (SHA-256 per file).
 
 WHY THIS AXIS. The parity question has two blockers -- suite saturation and the model confound.
 Saturation is closed by measurement (ADR-0151/0156: both arms pass everything, including three
 tasks purpose-built to reject wrong answers). The model confound looked equally fatal, because
-holding the model fixed on this box is impossible.
+this arm runs Claude Code on a Claude model and zakcode on the pod's (cc_on_pod_census.py is the
+arm that holds the model fixed).
 
 IT IS NOT FATAL HERE. Determinism is a property of the LOOP, not of the model: each agent is
 measured on the RUN-TO-RUN VARIANCE OF ITS OWN OUTPUTS. Nothing is compared across models, so
-nothing is confounded by them. zakcode's side is already measured (ADR-0152: m05 at cap=64
-reproduced 3/3 byte-identically with ZBENCH_PIN_IDENTITY set). Claude Code's side is not, and
-without it "zakcode is more deterministic" is an assertion.
+nothing is confounded by them. zakcode's side was measured first (ADR-0152: m05 at cap=64
+reproduced 3/3 byte-identically with ZBENCH_PIN_IDENTITY set); without Claude Code's side
+"zakcode is more deterministic" is an assertion. ADR-0157 has the first results of both.
 
 THE HONEST FRAMING, which must travel with every number this prints: zakcode's 3/3 was measured
 WITH identity pinning, a deliberate intervention. Claude Code gets no equivalent because none
@@ -19,7 +21,9 @@ ships" -- a claim about an AVAILABLE CAPABILITY, not about two loops under ident
 
 Pre-registered in bench/results/determinism-arm-preregistration.log BEFORE any run.
 
-Usage:  ./.venv/bin/python bench/determinism_cc.py bench/tasks/02-median-bug [N]
+Usage:  ./.venv/bin/python bench/determinism_arm.py [--arm claude-code|zakcode] [--no-pin] \
+            bench/tasks/02-median-bug [N]
+The arm defaults to claude-code and N to 3; --no-pin drops zakcode's identity pin.
 """
 from __future__ import annotations
 

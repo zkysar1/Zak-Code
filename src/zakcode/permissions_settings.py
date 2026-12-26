@@ -8,9 +8,9 @@ Claude Code (e.g. a constitutional rule set that denies ``git reset --hard`` and
 its own state files) ships its safety policy this way.
 
 This module reads those gestures and TRANSLATES them into the existing tightening seams of
-:class:`~zakcode.permissions.PermissionPolicy` — never a new enforcement path. Three seams,
-all of which the policy treats as *tighten-only* (they ride the same escalate-to-prompt /
-hard-deny machinery as the built-in floor and can never loosen it):
+:class:`~zakcode.permissions.PermissionPolicy` — never a new enforcement path. Four seams,
+none of which can loosen the built-in floor (they ride the same escalate-to-prompt /
+hard-deny machinery):
 
 ================================  ==============================================================
 CC gesture                        Zak Code seam
@@ -21,7 +21,8 @@ CC gesture                        Zak Code seam
 MultiEdit(path-glob)``            → ``extra_protected_paths``
 ``deny ToolName`` / ``           ``extra_denied_tools`` — an unconditional, tier-independent deny
 ToolName(*)``
-``allow ToolName(...)``           a ``tool_mode_overrides`` entry pinning that tool to ``allow``
+``allow ToolName`` / ``           a ``tool_mode_overrides`` entry pinning that tool to ``allow``
+ToolName(*)``                     (an allow with a narrower pattern is recorded as skipped)
 ``ask  ...``                      the default posture (prompt) — recorded as skipped, no-op
 ================================  ==============================================================
 
@@ -87,11 +88,11 @@ _PATH_TOOLS: frozenset[str] = frozenset({"Read", "Edit", "Write", "MultiEdit"})
 class IngestedPermissions:
     """The translated, tighten-only seams ready to hand to :class:`PermissionPolicy`.
 
-    Each field maps 1:1 to a ``PermissionPolicy`` constructor seam. ``denied_command_regexes``
-    and ``protected_path_regexes`` are raw regex STRINGS (compiled by ``compile_deny_patterns`` /
-    ``compile_protected_paths`` at wiring time, exactly like the operator ``denied_commands`` /
-    ``protected_paths`` settings); ``tool_mode_overrides`` is the per-tool mode map. All are
-    additive and tighten-only — see the module docstring's security invariant.
+    Each field feeds one ``PermissionPolicy`` constructor seam. ``denied_command_regexes``
+    and the two ``protected_path_regexes`` are raw regex STRINGS (``compile_deny_patterns`` /
+    ``compile_protected_paths`` compile them at wiring time, exactly like the operator
+    ``denied_commands`` / ``protected_paths`` settings); ``tool_mode_overrides`` is the per-tool
+    mode map. None of them can loosen the floor — see the module docstring's security invariant.
     """
 
     #: Regex strings for ``extra_dangerous_patterns`` (via ``compile_deny_patterns``).
@@ -280,8 +281,8 @@ def _translate_gestures(
             continue
 
         if zak_tool is None:
-            # A CC-only tool with no Zak counterpart (``AskUserQuestion``, ``Monitor``, ``Task``
-            # with no mapping, …). Cannot be honored tighteningly — record, never mis-map.
+            # A CC-only tool with no Zak counterpart (``AskUserQuestion``, ``Monitor``, …).
+            # Cannot be honored tighteningly — record, never mis-map.
             errors[key] = f"no Zak Code tool maps to CC tool {tool!r}; gesture skipped"
             continue
 
@@ -412,7 +413,7 @@ def load_settings_permissions(
             continue
 
         source = settings_path.name
-        # Order matters only for the deny-beats-allow guard in _set_tool_mode: process ``deny``
+        # Order matters only for the deny-beats-allow guard in _translate_gestures: do ``deny``
         # first so a tool denied here cannot be re-opened by an ``allow`` in the same file.
         _translate_gestures(permissions.get("deny"), "deny", source, out, errors)
         _translate_gestures(permissions.get("allow"), "allow", source, out, errors)

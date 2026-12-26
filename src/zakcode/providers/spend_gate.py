@@ -114,10 +114,12 @@ from zakcode.providers.base import QuotaExhausted
 
 logger = logging.getLogger(__name__)
 
-#: Where the gate keeps its state across a restart. Set by the vessel's provisioning.
+#: Where the gate keeps its state across a restart. Cross-repo: the vessel's provisioning sets
+#: it, the env-server's ``ops/mind-sidecar/provision-env.sh``. Change both together.
 LEDGER_ENV = "ZAKCODE_SPEND_LEDGER"
 
-#: The run stop reason the soft trip ends the run with (matches the vessel's own stop).
+#: The run stop reason the soft trip ends the run with. Cross-repo: the same word as the
+#: vessel's own stop, the env-server's ``RunStopReason.MIND_BUDGET_CAP``.
 STOP_REASON = "mind_budget_cap"
 
 #: The first-contact bound, in seconds: ONE window per process, opened by the first refusal that
@@ -381,7 +383,12 @@ class SpendGate:
             logger.exception("spend gate: the soft-trip hook failed")
 
     def snapshot(self) -> dict[str, Any]:
-        """The health view: ``spend_gate`` in ``/sidecar/health``."""
+        """The health view: ``spend_gate`` in ``/sidecar/health`` and in ``POST /budget``'s answer.
+
+        Cross-repo: the env-server's ``BudgetMeterVerticle.noteSpendGate`` reads ``armed``,
+        ``ledger_ok``, ``pushed`` and ``tripped`` by name to decide when to push this Mind's
+        budget. Change both together.
+        """
         with self._lock:
             return self._snapshot()
 

@@ -519,8 +519,8 @@ def test_streaming_auto_compaction_is_checked_before_every_call() -> None:
 class MeasuringProvider(PlanningProvider):
     """Reports a prompt size the local estimate cannot see: ``count_tokens`` says the
     transcript is a handful of tokens, the usage says it fills 90% of the window — the shape
-    id-dense tool output takes against a chars/4 estimate (measured 2026-08-28: the check read
-    "fine" at 129k real on a 131k window)."""
+    id-dense tool output takes against a count that reads it low (measured 2026-08-28: the
+    check read "fine" at 129k real on a 131k window)."""
 
     def __init__(self, steps: int, *, reported: int) -> None:
         super().__init__(steps)
@@ -583,9 +583,10 @@ class CountingCompactor:
 
 
 def test_the_compaction_check_is_floored_by_what_the_provider_last_measured() -> None:
-    """ADR-0077: the check counts chars/4 locally, which ran ~25k under a 131k window on
-    id-dense tool output. After a call, the provider's reported prompt size floors the next
-    check, so the compaction fires where the threshold says — not where the window does."""
+    """ADR-0077: the check counts tokens locally, and that count can run far under the truth
+    (by ~25k on id-dense tool output in a 131k window). After a call, the provider's reported
+    prompt size floors the next check, so the compaction fires where the threshold says — not
+    where the window does."""
     provider = MeasuringProvider(steps=3, reported=900)
     compactor = CountingCompactor(limit=800)  # 0.8 of a 1000-token window
     loop = _planning_loop(provider, compactor)

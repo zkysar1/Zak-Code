@@ -25,9 +25,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Job-level ceiling (matters most for the Windows cell, which cannot use the
     # GNU `timeout` session watchdog below); per-test bound is pytest-timeout.
-    # Green verify jobs took 706-884 s on Windows and 444-612 s on Linux
-    # (56 jobs, 2026-10-30 to 2026-11-01), so 35 min gives the slowest about
-    # 2.4 times its run (ADR-0349).
+    # A green job takes about 6 minutes since the suite runs in eight workers
+    # (ADR-0466), so 35 min only ends one that hangs outside a test (ADR-0349).
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -69,9 +68,11 @@ jobs:
         # Session-level safety bound: PYTHONFAULTHANDLER + `timeout -s ABRT` make
         # any future hang fail in minutes with an all-thread traceback instead of
         # stalling silently to the runner ceiling (the failure class this PR fixes).
-        # Per-test bound is in pyproject (pytest-timeout, timeout=120). This step
-        # took 419-575 s on 42 green Linux jobs (2026-10-30 to 2026-11-01), so the
-        # bound is 1,200 s, about twice the slowest (ADR-0349).
+        # Per-test bound is in pyproject (pytest-timeout, timeout=120). A green step
+        # takes about 5 minutes, so the bound of 1,200 s (ADR-0349) leaves room.
+        #
+        # The suite runs in eight workers, a whole test file to each, with the same
+        # options as `uv run poe check` (ADR-0466 says what each option is for).
         #
         # --basetemp puts every tmp_path under a folder with a SPACE in its name, like a Windows
         # user's profile folder. A test that builds a command from a temp path must then quote
@@ -79,7 +80,7 @@ jobs:
         # did not, and a hint cut a path at its first space; found by hand on 2026-10-13).
         env:
           PYTHONFAULTHANDLER: "1"
-        run: timeout -s ABRT -k 30 1200 uv run --no-sync pytest -q --basetemp "$RUNNER_TEMP/zak code tmp" --cov=zakcode --cov-report=xml --cov-report=term
+        run: timeout -s ABRT -k 30 1200 uv run --no-sync pytest -q -n 8 --dist loadfile --max-worker-restart=0 --basetemp "$RUNNER_TEMP/zak code tmp" --cov=zakcode --cov-report=xml --cov-report=term
 
       - name: Pytest (Windows)
         if: runner.os == 'Windows'
@@ -89,7 +90,7 @@ jobs:
         # $env:RUNNER_TEMP inside the double quotes and hands pytest one argument.
         env:
           PYTHONFAULTHANDLER: "1"
-        run: uv run --no-sync pytest -q --basetemp "$env:RUNNER_TEMP\zak code tmp"
+        run: uv run --no-sync pytest -q -n 8 --dist loadfile --max-worker-restart=0 --basetemp "$env:RUNNER_TEMP\zak code tmp"
 
       - name: Upload coverage report
         # One cell is enough for the artifact (audit P2-1; acceptance 13).
@@ -212,8 +213,9 @@ jobs:
   # tests/test_ci_dev_channel_lane.py scans EVERY workflow file for these shapes and fails on a
   # writer its allowlist lacks, so a new writer is added there, with its reason, before it is added
   # here. That allowlist also holds the other workflow files' writers, which are not repeated here.
-  #   verify, update-e2e, cockpit-e2e, "Install uv" (enable-cache) .. the uv cache: GitHub's cache
-  #                                             store, scoped to the ref that saved it; not a channel
+  #   verify, update-e2e, cockpit-e2e, pool-parity, "Install uv" (enable-cache) .. the uv cache:
+  #                                             GitHub's cache store, scoped to the ref that saved it;
+  #                                             not a channel
   #   verify, "Upload coverage report" ........ GitHub's artifact store, this run only; not a channel
   #   publish-sidecar, sha-keyed copy ......... a sha is unique per commit, lane-safe by construction;
   #                                             the job runs on a push to main only

@@ -174,7 +174,9 @@ def _name_from_spec(spec: str, *, npm: bool) -> str | None:
     Returns ``<eco>:<normalized name>`` for a plain ``name``/``name==1.0``/``name[extra]``/
     ``name@ver``; ``<eco>:<lowercased spec>`` for a URL/VCS install (so it can never match a
     manifest name and is therefore always treated as undeclared); and ``None`` for a local-path /
-    project install (``.``, ``./x``, ``/abs``, ``*.whl`` files, requirement files), not gated.
+    project install (``.``, ``./x``, ``/abs``, ``dist/x.whl``) or a requirements file, not gated.
+    A bare archive name (``x.whl``, ``x.tar.gz``, ``x.zip``) comes back as an identity no manifest
+    holds, so it is gated like a URL.
     The ``<eco>`` tag (``pypi``/``npm``) keeps the two ecosystems' namespaces from colliding.
     """
     eco = _ECO_NPM if npm else _ECO_PYPI
@@ -200,7 +202,7 @@ def _name_from_spec(spec: str, *, npm: bool) -> str | None:
     ):
         return None
     if low.endswith((".txt", ".cfg", ".toml", ".whl", ".tar.gz", ".zip")):
-        # A wheel/sdist file path is a local install; a .txt is a stray requirements file.
+        # A bare wheel/sdist name is gated (nothing pins it); a .txt is a stray requirements file.
         return _tag(eco, low) if low.endswith((".whl", ".tar.gz", ".zip")) else None
     if npm:
         # npm non-scoped: ``name@version`` strips the trailing ``@version``.

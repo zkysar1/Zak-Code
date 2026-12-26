@@ -1,10 +1,10 @@
 """Skill fit (ADR-0066): can each skill body sit in this model's context window at all?
 
 The startup half of the loud block. The in-turn half is the loop's ``_verbatim_overflow``
-— same arithmetic, so what ``zakcode info`` and the chat banner flag at start is exactly
-what would end a turn as ``skill_too_large`` later: a body that, beside the system prompt,
-leaves less than the answer room. The 50 % flag is a warning short of that: such a skill
-loads, but only with most of the transcript compacted away.
+— same arithmetic, so what the chat banner flags at start is exactly what would end a turn
+as ``skill_too_large`` later: a body that, beside the system prompt, leaves less than the
+answer room. The 50 % flag is a warning short of that: such a skill loads, but only with
+most of the transcript compacted away.
 
 Pure functions over ``(name, body)`` pairs and a token counter — no provider, no I/O —
 so the verdicts are unit-testable and the same for every caller.
@@ -38,7 +38,7 @@ class SkillFit:
         return self.tokens / self.window if self.window else 0.0
 
     def describe(self) -> str:
-        """``/example-skill 49.7k tokens (152%) — cannot load on this model``."""
+        """``/example-skill 49.7k tokens (152% of the window) — cannot load on this model``."""
         size = f"{self.tokens / 1000:.1f}k" if self.tokens >= 1000 else str(self.tokens)
         unit = "tokens, largest section" if self.paged else "tokens"
         line = f"/{self.name} {size} {unit} ({self.share:.0%} of the window)"

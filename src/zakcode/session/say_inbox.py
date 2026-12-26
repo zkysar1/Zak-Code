@@ -6,8 +6,9 @@ the agent" means exactly one thing regardless of transport or interface:
 
 - ``POST /say`` on ``zakcode webapp`` writes it (the web/watch surface's talk seam).
 - ``zakcode say`` and the cockpit's say box write it (terminal surfaces).
-- The serve driver consumes it between autonomous turns.
+- The server's say consumer (:mod:`zakcode.server.app`) takes it as the next turn's message.
 - ``zakcode cli`` consumes it between interactive turns (cockpit/say-inbox mode).
+- A turn already running takes it at its next iteration boundary (``AgentLoop``, ADR-0051).
 - A line typed at a session's OWN REPL while its turn runs does NOT pass through this
   file (ADR-0078): it is handed to that session's agent in-process. The file is the door
   for producers OUTSIDE the process — several sessions can share one workspace, and the
@@ -172,7 +173,7 @@ def nudge_pending(path: Path) -> bool:
 # ── the interrupt file: .say's sibling control signal ──────────────────────────────
 # Where a say is a MESSAGE ("here is your next input"), an interrupt is a CONTROL
 # signal ("stop the turn you are running"). Same one-contract discipline: any surface
-# (Esc in the cockpit say box, `zakcode interrupt`, a future web stop button) writes
+# (Esc in the cockpit say box, `zakcode interrupt`, the server's `POST /interrupt`) writes
 # the file; the running chat consumes it mid-turn and stops through the exact same
 # path as a keyboard Ctrl-C. Unlike the say slot it is idempotent — writing twice is
 # still one stop — and a stale file is cleared (not obeyed) by an idle or starting
@@ -218,7 +219,9 @@ def take_interrupt(path: Path) -> bool:
 # liveness, is the liveness test: a pid probe is not portable (``os.kill(pid, 0)``
 # TERMINATES the target on Windows), and a crashed holder's marker simply ages out.
 
-#: The busy-marker filename under the workspace root.
+#: The busy-marker filename under the workspace root. Cross-repo: the env-server's
+#: ``SidecarProxyVerticle`` reads this file, and ``.say``, straight from the workspace. Its
+#: ``BUSY_MARKER`` and ``BUSY_STALE_MS`` repeat the name and the stale window below.
 BUSY_FILENAME = ".busy"
 #: A marker older than this names nobody: its holder crashed or hung without releasing.
 BUSY_STALE_SECONDS = 120.0
@@ -377,6 +380,8 @@ class BusyLease:
 # on the workspace can show the chat it serves (ADR-0352).
 
 #: The served-marker filename under the workspace root.
+#: Cross-repo: the framework's loop driver takes ``url`` from a fresh marker and posts its checks to
+#: the server's ``/complete``.
 SERVED_FILENAME = ".served"
 
 

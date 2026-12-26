@@ -1,7 +1,7 @@
-"""Tests for agent_identity_dir extension to identity discovery (PR-T6).
+"""Tests for the ``agent_identity_dir`` parameter of identity discovery.
 
-These tests cover the new parameter only.  The existing test_identity.py
-tests verify unchanged 3-path behavior and are not modified.
+The directory's ``self.md`` is searched first, ahead of the workspace's and the user's.
+Discovery without the parameter is covered in test_identity.py.
 """
 
 from __future__ import annotations

@@ -10,8 +10,8 @@ has confirmed: ``check_chat_completions_only`` refuses a request that would be s
 background, search the web, use a vendor-hosted tool, or be moved onto the Responses API.
 
 This module imports no vendor SDK, so ``config`` and the Agent can import it freely. The route
-check takes the vendor probe as an argument (``route_mode``): the litellm provider, the one
-module allowed to import litellm, supplies it.
+check takes the vendor probe as an argument (``route_mode``). ``litellm_provider.py`` supplies
+it, because that module may import litellm.
 """
 
 from __future__ import annotations

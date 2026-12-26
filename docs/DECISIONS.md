@@ -11343,6 +11343,17 @@ them.
 **Amended 2026-12-23 (ADR-0459).** Point 4 reports a task only if the model has not yet read how it
 ended in a `TaskOutput` or `TaskStop` result.
 
+**Amended 2026-12-25 (a command that ends while its status is read is not lost).** `task_status`
+looked for the exit code first and for the process second. A command that ended between these two
+looks had no code yet, and then no process any more. So it read `lost`, although its code stood in
+the file by then. The door reported that for good, and the harness ran a project check that had passed
+in the background a second time. It is rare: of 400 short commands whose status was asked for without a
+pause 42 read `lost`, and none of 3,000 with the 0.2 s that a `TaskOutput` leaves between two looks. One
+run of the whole test suite met it. When the process is gone, `task_status` now reads the file once more.
+Tests: `test_a_task_that_ends_while_its_status_is_read_is_not_lost` in `tests/test_background_bash.py`,
+and the whole turn `test_a_check_that_ends_while_its_status_is_read_is_not_run_again` in
+`tests/test_project_check_evidence.py`.
+
 **Amended 2026-12-24 (on Windows a command arrives in one piece).** Point 3's wrapper gets the command
 as an argument. On Windows a child gets one string and splits it itself. Python puts quotes around an
 argument only if it holds a space or a tab, and Git Bash also splits at a line end. So a command of
@@ -20653,6 +20664,24 @@ fails if Windows lets the rename through. Two sabotages were each run green, red
 with `test_atomic_write.py`'s retried-to-success and 50-attempt cases, so both writers rename through the one helper. The
 Windows test runs only on CI's `windows-latest` cell and was not run against a sabotage. `uv run poe check` green.
 
+**Amended (2026-12-25): a read waits as well.** Windows refuses the other direction too. In the moment a chat's file is
+being replaced it doesn't open, and the refusal is the same `PermissionError`. Seen twice in a row on CI's `windows-latest`
+cell: `GET /sessions/{id}/transcript` answered 500 as a turn's end was being saved, and another test of
+`test_reply_so_far.py` failed each time. By the code, `POST /chat` answers the same, the chat lists leave the chat out of
+that answer, and a turn whose reader has gone takes the refusal for "somebody else has this chat".
+
+* `atomic_write.read_text_retrying(path)` is the same retry, with the same bound, around the read. `SessionStore.load` reads
+  through it, so everything that loads a chat takes it. POSIX is unchanged.
+* The cost: a chat that another program keeps shut for good on Windows is refused half a second later each time. The say
+  consumer, which opens a new chat for a waiting message after 30 s of beats that couldn't read the old one (ADR-0457), takes
+  about a minute for that.
+
+The proof. `tests/test_session_edge.py`: a load that is refused twice and then let through returns the chat; a refusal that
+stays is raised after 50 tries, or at once where nothing is retried (every platform, with a stand-in for `Path.read_text`);
+and one thread reads a chat while another saves it 200 times, which only on Windows meets refusals that are Windows' own.
+The tests went to CI alone first (`e9d313c`). There the `windows-latest` cell refused 9 of 282 such reads, and the first two
+failed on every cell.
+
 ## ADR-0327: the saved conversation hands over at a turn's own user line, Stop ends the turn the chat on screen runs, a POST /chat turn reaches the page, a gone chat is not asked for again, and idle buses go
 
 Status: accepted. 2026-10-27. Amends ADR-0325 (layer 2's cut, and five of the faults it left open).
@@ -23272,6 +23301,10 @@ Decision.
   replay after `bus_since` writes the rest into the same row.
 - A turn on an agent with no loop to ask is drawn as before: the saved chat, then the bus from its
   oldest event.
+- The route starts over when the turn it saw running is over by the time it has read the chat (added
+  2026-12-25). A turn saves its chat, and only then stops counting as running. The route reads the
+  chat first and asks afterwards, so a turn that ended in between was answered as over, with a chat
+  that lacked its reply. The page drew that chat and nothing after it, until it was loaded again.
 
 The terminal. A cockpit pane joining a served chat draws `partial` as the start of a turn of its
 own, and the watch after the cursor draws the rest into it, so the reply is drawn once and whole.
@@ -23286,11 +23319,12 @@ drawn again: its tool cards and its thinking. Its finished replies are drawn fro
 (ADR-0286), and the reply in progress is drawn whole.
 
 New tests.
-- `tests/test_reply_so_far.py` (10 cases): the loop holds each part once its event is out, and
-  none once the reply is saved, before its tool runs, or thrown away (retried, degenerate, an
+- `tests/test_reply_so_far.py` (10 cases, 12 since 2026-12-25): the loop holds each part once its
+  event is out, and none once the reply is saved, before its tool runs, or thrown away (retried, degenerate, an
   apology spiral, failed with its text saved, stopped). On a live server with a bus of four, a
   running turn longer than the bus is read from its loop and its reply drawn once, for a say turn
-  and a `POST /chat/stream` turn, and `partial` is redacted as the chat is.
+  and a `POST /chat/stream` turn, and `partial` is redacted as the chat is. A turn that ends while
+  the route reads its chat, or right after, is drawn with its reply.
 - `tests/test_webclient_reload_history.py` (+1), the page's own script under node against a live
   server: a page opened in the middle of a reply longer than the bus draws it whole, in one row.
 - `tests/test_served_mirror.py` (+1): a pane joining in the middle of such a reply draws it whole,
@@ -29627,9 +29661,60 @@ before, so a model that ignores the question gains nothing. A tool call alone is
 not say what the model saw. What it costs: a model that states the line falsely, after a command that
 hides the script's failure, ends `completed`.
 
-Not done. A script run through another script that does not name it (`tool.sh` that calls `tool.py`,
-when only `tool.sh` stands in the command) is still not seen as run. The harness may then run it, once
-instead of three times.
+Amended 2026-12-24, third: a new name is no new text, and a program may be where only the command looks.
+- `mv`, `cp` and `touch` counted as a write. So a script that had run was run again by the harness under
+  its new name, or after a `touch`. What is known about a script now goes with its text (`_copies`,
+  `_take_over`): that it ran, that a run proved it, that it failed. With `mv` the old name is gone. This
+  holds only if the source is a script of this turn, by its whole path (`_knows`), and neither of the two
+  names stands for another file that the turn wrote: `cp draft/a.py a.py` brings a new text if the turn
+  wrote both. If the command also writes one of the two files, under any spelling of its path, that is a
+  new text too. A new text gets its own run. A script that moves to another folder is run there.
+- A copy counts as proven only while its text is known to be the one that ran (`_is_changed`). Once a
+  command names either file and is not known to leave files as they are (`cat`, `git add`, `mypy`), that
+  is in doubt: `perl -pi`, `python -c "open('b.py', 'w')…"`, a formatter, `sed -i … *.py`, in the same
+  command or a later one. So it is if the copy may not have been made: `cp -n`, `mv a.py b.py || true`.
+  The model is then asked. A run of the copy settles it.
+- A run whose exit status the command hides (`python3 a.py | tail -3`, `python3 a.py || true`) counts for
+  the file as it ran, as before, but not for its copy, its new name or after a `touch`: nobody saw whether
+  it failed. The model is asked there.
+- The proof that an attempt never started looks for its program where the harness looks. It proves
+  nothing where the command sets `PATH`, or runs commands from a file or a text itself
+  (`. .venv/bin/activate`, `eval`): the program may have been found there, and the script may have ended
+  with 127 on its own. The model is asked.
+
+How often a script runs in all, by the model's command and by the harness, if the model then only says that
+it is done. Whole turns with a scripted model, a real shell and a script that marks each run, the same on
+both loops; a script that passes / one that fails.
+
+| The model's command | before this record | with the first two amendments | now, with ADR-0460 |
+| --- | --- | --- | --- |
+| `python3 a.py` | 1 / 4 | 1 / 1 | 1 / 1 |
+| `echo y\|python3 a.py`, `cd .&&python3 a.py`, `[ -f a.py ]&&python3 a.py` | 2 / 4 | 2 / 2 | 1 / 1 |
+| `cat <(python3 a.py)` | 2 / 4 | 2 / 2 | 1 / 1 |
+| `python3 a.py`, then `mv a.py b.py`, `cp a.py b.py` or `touch a.py` | 2 / 4 | 2 / 2 | 1 / 1 |
+| `python3 a.py && mv a.py b.py`, and with `cp` | 2 / 4 | 2 / 1 | 1 / 1 |
+| `export PATH=…; prog a.py`, `. .venv/bin/activate && prog a.py`; the failing script ends with 127 and prints the shell's words | 2 / 4 | 1 / 2 | 1 / 1 |
+| `bash <<E` or `sh -s <<E` that holds `python3 a.py` | 1 / 4 | 1 / 2 | 1 / 1 |
+
+These forms stay open, on both loops: the harness runs a script once more that has run.
+
+| The command, which does not name `a.sh` | passes / fails |
+| --- | --- |
+| `bash tool.sh`, an older script that calls `a.sh` | 2 / 2 |
+| the same, `tool.sh` written in the turn too: if `a.sh` fails, so does `tool.sh`, and that is asked about | 2 / 1 |
+| `make x`, with an older `Makefile` | 2 / 2 |
+| `while read f; do bash $f; done < list` and `xargs -n 1 bash < list`, with an older `list` | 2 / 2 |
+| `for f in {a,b}.sh; do bash $f; done` | 2 / 2 |
+| `bash a.sh && cat a.sh > c.sh`, and with `sed`: the copy counts as a new script | 2 / 1 |
+
+What it costs. A script that acts on its own name or folder is not run under the new one. After
+`touch`, a script that failed is still one that failed. The model is asked about a copy that a formatter
+left as it was.
+
+Not done. A program that changes a copy without naming it (`black .`, `python fix_all.py`) is not seen, and
+two scripts with one name in two folders are one to this gate, as before: a run of either counts for both. What a file held before the
+command is not read, so the runs of the second table are not seen. The
+harness runs such a script once, where one that fails used to be run three times.
 
 The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last
 line and on the first; the nudge for a script that ran; attempts that provably never started and
@@ -30268,3 +30353,96 @@ ending; one that was at work; what the digest reads and what is kept of a turn t
 stopped, of one that does not let go, and of one in another chat; how long the digest waits; a server that goes
 on after its run, because nothing ends it or because that failed; a turn that ends cancelled by itself; and a
 receipt that fails.
+
+## ADR-0466: the test suite runs in eight workers, a whole test file to each
+
+Status: accepted. 2026-12-24. Replaces what ADR-0349 says about pytest-xdist under "considered and not
+done". The time bounds of ADR-0349 stay.
+
+Context. A pull request waits for its slowest check. That was the Windows test job: 18 to 24 minutes, median
+21.6. The three Linux jobs took 12 to 18 (the last 12 green runs, 24 December). One process ran all 9,502
+tests one after the other, on runners with four CPUs. ADR-0349 left a parallel run out for two reasons: it
+adds a dependency, and nobody had shown that the tests can run side by side.
+
+The pytest step on GitHub's runners, with the same tests:
+
+| | one process | 4 workers | 8 workers |
+|---|---|---|---|
+| Windows, Python 3.11 | 1,208 s | 434 s | 273 s |
+| Linux, Python 3.11, with coverage | 883 s | 322 s | 247 s |
+
+Decision.
+
+1. CI's two pytest steps, `uv run poe test` (so `uv run poe check` too) and `uv run poe cov` run
+   `pytest -q -n 8 --dist loadfile --max-worker-restart=0`. pytest-xdist joins the dev tools. It is eight
+   workers and not one for each CPU because most of a test's time is waiting: for a process it started, for a
+   loopback server, for a time limit it checks.
+2. `--dist loadfile` keeps a file's tests together, in order, in one worker. They may go on sharing things.
+   Two files may not: `docs/TESTING.md` says what that rules out.
+3. `--max-worker-restart=0` lets a test that hangs end the run, as it did before. pytest-timeout ends such a
+   test by ending its process, which is now a worker. By default xdist starts another worker and hands it the
+   same file, so the test hangs again: 33 times 120 s with eight workers. A worker that dies while it still
+   reads the test files takes no test with it, so nothing has failed, and pytest would end the run it broke off
+   with 0. `tests/conftest.py` turns every run red that lost a worker.
+4. `faulthandler_timeout = 100`: pytest itself writes the stack of every thread to the log 20 s before the
+   limit. pytest-timeout's own dump goes to the worker's output, which nobody sees.
+5. A plain `pytest` still runs in one process. That is quicker for one file, and `--pdb` and `-s` need it.
+
+Considered and not done.
+
+- Splitting the suite over more jobs. The names of the four test jobs are required checks, so each would need
+  a last job that collects its parts, and every part would repeat the setup. Workers need neither.
+- `--dist worksteal`, which moves single tests between workers. A hang costs less there: the other tests still
+  run. But a test that leans on an earlier one in its file would then fail only now and then.
+- One worker for each CPU (`-n auto`). It takes 30 % longer on Linux and 60 % longer on Windows.
+
+The proof. On a scratch branch, one test that fails and one that hangs turned all four jobs red, in 5 to 7
+minutes. Each log names both tests and shows where the second one hung. `tests/test_suite_runs_side_by_side.py`
+adds three tests, and each fails without this change. The only other new ones are the two cases of ADR-0363
+below, and no test was taken out.
+
+What running the whole suite many times brought out, and what was repaired:
+
+- The server answered a page that asked for a chat just as its turn ended with the chat from before the
+  turn. ADR-0363 has the repair. Before it, a test of that decision failed in one of the Windows runs.
+- `test_an_old_chat_opened_from_the_list_is_drawn_and_the_next_message_continues_it` failed in one of the
+  first six jobs with eight workers. The page asks for its chat list when the end of a turn arrives, and
+  the server saves the chat just after it has sent that end. On a busy machine the list came back in its old
+  order. The page asks again every 10 s, which the test never let happen. Now it does. With the save held
+  back by 0.3 s, the test failed every time before the repair and passes after it.
+- `test_the_clocks_ending_holds_the_world_too` failed in one of six rounds of the whole suite on Windows.
+  It has nothing to do with the workers. Its scripted model had 60 steps and makes about 50 in the second
+  that the test needs. On Windows a sleep can end early, and then the steps ran out first. ADR-0465's change
+  gave it 200.
+- One failure is not explained. In one Windows run, a script named into a `while read` loop left no mark
+  (`test_the_model_is_asked_about_a_run_that_no_word_shows`). It did not come back in 350 repeats of that
+  command, nor in the six rounds. Every test of that file that runs a turn now prints the turn, so the next
+  failure shows what the shell answered.
+
+Not verified: the suite on a machine with less than 16 GB of memory. On one with 16 GB, the eight workers and
+the programs their tests start took 4.6 GB at most.
+
+## ADR-0468: a web search asks only the services it names
+
+Status: accepted. 2026-12-25.
+
+Context. The default `WebSearch` backend wraps `ddgs`, a metasearch library, and called it without
+naming a service. The library then picks among every engine it ships: in 9.14.4 those are Brave,
+DuckDuckGo, Google, Grokipedia, Mojeek, Startpage, Wikipedia, Yahoo and Yandex. A search should go
+only to services that are named.
+
+Decision. Every call names seven: DuckDuckGo, Google, Startpage, Brave, Yahoo, Mojeek and Wikipedia.
+The library still asks all of its engines when it knows none of the names it is given
+(`DDGS._get_engines`), so only names the installed release knows are passed, and when it knows none
+of them no search is made. The lowest release allowed is now 9.14.4, the one the tests run, and the
+backend refuses an older one: 9.0 sends every text search to Bing, 9.3 reads a comma-separated list
+as one unknown name and asks every engine, and releases up to 9.14.1 do that for any single unknown
+name. The development tools carry `ddgs` too, so the tests run the installed library with only its
+HTTP requests stubbed and check which domains a search reaches.
+
+Consequences. When a release drops or disables one of the seven, searches go to the rest, and the
+test that compares the names with the library's engines fails. 9.16.1 disables Google. The names
+say where the library sends a query: if one of those services answers with a redirect, the library's
+HTTP client follows it, with the address it came from as `Referer`, and `ddgs` offers no switch
+for that. One of the seven is a word the names test keeps out (#730), so the files that list the
+services may spell it.

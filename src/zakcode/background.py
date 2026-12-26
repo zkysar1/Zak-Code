@@ -299,11 +299,13 @@ def task_status(task: BackgroundTask) -> tuple[str, int | None]:
     exited is reaped first (:func:`_reap_earlier_builds_child`), so its code is read here."""
     _reap_earlier_builds_child(task)
     code = _read_exit_code(task.exit_file)
-    if code is not None:
-        return ("killed" if task.stopped else "completed", code)
-    if task_is_live(task):
+    if code is None and task_is_live(task):
         return ("running", None)
-    return ("killed" if task.stopped else "lost", None)
+    if code is None:  # it may have ended between these two looks
+        code = _read_exit_code(task.exit_file)
+    if code is None:
+        return ("killed" if task.stopped else "lost", None)
+    return ("killed" if task.stopped else "completed", code)
 
 
 def output_tail(output_file: str, *, max_chars: int = MAX_OUTPUT_CHARS) -> str:

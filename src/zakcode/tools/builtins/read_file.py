@@ -1,4 +1,8 @@
-"""Read a text file from within the workspace, optionally sliced by line."""
+"""The ``Read`` tool: read a text file in the workspace, whole or a slice of its lines.
+
+What it returns is capped at :data:`_MAX_BYTES`. The one place outside the workspace roots it
+opens is the session's own saved command output (:func:`_session_output_file`).
+"""
 
 from __future__ import annotations
 

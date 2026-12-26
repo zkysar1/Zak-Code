@@ -1,9 +1,9 @@
 """Provider abstraction: the vendor-agnostic seam between the agent loop and any LLM
 backend.
 
-Only modules in this package may import ``litellm`` or a vendor SDK (see
-``docs/GUARDRAILS.md``). The agent loop depends solely on the base contracts re-exported
-here.
+Only ``litellm_provider.py`` and ``registry.py`` in this package may import ``litellm``, and no
+module of the engine imports a vendor SDK (``tests/test_contracts.py`` checks both; see
+``docs/GUARDRAILS.md``). The agent loop depends solely on the base contracts re-exported here.
 """
 
 from zakcode.providers import _env  # noqa: F401  — pre-litellm env defaults; keep first

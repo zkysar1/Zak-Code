@@ -9,7 +9,10 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -336,6 +339,89 @@ def test_save_on_windows_waits_for_a_reader_to_let_go_of_the_file(
 
     assert len(refused) == 1, "the rename went through while the file was open"
     assert store.load("busy").messages[0].text == "v2"
+
+
+def _refuse_reads(monkeypatch: pytest.MonkeyPatch, refusals: int) -> list[Path]:
+    """Refuse the first ``refusals`` reads of a file. Returns the files that were asked for."""
+    real_read = Path.read_text
+    asked: list[Path] = []
+
+    def read(path: Path, *args: Any, **kwargs: Any) -> str:
+        asked.append(path)
+        if len(asked) <= refusals:
+            raise PermissionError(13, "Permission denied")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(atomic_write, "_RENAME_PAUSE_S", 0)
+    monkeypatch.setattr(Path, "read_text", read)
+    return asked
+
+
+def test_load_reads_again_when_the_file_is_refused_for_a_moment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The other way round: Windows refuses to open a file in the moment it is being replaced.
+    # A page that asked for its chat just then got a 500 (ADR-0326).
+    store = SessionStore(base_dir=tmp_path)
+    session = Session(cwd="/c", model="m", id="busy")
+    session.add_message(Message.user("v1"))
+    store.save(session)
+    asked = _refuse_reads(monkeypatch, refusals=2)
+    monkeypatch.setattr(atomic_write, "_RETRY_RENAME_REFUSAL", True)
+
+    assert store.load("busy").messages[0].text == "v1"
+    assert asked == [tmp_path / "busy.json"] * 3
+
+
+@pytest.mark.parametrize(
+    ("retry", "expected_calls"), [(False, 1), (True, atomic_write._RENAME_ATTEMPTS)]
+)
+def test_load_raises_a_refusal_that_does_not_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool, expected_calls: int
+) -> None:
+    store = SessionStore(base_dir=tmp_path)
+    store.save(Session(cwd="/c", model="m", id="held"))
+    asked = _refuse_reads(monkeypatch, refusals=10**6)
+    monkeypatch.setattr(atomic_write, "_RETRY_RENAME_REFUSAL", retry)
+
+    with pytest.raises(PermissionError):
+        store.load("held")
+    assert len(asked) == expected_calls
+
+
+def test_a_chat_is_read_while_another_thread_saves_it(tmp_path: Path) -> None:
+    # On Windows the refusals here are its own, not a stand-in's: one thread saves the chat
+    # over and over while this one reads it.
+    store = SessionStore(base_dir=tmp_path)
+    session = Session(cwd="/c", model="m", id="busy")
+    session.add_message(Message.user("v1"))
+    store.save(session)
+    failed: list[BaseException] = []
+    over = threading.Event()
+
+    def save() -> None:
+        try:
+            for _ in range(200):
+                store.save(session)
+        except BaseException as exc:  # noqa: BLE001 (reported by the test)
+            failed.append(exc)
+        finally:
+            over.set()
+
+    writer = threading.Thread(target=save)
+    writer.start()
+    reads = refused = 0
+    while not over.is_set():
+        reads += 1
+        try:
+            assert store.load("busy").messages[0].text == "v1"
+        except PermissionError:
+            refused += 1
+        time.sleep(0.001)  # the save has to get at the file too
+    writer.join()
+
+    assert not failed
+    assert refused == 0, f"{refused} of {reads} reads were refused"
 
 
 def test_repeated_saves_overwrite_cleanly(tmp_path: Path) -> None:

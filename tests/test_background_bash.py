@@ -434,6 +434,30 @@ def test_a_task_gone_without_a_recorded_exit_is_lost_not_alive(tmp_path: Path) -
     assert task_status(record.model_copy(update={"stopped": True})) == ("killed", None)
 
 
+@pytest.mark.parametrize(("stopped", "status"), [(False, "completed"), (True, "killed")])
+def test_a_task_that_ends_while_its_status_is_read_is_not_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped: bool, status: str
+) -> None:
+    """There is no code yet, and then no process any more."""
+    record = BackgroundTask(
+        id="t1",
+        command="quick",
+        cwd=str(tmp_path),
+        output_file=str(tmp_path / "t1.out"),
+        exit_file=str(tmp_path / "t1.exit"),
+        pid=-1,
+        started_at="2026-12-25T00:00:00+00:00",
+        stopped=stopped,
+    )
+
+    def ends(task: BackgroundTask) -> bool:
+        Path(task.exit_file).write_text("3\n", encoding="utf-8")
+        return False
+
+    monkeypatch.setattr(background_module, "task_is_live", ends)
+    assert task_status(record) == (status, 3)
+
+
 # ── a child an earlier build started (the restart keeps the process) ──────────────
 
 _POSIX_ONLY = pytest.mark.skipif(

@@ -11,7 +11,8 @@ The single injection point is the ``bridge`` callable. The provider never import
 references any Claude Code internals — the caller (a Claude Code session) supplies an
 async callable that takes a fully formatted prompt string and returns response text. In
 tests the bridge is an async lambda returning a canned string, so the provider is fully
-exercised with zero API cost and zero network.
+exercised with zero API cost and zero network. No setting selects this provider: pass an
+instance as ``Agent(provider=...)``.
 """
 
 from __future__ import annotations

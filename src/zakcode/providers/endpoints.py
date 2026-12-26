@@ -44,7 +44,7 @@ OLLAMA_PROVIDERS: frozenset[str] = frozenset({"ollama", "ollama_chat"})
 #: Sentinels that occupy ``default_model`` but name no backend: ``"auto"`` defers to the
 #: availability resolver and ``"zakpick"`` defers to per-category routing. Splitting a
 #: sentinel on "/" yields the sentinel itself, which matches no real provider prefix — the
-#: cause of the bug fixed in ``ZakCode._build_provider`` (under ``zakpick`` the "same
+#: cause of the bug fixed in ``Agent._build_provider`` (under ``zakpick`` the "same
 #: backend?" test compared every routed model against the literal string ``"zakpick"``, so
 #: it was false for all of them and the configured ``api_base`` was dropped on every call).
 MODEL_SENTINELS: frozenset[str] = frozenset({"auto", "zakpick"})
