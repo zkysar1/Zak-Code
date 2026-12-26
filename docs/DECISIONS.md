@@ -30501,6 +30501,9 @@ Decision. The gate keeps for every file that the turn writes, script or not, who
   variable or a substitution. So is a fetched file that a command changes: `sed -i`, `>>`, `patch`,
   `perl -pi`, or code that names the file and writes one. The harness does not run it, and the model is
   asked. If it isn't plain in which folder a command wrote such a text, each file of that name is in doubt.
+  So is a script that gets a part of its own text back by way of another file, `grep -v x a.py > new; mv new
+  a.py`, which changes it as `sed -i` does (`_note_parts`), and one that is copied or moved from a file that a
+  program wrote in this turn, which its time tells (`_is_new`). A whole text that is put back is no change.
 
 The model may answer that a file in doubt needs no run. The question asks for `<file> needs no run: yes, `
 and why, but a plain sentence that names the file and gives a reason will do: the harness does not run such
