@@ -345,6 +345,8 @@ def test_an_empty_mapping_prints_what_no_setting_prints(monkeypatch: pytest.Monk
     def _stable(text: str) -> str:
         # Every clock stamp, the status line's "· HH:MM" too: two renders can straddle a minute.
         text = re.sub(r"\b\d\d:\d\d\b", "hh:mm", text)
+        # The time a step took: a slow runner can print 0.1s in one render and 0.0s in the other.
+        text = re.sub(r"\b\d+\.\ds\b", "N.Ns", text)
         return re.sub(r"\b[0-9a-f]{32}\b", "<session>", text)
 
     assert _stable(_chat(monkeypatch, {})) == _stable(_chat(monkeypatch, None))

@@ -29690,11 +29690,13 @@ Amended 2026-12-25: a run of one script says nothing about another one of the sa
 - In doubt a run still counts for both: a loop, a variable, `python -m run`, a `cd` that may have failed
   unseen, a link.
 - So that this starts no text a second time, the gate remembers which texts ran, each by a hash of the file
-  (`_texts`). It looks at the files after each call of an answer, before the next one runs, so no later
+  (`_ran_texts`). It looks at the files after each call of an answer, before the next one runs, so no later
   call can pass its text off for the one that ran, by whatever name it reaches the file. A command that puts
   another text there once it has run the script, `python3 a.py && cp x a.py`, has shown nothing about that
-  text (`_reopen`): it needs a run of its own. A script whose text is known to work is not run, in any turn, nor in another folder with other
-  files beside it. Where scripts share a name, the model is asked about a text that ran without a proof, and
+  text (`_reopen`): it needs a run of its own, or the model is asked if that text is not the turn's
+  (ADR-0470). A script whose text is known to work is not run, in any turn, nor in another folder with other
+  files beside it. A write to a link is one to the script behind it (`_same`). ADR-0470 too judges each of
+  two scripts of one name by its own path (`_in_doubt`). Where scripts share a name, the model is asked about a text that ran without a proof, and
   a script that is gone holds no turn (`_match_texts`).
 - The harness runs a file that a command wrote behind a `cd` where it is. It used to look for it in the
   folder that every command starts in.
@@ -30135,6 +30137,44 @@ with every way its commands can end, and 87 commands around a real script. What 
 captured from them. Whole turns run on both turn paths, with real files. 124 of those 226 turns end
 otherwise on the gate before this change.
 
+Amended 2026-12-25: what the output tells where a command hides how its script ended.
+- `python3 a.py; echo "rc=$?"`. The model was asked about it, as behind any `;`. But the number is what the
+  script ended with. With 0 the run is proven (`Step.told`, `_status`). With any other the script has failed,
+  and the model's word cannot settle it. Behind `a && b` a 0 proves both. With any other number nobody knows
+  which of the two failed, or whether `b` started, so it says nothing about either, and the model is asked
+  (`Step.own`). Only a `cd` may stand in front, which says so where it fails.
+  All this holds for an `echo` that ends the line, and for what stands right in front of it. It does not hold
+  in `bash -c "python3 a.py; echo $?"`: there the shell around it fills in the number before the script runs.
+  Nor behind `python3 -m cProfile a.py` or `python3 -i a.py`, which end
+  with 0 whatever became of the script.
+- An uncaught error at the end of the output, behind `| tail -5`, `| head -5`, `| cat` or `|| true`: a
+  traceback, whole or cut off, the one line that `| tail -1` leaves of it, or the line that Node ends with.
+  The run counted, as before this record, and the turn ended `completed`. It does not count any more
+  (`_uncaught`), and the model is asked. Only what comes last says so. A script that prints an error which it
+  caught, and goes on, counts as before.
+- If that traceback also says what the error was, a script has failed, and the model's word cannot settle it.
+  Python begins it in the module's own code of the script that was started (`in <module>`), and goes on in
+  what that one has imported. So the first name counts, and none below it: `a.py` may have worked before
+  `b.py`, which imports it, broke off. A traceback that begins in a function has lost its start (`| tail -3`),
+  or that function caught the error and printed it, and such a script often ends with 1. It is held against
+  the last script whose end the command hides, if it names that one first, and else against none. An error
+  that has ended a thread is no failure: its traceback begins in `threading.py`, and Python ends with 0.
+- Behind such an error a line that only gives an exit code, `python3 a.py 2>&1 | tail -20; echo RC=$?`, changes
+  nothing: it is the code of `tail`. Where it may be the script's (`PIPESTATUS`, `pipefail`, `rc=$?` in a
+  variable), it is not passed over. Nor is one that the command does not print in these words: the script went
+  on, and says so itself (`status 200`).
+- `BrokenPipeError`, on Windows `OSError: [Errno 22]`, is no failure: `python3 a.py | head -3` ends so when
+  `head` has read enough.
+- A command in the background that hid how its script ended, `python3 a.py; echo finished`. Once it had ended,
+  the question still said that it was in the background, and so it took no answer. The turn could only end
+  `recipe_stalled`, or run the script a second time. Now the question says how the command ended, and the
+  model's word settles the script.
+
+A script that fails without a word behind `| tail` or `|| true` still counts. A script that works, and ends
+with the text of an uncaught error, is asked about. Of 1,076 commands around a script that works, 537 counted
+before and 543 do now. A printed status is held against bash as well: 120 more random lines, each with every way
+its commands can end.
+
 ## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
 
 Status: accepted. 2026-12-23. Amends ADR-0446 (what an ending whose window closed reaches), follows ADR-0336
@@ -30457,3 +30497,44 @@ say where the library sends a query: if one of those services answers with a red
 HTTP client follows it, with the address it came from as `Referer`, and `ddgs` offers no switch
 for that. One of the seven is a word the names test keeps out (#730), so the files that list the
 services may spell it.
+
+## ADR-0470: the harness runs only what the turn wrote
+
+Status: accepted. 2026-12-25. Amends ADR-0140 (a shell command can be the write) and ADR-0455 (which
+script the harness runs).
+
+Context. The finish gate took every runnable file that a shell command wrote for the turn's work. So it
+took a file whose text only came from somewhere else, and that was there to be read, and the harness ran
+it when the turn ended. Nobody had asked for that run, and what such a script does, nobody had looked at.
+
+Decision. The gate keeps for every file that the turn writes, script or not, whose text it holds
+(`RecipeCursor._texts`). A copy, a move or a filter passes that on. A script is run or not by it:
+- The turn's text: a tool or the command itself gives it, or it comes from a file that holds the turn's
+  text, whatever that file is called: `app.py.new`, then `mv app.py.new app.py`. Changing a file in place
+  that nobody fetched counts too. The script needs its run, as before.
+- Fetched: the text only comes from somewhere else, from another revision, another file or another
+  machine, whole or in part. It is there to be read. The gate does not count it, and the harness does not
+  run it. Once the turn writes a text of its own over it, it is the turn's.
+- In doubt: a program that nobody here knows wrote it, a text was changed on its way, or came through a
+  variable or a substitution. So is a fetched file that a command changes: `sed -i`, `>>`, `patch`,
+  `perl -pi`, or code that names the file and writes one. The harness does not run it, and the model is
+  asked. If it isn't plain in which folder a command wrote such a text, each file of that name is in doubt.
+
+The model may answer that a file in doubt needs no run. The question asks for `<file> needs no run: yes, `
+and why, but a plain sentence that names the file and gives a reason will do: the harness does not run such
+a file in any case, so the exact form would protect nothing. That settles no script that ran and failed in
+this turn and has not worked since, whatever was written over it, no script of the turn that a program
+wrote over, and none where the task names an output to show.
+
+In doubt the harness runs nothing: a run that is missing costs a question, and a run that nobody wanted
+cannot be taken back.
+
+A second fault went with it: `echo 1 > a.py; ls` hid the write, since the `;` was read as part of the
+name. The grammar of ADR-0460 finds it now (`_written_by_steps`). Alone, that repair would have made the
+first fault more frequent.
+
+What it costs. Of a copy of an older script, `cp old.py new.py`, the gate asks for no run until the turn
+changes the copy. A script that a generator of the turn writes is asked about and not run.
+So is a template that a command copies and then changes.
+
+Not seen, as before: a file that a program writes by itself, and what `cp a.py folder/` makes.

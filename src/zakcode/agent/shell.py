@@ -37,6 +37,11 @@ class Step(NamedTuple):
     writes: tuple[str, ...] = ()
     #: Whether it may run more than once, or never: in a loop, or in a function.
     again: bool = False
+    #: Whether the ``echo`` that ends the line prints what it ended with: ``a; echo "rc=$?"``.
+    told: bool = False
+    #: Whether a number other than 0 that it prints is this one's own. In ``a && b; echo $?`` nobody
+    #: knows whether ``a`` or ``b`` failed, and ``b`` may never have started.
+    own: bool = False
 
 
 #: What may stand in front of a command, runs it as it is and ends with its exit status, with those
@@ -279,6 +284,27 @@ def _unproven(found: list[Step]) -> list[Step]:
     return [step._replace(proven=False) for step in found]
 
 
+def _prints_a_status(entry: list[Step]) -> bool:
+    """Whether ``entry`` is an ``echo "rc=$?"`` that nothing takes the text of."""
+    return (
+        len(entry) == 1
+        and entry[0].proven
+        and not entry[0].writes
+        and entry[0].words[0] == "echo"
+        and "$?" in " ".join(entry[0].words[1:])
+    )
+
+
+def _ends_by_its_last(entry: list[Step], kept: list[Step]) -> bool:
+    """Whether only the last command of ``entry`` can have ended it with another number than 0, or
+    a ``cd`` in front of it, which says so where it fails: ``cd x && a``, ``b | a``."""
+    pipes = not any("pipefail" in step.words for step in kept)
+    return all(
+        (pipes and step.into) or (step.proven and step.words[0] == "cd" and not step.writes)
+        for step in entry[:-1]
+    )
+
+
 def _until(pending: _Pieces, closing: tuple[str, str] | None) -> list[Step]:
     """The lists up to ``closing``, which is taken too, and as for the exit status one list."""
     found: list[Step] = []
@@ -310,6 +336,7 @@ def _list(pending: _Pieces, *, outermost: bool) -> list[Step]:
     it does not listen."""
     found: list[Step] = []
     kept: list[Step] = []  # proven whatever comes next
+    before: list[Step] = []  # the entry in front, by its own exit status
     stops = False
     while pending and not _next_is(pending, ")") and pending[0] not in _ENDS:
         if pending[0][1].strip(";\n") == "":
@@ -319,8 +346,14 @@ def _list(pending: _Pieces, *, outermost: bool) -> list[Step]:
         if _next_is(pending, "&"):
             pending.popleft()
             one, entry = False, _unproven(entry)
+        found = kept + entry
+        if outermost and _prints_a_status(entry):
+            own = _ends_by_its_last(before, kept)
+            for at, step in enumerate(before, len(kept) - len(before)):
+                last = at == len(kept) - 1
+                found[at] = found[at]._replace(told=step.proven, own=step.proven and last and own)
         kept += entry if one and stops else _unproven(entry)
-        found = kept[: -len(entry) or None] + entry
+        before = entry
         if outermost and one and entry[-1].words[0] == "set":
             stops = _stops(entry[-1].words)
     return found
@@ -418,8 +451,10 @@ def _command(pending: _Pieces) -> list[Step]:
 
 
 def _run_by_a_shell(words: list[str], line: str) -> list[Step]:
-    """The commands of ``line``, which the shell ``words`` runs: ``bash -e`` as if by ``set -e``."""
-    return steps("set -e\n" + line)[1:] if _stops(words) else steps(line)
+    """The commands of ``line``, which the shell ``words`` runs: ``bash -e`` as if by ``set -e``. In
+    ``bash -c "a; echo $?"`` the shell around it fills in the number, before ``a`` has run."""
+    found = steps("set -e\n" + line)[1:] if _stops(words) else steps(line)
+    return [step._replace(told=False) for step in found]
 
 
 def _run_by_powershell(words: list[str]) -> list[Step]:
@@ -427,7 +462,7 @@ def _run_by_powershell(words: list[str]) -> list[Step]:
     at = 0
     while at < len(words) and words[at].startswith("-"):
         at += 2 if _POWERSHELL_VALUES.fullmatch(words[at].lower()) else 1
-    return steps(" ".join(words[at:]))
+    return [step._replace(told=False) for step in steps(" ".join(words[at:]))]
 
 
 def _stops(words: list[str]) -> bool:
