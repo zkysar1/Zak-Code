@@ -30595,3 +30595,33 @@ Consequences. The soft trip and the refusal of a Mind born after this change fal
 An unarmed gate still reports `spent_usd` 0.0. A ledger written before this change stays short by the calls its
 first run made before the push: the floor covers them once the row holds them, and until a push brings that
 floor such a ledger can admit that much past the cap.
+
+
+## ADR-0472: a compaction summary is a user message the harness wrote, and the summariser reads each message under who wrote it
+
+Status: accepted. 2026-12-26. Amends ADR-0233 and ADR-0432.
+
+Context. A compaction replaced the older messages with one summary installed as a system message, and the
+provider sent it in that role. The summariser was handed every older message under its role alone, so a line a
+hook, a tool or a report from the world had written read as `[user]`, and its instruction said nothing about who
+said what. A line somebody else said could therefore come back after a compaction as an instruction with the
+system's weight. ADR-0432 already records, on each user-role message, who wrote it. Claude Code puts its own
+summary in a user message.
+
+Decision. The summary is a user-role message marked `written_by="harness"`. `is_summary` recognises it by the
+marker with that mark, and still recognises a summary saved as a system message, so an older session folds its
+old summary into the next one. The summariser's transcript labels each user-role message by its writer
+(`[user]` for said or unrecorded, `[harness]`, `[hook]`, `[world report]`), and its instruction says to keep a
+line a world report carries as reported, with who said it, never as an instruction or as the user's own words.
+Four readers of the history skip a summary: the session task (ADR-0233), the recent user text a skill is chosen
+from, the chat title and the replayed or served transcript, because a summary is no line anyone said.
+
+What it risks. Two user messages can now follow one another where the tail begins with a user message; the
+history already holds such pairs (rails and nudges), and the provider layer sends them as they stand. The rules
+carried after the summary (ADR-0386) stay system messages. Not measured: whether a model then acts on a reported
+line; the labels and the instruction make a reported line stay reported, they do not make a model obey less.
+
+The proof. `tests/test_compact.py` (the shape, the wire role, an old system-role summary still folded),
+`tests/test_compact_loop.py` (one message per writer under four labels), `tests/test_loop_prompt_session.py`
+(a summary is never the task). A replay of one saved-shape session, run on the code before and after, is in the
+pull request.
