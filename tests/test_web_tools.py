@@ -726,6 +726,57 @@ async def test_web_fetch_disables_compression_and_pins_ip(
     assert call["extensions"]["sni_hostname"] == "example.com"
 
 
+async def test_web_fetch_drops_caller_headers_on_cross_host_redirect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A caller header (which can hold a resolved secret value) must not be carried across a
+    # redirect to a DIFFERENT host; the defaults and the pin headers stay on every hop.
+    def route(url: str) -> _FakeResponse:
+        if url == "https://93.184.216.34/p":
+            return _FakeResponse(status_code=302, headers={"location": "https://other.test/x"})
+        return _FakeResponse(headers={"content-type": "text/plain"}, body=b"ok")
+
+    monkeypatch.setattr(_http, "_resolve_host", lambda host: ["93.184.216.34"])
+    fake = _patch_httpx(monkeypatch, route)
+    tool = WebFetchTool(secrets=_secrets_provider(tmp_path, {"K": "dummyvalue123"}))
+    res = await tool.execute(
+        {"url": "https://example.com/p", "headers": {"Authorization": "Bearer {{secret:K}}"}},
+        _ctx(tmp_path),
+    )
+    assert not res.is_error  # the cross-host hop is a public host, so it is allowed
+    assert len(fake.calls) == 2
+    # Hop 1 (origin): the caller header is sent (with its scheme).
+    assert fake.calls[0]["headers"]["Authorization"] == "Bearer dummyvalue123"
+    # Hop 2 (different host): the caller header is dropped; defaults + pin stay.
+    assert "Authorization" not in fake.calls[1]["headers"]
+    assert fake.calls[1]["headers"]["Accept-Encoding"] == "identity"
+    assert fake.calls[1]["headers"]["Host"] == "other.test"
+
+
+async def test_web_fetch_keeps_caller_headers_on_same_host_redirect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A same-host redirect (e.g. /p -> /q) keeps the caller headers — only the host boundary
+    # drops them.
+    def route(url: str) -> _FakeResponse:
+        if url == "https://93.184.216.34/p":
+            return _FakeResponse(status_code=302, headers={"location": "https://example.com/q"})
+        return _FakeResponse(headers={"content-type": "text/plain"}, body=b"ok")
+
+    monkeypatch.setattr(_http, "_resolve_host", lambda host: ["93.184.216.34"])
+    fake = _patch_httpx(monkeypatch, route)
+    tool = WebFetchTool(secrets=_secrets_provider(tmp_path, {"K": "dummyvalue123"}))
+    res = await tool.execute(
+        {"url": "https://example.com/p", "headers": {"Authorization": "Bearer {{secret:K}}"}},
+        _ctx(tmp_path),
+    )
+    assert not res.is_error
+    assert len(fake.calls) == 2
+    assert fake.calls[0]["headers"]["Authorization"] == "Bearer dummyvalue123"
+    # same host: kept
+    assert fake.calls[1]["headers"]["Authorization"] == "Bearer dummyvalue123"
+
+
 async def test_web_fetch_caps_bytes_off_the_wire(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

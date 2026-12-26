@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from zakcode.agent import DYNAMIC_BOUNDARY, SystemPromptBuilder
 from zakcode.config import load_settings
 from zakcode.rules import (
@@ -58,6 +60,43 @@ def test_empty_rule_is_recorded_as_error(tmp_path: Path) -> None:
 def test_missing_dir_yields_empty(tmp_path: Path) -> None:
     rules, errors = discover_rule_dir(tmp_path / "nope")
     assert rules == [] and errors == {}
+
+
+def test_symlink_escaping_rules_dir_is_skipped(tmp_path: Path) -> None:
+    # A planted symlink whose realpath leaves the rules dir must not be read into the
+    # always-on prompt (the containment the skills loader and the file tools enforce).
+    import os
+
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    _write(tmp_path / "outside.md", "This text is NOT part of the rules.")
+    outside = (tmp_path / "outside.md").resolve()
+    link = rules_dir / "planted.md"
+    try:
+        os.symlink(outside, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create a symlink in this environment")
+    rules, errors = discover_rule_dir(rules_dir)
+    assert rules == []
+    assert "planted.md" in errors
+    assert "outside" not in str(rules)
+
+
+def test_symlink_inside_rules_dir_is_read(tmp_path: Path) -> None:
+    # A symlink whose target stays under the rules dir is a normal rule.
+    import os
+
+    rules_dir = tmp_path / "rules"
+    rules_dir.mkdir()
+    _write(rules_dir / "real.md", "Use tabs, not spaces.")
+    link = rules_dir / "alias.md"
+    try:
+        os.symlink((rules_dir / "real.md").resolve(), link)
+    except (OSError, NotImplementedError):
+        pytest.skip("cannot create a symlink in this environment")
+    rules, errors = discover_rule_dir(rules_dir)
+    assert errors == {}
+    assert sorted(r.name for r in rules) == ["alias", "real"]
 
 
 def test_discover_rules_project_overrides_by_name(tmp_path: Path) -> None:
