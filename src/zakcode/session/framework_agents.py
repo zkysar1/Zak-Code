@@ -1,11 +1,11 @@
-"""The framework agents a new chat can start, read from the workspace (ADR-0351).
+"""The agents one framework keeps in a workspace, offered where its settings declare no starters.
 
-A seed workspace keeps its agents under ``agents/<name>/``. The workspace's rules and skills reach
-every chat, but an agent's identity and what it has learned (its knowledge, its lessons, its
-guardrails) load only when ``/start <name>`` starts it, and the start ties it to that one chat, so
-every new chat begins without one. A question typed before that is answered without the agent. The
-web page and the terminal both offer to start an agent on a new chat, and both ask this module which
-agents there are and what starts each, so the two never disagree.
+The offer of ADR-0351, kept for a workspace that does not yet say in its own settings what a new
+chat offers (``conversationStarters``, :mod:`zakcode.conversation_starters`). That framework keeps
+its agents under ``agents/<name>/``. The workspace's rules and skills reach every chat, but an
+agent's identity and what it has learned load only when ``/start <name>`` starts it, and the start
+ties it to that one chat, so every new chat begins without one and a question typed before that is
+answered without the agent.
 
 An agent is a directory under ``agents/`` that holds a ``self.md``. The offer is made only where the
 workspace holds the framework's start skill, since that is what the offer runs.
@@ -16,6 +16,8 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+
+from zakcode.conversation_starters import ConversationStarters, Starter
 
 #: The framework's start skill, relative to the seed root: what every offer runs.
 START_SKILL = Path(".claude") / "skills" / "start" / "SKILL.md"
@@ -44,6 +46,19 @@ def startable_agents(workspace_root: str | os.PathLike[str]) -> list[str]:
         return []
 
 
-def start_line(agent: str) -> str:
-    """The message that starts ``agent`` in assistant mode, as a chat's first line."""
-    return f"/start {agent} --mode assistant"
+def framework_starters(workspace_root: str | os.PathLike[str]) -> ConversationStarters:
+    """The offer to start one of the workspace's agents, each in assistant mode."""
+    return ConversationStarters(
+        title="Start an agent before you ask anything",
+        text=(
+            "This workspace has agents that learn. Starting one loads who it is and what it has "
+            "learned, and ties it to this chat. A new chat starts with no agent.",
+            "A question typed first is answered without the agent: none of its identity, and none "
+            "of what it has learned. Assistant mode answers and works when you ask, and does "
+            "nothing on its own.",
+        ),
+        starters=tuple(
+            Starter(f"Start {name} in assistant mode", f"/start {name} --mode assistant")
+            for name in startable_agents(workspace_root)
+        ),
+    )
