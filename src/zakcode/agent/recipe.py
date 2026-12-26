@@ -2109,6 +2109,16 @@ def _gives_all_of(command: str, path: str) -> bool:
         return False
 
 
+def _changes_first(command: str, path: str) -> bool:
+    """Whether the first step of a command that writes a file changes it in place, with ``sed -i``,
+    so that a part of what it held before is still in it."""
+    for step in steps(command):
+        tees = itertools.chain(*map(_tees, [step.words, *step.into]))
+        if path in [*step.writes, *tees, _destination(step.words)]:
+            return _program(step.words[0]) == "sed"  # one without ``-i`` has no destination
+    return False
+
+
 def _writes_nothing_else(command: str, path: str) -> bool:
     """Whether no part of a command that writes ``path`` can have put another text there: a program
     that writes what it likes, ``sh put.sh``, or a name that only the shell can tell."""
@@ -2525,9 +2535,7 @@ class RecipeCursor:
                 (first,) = made[first][0]
             if seen and first not in made:
                 continue
-            writes = (step for step in steps(command) if path in [*step.writes, *step.words])
-            begins = next((step.words for step in writes), [""])
-            added = first not in made or _program(begins[0]) == "sed"
+            added = first not in made or _changes_first(command, path)
             added = added or bool(re.search(r">>|\btee\s+-", command))
             if _gives_all_of(command, at) or (
                 _writes_nothing_else(command, path)
