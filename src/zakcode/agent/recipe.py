@@ -2525,7 +2525,10 @@ class RecipeCursor:
                 (first,) = made[first][0]
             if seen and first not in made:
                 continue
+            writes = (step for step in steps(command) if path in [*step.writes, *step.words])
+            begins = next((step.words for step in writes), [""])
             added = first not in made or re.search(r">>|\btee\s+-", command)
+            added = added or _program(begins[0]) == "sed"
             if _gives_all_of(command, at) or (
                 _writes_nothing_else(command, path)
                 and (not added or self._held.get(at) in self._own)

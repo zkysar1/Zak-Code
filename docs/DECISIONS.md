@@ -29688,7 +29688,7 @@ Amended 2026-12-25: a run of one script says nothing about another one of the sa
   now counts for the one whose path the command gives, from the folder it starts in (`_meant`). The other
   one gets its first run, or the model is asked about it by its path.
 - In doubt a run still counts for both: a loop, a variable, `python -m run`, a `cd` that may have failed
-  unseen, a link.
+  unseen, a `cd` on a line of its own or in brackets, a link.
 - So that this starts no text a second time, the gate remembers which texts ran, each by a hash of the file
   (`_ran_texts`). It looks at the files after each call of an answer, before the next one runs, so no later
   call can pass its text off for the one that ran, by whatever name it reaches the file. A command that puts
@@ -29702,7 +29702,8 @@ Amended 2026-12-25: a run of one script says nothing about another one of the sa
   a way that the gate does not read. So the gate also keeps a hash of each text that the turn wrote
   (`_note_own`), and of scripts that share a name the harness runs only one that still holds such a text.
   A text that a command wrote is only kept if it stands in the command, in a here-document say, or if
-  nothing else in the command can have put another one there. An edit of a fetched file is no such text.
+  nothing else in the command can have put another one there. An edit of a fetched file is no such text,
+  nor is a change in place (`sed -i`) of a file that held another one.
   About any other the model is asked, also if it was a formatter of the turn that changed it.
 - A run in the background counts for the text that the file held when it was started (`_ran_text`).
 - Not done: a write to one script of a name still drops what is known of a background run of the other, so
