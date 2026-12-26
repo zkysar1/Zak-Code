@@ -6994,6 +6994,13 @@ class AgentLoop:
         was stood down in it and nothing armed a wake-up since."""
         return self._turn_stood_down and self.wakeup_slot.pending() is None
 
+    def _reason_after_a_stop(self, cursor: RecipeCursor) -> str:
+        """How the turn ends whose stop is done: no gate asks for more, but the reason says what
+        the gates would have asked for (ADR-0464, amended)."""
+        if cursor.needs_verification():
+            return "recipe_stalled"
+        return "verification_failed" if self._turn_checks.needs_verification() else "completed"
+
     def _note_plan_gate_wait(self, ignore: Sequence[Task]) -> None:
         """Say on the trace that the plan gate let a finish through because the batch before
         it armed a wake-up (ADR-0452; a gate that decides says so, ADR-0204)."""
@@ -10987,6 +10994,7 @@ class AgentLoop:
                 # hook's refusal passes the floor on it, in _fire_turn_end (ADR-0421).
                 if continued_answer or len(result.text.strip()) > _LOOP_PROSE_CAP:
                     self._loop_floor = True
+                cursor.take_answer(result.text or "")
                 # The operator's stop is done (ADR-0464): no gate below sends this reply back to
                 # work. The TURN_END hook still decides whether the turn ends.
                 if self._stop_is_done():
@@ -11002,7 +11010,7 @@ class AgentLoop:
                         replied=bool(result.text.strip()),
                     )
                     if prompt is None:
-                        stop_reason = "completed"
+                        stop_reason = self._reason_after_a_stop(cursor)
                         break
                     turn_end_vetoes += 1
                     self._persist()
@@ -11013,7 +11021,6 @@ class AgentLoop:
                 # Recipe gate: a create-and-run turn may not end until the written file
                 # has actually been run successfully. Nudge the model to verify; give up
                 # gracefully (recipe_stalled) once the attempt cap is hit.
-                cursor.take_answer(result.text or "")
                 if cursor.needs_verification():
                     if not cursor.can_nudge():
                         # ADR-0244: the give-up is a turn end like any other, so a TURN_END hook
@@ -13244,6 +13251,7 @@ class AgentLoop:
                     # A full answer passes the floor to the loop (ADR-0421): see the buffered twin.
                     if continued_answer or len(assistant_text.strip()) > _LOOP_PROSE_CAP:
                         self._loop_floor = True
+                    cursor.take_answer(assistant_text or "")
                     if self._stop_is_done():  # ADR-0464 — see the buffered twin
                         self._note("notice", _STOP_DONE_NOTE, kind="stop_done")
                         if not assistant_text:
@@ -13257,7 +13265,7 @@ class AgentLoop:
                             replied=bool(assistant_text.strip()),
                         )
                         if prompt is None:
-                            stop_reason = "completed"
+                            stop_reason = self._reason_after_a_stop(cursor)
                             break
                         turn_end_vetoes += 1
                         self._persist()
@@ -13266,7 +13274,6 @@ class AgentLoop:
                         stuck.reset()
                         yield AgentStatus(message=self._veto_status())
                         continue
-                    cursor.take_answer(assistant_text or "")
                     if cursor.needs_verification():
                         if not cursor.can_nudge():
                             # ADR-0244 — see the buffered twin.

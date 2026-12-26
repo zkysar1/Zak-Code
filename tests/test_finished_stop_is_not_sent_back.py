@@ -4,11 +4,13 @@ An operator's stop saves, then stands the session's loop down: ``ScheduleWakeup`
 ``stop: true``. The reply after it was judged like any other finish. The stop's page seeds plan
 steps the model seldom ticks off, and its farewell says what is left for next time, so the plan gate
 and the deferral rail sent the model back to work on a run that was over. These tests pin when a
-finish is the end of a stop, and every case where it is not, on both turn paths.
+finish is the end of a stop, and every case where it is not, on both turn paths. They also pin that
+such a turn says what it left open: it ended ``completed`` over a script that had failed.
 """
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -27,9 +29,11 @@ from tests.test_plan_review_operator_command import (
 from zakcode.agent.loop import AgentLoop
 from zakcode.config import load_settings
 from zakcode.hooks import HookManager, TurnEndPayload, TurnEndResult
+from zakcode.permissions import PermissionMode, PermissionPolicy
 from zakcode.providers.base import LLMResult
 from zakcode.session.say_inbox import nudge_path, say_path
 from zakcode.session.store import Session
+from zakcode.tools import default_registry
 from zakcode.tools.base import Tool, ToolContext, ToolRegistry, ToolResult, ToolSpec
 from zakcode.tools.builtins.schedule_wakeup import ScheduleWakeupTool
 from zakcode.tools.builtins.update_plan import UpdatePlanTool
@@ -168,3 +172,123 @@ async def test_the_turn_end_hook_still_decides(tmp_path: Path, streaming: bool) 
     assert await _run(loop, streaming, "keep working on the queue") == "completed"
     assert asked == ["completed", "completed"]
     assert provider.calls == 4
+
+
+# ── what the stop left open ──────────────────────────────────────────────────
+
+PYTHON = f'"{sys.executable}"'
+RUN = _call("Bash", {"command": f"{PYTHON} a.py"})
+#: Runs it and hides how it ended, so the harness asks the model about it.
+RUN_HIDDEN = _call("Bash", {"command": f"{PYTHON} a.py; echo done"})
+CHECK = f"{PYTHON} check.py"
+RUN_CHECK = _call("Bash", {"command": CHECK})
+WRITE_CODE = _call("Write", {"file_path": "a.c", "content": "int main() { return 0; }\n"})
+
+
+def _write_script(ends: int) -> LLMResult:
+    text = f"print('ran')\nraise SystemExit({ends})\n"
+    return _call("Write", {"file_path": "a.py", "content": text})
+
+
+def _working_loop(
+    root: Path,
+    script: list[LLMResult],
+    *,
+    check: int | None = None,
+    hooks: HookManager | None = None,
+) -> tuple[AgentLoop, _Scripted]:
+    """A loop with the real tools. ``check`` is what the project's own check ends with."""
+    registry = default_registry()
+    say_stop = _SayWhileRunning(say_path(root), "/stop")
+    say_stop.spec = ToolSpec(name="say_stop", description="The operator stops the run.")
+    registry.register(say_stop)
+    (root / "check.py").write_text(f"raise SystemExit({check})\n", encoding="utf-8")
+    provider = _Scripted(script)
+    loop = AgentLoop(
+        provider,
+        registry,
+        Session(cwd=str(root), model="test/model"),
+        settings=load_settings(
+            workspace_root=root, verify_command=None if check is None else CHECK, verify_auto=False
+        ),
+        permission_policy=PermissionPolicy(PermissionMode.ALLOW),
+        workspace_root=root,
+        max_iterations=12,
+        consume_say_inbox=True,
+        compose_skill=_compose,
+        hook_manager=hooks,
+        turn_end_vetoable=hooks is not None,
+    )
+    loop._user_only_skills = lambda: {"stop"}  # type: ignore[method-assign]
+    return loop, provider
+
+
+@both_paths
+@pytest.mark.parametrize(
+    ("work", "check", "ends"),
+    [
+        ([_write_script(3), RUN], None, "recipe_stalled"),
+        ([_write_script(0)], None, "recipe_stalled"),
+        ([_write_script(0), RUN], None, "completed"),
+        ([WRITE_CODE, RUN_CHECK], 1, "verification_failed"),
+        ([WRITE_CODE], 0, "verification_failed"),
+        ([RUN_CHECK, WRITE_CODE], 0, "verification_failed"),
+        ([WRITE_CODE, RUN_CHECK], 0, "completed"),
+        ([_write_script(3), RUN, RUN_CHECK], 1, "recipe_stalled"),
+    ],
+    ids=[
+        "a script failed",
+        "a script never ran",
+        "a script worked",
+        "the check is red",
+        "the check never ran",
+        "the check ran before the change",
+        "the check passed",
+        "both",
+    ],
+)
+async def test_a_stop_ends_the_turn_and_says_what_is_open(
+    tmp_path: Path, streaming: bool, work: list[LLMResult], check: int | None, ends: str
+) -> None:
+    script = [*work, SAY_STOP, STAND_DOWN, FAREWELL]
+    loop, provider = _working_loop(tmp_path, script, check=check)
+    assert await _run(loop, streaming, "write it and run it") == ends
+    assert provider.calls == len(script), "the finished stop was sent back to work"
+
+
+@both_paths
+@pytest.mark.parametrize(
+    ("farewell", "ends"),
+    [("a.py worked: yes, it printed ran. Goodbye.", "completed"), ("Goodbye.", "recipe_stalled")],
+)
+async def test_the_goodbye_may_say_that_a_script_worked(
+    tmp_path: Path, streaming: bool, farewell: str, ends: str
+) -> None:
+    """The harness has asked how the run ended. Then the operator stops."""
+    work = [_write_script(0), RUN_HIDDEN, _done("It is done.")]
+    script = [*work, SAY_STOP, STAND_DOWN, _done(farewell)]
+    loop, provider = _working_loop(tmp_path, script)
+    assert await _run(loop, streaming, "write it and run it") == ends
+    assert provider.calls == len(script)
+
+
+@both_paths
+async def test_the_turn_end_hook_decides_over_open_work_too(
+    tmp_path: Path, streaming: bool
+) -> None:
+    """It hears what it always heard: a veto of ``verification_failed`` would not be asked for."""
+    hooks = HookManager()
+    asked: list[str] = []
+
+    def on_end(payload: TurnEndPayload) -> TurnEndResult | None:
+        asked.append(payload.stop_reason)
+        if len(asked) > 1:
+            return None
+        return TurnEndResult(vetoed=True, continuation_prompt="go on")
+
+    hooks.register_turn_end(on_end)
+    script = [WRITE_CODE, RUN_CHECK, SAY_STOP, STAND_DOWN, FAREWELL]
+    loop, provider = _working_loop(tmp_path, script, check=1, hooks=hooks)
+    assert await _run(loop, streaming, "write it and check it") == "verification_failed"
+    assert asked == ["completed", "completed"]
+    assert provider.calls == 6
