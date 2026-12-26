@@ -3547,6 +3547,69 @@ def test_a_fetched_text_in_a_folder_nobody_knows_may_be_in_each_file_of_that_nam
     assert cursor.unrun_target() is not None
 
 
+#: Each changes ``old.py``, which is older than the turn, by way of another file.
+_EDITED = [
+    "grep -v nothing old.py > old.py.tmp && mv old.py.tmp old.py",
+    "tail -n +1 old.py > old.py.tmp; mv old.py.tmp old.py",
+    "cat old.py | grep -v nothing | head -50 > see.txt; mv see.txt old.py",
+    "tail -n +1 old.py | tee see.txt > /dev/null; cp see.txt old.py",
+    "(echo '#'; cat old.py) > old.new && mv old.new old.py",
+    "cat old.py /dev/null > old.new; cat old.new > old.py",
+    't=$(mktemp ./tmp.XXXX); grep -v nothing old.py > "$t" && mv "$t" old.py',
+    "grep -v nothing old.py > a.txt; cp a.txt b.txt; mv b.txt old.py",
+    "dd if=old.py of=old.py.tmp bs=1M 2> /dev/null; mv old.py.tmp old.py",
+    "\"{python}\" -c \"open('old.new', 'w').write(open('old.py').read())\"; mv old.new old.py",
+    # And what a program of the turn has made.
+    "\"{python}\" -c \"open('out.py', 'w').write(open('old.py').read())\"; mv out.py got.py",
+    "\"{python}\" -c \"open('out.py', 'w').write(open('old.py').read())\"; cp out.py old.py",
+]
+
+
+@BOTH
+@pytest.mark.parametrize("apart", [False, True], ids=["one command", "two"])
+@pytest.mark.parametrize("command", _EDITED)
+def test_an_edit_by_way_of_another_file_is_asked_about(
+    command: str, apart: bool, streaming: bool, tmp_path: Path
+) -> None:
+    more: list[ToolCall] = []
+    if apart and "mktemp" not in command:
+        parts = re.fullmatch(r"(.*)(?:;| &&) (.*)", command)  # the last command by itself
+        assert parts
+        command, more = parts[1], [_bash(parts[2])]
+    assert _looked_at(tmp_path, streaming, command, *more) == ("recipe_stalled", 0)
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp old.py old.bak; cp old.bak old.py",  # the text that it had
+        "cat old.py > old.bak; mv old.bak old.py",
+        "git show HEAD:old.py > old.tmp && mv old.tmp old.py",
+        "grep -v nothing old.py > got.txt; mv got.txt got.py",  # it goes to another file
+        "tail -n +1 old.py > got.txt; cp old.py old.txt; mv old.txt old.py",
+        "mv old.py got.py",
+        "mkdir see; cp old.py see; cp see/old.py got.py",
+    ],
+)
+def test_a_text_that_is_put_back_or_goes_elsewhere_is_no_edit(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    assert _looked_at(tmp_path, streaming, command) == ("completed", 0)
+
+
+def test_a_fetched_file_that_a_filter_changes_is_in_doubt() -> None:
+    fetch, change = "git show HEAD:got.py > got.py", "grep -v x got.py > new; mv new got.py"
+    cursor = _seen("python a.py", fetch, change)
+    assert cursor.unrun_target() is None
+    assert "wrote got.py" in cursor.nudge()
+
+
+def test_an_edit_of_the_turn_s_own_script_by_way_of_another_file_wants_its_run() -> None:
+    cursor = _seen("python a.py", "grep -v x a.py > a.py.new && mv a.py.new a.py")
+    assert cursor.unrun_target() == "a.py"
+
+
 def test_the_model_may_say_that_a_file_needs_no_run() -> None:
     for answer, ends in (
         ("got.py needs no run: yes, I only read it.", True),
