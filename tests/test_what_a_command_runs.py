@@ -3535,6 +3535,16 @@ def test_a_script_that_the_turn_wrote_in_the_shell_gets_its_run(command: str) ->
         assert cursor.unrun_target() == "b.py"
 
 
+def test_a_fetched_text_in_a_folder_nobody_knows_may_be_in_each_file_of_that_name() -> None:
+    fetch = "cp old.py a.py && cd x && ls"
+    for look in ((), ("echo 1 > x/a.py",)):
+        cursor = _seen("python a.py", fetch, *look, "cp a.py b.py")
+        assert "b.py" not in (cursor.unrun_target() or "")
+    # What the turn writes there after that is its own.
+    cursor = _seen("python a.py", fetch, "echo 1 > a.py", "cp a.py b.py")
+    assert cursor.unrun_target() is not None
+
+
 def test_the_model_may_say_that_a_file_needs_no_run() -> None:
     for answer, ends in (
         ("got.py needs no run: yes, I only read it.", True),
@@ -3565,7 +3575,10 @@ def test_the_model_may_say_that_a_file_needs_no_run() -> None:
     ("answer", "ends"),
     [
         ("got.py was only there to be read, so it needs no run.", True),
-        ("I fetched `got.py` to read it. It needs no run.", True),
+        ("I fetched `got.py` to read it. It needs no run.", False),  # what does?
+        ("I looked at got.py. The helper needs no run, it only defines names.", False),
+        ("got.py needs no run, I only read it, but it might be wrong to skip it.", False),
+        ("got.py is an old text but I only read it, so it needs no run.", True),
         ("No run is needed for got.py, which is the text of main.", True),
         ("see.py and got.py need no run: I only read them.", True),
         ("got.py doesn't need to be run, it is an old text.", True),

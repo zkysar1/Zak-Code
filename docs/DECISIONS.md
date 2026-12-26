@@ -30500,7 +30500,7 @@ Decision. The gate keeps for every file that the turn writes, script or not, who
 - In doubt: a program that nobody here knows wrote it, a text was changed on its way, or came through a
   variable or a substitution. So is a fetched file that a command changes: `sed -i`, `>>`, `patch`,
   `perl -pi`, or code that names the file and writes one. The harness does not run it, and the model is
-  asked.
+  asked. If it isn't plain in which folder a command wrote such a text, each file of that name is in doubt.
 
 The model may answer that a file in doubt needs no run. The question asks for `<file> needs no run: yes, `
 and why, but a plain sentence that names the file and gives a reason will do: the harness does not run such

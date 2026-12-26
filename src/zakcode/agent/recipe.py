@@ -2083,7 +2083,7 @@ _NO_RUN = re.compile(
 _WORDS = re.compile(r"[\w./\\+-]*\w")
 _NOT_PLAIN = re.compile(
     r"\?|\b(?:if|unless|until|whether|cannot|unsure|not (?:sure|certain|say|claim|true))\b"
-    r"|n.t (?:say|claim|think|know)\b",
+    r"|n.t (?:say|claim|think|know)\b|\bbut\b.*\b(?:may|might|could|should|wrong|risky)\b",
     re.IGNORECASE,
 )
 
@@ -2091,20 +2091,19 @@ _NOT_PLAIN = re.compile(
 def _says_no_run(text: str, base: str) -> bool:
     """Whether a sentence of the reply says of ``base`` that it needs no run, and why.
 
-    The question asks for ``<file> needs no run: yes, <why>``, but a plain sentence will do, also
-    one behind the sentence that names the file. The harness runs no such file in any case, so the
-    exact form would protect nothing."""
+    The question asks for ``<file> needs no run: yes, <why>``, but a plain sentence that names the
+    file will do. The harness runs no such file in any case, so the exact form would protect
+    nothing. "It needs no run" in a sentence of its own may speak of any file."""
     for line in _own_lines(text):
-        named: list[str] = []
         for sentence in re.split(r"(?<=[.!。])\s+", re.sub(r"[*`]", "", line)):
             said = _NO_RUN.search(sentence)
             files = [
                 [_basename_any(word) for word in _WORDS.findall(part) if _is_runnable_target(word)]
                 for part in _NO_RUN.split(sentence, 1)
             ]
-            named = files[0] or named or files[-1]
             if said is None:
                 continue
+            named = files[0] or files[-1]
             behind = sentence[said.end() :]
             agreed = re.match(r"\s*[:.：。]\s*yes\b", behind, re.IGNORECASE)
             why = behind[agreed.end() :] if agreed else sentence.replace(said[0], "")
@@ -2373,7 +2372,11 @@ class RecipeCursor:
                 found[path] = None
         found |= dict.fromkeys(changed, None)
         for path, turns in found.items():
-            self._texts[self._at(start, path)] = turns
+            at = self._at(start, path)
+            self._texts[at] = turns
+            if turns is not True and at.startswith("?/"):  # it may be any file of that name
+                same = _basename_any(path)
+                self._texts |= {p: None for p in self._texts if _basename_any(p) == same}
         return found
 
     def _at(self, start: str | None, path: str) -> str:
