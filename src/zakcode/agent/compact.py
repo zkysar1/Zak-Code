@@ -32,7 +32,7 @@ from pydantic import BaseModel
 
 from zakcode.messages import Message, ToolResultBlock
 
-#: Prefix that marks a system message as a compaction summary (used to detect and
+#: Prefix that marks a message as a compaction summary (used to detect and
 #: fold a prior summary on re-compaction).
 SUMMARY_MARKER = "[Conversation summary]"
 
@@ -105,8 +105,16 @@ CARRIED_RULES_MARKER = "[rules carried across the compaction]"
 
 
 def is_summary(message: Message) -> bool:
-    """True if ``message`` is a compaction summary produced by this module."""
-    return message.role == "system" and message.text.startswith(SUMMARY_MARKER)
+    """True if ``message`` is a compaction summary produced by this module.
+
+    A summary is written in the user role and marked as the harness's own text, so text that a
+    hook, a tool or an outside report wrote does not come back after a compaction with the
+    system's authority. A session saved before that change holds it as a system message; both
+    are recognised, so such a session folds its old summary into the next one.
+    """
+    if not message.text.startswith(SUMMARY_MARKER):
+        return False
+    return message.role == "system" or (message.role == "user" and message.written_by == "harness")
 
 
 def is_carried_rules(message: Message) -> bool:
@@ -253,7 +261,9 @@ class Compactor:
             return CompactionResult(compacted=False, messages=list(messages))
 
         summary_text = await summarize(old)
-        summary_message = Message.system(f"{SUMMARY_MARKER}\n{summary_text}{CONTINUATION_NOTE}")
+        summary_message = Message.user(
+            f"{SUMMARY_MARKER}\n{summary_text}{CONTINUATION_NOTE}", written_by="harness"
+        )
         budget = self._tail_budget(context_window)
         tail_elided = 0
         if budget is not None and count_tokens is not None:
