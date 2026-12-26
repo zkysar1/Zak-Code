@@ -4481,3 +4481,69 @@ def test_a_text_that_is_back_in_place_behind_a_run_of_another_one_has_not_run(
     cursor.observe([_bash(_here(copy))], [_done()])
     assert cursor.needs_verification()  # it reads the files
     assert cursor.unrun_target() == "z.py"
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("run", ["before", "behind"])
+@pytest.mark.parametrize("command", _REPLACES)
+def test_a_change_in_place_does_not_make_a_replaced_namesake_the_turns(
+    command: str, run: str, streaming: bool, tmp_path: Path
+) -> None:
+    x, y = _namesakes(tmp_path, x="", y="")
+    (tmp_path / "kept").mkdir()
+    (tmp_path / "kept" / "run.py").write_text(
+        "open('kept.log', 'a').write('x\\n')\n", encoding="utf-8"
+    )
+    ran = _bash("python3 x/run.py").model_copy(update={"id": "r"})
+    change = _bash("sed -i 's/$/ /' y/run.py").model_copy(update={"id": "c"})
+    calls = [ran, _bash(command), change] if run == "before" else [_bash(command), change, ran]
+    assert _turn(tmp_path, streaming, x, y, *calls)[0] == "recipe_stalled"
+    assert "kept.log" in (tmp_path / "y" / "run.py").read_text()
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "kept")) == (1, 0)
+
+
+@posix
+@BOTH
+def test_a_replaced_namesake_that_is_written_anew_and_changed_gets_its_run(
+    streaming: bool, tmp_path: Path
+) -> None:
+    x, y = _namesakes(tmp_path, x="", y="")
+    (tmp_path / "kept").mkdir()
+    (tmp_path / "kept" / "run.py").write_text(
+        "open('kept.log', 'a').write('x\\n')\n", encoding="utf-8"
+    )
+    anew = _bash(_here(y) + "sed -i 's/^$/# end/' y/run.py").model_copy(update={"id": "c"})
+    assert _turn(tmp_path, streaming, x, y, _bash("cp -r kept/. y"), anew)[0] == "completed"
+    assert (_marks(tmp_path, "y"), _marks(tmp_path, "kept")) == (1, 0)
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("swap", ["cp -r kept/. y", "ln -sf ../kept/run.py y/run.py"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "cat y/run.py; {}",
+        "ls -l y/run.py && {}",
+        "grep -in open y/run.py && {}",
+        "chmod +x y/run.py && {}",
+        "[ -f y/run.py ] && {}",
+        "touch y/run.py && {}",
+        "sed -n 1p y/run.py && {}",
+        "{} x/run.py",
+        "{}; echo '# more' > t.txt",
+    ],
+)
+def test_a_look_at_a_replaced_namesake_before_its_change_does_not_make_it_the_turns(
+    change: str, swap: str, streaming: bool, tmp_path: Path
+) -> None:
+    x, y = _namesakes(tmp_path, x="", y="")
+    (tmp_path / "kept").mkdir()
+    (tmp_path / "kept" / "run.py").write_text(
+        "open('kept.log', 'a').write('x\\n')\n", encoding="utf-8"
+    )
+    last = _bash(change.replace("{}", "sed -i 's/$/ /' y/run.py")).model_copy(update={"id": "c"})
+    assert _turn(tmp_path, streaming, x, y, _bash(swap), last)[0] == "recipe_stalled"
+    assert "kept.log" in (tmp_path / "y" / "run.py").read_text()
+    assert _marks(tmp_path, "kept") == 0
