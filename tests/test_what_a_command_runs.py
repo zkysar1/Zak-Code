@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -30,8 +31,10 @@ from zakcode.agent.recipe import (
     _executed_targets,
     _runs_test_suite,
     _shell_write_targets,
+    _shown_to_fail,
     _suite_run_is_green,
     _suite_run_is_scoped,
+    _uncaught,
 )
 from zakcode.agent.shell import steps, without_texts
 from zakcode.background import output_tail
@@ -236,6 +239,53 @@ def test_what_a_loop_runs_may_run_again(line: str, again: bool) -> None:
     assert {step.again for step in steps(line) if step.words == ["a"]} == {again}
 
 
+@pytest.mark.parametrize(
+    ("line", "told"),
+    [
+        ('a; echo "rc=$?"', ["a"]),
+        ("a\n\necho $?", ["a"]),
+        ("a > log 2>&1; echo $?", ["a"]),
+        ("a && b; echo $?", ["a", "b"]),
+        ("a; b; echo $?", ["b"]),
+        ("a | b; echo $?", ["b"]),
+        ("a || exit 1; echo $?", ["a"]),
+        ("set -e; a; echo $?", ["a"]),
+        # `$?` is what another command ended with, or nobody knows whose it is.
+        *(("a || b; echo $?", []), ("! a; echo $?", []), ("a & echo $?", [])),
+        *(("if a; then b; fi; echo $?", []), ("for i in 1; do a; done; echo $?", [])),
+        # It is filled in before `a` runs, or may be.
+        *(('bash -c "a; echo $?"', []), ("bash <<E\na; echo $?\nE", [])),
+        ('powershell -Command "a; echo $?"', []),  # says `True`
+        # It is not the last thing that the line prints, or it goes elsewhere.
+        *(("a; echo $?; b", []), ("for i in 1; do a; echo $?; done", []), ("a; echo $? &", [])),
+        *(("a; echo $? > f", []), ("a; echo $? | b", []), ("(a; echo $?) > f", [])),
+        *(("a; echo done", []), ("a; echo; echo $?", ["echo"]), ("a; echo $? && b", [])),
+        *(("a; exit $?", []), ("a; [ $? = 0 ]", [])),
+    ],
+)
+def test_the_echo_at_the_end_tells_how_a_command_ended(line: str, told: list[str]) -> None:
+    assert [" ".join(step.words) for step in steps(line) if step.told] == told
+
+
+@pytest.mark.parametrize(
+    ("line", "own"),
+    [
+        *(("a; echo $?", ["a"]), ("a; b; echo $?", ["b"]), ("a | b; echo $?", ["b"])),
+        *(("cd x && a; echo $?", ["a"]), ("(cd x && a); echo $?", ["a"])),
+        *(("cd x && b | a; echo $?", ["a"]), ("a & b; echo $?", ["b"])),
+        # Nobody knows which of them failed, or whether the last one started.
+        *(("a && b; echo $?", []), ("cd x && a && b; echo $?", []), ("a | b && c; echo $?", [])),
+        *(("(a && b); echo $?", []), ("{ a && b; }; echo $?", []), ("! a && b; echo $?", [])),
+        *(("bash -ec 'a; b'; echo $?", []), ("(a || exit 3; b); echo $?", [])),
+        *(("a || exit 1; echo $?", []), ("a || b; echo $?", []), ("a || b && c; echo $?", [])),
+        *(("a && b || c; echo $?", []), ("cd x || cd y && a; echo $?", [])),
+        *(("cd x 2> /dev/null && a; echo $?", []), ("set -o pipefail; a | b; echo $?", [])),
+    ],
+)
+def test_a_number_that_is_not_0_is_one_command_s_or_nobody_s(line: str, own: list[str]) -> None:
+    assert [" ".join(step.words) for step in steps(line) if step.own] == own
+
+
 def test_a_group_reads_what_nobody_in_it_reads() -> None:
     found = steps("{ cat <<A; sort; } <<B\nfor cat\nA\nfor the group\nB")
     assert [step.reads for step in found] == ["for cat\n", "for the group\n"]
@@ -287,11 +337,15 @@ class _Lines:
 
 
 @posix
-def test_the_exit_status_speaks_for_no_more_than_in_a_real_shell(tmp_path: Path) -> None:
+@pytest.mark.parametrize("printed", [False, True], ids=["the line's own", "printed"])
+def test_the_exit_status_speaks_for_no_more_than_in_a_real_shell(
+    printed: bool, tmp_path: Path
+) -> None:
     """120 lines, each with every way its commands can end: one that is called proven has run and
     ended with 0 whenever the line did. The other way round too, but for what the reader says it
-    leaves out: conditions, and ``set -e`` in a group."""
-    lines = [_Lines(seed).line() for seed in range(120)]
+    leaves out: conditions, and ``set -e`` in a group. The same with an ``echo`` behind each line,
+    for the status that this prints. One whose own a printed 1 is has run and ended with 1."""
+    lines = [_Lines(seed).line() + '\necho "rc=$?"' * printed for seed in range(120)]
     script = ['r() { printf "%s" "$1" >> "$LOG"; eval "return \\$S$1"; }']
     script += [f"t{i}() {{ r {i}; }}" for i in range(1, 5)]
     script += ["export LOG S1 S2 S3 S4; export -f r t1 t2 t3 t4"]  # for a shell inside of it
@@ -303,24 +357,34 @@ def test_the_exit_status_speaks_for_no_more_than_in_a_real_shell(tmp_path: Path)
         for ends in itertools.product("01", repeat=len(used)):
             log = tmp_path / f"{len(plays)}.log"
             told = " ".join(f"S{name}={end}" for name, end in zip(used, ends, strict=True))
-            script.append(f'LOG="{log}"; {told}; (eval "$LINE") > /dev/null 2>&1; echo $?')
+            script.append(f'LOG="{log}"; {told}; OUT=$(eval "$LINE" 2> /dev/null); CODE=$?')
+            script.append('echo "${OUT##*rc=}x"' if printed else "echo ${CODE}x")
             plays.append((number, dict(zip(used, ends, strict=True)), log))
     (tmp_path / "all.sh").write_text("\n".join(script), encoding="utf-8")
     ran = subprocess.run(["bash", tmp_path / "all.sh"], capture_output=True, text=True, timeout=120)
     codes = ran.stdout.split()
     assert len(codes) == len(plays) > 700
     always: dict[int, set[int]] = {}  # what had ended with 0 in each play that did
+    owned = 0
     for (number, ends, log), code in zip(plays, codes, strict=True):
-        assert code != "2", lines[number]  # bash cannot read it
-        if code == "0":
+        assert code != "2x", lines[number]  # bash cannot read it
+        if code == "0x":
             text = log.read_text(encoding="utf-8") if log.exists() else ""
             ended = {name for name, end in ends.items() if end == "0" and str(name) in text}
             always[number] = always.get(number, ended) & ended
+        for step in steps(lines[number]) if code == "1x" else ():
+            if step.own and step.words[0] != "true":
+                name = int(step.words[0][1])
+                assert ends[name] == "1" and str(name) in log.read_text("utf-8"), lines[number]
+                owned += 1
     assert len(always) > 100
+    assert owned > 50 or not printed
     for number, ended in always.items():
         found = [step for step in steps(lines[number]) if step.words[0].startswith("t")]
         proven = {
-            int(step.words[0][1]) for step in found if step.words[0] != "true" and step.proven
+            int(step.words[0][1])
+            for step in found
+            if step.words[0] != "true" and (step.proven or step.told)
         }
         assert proven <= ended, lines[number]
         left_out = "\nthen " in lines[number] or re.search(r"\bset -e|bash -e", lines[number])
@@ -1783,6 +1847,9 @@ class _Model(Provider):
             (last,) = (b for b in messages[-1].blocks if isinstance(b, ToolResultBlock))
             arguments = {**call.arguments, "task_id": (last.data or {})["task_id"]}
             call = call.model_copy(update={"arguments": arguments})
+        if call.name == "says":  # no call, but its word from here on
+            self._calls.append(call)
+            return LLMResult(text=call.arguments["word"])
         return LLMResult(tool_calls=[call])
 
     def count_tokens(self, messages: list[Message], *, system: str | None = None) -> int:
@@ -1831,6 +1898,10 @@ def _project(root: Path, *, good: bool, says: str = "", runner: str = "pytest") 
 
 def _bash(command: str, **arguments: Any) -> ToolCall:
     return ToolCall(id="b", name="Bash", arguments={"command": command, **arguments})
+
+
+def _says(word: str) -> ToolCall:
+    return ToolCall(id="s", name="says", arguments={"word": word})
 
 
 def _marks(root: Path, name: str) -> int:
@@ -2010,6 +2081,8 @@ def test_a_script_that_failed_in_a_shells_here_document_is_not_run_again(
     assert _marks(tmp_path, "core") == 1
 
 
+#: Waits for the background command that was just started.
+ITS_END = ToolCall(id="t", name="TaskOutput", arguments={"timeout": 60_000})
 _NOTHING = "No tests found, exiting with code 0"
 
 
@@ -2082,14 +2155,582 @@ def test_the_question_says_how_a_suite_in_the_background_ended(command: str, cod
     assert f"ended with exit code {code}" in cursor.nudge()
 
 
+@pytest.mark.parametrize(
+    ("line", "output", "counts"),
+    [
+        ('python a.py; echo "rc=$?"', "rc=0\n", True),
+        ('python a.py; echo "rc=$?"', "3 rows\r\nrc=0\r\n\n[exit code: 0]", True),
+        ('python a.py; echo -e "\\nrc: $?"', "3 rows\n\nrc: 0", True),
+        ("python a.py; echo -n rc: $?", "3 rows\nrc: 0", True),
+        ("python a.py; echo -e rc: $?", "3 rows\nrc: 0", True),
+        ("python a.py\necho $?", "7\n0\n", True),
+        ("python a.py > log; echo done, $?.", "done, 0.\n", True),
+        ('python a.py; echo "rc=$?"', "rc=1\n", False),
+        ('python a.py; echo "rc=$?"', "rc=0\nrc=1\n", False),
+        ("python a.py\necho $?", "0\n1\n", False),
+        # Something else stands where the number should.
+        ('python a.py; echo "rc=$?"', "", False),
+        ('python a.py; echo "rc=$?"', "rc=0\nlate words\n", False),
+        ('python a.py; echo "rc=$?"', "no line end rc=0\n", False),
+        ("python a.py; echo 'rc=$?'", "rc=$?\n", False),
+        ('python a.py; echo "$X rc=$?"', "5 rc=0\n", False),
+        ('python a.py; echo "rc=$?"', "rc=0\n[... the output is 90,000 characters ...]\n", False),
+        # It is the number of something that ends well whatever became of the script.
+        ("python -m cProfile -s time a.py; echo $?", "0\n", False),
+        ("uv run python -m trace -t a.py; echo $?", "0\n", False),
+        ("python3.12 -u -i a.py < /dev/null; echo $?", "0\n", False),
+        ("python -I a.py -i trace; echo $?", "0\n", True),
+        # Of `a && b` a 0 speaks for both.
+        ("python a.py && python b.py; echo $?", "0\n", True),
+        ("python a.py && python b.py; echo $?", "1\n", False),
+        ("python -m coverage run a.py; echo $?", "0\n", True),
+    ],
+)
+def test_a_run_counts_by_the_exit_status_that_was_printed(
+    line: str, output: str, counts: bool
+) -> None:
+    assert _executed_targets(line, {"a.py"}, output) == ({"a.py"} if counts else set())
+    assert _executed_targets(line, {"a.py"}, output, seen=True) == ({"a.py"} if counts else set())
+
+
+#: Where a command shows a script's exit status that is not the command's own.
+PRINTS_IT = [
+    '{}; echo "rc=$?"',
+    "{} > log 2>&1; echo exit code: $?",
+    "cd . && {}\necho $?",
+]
+
+
+@BOTH
+@pytest.mark.parametrize("command", PRINTS_IT)
+@pytest.mark.parametrize("behind", [False, True], ids=["in front", "in the background"])
+@pytest.mark.parametrize("good", [True, False], ids=["good", "bad"])
+def test_a_script_whose_exit_status_was_printed_is_not_asked_about_if_it_is_0(
+    good: bool, behind: bool, command: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _project(tmp_path, good=good)
+    line = command.replace("{}", f'"{sys.executable}" core.py')
+    runs = [_bash(line, run_in_background=True), ITS_END] if behind else [_bash(line)]
+    stop, answers = _turn(tmp_path, streaming, write, *runs, _says("core.py worked: yes, I saw it"))
+    if good:
+        assert (stop, answers) == ("completed", 2 + len(runs))
+    else:
+        assert stop == "recipe_stalled"  # whatever the model says
+    assert _marks(tmp_path, "core") == 1
+
+
+@BOTH
+@pytest.mark.parametrize("command", ["{}; echo finished", "{} > log 2>&1; tail -2 log"])
+def test_the_word_of_the_model_settles_a_command_that_ended_in_the_background(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    """The gate asked about it as if it still ran, and took no answer, so only a second run of a
+    script that had worked let the turn complete."""
+    write = _project(tmp_path, good=True)
+    start = _bash(command.replace("{}", f'"{sys.executable}" core.py'), run_in_background=True)
+    word = "core.py worked: yes, core.log has its line."
+    assert _turn(tmp_path, streaming, write, start, ITS_END, _says(word)) == ("completed", 5)
+    assert _marks(tmp_path, "core") == 1
+
+
+@BOTH
+@pytest.mark.parametrize("then", ["", pytest.param(" && cp other.py third.py", marks=posix)])
+@pytest.mark.parametrize("good", [True, False], ids=["good", "bad"])
+def test_another_script_that_is_written_meanwhile_leaves_a_command_its_end(
+    good: bool, then: str, streaming: bool, tmp_path: Path
+) -> None:
+    core = _project(tmp_path, good=good)
+    line = f'"{sys.executable}" core.py; echo "rc=$?"'
+    other = ToolCall(id="o", name="Write", arguments={"file_path": "other.py", "content": "1\n"})
+    calls = [core, _bash(line, run_in_background=True), ITS_END, other]
+    stop, _ = _turn(tmp_path, streaming, *calls, _bash(f'"{sys.executable}" other.py{then}'))
+    assert stop == ("completed" if good else "recipe_stalled")
+    assert _marks(tmp_path, "core") == 1
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("good", [True, False], ids=["good", "bad"])
+@pytest.mark.parametrize("name", ["cp core.py other.py", "mv core.py other.py"])
+def test_what_runs_in_the_background_runs_for_its_copy_too(
+    name: str, good: bool, streaming: bool, tmp_path: Path
+) -> None:
+    start = _bash(f'"{sys.executable}" core.py', run_in_background=True)
+    calls = [_project(tmp_path, good=good), start, ITS_END, _bash(name)]
+    stop, answers = _turn(tmp_path, streaming, *calls)
+    assert stop == ("completed" if good else "recipe_stalled")
+    assert answers == 5 or not good  # nothing was asked about the one that works
+    assert _marks(tmp_path, "core") == 1
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("line", ["{} fix.py && {} core.py", "{} core.py && {} fix.py"])
+def test_a_script_that_one_command_changes_runs_and_moves_in_the_background_is_asked_about(
+    line: str, streaming: bool, tmp_path: Path
+) -> None:
+    """Whether the text that has the new name ever ran, only the model can tell."""
+    fix = "open('core.py', 'a').write('# more\\n')\n"
+    (tmp_path / "fix.py").write_text(fix, encoding="utf-8")
+    line = line.replace("{}", f'"{sys.executable}"') + " && mv core.py other.py"
+    calls = [_project(tmp_path, good=True), _bash(line, run_in_background=True), ITS_END]
+    assert _turn(tmp_path, streaming, *calls)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "core") == 1
+
+
+@BOTH
+@pytest.mark.parametrize("line", ['{} core.py; echo "rc=$?"', "PYTHONPATH=. bin/pytest -q"])
+def test_the_end_of_a_command_says_nothing_of_what_was_written_since(
+    line: str, streaming: bool, tmp_path: Path
+) -> None:
+    core = _project(tmp_path, good=True)
+    start = _bash(line.replace("{}", f'"{sys.executable}"'), run_in_background=True)
+    again = _core(f"{_MARK}raise SystemExit(3)\n")
+    stop, _ = _turn(tmp_path, streaming, core, start, ITS_END, again, _bash("true"))
+    assert stop == "recipe_stalled"
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash <<E\n{}; echo rc=$?\nE",  # this shell fills in the number, before the script runs
+        '{} | cat; echo "rc=$?"',
+        '{} || true; echo "rc=$?"',
+        '! {}; echo "rc=$?"',
+        '{}; true; echo "rc=$?"',
+        "{}; echo rc=0",
+    ],
+)
+def test_the_exit_status_of_another_command_proves_nothing(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _project(tmp_path, good=False)
+    run = _bash(command.replace("{}", f'"{sys.executable}" core.py'))
+    assert _turn(tmp_path, streaming, write, run)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "core") == 1
+
+
+_MARK = "open('core.log', 'a').write('x\\n')\n"
+#: Breaks off in a frame so deep that neither the start nor the end shows it all.
+_DEEP = "def f(n):\n    if n == 0:\n        raise ValueError('deep')\n    f(n - 1)\nf(8)\n"
+#: Prints such an error, and goes on.
+_CAUGHT = "import traceback\ntry:\n    [].pop()\nexcept IndexError:\n    traceback.print_exc()\n"
+_HIDES_AN_ERROR = [
+    *("{} 2>&1 | tail -30", "{} 2>&1 | tail -3", "{} 2>&1 | tail -1", "{} 2>&1 | head -5"),
+    *("{} | cat", "{} || true"),
+]
+
+
+def _core(text: str) -> ToolCall:
+    return ToolCall(id="w", name="Write", arguments={"file_path": "core.py", "content": text})
+
+
+@BOTH
+@pytest.mark.parametrize("command", _HIDES_AN_ERROR)
+@pytest.mark.parametrize("error", ["raise ValueError('here')\n", _DEEP, "import nosuch\n"])
+def test_a_script_does_not_count_that_shows_how_it_broke_off(
+    error: str, command: str, streaming: bool, tmp_path: Path
+) -> None:
+    run = _bash(command.replace("{}", f'"{sys.executable}" core.py'))
+    assert _turn(tmp_path, streaming, _core(_MARK + error), run)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "core") == 1
+
+
+@BOTH
+@pytest.mark.parametrize("last", ["3 rows", "exit code: 0", "status 200"])
+@pytest.mark.parametrize("command", [_HIDES_AN_ERROR[0], *_HIDES_AN_ERROR[-2:]])
+def test_a_script_counts_that_goes_on_behind_an_error(
+    command: str, last: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _core(f"{_MARK}{_CAUGHT}print('{last}')\n")
+    run = _bash(command.replace("{}", f'"{sys.executable}" core.py'))
+    assert _turn(tmp_path, streaming, write, run) == ("completed", 3)
+    assert _marks(tmp_path, "core") == 1
+
+
+_FRAMES = 'Traceback (most recent call last):\n  File "/w/a.py", line 3, in <module>\n    f()\n'
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize(
+    ("command", "output", "stands", "may_vouch"),
+    [
+        ('python a.py; echo "rc=$?"', "rc=3\n", "ended with exit code 3", False),
+        ("python a.py; echo $?", "13\n", "ended with exit code 13", False),
+        ("python a.py | tail -9", f"{_FRAMES}ValueError: x\n", "broke off with an unc", False),
+        (
+            "python a.py | tail -9",
+            f"{_FRAMES}ValueError: x\n".replace("\n", "\r\n"),
+            "broke off with an unc",
+            False,
+        ),
+        # The first line is cut off, and the error is one of the script's own.
+        ("python a.py | tail -3", f"{_FRAMES[35:]}a.Stop: now\n", "broke off with an unc", False),
+        ('cd d && python a.py; echo "rc=$?"', "rc=3\n", "ended with exit code 3", False),
+        # The number is another command's, or may be, and a script behind `&&` may not have started.
+        (
+            'python a.py && python b.py; echo "rc=$?"',
+            "fine\nrc=1\n",
+            "ended with exit code 0",
+            True,
+        ),
+        ('python a.py && pytest -q; echo "rc=$?"', "fine\nrc=1\n", "ended with exit code 0", True),
+        ('python a.py && ls no; echo "rc=$?"', "fine\nrc=2\n", "ended with exit code 0", True),
+        ('python b.py && python a.py; echo "rc=$?"', "rc=1\n", "ended with exit code 0", True),
+        ('python a.py || python b.py; echo "rc=$?"', "rc=1\n", "ended with exit code 0", True),
+        (
+            'cd no && python a.py; echo "rc=$?"',
+            "bash: line 1: cd: no: No such file or directory\nrc=1\n",
+            "ended with exit code 0",
+            True,
+        ),
+        # But the error at the end says whose it is.
+        (
+            'python b.py && python a.py; echo "rc=$?"',
+            f"{_FRAMES}ValueError: x\nrc=1\n",
+            "broke off with an unc",
+            False,
+        ),
+        # A number without a line end and a 0, and a run that rightly wanted its arguments.
+        ("python a.py; echo $?", "10\n", "ended with exit code 0", True),
+        ("python a.py; echo $?", "usage: a.py [-h] x\na.py: error: no x\n2\n", "ended with", True),
+        # It may be another script's error, or one that the script goes on behind.
+        ("python a.py | tail -1", "ValueError: x\n", "ended with exit code 0", True),
+        ("python a.py | head -3", _FRAMES, "ended with exit code 0", True),
+        (
+            "python b.py | python a.py | cat",
+            f"{_FRAMES}ValueError: x\n".replace("a.py", "data.py"),
+            "ended with exit code 0",
+            True,
+        ),
+        (
+            "node a.py || true",
+            "Error: x\n    at f\n\nNode.js v22.1.0",
+            "ended with exit code 0",
+            True,
+        ),
+    ],
+)
+def test_the_question_says_how_a_script_ended_that_a_command_hides(
+    command: str, output: str, stands: str, may_vouch: bool, background: bool
+) -> None:
+    cursor = RecipeCursor(enabled=True, background_run=lambda _: ("completed", 0, output))
+    written = ToolCall(id="w", name="write_file", arguments={"path": "/w/a.py"})
+    cursor.observe([written], [ToolResultBlock(tool_use_id="w", output="Wrote a.py")])
+    data = {"background": True, "task_id": "1"} if background else {"exit_code": 0}
+    said = "Started." if background else f"{output}\n[exit code: 0]"
+    cursor.observe([_bash(command)], [ToolResultBlock(tool_use_id="b", output=said, data=data)])
+    assert cursor.needs_verification()
+    assert cursor.unrun_target() is None  # it has run
+    asked = cursor.nudge()
+    assert f", and it {stands}" in asked
+    assert ("worked: yes" in asked) is may_vouch
+
+
+def _ended_behind(
+    command: str, output: str, *, ended: str = "completed", code: int = 0
+) -> RecipeCursor:
+    """What the gate knows of ``a.py`` once a command in the background has ended like this."""
+    cursor = RecipeCursor(enabled=True, background_run=lambda _: (ended, code, output))
+    written = ToolCall(id="w", name="write_file", arguments={"path": "/w/a.py"})
+    cursor.observe([written], [ToolResultBlock(tool_use_id="w", output="Wrote a.py")])
+    started = ToolResultBlock(
+        tool_use_id="b", output="Started.", data={"background": True, "task_id": "1"}
+    )
+    cursor.observe([_bash(command)], [started])
+    return cursor
+
+
+@BOTH
+@pytest.mark.parametrize("command", ["{} | head -3", "{} 2>&1 | head -3", "{} | true"])
+@pytest.mark.parametrize("way", ["print(row)", "print(row, flush=True)"])
+def test_a_script_works_whose_reader_closed_the_pipe(
+    way: str, command: str, streaming: bool, tmp_path: Path
+) -> None:
+    write = _core(f"{_MARK}for row in range(200_000):\n    {way}\n")
+    run = _bash(command.replace("{}", f'"{sys.executable}" core.py'))
+    assert _turn(tmp_path, streaming, write, run) == ("completed", 3)
+    assert _marks(tmp_path, "core") == 1
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "{} 2>&1 | tail -20; echo RC=$?",
+        '{} 2>&1 | head -40; echo; echo "== exit code: $? =="',
+        "{} 2>&1 | tail -5; echo exit $?",
+        "{} 2>&1 | cat; echo REMOTE_RC=$?",
+    ],
+)
+def test_the_exit_code_of_the_pipe_hides_no_error(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    run = _bash(command.replace("{}", f'"{sys.executable}" core.py'))
+    write = _core(f"{_MARK}raise ValueError('here')\n")
+    assert _turn(tmp_path, streaming, write, run)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "core") == 1
+
+
+@pytest.mark.parametrize(
+    ("command", "last"),
+    [
+        ("python a.py 2>&1 | tail -5; echo rc=${PIPESTATUS[0]}", "rc=0"),
+        ("set -o pipefail; python a.py 2>&1 | tail -5; echo rc=$?", "rc=0"),
+        ("python a.py > log 2>&1; rc=$?; tail -5 log; echo rc=$rc", "rc=0"),
+        ("python a.py 2>&1 | tail -5; echo done", "done"),
+        ("python a.py 2>&1 | tail -5", "status 200"),  # the script says so
+        ("python a.py 2>&1 | tail -5; echo rc=$?", "exit code: 3\n\nrc=0"),
+        ("python a.py 2>&1 | tail -5; echo rc=$?", "rc=3\nrc=0"),
+        ("python a.py > log 2>&1; echo rc=$?; cat log", "status 200"),
+        ('python a.py > log 2>&1; echo "status: $?"; cat log', "status 200"),
+        ("python a.py 2>&1 | tail -5; test $? = 0", "3 rows"),
+    ],
+)
+def test_what_stands_behind_an_error_may_tell_that_the_script_worked(
+    command: str, last: str
+) -> None:
+    assert _shown_to_fail(command, {"a.py"}, f"{_FRAMES}ValueError: x\n{last}\n") == {}
+
+
+@pytest.mark.parametrize(
+    "last", ["BrokenPipeError: [Errno 32] Broken pipe", "OSError: [Errno 22] Invalid argument"]
+)
+def test_a_closed_pipe_is_no_failure_on_either_system(last: str) -> None:
+    assert _shown_to_fail("python a.py | head -3", {"a.py"}, f"{_FRAMES}{last}\n") == {}
+
+
+@pytest.mark.parametrize("last", ["ValueError: rc=3", "OSError: [Errno 22] Invalid argument: 'a?'"])
+def test_an_error_is_read_as_a_whole(last: str) -> None:
+    assert _shown_to_fail("python a.py | tail -9", {"a.py"}, f"{_FRAMES}{last}\n")
+
+
+@pytest.mark.parametrize(
+    ("echo", "line"),
+    [
+        *(("echo rc=$?", "rc=0"), ('echo "rc="$?', "rc=0"), ("echo rc:   $?", "rc: 0")),
+        *(('echo "exit code:" $?', "exit code: 0"), ("printf 'rc=%s\\n' $?", "rc=0")),
+        *(
+            ('printf "exit %d\\n" "$?"', "exit 0"),
+            ('echo -e "\\n[step 2 exit=$?]"', "[step 2 exit=0]"),
+        ),
+        ('echo "$NAME rc=$?"', "a rc=0"),
+    ],
+)
+def test_the_exit_code_that_a_command_prints_is_known_in_each_form(echo: str, line: str) -> None:
+    output = f"{_FRAMES}ValueError: x\n{line}\n"
+    assert _shown_to_fail(f"python a.py 2>&1 | tail -9; {echo}", {"a.py"}, output) != {}
+
+
+_HALVES = """def half(n):
+    return n / 2
+
+
+if __name__ == "__main__":
+    open("core.log", "a").write("x\\n")
+"""
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "line",
+    ['{} core.py && {} next.py; echo "rc=$?"', "{} core.py | cat; {} next.py 2>&1 | tail -20"],
+)
+@pytest.mark.parametrize(
+    ("bad", "fine"),
+    [
+        ("raise SystemExit(3)\n", "print('fine')\n"),
+        ("import core\ncore.half('4')\n", "import core\ncore.half(4)\n"),
+    ],
+    ids=["ends with 3", "breaks off in the first"],
+)
+@pytest.mark.parametrize("is_there", [False, True], ids=["written too", "is there already"])
+def test_a_script_that_worked_is_not_run_again_because_the_next_one_failed(
+    bad: str, fine: str, line: str, is_there: bool, streaming: bool, tmp_path: Path
+) -> None:
+    """What the output says of the second was held against the first, whose traceback may name it
+    too. Then only a second run settled the first."""
+    python = f'"{sys.executable}"'
+    first, then = (
+        ToolCall(id="o", name="Write", arguments={"file_path": "next.py", "content": text})
+        for text in (bad, fine)
+    )
+    if is_there:
+        (tmp_path / "next.py").write_text(bad, encoding="utf-8")
+        first = _bash("ls next.py")
+    calls = [_core(_HALVES), first, _bash(line.replace("{}", python)), then]
+    word = _says("core.py worked: yes, core.log has its line.")
+    stop, _ = _turn(tmp_path, streaming, *calls, _bash(f"{python} next.py"), word)
+    assert stop == "completed"
+    assert _marks(tmp_path, "core") == 1
+
+
+#: `b.py` breaks off in what it has imported from `a.py`.
+_IN_ANOTHER = (
+    'Traceback (most recent call last):\n  File "/w/b.py", line 2, in <module>\n    a.f()\n'
+    '  File "/w/a.py", line 9, in f\n    1 / 0\nZeroDivisionError: division by zero\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "failed"),
+    [
+        ("python a.py | cat; python b.py | tail -20", _IN_ANOTHER, {"b.py"}),
+        ('python a.py && python b.py; echo "rc=$?"', f"{_IN_ANOTHER}rc=1\n", {"b.py"}),
+        ('python b.py && python a.py; echo "rc=$?"', f"{_IN_ANOTHER}rc=1\n", {"b.py"}),
+        (
+            "python a.py | cat; python -m b | cat",
+            _IN_ANOTHER.replace("\n", '\n  File "<frozen runpy>", line 88, in _run_code\n', 1),
+            {"b.py"},
+        ),
+        # The script that was started is none of those written, or the command does not name it.
+        (
+            "python a.py | cat; python main.py | tail -20",
+            _IN_ANOTHER.replace("b.py", "main.py"),
+            set(),
+        ),
+        (
+            "python a.py | cat; bash run.sh | tail -20",
+            _IN_ANOTHER.replace("b.py", "main.py"),
+            set(),
+        ),
+        ("python a.py | cat; python main.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], set()),
+        ("python a.py | cat; python -m p.main | tail -3", _IN_ANOTHER.split("\n", 3)[3], set()),
+        # `a.py` is run by what `-c` says, and that broke off.
+        (
+            "python -c 'import a; a.f()' | tail -20",
+            _IN_ANOTHER.replace("/w/b.py", "<string>"),
+            {"a.py"},
+        ),
+        # Its start is cut off.
+        ("python b.py | tail -5", _IN_ANOTHER.split("\n", 1)[1], {"b.py"}),
+        ("python a.py && python b.py | tail -5", _IN_ANOTHER.split("\n", 1)[1], {"b.py"}),
+        ("python a.py | cat; python b.py | tail -5", _IN_ANOTHER.split("\n", 1)[1], {"b.py"}),
+        ("python b.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], set()),
+        # What is left begins in a function. It is the last script's own, or one that it imported.
+        (
+            "python a.py | tail -4",
+            '  File "/w/json.py", line 1, in load\n' + _IN_ANOTHER.split("\n", 3)[3],
+            {"a.py"},
+        ),
+        ("python b.py | cat; python a.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], {"a.py"}),
+        ("python a.py | tail -3; true", _IN_ANOTHER.split("\n", 3)[3], {"a.py"}),
+        ("python a.py | tail -3; python b.py", _IN_ANOTHER.split("\n", 3)[3], {"a.py"}),
+        ("python a.py | cat; python b.py | tail -3", _IN_ANOTHER.split("\n", 3)[3], set()),
+        (
+            "python a.py | cat; python b.py; python a.py | tail -3",
+            _IN_ANOTHER.split("\n", 3)[3],
+            {"a.py"},
+        ),
+        # Python cannot read `b.py`, and says no more than that.
+        (
+            "python a.py | cat; python b.py 2>&1 | tail -20",
+            '  File "C:\\w\\b.py", line 1\n    x = (\n        ^\nSyntaxError: invalid syntax\n',
+            {"b.py"},
+        ),
+        # A function caught the error and printed it. Such a script often ends with 1.
+        (
+            "python a.py | tail -20",
+            _FRAMES.replace("<module>", "main") + "ValueError: x\n",
+            {"a.py"},
+        ),
+        # The same, and `b.py` has called that function.
+        (
+            "python a.py | cat; python b.py | tail -20",
+            _FRAMES.replace("<module>", "main") + "ValueError: x\n",
+            set(),
+        ),
+        ("python a.py | tail -20", "Traceback (most recent call last):\nValueError: x\n", set()),
+        # An error that has ended a thread: Python itself ends with 0.
+        (
+            "python a.py 2>&1 | tail -20",
+            "Exception in thread Thread-1 (go):\nTraceback (most recent call last):\n"
+            '  File "/usr/lib/python3.12/threading.py", line 1012, in run\n    self._target()\n'
+            '  File "/w/a.py", line 3, in go\n    1 / 0\nZeroDivisionError: division by zero\n',
+            set(),
+        ),
+    ],
+)
+def test_a_traceback_begins_with_the_script_that_broke_off(
+    command: str, output: str, failed: set[str]
+) -> None:
+    assert set(_shown_to_fail(command, {"a.py", "b.py"}, output)) == failed
+
+
+def test_each_exit_code_that_a_command_prints_is_passed_over() -> None:
+    line = "python a.py 2>&1 | tail -9; echo rc=$?; python b.py | tail -1; echo; echo rc=$?"
+    assert _shown_to_fail(line, {"a.py"}, f"{_FRAMES}ValueError: x\nrc=0\n\nrc=0 \n") != {}
+
+
+@pytest.mark.parametrize(
+    ("behind", "output"),
+    [
+        ("; echo rc=$?", "rc" + " " * 100_000 + "x"),
+        ("; echo rc=$?" * 5_000, "status 200\n" * 9_000),
+        ("\n" * 100_000 + "echo rc=$?", "rc=0"),
+    ],
+    ids=["blanks", "exit codes", "empty lines"],
+)
+def test_the_end_of_a_long_output_is_read_at_once(behind: str, output: str) -> None:
+    """Each took seconds to minutes, in which the server answers nobody."""
+    start = time.perf_counter()
+    assert _uncaught("python a.py | tail" + behind, output) == ""
+    assert time.perf_counter() - start < 2
+
+
+@pytest.mark.parametrize("piece", ["x", "  ", "x: ", '"/', 'File "a.py", line 3, '])
+def test_a_long_line_in_an_error_is_read_at_once(piece: str) -> None:
+    """One of 60,000 characters took 13 seconds."""
+    line = piece * (100_000 // len(piece))
+    start = time.perf_counter()
+    for error in (f"    {line}\nValueError: x\n", f"ValueError: {line}\n"):
+        assert _shown_to_fail("python a.py | tail", {"a.py"}, _FRAMES + error) != {}
+    assert time.perf_counter() - start < 2
+
+
+def test_the_text_of_an_error_is_no_failure_where_the_exit_status_is_known() -> None:
+    error = f"{_FRAMES}ValueError: x\n"
+    assert not _ended_behind("python a.py", error).needs_verification()
+    assert _shown_to_fail("python a.py", {"a.py"}, error) == {}
+    # The model stopped a server that had shown the error of a request.
+    assert not _ended_behind(
+        "python a.py | tee log", error, ended="killed", code=143
+    ).needs_verification()
+    assert _ended_behind("python a.py | tee log", error).needs_verification()
+
+
+def test_a_failure_that_was_printed_stands_until_a_run_is_known_to_have_worked() -> None:
+    cursor = _ended_behind('python a.py; echo "rc=$?"', "rc=3\n")
+    assert cursor.needs_verification()
+    hidden, good = ToolResultBlock(tool_use_id="b", output="ok", data={"exit_code": 0}), "rc=0\n"
+    cursor.observe([_bash("python a.py; echo ok")], [hidden])
+    assert "worked: yes" not in cursor.nudge()
+    cursor.take_answer("a.py worked: yes, it said ok.")
+    assert cursor.needs_verification()
+    shown = ToolResultBlock(tool_use_id="b", output=good, data={"exit_code": 0})
+    cursor.observe([_bash('python a.py; echo "rc=$?"')], [shown])
+    assert not cursor.needs_verification()
+
+
+def test_the_end_of_one_command_in_the_background_is_not_that_of_another() -> None:
+    ends = {"1": ("completed", 0, "ok\n"), "2": ("running", None, "")}
+    cursor = RecipeCursor(enabled=True, background_run=ends.get)
+    for task_id, name in (("1", "a.py"), ("2", "b.py")):
+        written = ToolCall(id="w", name="write_file", arguments={"path": f"/w/{name}"})
+        cursor.observe([written], [ToolResultBlock(tool_use_id="w", output=f"Wrote {name}")])
+        data = {"background": True, "task_id": task_id}
+        started = ToolResultBlock(tool_use_id="b", output="Started.", data=data)
+        cursor.observe([_bash(f"python {name}; echo ok")], [started])
+    assert cursor.needs_verification()
+    assert "`python b.py`, and it is in the background" in cursor.nudge()
+    assert "`python a.py`, and it ended with exit code 0" in cursor.nudge()
+
+
 def test_a_long_output_of_a_command_in_the_background_is_known_as_such(tmp_path: Path) -> None:
     (tmp_path / "out").write_text("x" * 20, encoding="utf-8")
     for most, cut in ((19, True), (20, False)):
         assert bool(_LEFT_OUT.match(output_tail(str(tmp_path / "out"), max_chars=most))) is cut
-
-
-#: Waits for the background command that was just started.
-ITS_END = ToolCall(id="t", name="TaskOutput", arguments={"timeout": 60_000})
 
 
 @BOTH
@@ -2989,6 +3630,31 @@ def test_a_failed_script_that_was_renamed_is_still_held_to_a_run() -> None:
     cursor = _failed("mv a.py b.py", "git show HEAD:b.py > b.py")
     assert "needs no run" not in cursor.nudge()
     cursor.take_answer(_NO_RUN.replace("a.py", "b.py"))
+    assert cursor.needs_verification()
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        ("python a.py | tail -9", f"{_FRAMES}ValueError: x\n"),
+        ('python a.py; echo "rc=$?"', "boom\nrc=1\n"),
+    ],
+)
+def test_no_word_settles_a_script_whose_output_shows_that_it_failed(
+    command: str, output: str, background: bool
+) -> None:
+    cursor = RecipeCursor(
+        enabled=True, folder="/w", background_run=lambda _: ("completed", 0, output)
+    )
+    cursor.observe([_bash("echo 1 > a.py")], [_done()])
+    data = {"background": True, "task_id": "t"} if background else {"exit_code": 0}
+    sent = ToolResultBlock(tool_use_id="b", output="" if background else output, data=data)
+    cursor.observe([_bash(command)], [sent])
+    assert cursor.needs_verification()
+    cursor.observe([_bash("git show HEAD:a.py > a.py")], [_done()])
+    assert "needs no run" not in cursor.nudge()
+    cursor.take_answer(_NO_RUN)
     assert cursor.needs_verification()
 
 

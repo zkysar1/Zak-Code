@@ -629,6 +629,118 @@ _NOT_FOUND = re.compile(
 )
 
 
+#: How a text ends that an uncaught error ended: Python's, which ``| head`` may have cut off before
+#: it says what it is and of which ``| tail -1`` leaves no more than that, and Node's.
+_ENDS_IN_AN_ERROR = re.compile(
+    r"^(?:Traceback \(most recent call last\):| +File \".*\", line \d+.*)\n"
+    r"(?:[ \t].*\n)*(?:\S.*\n)?\Z"
+    r"|^[\w.]*(?:Error|Exception|Interrupt)(?::.*)?\n\Z|^Node\.js v[\d.]+\n\Z",
+    re.MULTILINE,
+)
+
+
+#: A line that only gives an exit code: ``RC=0``, ``== exit code: 1 ==``. The group is what stands
+#: in front of the number.
+_ONLY_A_CODE = re.compile(
+    r"[^\w:]*[\w =-]{0,60}?((?:rc|exit|code|status)\w{0,20}\s*[=: ]\s*)-?\d+[^\w:]*",
+    re.IGNORECASE,
+)
+#: The error of a script whose reader has closed the pipe, on Linux and on Windows.
+_PIPE_CLOSED = re.compile(r"BrokenPipeError\b.*|OSError: \[Errno 22\] Invalid argument")
+#: What hands on the exit code of a script that is not the last of its line.
+_KEEPS_A_CODE = re.compile(r"(?i:pipestatus|pipefail)|(?:^|[;&|\n({])[ \t]*\w+=\$\?")
+
+
+def _uncaught(command: str, output: str) -> str:
+    """The uncaught error that the ``output`` of a command ends in, with its frames, or nothing.
+
+    Lines behind it that only give an exit code are passed over, as many as the command prints, if
+    it prints them in these words and unless one may be the script's. Another such line is the
+    script's own, which then went on.
+    A pipe that its reader has closed is no error of the script: ``python a.py | head -3``.
+    """
+    lines = _EXIT_CODE_LINE.sub("", output).rstrip().splitlines()
+    prints = re.sub(r"%[ds]", "$?", re.sub(r"[\s\"'\\]", "", command))  # `rc=$?`, as in `rc=%s`
+    for _ in range(0 if _KEEPS_A_CODE.search(command) else command.count("$?")):
+        code = _ONLY_A_CODE.fullmatch(lines[-1]) if lines and len(lines[-1]) < 200 else None
+        if not code or "".join(code[1].split()) + "$?" not in prints:
+            break
+        lines.pop()
+        while lines and not lines[-1].strip():
+            lines.pop()
+    error = _ENDS_IN_AN_ERROR.search("\n".join(lines).rstrip() + "\n")
+    return error[0] if error and not _PIPE_CLOSED.fullmatch(lines[-1].rstrip()) else ""
+
+
+#: A Python that ends well whatever became of the script it is given: a profiler, or one that goes
+#: on to read commands.
+_ENDS_WELL = re.compile(
+    r"(?:^| )-m ?(?:cProfile|pdb|profile|trace)(?: |$)"
+    r"|(?:^|[ /\\])py(?:thon[\d.]*)?(?:\.exe)? (?:-\S+ )*-\w*i(?: |$)"
+)
+
+
+def _status(step: Step, last: Step, output: str) -> int | None:
+    """What ``step`` ended with, if its line ended with 0: that where the line speaks for it, and
+    else what the ``echo`` printed that is the ``last`` of the line. None if nobody knows."""
+    if step.proven or not step.told or _ENDS_WELL.search(" ".join(step.words)):
+        return 0 if step.proven else None
+    lines = [line for line in _EXIT_CODE_LINE.sub("", output).splitlines() if line.strip()]
+    text = " ".join(word for word in last.words[1:] if word not in ("-e", "-n"))
+    text = re.escape(text.split("\\n")[-1].strip()).replace(r"\$\?", r"(\d+)")
+    printed = re.fullmatch(text, lines[-1].strip()) if lines else None
+    if not printed or not printed.groups():
+        return None
+    status = int(printed[1])
+    if status and not status % 10 and printed[0] == printed[1]:
+        return None  # `10` may be the 1 of a script that ends no line, and a 0
+    if status and (not step.own or "cd:" in output):
+        return None  # another command of `a && b` may have failed, and this one never have started
+    return status
+
+
+#: A frame of Python's traceback: the file's name, and the function that the line stands in, if any.
+_FRAME = re.compile(
+    r'^[ \t]+File "(?:[^"\n]*[/\\])?([^"/\\\n]+)", line \d+(?:, in (?!<module>$)(.+))?',
+    re.MULTILINE,
+)
+
+
+def _scripts_of(words: list[str], targets: set[str]) -> set[str]:
+    """The scripts that one command starts: of the ``targets``, and those that are none."""
+    names = {n for w in words for n in (_basename_any(w), w.rsplit(".", 1)[-1] + ".py")}
+    started, _ = _run_by(words, targets | names)
+    return {base for base in started if base in targets or _is_runnable_target(base)}
+
+
+def _shown_to_fail(command: str, targets: set[str], output: str) -> dict[str, str]:
+    """The scripts that failed where ``command`` ended with 0, if ``output`` shows it, and how each
+    of them ended: by the number in ``python a.py; echo "rc=$?"``, or by an uncaught error of the
+    script at the end of ``python a.py | tail``. A usage line is no failure
+    (:func:`_is_usage_refusal`).
+
+    An uncaught error's traceback begins in the module's own code of the script that was started, or
+    in that of ``python -c``, and goes on in what that has imported. One that begins in a function
+    has lost its start, or that function caught the error and printed it, which rarely ends well.
+    It is held against the last script whose end nobody knows, for what that one printed ends the
+    output. If something else stands above the function, it is another script's or a thread's."""
+    if _is_usage_refusal(output):
+        return {}
+    found = steps(command)
+    ran = [(b, _status(s, found[-1], output)) for s in found for b in _scripts_of(s.words, targets)]
+    ended = dict(ran)
+    failed = {b: f"ended with exit code {status}" for b, status in ended.items() if status}
+    error = _uncaught(command, output)
+    if error and not error.splitlines()[-1].startswith((" ", "\t")):
+        frames = _FRAME.findall(error) or [("", "")]
+        base, function = next((frame for frame in frames if frame[0] in ended), ("", ""))
+        first = not error.startswith("Traceback") or frames[0][0] == base
+        last = first and [b for b, status in ran if status is None][-1:] == [base]
+        if ended.get(base, 0) is None and (not function or last or frames[0] == ("<string>", "")):
+            failed[base] = "broke off with an uncaught error"
+    return {base: how for base, how in failed.items() if base in targets}
+
+
 def _hides_a_start(command: str, output: str) -> bool:
     """Whether a command ended without an error although its script may never have started.
 
@@ -674,7 +786,8 @@ def _executed_targets(
     behind a program or an option that nothing here knows: ``strace ./x.sh``. The files that a suite
     names don't count where it hides its status, which leaves it to its text
     (:func:`_suite_run_is_green`), or where that text says that nothing was tested and the command
-    may be why: ``jest x.js -t name``. The start of a long text (``cut``) cannot say that.
+    may be why: ``jest x.js -t name``. The start of a long text (``cut``) cannot say that. Where an
+    ``echo "rc=$?"`` at the end prints the status, it speaks for the run as that of the line does.
 
     A suite in the background that nobody saw end (not ``over``) has shown nothing: the files that
     it names count where they did before ADR-0460. A script that still runs counts, as a server.
@@ -685,7 +798,9 @@ def _executed_targets(
         return set()
     proven: set[str] = set()
     before: set[str] = set()
-    for words, spoken_for in ((step.words, step.proven) for step in steps(command)):
+    found = steps(command)
+    for words, status in ((step.words, _status(step, found[-1], output)) for step in found):
+        spoken_for = status == 0
         suite = _is_a_suite(words)
         tested = cut or _tested_something(output) or _runs_whole_files(words)
         if suite and over and not (spoken_for and tested):
@@ -1916,6 +2031,8 @@ def resolve_run_command(path: str) -> str | None:
 
 #: How a command stands (``_note_runs``) when nothing in its ending speaks against the script.
 _ENDED_WELL = frozenset({"ended with exit code 0", "ended without an error"})
+#: And how one stands that was sent to the background, until it is known to have ended.
+_RUNS_ON = "is in the background"
 
 
 #: What a reply may hold that is not said to the reader: a span of reasoning, a comment.
@@ -2057,8 +2174,9 @@ class RecipeCursor:
         self._counted_before: set[str] = set()
         self._suite_counted_before: set[str] = set()
         #: Commands sent to the background, by task id: the command (None once a script was written
-        #: after it started, so it cannot speak for the suite), the basenames its end can prove, and
-        #: those of them that no earlier command had run.
+        #: that it names or, if it runs a suite, any: it started before that, so it cannot speak for
+        #: it. None too once one that it runs got another name), the basenames its end can prove,
+        #: and those of them that no earlier command had run.
         self._background: dict[str, tuple[str | None, set[str], set[str]]] = {}
         #: What those that still run hold up for now, read afresh each time the turn wants to end.
         self._alive: set[str] = set()
@@ -2313,6 +2431,8 @@ class RecipeCursor:
             self._owed.add(base)
         for task_id, (sent, executed, first) in self._background.items():
             if old in executed:
+                # An earlier command names the old one only, but its end speaks for both.
+                sent = sent if sent == command else None
                 self._background[task_id] = (sent, executed | {base}, first)
         if copy.moved and copy.proven:  # there is no such file any more
             self._targets.discard(old)
@@ -2341,7 +2461,7 @@ class RecipeCursor:
             return set()
         output = result.output or ""
         if data.get("background"):
-            stands = "is in the background"
+            stands = _RUNS_ON
         elif code is None:
             stands = "was cut off" if result.is_error else "ended"
         else:
@@ -2364,6 +2484,8 @@ class RecipeCursor:
         if result.is_error:
             self._failed |= set(ran)
             self._owed |= set(ran)
+        elif stands != _RUNS_ON:
+            self._note_failures(command, output)
         return set(ran)
 
     def _named_before(self, command: str) -> set[str]:
@@ -2407,8 +2529,18 @@ class RecipeCursor:
         self._asked.discard(base)
         self._failed.discard(base)
         self._doubtful.discard(base)
-        for task_id, (_, executed, first) in self._background.items():
-            self._background[task_id] = (None, executed - {base}, first - {base})
+        for task_id, (sent, executed, first) in self._background.items():
+            if sent and (base in sent or _runs_test_suite(sent)):
+                sent = None
+            self._background[task_id] = (sent, executed - {base}, first - {base})
+
+    def _note_failures(self, command: str, output: str) -> None:
+        """Note which scripts failed in a command that ended with 0, where its output shows it."""
+        for base, stands in _shown_to_fail(command, self._targets, output).items():
+            if base in self._ran:
+                self._ran[base] = (self._ran[base][0], stands)
+                self._failed.add(base)
+                self._owed.add(base)
 
     def _judge_background(self) -> None:
         """Ask how each command sent to the background stands, now that the turn wants to end.
@@ -2434,7 +2566,8 @@ class RecipeCursor:
             if over and command is not None:  # only now its output is known
                 proven = _executed_targets(command, self._targets, output, cut=cut)
             statements = _statements(command or "")
-            named = executed | proven
+            waits = {base for base, (_, stands) in self._ran.items() if stands == _RUNS_ON}
+            named = executed | proven | _may_have_run(command or "", waits)
             never = {b for b in named if _never_started(statements, b, output, code)}
             for base in named:
                 if base in never & first:
@@ -2445,6 +2578,8 @@ class RecipeCursor:
                     if code != 0:
                         self._failed.add(base)
                         self._owed.add(base)
+            if code == 0:
+                self._note_failures(command or "", output)
             if not over or code == 0:
                 self._credit(command, proven - never, output, cut=cut, over=over)
 
@@ -2468,6 +2603,8 @@ class RecipeCursor:
             seen = _executed_targets(
                 command or "", self._targets, output, cut=cut, over=over, seen=True
             )
+            if command is not None and over and _uncaught(command, output):
+                executed = executed & seen  # `python a.py | tail` that shows how it broke off
             self._unseen = (self._unseen | (executed - self._verified)) - (executed & seen)
             self._verified |= executed
             self._owed -= executed
