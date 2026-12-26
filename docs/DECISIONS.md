@@ -29698,6 +29698,13 @@ Amended 2026-12-25: a run of one script says nothing about another one of the sa
   files beside it. A write to a link is one to the script behind it (`_same`). ADR-0470 too judges each of
   two scripts of one name by its own path (`_in_doubt`). Where scripts share a name, the model is asked about a text that ran without a proof, and
   a script that is gone holds no turn (`_match_texts`).
+- Judged by its path, a script can look as if it had never run while a command has put another text there in
+  a way that the gate does not read. So the gate also keeps a hash of each text that the turn wrote
+  (`_note_own`), and of scripts that share a name the harness runs only one that still holds such a text.
+  About any other the model is asked, also if it was a formatter of the turn that changed it.
+- A run in the background counts for the text that the file held when it was started (`_ran_text`).
+- Not done: a write to one script of a name still drops what is known of a background run of the other, so
+  the model is asked about that one; and a run that is still going when the turn ends counts for both.
 - The harness runs a file that a command wrote behind a `cd` where it is. It used to look for it in the
   folder that every command starts in.
 

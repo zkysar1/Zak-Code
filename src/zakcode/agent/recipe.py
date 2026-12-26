@@ -2188,6 +2188,10 @@ class RecipeCursor:
         #: What the scripts held when the last call had ended, by their paths (:func:`_digest`).
         self._held: dict[str, str | None] = {}
         self._launched: dict[str, dict[str, str | None]] = {}  # and before a background command
+        self._late = False  # while a background command is judged, which ended some time ago
+        #: The texts that this turn wrote itself (:func:`_digest`). Of scripts that share a name the
+        #: harness runs only what still holds one of them (:meth:`_in_doubt`).
+        self._own: set[str | None] = {None}
         self.attempt_cap = max(0, attempt_cap)
         self.acceptance = acceptance  # required substring in the run output, or None
         #: ADR-0141 (amended 2026-09-26): the test files the workspace holds, read on demand —
@@ -2315,7 +2319,10 @@ class RecipeCursor:
             if call.name in _WRITE_TOOLS:
                 anything = _written_path(call, result)
                 if anything is not None:
+                    place = self._same(self._place(anything))
                     self._texts[self._place(anything)] = True
+                    if call.name in ("Write", "write_file") or self._held.get(place) in self._own:
+                        self._own.add(_digest(place))
                 path = _runnable_path(call, result)
                 if path is not None:
                     self.wrote_runnable = True
@@ -2346,6 +2353,7 @@ class RecipeCursor:
                 kept: set[str] = set()
                 doubted = set(self._doubtful)
                 origins = self._note_texts(command, targets)
+                self._note_own(command, origins)
                 start = _starts_in(command) if origins else None
                 for written, turns in origins.items():
                     if not _is_runnable_target(written):
@@ -2455,6 +2463,22 @@ class RecipeCursor:
                 same = _basename_any(path)
                 self._texts |= {p: None for p in self._texts if _basename_any(p) == same}
         return found
+
+    def _note_own(self, command: str, origins: dict[str, bool | None]) -> None:
+        """Note the texts that a command of the turn wrote. A copy is none: it holds a text that is
+        known by then, or one that something else has put into its source."""
+        start, made = _starts_in(command), _made_from(command)
+        for path in (path for path, turns in origins.items() if turns):
+            at, first = self._at(start, path), path
+            seen: set[str] = set()
+            while first in made and made[first][1] and made[first][0] and first not in seen:
+                seen.add(first)
+                (first,) = made[first][0]
+            if seen and first not in made:
+                continue
+            added = first not in made or re.search(r">>|\btee\s+-", command)
+            if not added or self._held.get(at) in self._own:
+                self._own.add(_digest(at))
 
     def _note_parts(self, command: str, start: str | None) -> set[str]:
         """Note which files' texts went into each file that a command wrote, but not whole. Return
@@ -2572,8 +2596,12 @@ class RecipeCursor:
         base, now = os.path.basename(path), _digest(path)
         if command is None or _is_changed(command, base, False, well=True):
             return None
-        changed = self._held.get(path, "") != now
-        return None if changed and _writes_after_its_run(command, base) else now
+        before = self._held.get(path, "")
+        if before != now and _writes_after_its_run(command, base):
+            return None
+        if self._late and before and base not in map(_basename_any, _shell_write_targets(command)):
+            return before  # what the file holds now may have come after the start
+        return now
 
     def _reopen(self, command: str | None) -> None:
         """A command that wrote another text to a script once it had run it, as in
@@ -2798,7 +2826,7 @@ class RecipeCursor:
                 self._suite_alive |= self._suite_is_green(command, output, cut=cut, over=False)
                 continue
             del self._background[task_id]
-            self._held = self._launched.pop(task_id, {})
+            self._held, self._late = self._launched.pop(task_id, {}), True
             over = status == "completed"
             proven = executed
             if over and command is not None:  # only now its output is known
@@ -2824,7 +2852,7 @@ class RecipeCursor:
             if not over or code == 0:
                 self._credit(command, proven - never, output, cut=cut, over=over)
                 self._reopen(command)
-        self._held = held
+        self._held, self._late = held, False
 
     def _credit(
         self,
@@ -3016,9 +3044,11 @@ class RecipeCursor:
 
     def _in_doubt(self, path: str) -> bool:
         """Whether nobody can tell that a script holds a text of the turn (ADR-0470). Of two that
-        share a name, each is judged by its own path."""
+        share a name, each is judged by its own path, and by the text that it holds now."""
         base, place = os.path.basename(path), self._place(path)
         if self._texts.get(place, True) is not True:
+            return True
+        if place in self._apart(base) and _digest(place) not in self._own:
             return True
         return base in self._doubtful and place not in self._apart(base)
 
