@@ -33,6 +33,7 @@ import re
 import shlex
 import shutil
 import sys
+import time
 from collections.abc import Callable, Collection, Iterable, Iterator
 from functools import cache, partial
 from typing import NamedTuple
@@ -1740,6 +1741,27 @@ def _origins(
     return origin
 
 
+#: Programs that hand on the whole text of one file.
+_HANDS_ON_ALL = frozenset({"cat", "cp", "install", "mv", "tee"})
+
+
+def _made_from(command: str) -> dict[str, tuple[set[str], bool]]:
+    """The files that a line writes, in order, each with the words that may name what it is made of
+    and whether it is a whole file: ``cp a.py b.py``, but not ``grep -v x a.py > b.py``."""
+    found: dict[str, tuple[set[str], bool]] = {}
+    for step in steps(command):
+        words = _folder_last(step.words)
+        stages = [words, *map(list, step.into)]
+        for path in {*step.writes, _destination(words), *itertools.chain(*map(_tees, stages))}:
+            if not path:
+                continue
+            before, whole = found.get(path, (set(), True))
+            given = before | {word for word in words[1:] if word[:1] != "-" and word != path}
+            whole = whole and _program(words[0]) in _HANDS_ON_ALL and len(given) < 2
+            found[path] = given, whole
+    return found
+
+
 class _Copy(NamedTuple):
     """A file that a command makes with the text of another one: ``cp a.py b.py``, and with ``mv``
     the other one is gone. ``touch a.py`` leaves ``a.py`` the text it has."""
@@ -2164,6 +2186,9 @@ class RecipeCursor:
         #: Those that the model cannot settle without a run: they ran and failed, whatever was
         #: written since, or a command whose doing nobody knows wrote over the turn's text.
         self._owed: set[str] = set()
+        #: For each file that a command wrote, the files of which it may hold a part, or more.
+        self._parts: dict[str, set[str]] = {}
+        self._began = time.time()  # what is younger was written in this turn
         #: Those that a command wrote of which nobody can tell whether they are the turn's work. The
         #: harness runs none of them (ADR-0470).
         self._doubtful: set[str] = set()
@@ -2362,13 +2387,14 @@ class RecipeCursor:
             if turns is False and _rewrites(command, _basename_any(place))
         ]
         named = [path for path in written if set("$`").isdisjoint(path)]
+        start = _starts_in(command)
+        edited = self._note_parts(command, start)
         if not named and not changed:
             return {}
-        start = _starts_in(command)
         origin = _origins(command, partial(self._whose, start), partial(self._foreign, start))
         found = {path: origin(path) for path in named}
         for path, turns in found.items():
-            if turns is False and _rewrites(command, _basename_any(path)):
+            if turns is False and (path in edited or _rewrites(command, _basename_any(path))):
                 found[path] = None
         found |= dict.fromkeys(changed, None)
         for path, turns in found.items():
@@ -2378,6 +2404,33 @@ class RecipeCursor:
                 same = _basename_any(path)
                 self._texts |= {p: None for p in self._texts if _basename_any(p) == same}
         return found
+
+    def _note_parts(self, command: str, start: str | None) -> set[str]:
+        """Note which files' texts went into each file that a command wrote, but not whole. Return
+        those of the files that got such a text of their own back, or one that a program has written
+        in this turn: ``grep -v x a.py > new; mv new a.py`` changes ``a.py``, as ``sed -i`` does."""
+        edited: set[str] = set()
+        for path, (given, whole) in _made_from(command).items():
+            at = self._at(start, path)
+            sources = {self._at(start, word) for word in given}
+            parts = set().union(*(self._parts.get(source, set()) for source in sources))
+            parts |= set() if whole else sources
+            self._parts[at] = parts
+            if os.path.isdir(at):  # `cp a.py b.py old/`
+                self._parts |= {self._place(f"{at}/{_basename_any(w)}"): parts for w in given}
+            if at in self._parts[at] or any(self._is_new(s, at if whole else s) for s in sources):
+                edited.add(path)
+        return edited
+
+    def _is_new(self, source: str, moved: str) -> bool:
+        """Whether a file was written in this turn by nothing that the gate has seen: a program, or
+        code. If it is gone, it is ``moved`` now, with the time that it had."""
+        if source in self._texts or source in self._parts:
+            return False
+        try:
+            return os.stat(source if os.path.exists(source) else moved).st_mtime > self._began
+        except OSError:
+            return False
 
     def _at(self, start: str | None, path: str) -> str:
         """The whole path of a file for a command whose paths start in ``start``."""
@@ -2798,6 +2851,7 @@ class RecipeCursor:
         self._abs_targets.clear()
         self._doubtful.clear()
         self._texts.clear()
+        self._parts.clear()
         self._owed.clear()
         self.nudges = 0
         return released
