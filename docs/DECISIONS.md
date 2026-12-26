@@ -30315,6 +30315,25 @@ the cancel; a turn the command opened; a stop that ended early and is asked for 
 wake-up armed again, a say, a suggestion and a turn with no command, all judged as before; the next turn; and the
 hook that sends the reply back once.
 
+Amended 2026-12-25: the turn says what its stop left open. It ended `completed` whatever that was: a script that
+it wrote and that had failed or had never run, or project checks that had not passed since the code changed. A run
+stopped in the middle of its work read like one that had finished it. That nobody is sent back to work is right;
+only the word was wrong. Such a turn now ends `recipe_stalled` with a script unchecked, `verification_failed` with
+the project checks unmet, and `completed` with neither, as it would without a stop once the gates had given up. It
+costs no model call.
+
+- A line in the goodbye that says a script worked, and what shows it, counts as in any other finish (ADR-0455).
+- The TURN_END hook is asked as before, with `completed`. It may not veto `verification_failed`, and a host whose
+  loop still runs has to keep its say.
+- The server takes `verification_failed` for the end of a run's stop, as it takes `recipe_stalled` (ADR-0455): the
+  model has ended the turn, and no later one is coming. Otherwise the run would wait until its window closes.
+- `best_of_attempts` tries a stalled turn again. After a finished stop it does not, or a run that its operator
+  stopped would go on in copies.
+
+The proof is in the same file, on both turn paths, with the number of model calls: a script that failed, one that
+never ran, one that worked, one that the goodbye speaks for, and a project check that is red, passes, or was never
+run. The end of the run is in `tests/test_run_stop_message.py`, the retry in `tests/test_best_of_attempts.py`.
+
 ## ADR-0465: a run that is over starts no new chat turn
 
 Status: accepted. 2026-12-24. Closes what ADR-0446 and ADR-0462 list as not covered.

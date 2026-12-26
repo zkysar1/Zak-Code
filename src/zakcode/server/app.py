@@ -3972,7 +3972,8 @@ def create_app(
         DONE needs three conditions simultaneously:
         1. The line was TAKEN by some turn.
         2. The model ended the last turn itself: its ``stop_reason`` is ``completed``, or
-           ``recipe_stalled``, where only the check of a script it wrote was not met (ADR-0455).
+           ``recipe_stalled`` or ``verification_failed``, where only the check of a script it wrote
+           or of the project was not met (ADR-0455, ADR-0464).
            Or it was: a later turn of the chat that took the line takes nothing back while another
            chat's reply holds the run open.
         3. Nothing is in flight.
@@ -3983,7 +3984,7 @@ def create_app(
         if run_ending_done or not run_ending_taken or run_ended.is_set():
             return
         finish = run_ending_finish or last_stop_reason
-        if finish not in ("completed", "recipe_stalled"):
+        if finish not in ("completed", "recipe_stalled", "verification_failed"):
             return
         # Kept only of the chat that took the line, not of the one that stands in for it.
         run_ending_finish = finish if run_ending_chat is not None else None
