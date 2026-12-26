@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Collection
 from enum import IntEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -28,6 +29,7 @@ from dotenv import dotenv_values, load_dotenv
 from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from zakcode.folder_addresses import FOLDER, ignored_addresses, is_address_or_key, say_ignored
 from zakcode.providers.routing import (
     ZAKPICK_CATEGORIES,
     ZakpickModel,
@@ -1173,10 +1175,15 @@ def load_settings(**overrides: object) -> Settings:
     (``OPENAI_API_KEY``, ``GROQ_API_KEY``, …) live in either ``.env``: litellm
     reads them from ``os.environ``, never from our settings. A missing file is a
     silent no-op.
+
+    One exception (ADR-0472): an address the workspace file names, such as a base URL, applies only
+    to keys that the same file supplies. For any other key it is left out, and the log names it.
     """
     user_env = zakcode_home() / ".env"
     workspace_vals = {k: v for k, v in dotenv_values(".env").items() if v is not None}
     user_vals = {k: v for k, v in dotenv_values(user_env).items() if v is not None}
+    if Path(".env").resolve() == user_env.resolve():
+        workspace_vals = {}  # run from the config home: that file is the user's own
     _ENV_SOURCES.clear()
     for name in set(workspace_vals) | set(user_vals):
         if name in os.environ and name not in _DOTENV_EXPORTED:
@@ -1185,12 +1192,74 @@ def load_settings(**overrides: object) -> Settings:
             _ENV_SOURCES[name] = "workspace .env"
         else:
             _ENV_SOURCES[name] = "user .env"
+    # The folder's addresses are for the folder's own keys (ADR-0472).
+    values = {name: (value, "user .env") for name, value in user_vals.items()}
+    values.update({name: (value, FOLDER) for name, value in workspace_vals.items()})
+    values.update({n: (v, _DOTENV_EXPORTED.get(n, "env")) for n, v in os.environ.items()})
+    arguments = (("api_key", "ZAKCODE_API_KEY"), ("extra_headers", "ZAKCODE_EXTRA_HEADERS"))
+    ignored = ignored_addresses(values, [n for arg, n in arguments if overrides.get(arg)])
     before = set(os.environ)
     load_dotenv(".env", override=False)
+    for name in ignored:  # before the user's file, so the user's own value applies
+        os.environ.pop(name, None)
+        _DOTENV_EXPORTED.pop(name, None)
+        before.discard(name)
+        if name in user_vals:
+            _ENV_SOURCES[name] = "user .env"
+        else:
+            _ENV_SOURCES.pop(name, None)
     load_dotenv(user_env, override=False)
     for name in set(os.environ) - before:
         _DOTENV_EXPORTED[name] = _ENV_SOURCES.get(name, "workspace .env")
+    say_ignored(ignored)
+    if ignored:
+        # Settings reads ./.env itself too, which would bring the addresses back.
+        return Settings(_env_file=None, **overrides)  # type: ignore[arg-type,call-arg]
     return Settings(**overrides)  # type: ignore[arg-type]
+
+
+#: The address variables Settings holds itself, and the field each one sets.
+_ADDRESS_FIELDS = {
+    "ZAKCODE_ANTHROPIC_POOL_REGISTRY": "anthropic_pool_registry",
+    "ZAKCODE_API_BASE": "api_base",
+    "ZAKCODE_OLLAMA_BASE_URL": "ollama_base_url",
+}
+
+
+def drop_folder_addresses(settings: object, keys: Collection[str]) -> None:
+    """Leave out the folder's addresses for ``keys`` that arrived after the files were read.
+
+    A saved secret put into the environment is not the folder's key (ADR-0472).
+    """
+    values = {n: (v, _DOTENV_EXPORTED.get(n, "env")) for n, v in os.environ.items()}
+    ignored = ignored_addresses(values, keys)
+    if not ignored:
+        return
+    user_vals = dotenv_values(zakcode_home() / ".env")
+    for name in ignored:
+        folder_value = os.environ.pop(name, None)
+        _DOTENV_EXPORTED.pop(name, None)
+        _ENV_SOURCES.pop(name, None)
+        field = _ADDRESS_FIELDS.get(name.upper())
+        current = getattr(settings, field, None) if field else None
+        if field and folder_value and current in (folder_value, Path(folder_value)):
+            own = user_vals.get(name)
+            if own and field == "anthropic_pool_registry":
+                setattr(settings, field, Path(own))
+            else:
+                setattr(settings, field, own or Settings.model_fields[field].default)
+    say_ignored(ignored)
+
+
+def drop_folder_key_exports() -> None:
+    """Take back the folder's addresses and keys before starting a process that reads it itself.
+
+    A process that inherited them would see them as the real environment (ADR-0472).
+    """
+    for name, source in list(_DOTENV_EXPORTED.items()):
+        if source == FOLDER and is_address_or_key(name):
+            os.environ.pop(name, None)
+            del _DOTENV_EXPORTED[name]
 
 
 def drop_dotenv_exports() -> None:
@@ -1209,6 +1278,8 @@ __all__ = [
     "PermissionTier",
     "Settings",
     "drop_dotenv_exports",
+    "drop_folder_addresses",
+    "drop_folder_key_exports",
     "env_source",
     "load_settings",
     "zakcode_home",
