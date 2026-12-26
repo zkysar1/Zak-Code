@@ -30538,3 +30538,29 @@ changes the copy. A script that a generator of the turn writes is asked about an
 So is a template that a command copies and then changes.
 
 Not seen, as before: a file that a program writes by itself, and what `cp a.py folder/` makes.
+
+## ADR-0471: the spend gate counts the calls answered before its first push
+
+Status: accepted. 2026-12-25.
+
+Context. The spend gate (`providers/spend_gate.py`) is inert until the vessel's first push arms it, and a
+new Mind's first turns can run before that push: the sidecar starts serving, takes a turn within seconds, and
+the push lands about a minute later. `charge()` returned early while unarmed, so those calls were never in the
+gate's own count, for as long as that ledger lived. Measured 2026-12-25 on one Mind: its session files summed
+15.342111 USD and its ledger had counted 15.026730. The difference, 0.315382, is to the last digit the cost of
+the first seven calls it ever made. A later process that has only the ledger decides by that count: it admitted
+four calls (0.29 USD) at boot for a Mind already past its 15.00 cap, and the first push then refused the fifth.
+
+Decision. An unarmed gate adds up the cost of its answered calls, and the arming push takes them into
+`counted`. `base` becomes what the floor held beyond them, `max(0, floor - counted)`, so a row that already
+includes them does not count them twice: `spent` starts at whichever is larger. An unarmed gate still refuses
+nothing and writes no ledger.
+
+Alternatives rejected. Adding the calls on top of the floor: the row may already hold some of them, and the
+gate would refuse a Mind under its cap. Holding a restarted process's calls for the first push when its ledger
+had reached the soft line: it covers the case seen and leaves the count short everywhere else.
+
+Consequences. The soft trip and the refusal of a Mind born after this change fall where its session files say.
+An unarmed gate still reports `spent_usd` 0.0. A ledger written before this change stays short by the calls its
+first run made before the push: the floor covers them once the row holds them, and until a push brings that
+floor such a ledger can admit that much past the cap.
