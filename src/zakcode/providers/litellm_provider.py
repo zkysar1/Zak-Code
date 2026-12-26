@@ -99,6 +99,7 @@ from zakcode.providers.endpoints import (
     classify_destination,
     is_sentinel,
     model_uses_generic_endpoint,
+    provider_prefix,
 )
 from zakcode.providers.hipaa import (
     HipaaEndpointViolation,
@@ -2499,6 +2500,12 @@ class LiteLLMProvider(Provider):
         # and forcing a failover to the openai/gpt-4o-mini fallback.)
         if self.api_base is not None and _model_uses_generic_endpoint(self.model):
             call_kwargs["api_base"] = self.api_base
+            # A bare model name at a generic address is addressed to the OpenAI wire the
+            # address speaks: name the provider, so the library cannot read the name as
+            # another vendor's and take that vendor's key from the environment (2026-12-26
+            # read, issue 2). A name that already carries its provider rides unchanged.
+            if not provider_prefix(self.model):
+                call_kwargs["model"] = f"openai/{self.model}"
             # Only forward api_key ALONGSIDE a custom endpoint — the local/generic-server
             # case the placeholder key exists for. For a bare cloud model (no api_base),
             # omit it so litellm reads the REAL key from the standard env var (OPENAI_API_KEY,

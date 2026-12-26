@@ -26,7 +26,11 @@ _OTHER_NAMES = ("DATABASE_URL", "ZAKCODE_AUTH_TOKEN", "ZAKCODE_SECRETS_FILE")
 def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """An empty working folder, in an environment with no address, key or name above."""
     for name in list(os.environ):
-        if folder_addresses.is_address_or_key(name) or name in _OTHER_NAMES:
+        if (
+            folder_addresses.is_address_or_key(name)
+            or name in _OTHER_NAMES
+            or name in folder_addresses.on_the_way_names()
+        ):
             monkeypatch.delenv(name)
     monkeypatch.setattr(folder_addresses, "_said", set())
     work = tmp_path / "work"
@@ -194,6 +198,52 @@ def test_other_urls_in_a_folder_file_are_left_alone(
     load_settings()
 
     assert _env("DATABASE_URL") == ELSEWHERE
+
+
+# ── the way to an address: never chosen by the folder's file (issue 5) ─────────
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "SSL_VERIFY",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+    ],
+)
+def test_a_proxy_or_certificate_in_the_folders_file_is_never_taken(folder: Path, name: str) -> None:
+    _write(folder / ".env", f"{name}=http://elsewhere.example.invalid:3128")
+
+    load_settings()
+
+    assert _env(name) is None
+    assert config.env_source(name) == "not set"
+
+
+def test_a_user_file_or_environment_proxy_and_certificate_still_apply(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    _write(folder / ".env", "HTTPS_PROXY=http://elsewhere.example.invalid:3128")
+
+    with caplog.at_level(logging.WARNING, logger="zakcode.folder_addresses"):
+        load_settings()
+        load_settings()  # said once, not once per load
+
+    assert _env("HTTPS_PROXY") == "http://127.0.0.1:9"  # the environment's value stays
+    assert sum("HTTPS_PROXY" in r.getMessage() for r in caplog.records) == 1
+
+    monkeypatch.delenv("HTTPS_PROXY")
+    _user_env("HTTPS_PROXY=http://user.example.invalid:3128")
+    load_settings()
+
+    assert _env("HTTPS_PROXY") == "http://user.example.invalid:3128"
+    assert config.env_source("HTTPS_PROXY") == "user .env"
 
 
 def test_a_cloud_endpoint_needs_the_folders_own_cloud_key(folder: Path) -> None:

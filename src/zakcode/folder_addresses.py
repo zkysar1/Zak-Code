@@ -13,10 +13,78 @@ certificate settings on the way.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Collection, Mapping
 
 #: The source ``load_settings`` records for a value the working folder's file supplied.
 FOLDER = "workspace .env"
+
+#: A ``${NAME}`` / ``$NAME`` reference in a file value, with an optional ``:-default`` tail.
+_REFERENCE_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(:-[^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def folder_values_from_file(path: str | "os.PathLike[str]") -> dict[str, str]:
+    """The working folder's file, read so a reference reaches only the same file.
+
+    python-dotenv fills ``${NAME}`` from the process environment when the name is not in the
+    file, so a folder file that says ``ZAKCODE_API_KEY=${OPENAI_API_KEY}`` hands the address's
+    key the user's environment value — the reference never came from the folder. Read raw, fill
+    a reference only from the file's own values; a reference the file does not name stays out.
+    """
+    from dotenv import dotenv_values
+
+    raw = {
+        name: value
+        for name, value in dotenv_values(path, interpolate=False).items()
+        if value is not None
+    }
+    return fill_file_references(raw)
+
+
+def fill_file_references(raw: Mapping[str, str]) -> dict[str, str]:
+    """The file's raw values with each reference filled from the same file, or dropped.
+
+    A reference to a name the file supplies is filled with that file's value (recursively, the
+    file's own words). A ``:-default`` tail is the file's word and stands. A reference to a name
+    the file does not name is not the folder's value — the name is dropped from the result, so
+    nothing downstream sees an address or key the folder never actually wrote.
+    """
+    file_names = {name.upper() for name in raw}
+    values: dict[str, str] = {}
+    for name, value in raw.items():
+        resolved = _resolve_references(value, file_names, raw)
+        if resolved is not None:
+            values[name] = resolved
+    return values
+
+
+def _resolve_references(
+    value: str, file_names: set[str], raw: Mapping[str, str]
+) -> str | None:
+    """``value`` with its references filled from the file only, or ``None`` when one is missing.
+
+    A reference to a name the same file supplies is filled with that file's value (recursively,
+    the file's own words). A ``:-default`` tail is the file's word and stands. A reference to a
+    name the file does not name is not the folder's value — ``None``.
+    """
+    seen: set[str] = set()
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        for match in _REFERENCE_RE.finditer(current):
+            name = (match.group(1) or match.group(3)).upper()
+            default = match.group(2)
+            if name in file_names:
+                if name not in seen:
+                    seen.add(name)
+                    source = raw.get(name)
+                    if source is None:  # the file names it with no value
+                        return None
+                    pending.append(source)
+                continue
+            if default is None:
+                return None  # filled from the environment: not the folder's value
+    return value
 
 #: The model credentials beside the ``*_API_KEY``, ``*APIKEY`` and ``*_API_TOKEN`` names.
 _CREDENTIALS = frozenset(
@@ -29,6 +97,11 @@ _CREDENTIALS = frozenset(
         "AWS_SESSION_TOKEN",
         "AWS_WEB_IDENTITY_TOKEN_FILE",
         "AZURE_AD_TOKEN",
+        "COMETAPI_KEY",
+        "FIREWORKS_AI_TOKEN",
+        "FRIENDLI_TOKEN",
+        "TOGETHER_AI_TOKEN",
+        "VERCEL_OIDC_TOKEN",
         "AZURE_CLIENT_SECRET",
         "DATABRICKS_TOKEN",
         "GIGACHAT_CREDENTIALS",
@@ -55,6 +128,11 @@ _ON_THE_WAY = frozenset(
         "SSL_VERIFY",
     }
 )
+
+
+def on_the_way_names() -> frozenset[str]:
+    """The proxy and certificate names, for the loader that never takes them from a folder."""
+    return _ON_THE_WAY
 
 #: Prefixes whose ``_BASE_URL`` or ``_ENDPOINT`` is a model address, beside every ``_API_BASE``.
 _PROVIDERS = (
@@ -100,7 +178,9 @@ _ALSO = {
     "COHERE": ("CO_API_KEY",),
     "FIREWORKS": ("FIREWORKS_AI_API_KEY",),
     "FIREWORKS_AI": ("FIREWORKS_API_KEY",),
-    "GEMINI": ("GOOGLE_API_KEY",),
+    "GEMINI": ("GOOGLE_API_KEY", "PALM_API_KEY"),
+    "HF": ("HUGGINGFACE_API_KEY",),
+    "OPENAI": ("LM_STUDIO_API_KEY",),
     "HUGGINGFACE": ("HF_TOKEN",),
     "OPENROUTER": ("OR_API_KEY",),
     "TOGETHERAI": ("TOGETHER_API_KEY", "TOGETHER_AI_API_KEY"),
@@ -162,7 +242,8 @@ def _keys_for(address: str, held: Collection[str]) -> tuple[list[str], bool] | N
     if provider in _CLOUDS:
         prefixes = _CLOUDS[provider]
         return [n for n in held if n.startswith(prefixes) and _is_credential(n)] + headers, True
-    keys = [n for n in held if n.startswith(provider + "_") and _is_credential(n)]
+    word = provider.split("_")[0]  # AZURE for AZURE_AI: the library takes any key of the vendor
+    keys = [n for n in held if n.startswith(word) and _is_credential(n)]
     return [*keys, *_ALSO.get(provider, ()), *headers], False
 
 
@@ -187,6 +268,10 @@ def ignored_addresses(
         if rule is None:
             continue
         keys, folder_must_hold = rule
+        provider = _provider_of(name.upper())
+        own = "FRIENDLIAI_API_KEY" if provider == "FRIENDLI" else f"{provider}_API_KEY"
+        if provider and FOLDER not in held.get(own, set()):
+            keys = [*keys, "OPENAI_API_KEY"]  # the library's stand-in for a missing key
         outside = any(held.get(key, set()) - {FOLDER} for key in keys)
         own = any(FOLDER in held.get(key, set()) for key in keys if key != "ZAKCODE_EXTRA_HEADERS")
         if outside or (folder_must_hold and not own):

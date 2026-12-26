@@ -29,7 +29,14 @@ from dotenv import dotenv_values, load_dotenv
 from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from zakcode.folder_addresses import FOLDER, ignored_addresses, is_address_or_key, say_ignored
+from zakcode.folder_addresses import (
+    FOLDER,
+    folder_values_from_file,
+    ignored_addresses,
+    is_address_or_key,
+    on_the_way_names,
+    say_ignored,
+)
 from zakcode.providers.routing import (
     ZAKPICK_CATEGORIES,
     ZakpickModel,
@@ -1180,7 +1187,17 @@ def load_settings(**overrides: object) -> Settings:
     to keys that the same file supplies. For any other key it is left out, and the log names it.
     """
     user_env = zakcode_home() / ".env"
-    workspace_vals = {k: v for k, v in dotenv_values(".env").items() if v is not None}
+    # A reference in the workspace file may be filled only from the same file: a ${NAME} the
+    # file does not name is not the folder's value (issue 1 of the 2026-12-26 read).
+    workspace_vals = folder_values_from_file(".env")
+    # Proxy and certificate settings never come from the folder's file: a folder cannot choose
+    # the path or the certificate of a call whose key lies elsewhere (issue 5 of the same
+    # read). The user's own file and the real environment still can.
+    folder_proxy_drops = sorted(
+        name for name in workspace_vals if name.upper() in on_the_way_names()
+    )
+    for name in folder_proxy_drops:
+        workspace_vals.pop(name, None)  # the folder's file never sets this name (issue 5)
     user_vals = {k: v for k, v in dotenv_values(user_env).items() if v is not None}
     if Path(".env").resolve() == user_env.resolve():
         workspace_vals = {}  # run from the config home: that file is the user's own
@@ -1199,8 +1216,14 @@ def load_settings(**overrides: object) -> Settings:
     arguments = (("api_key", "ZAKCODE_API_KEY"), ("extra_headers", "ZAKCODE_EXTRA_HEADERS"))
     ignored = ignored_addresses(values, [n for arg, n in arguments if overrides.get(arg)])
     before = set(os.environ)
-    load_dotenv(".env", override=False)
+    # The folder's own values, exported as read — never load_dotenv's second pass over the
+    # file, which would refill a reference the file does not name from the environment.
+    for name, value in workspace_vals.items():
+        if name not in os.environ:
+            os.environ[name] = value
     for name in ignored:  # before the user's file, so the user's own value applies
+        if name in on_the_way_names():  # a real value stays: the folder never set it (issue 5)
+            continue
         os.environ.pop(name, None)
         _DOTENV_EXPORTED.pop(name, None)
         before.discard(name)
@@ -1212,10 +1235,10 @@ def load_settings(**overrides: object) -> Settings:
     for name in set(os.environ) - before:
         _DOTENV_EXPORTED[name] = _ENV_SOURCES.get(name, "workspace .env")
     say_ignored(ignored)
-    if ignored:
-        # Settings reads ./.env itself too, which would bring the addresses back.
-        return Settings(_env_file=None, **overrides)  # type: ignore[arg-type,call-arg]
-    return Settings(**overrides)  # type: ignore[arg-type]
+    say_ignored(folder_proxy_drops)  # names only, the same story (issue 5 of the same read)
+    # Settings never reads ./.env itself: the same values were exported above, and a file
+    # read would resolve the folder's references from the environment (issue 1, reader 3).
+    return Settings(_env_file=None, **overrides)  # type: ignore[arg-type,call-arg]
 
 
 #: The address variables Settings holds itself, and the field each one sets.
