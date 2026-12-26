@@ -1656,6 +1656,20 @@ def _rewrites(command: str, base: str) -> bool:
     return False
 
 
+def _starts_for(command: str, path: str) -> str | None:
+    """:func:`_starts_in` for one file that a command writes: what it writes before its first
+    ``cd`` starts where the command does."""
+    start = _starts_in(command)
+    if start is not None:
+        return start
+    moved = False
+    for step in steps(command):
+        moved = moved or _program(step.words[0]) in ("cd", "popd", "pushd")
+        if moved and path in itertools.chain(step.words, step.writes, *step.into):
+            return None
+    return ""
+
+
 def _origins(
     command: str, whose: Callable[[str], bool | None], foreign: Callable[[str], bool]
 ) -> Callable[[str], bool | None]:
@@ -2076,6 +2090,39 @@ def _digest(path: str) -> str | None:
         return None
 
 
+#: Programs that change no file but one that the command names.
+_LEAVES_FILES = frozenset(
+    {
+        *(":", "[", "cat", "cd", "chmod", "cmp", "diff", "echo", "exit", "export", "false", "grep"),
+        *("head", "ls", "mkdir", "printf", "pwd", "sed", "set", "sleep", "tail", "tee", "test"),
+        *("touch", "true", "wc"),
+    }
+)
+
+
+def _gives_all_of(command: str, path: str) -> bool:
+    """Whether the text that a file holds stands in the command: in a here-document, say."""
+    try:
+        with open(path, "rb") as file:
+            return file.read().strip() in command.encode(errors="replace")
+    except OSError:
+        return False
+
+
+def _writes_nothing_else(command: str, path: str) -> bool:
+    """Whether no part of a command that writes ``path`` can have put another text there: a program
+    that writes what it likes, ``sh put.sh``, or a name that only the shell can tell."""
+    base = _basename_any(path)
+    for step in steps(command):
+        others = {word for word in [*step.writes, *_tees(step.words)] if word != path}
+        if any("$" in word or "`" in word or _basename_any(word) == base for word in others):
+            return False
+        stages = [step.words, *map(list, step.into)]
+        if not all(_program(stage[0]) in _LEAVES_FILES for stage in stages):
+            return False
+    return not in_substitutions(command)
+
+
 def _writes_after_its_run(command: str, base: str) -> bool:
     """Whether a command writes a file named ``base`` behind its last run of one."""
     ran = after = False
@@ -2320,8 +2367,10 @@ class RecipeCursor:
                 anything = _written_path(call, result)
                 if anything is not None:
                     place = self._same(self._place(anything))
+                    fetched = self._texts.get(place, True) is False
                     self._texts[self._place(anything)] = True
-                    if call.name in ("Write", "write_file") or self._held.get(place) in self._own:
+                    whole = call.name in ("Write", "write_file")
+                    if whole or (not fetched and self._held.get(place) in self._own):
                         self._own.add(_digest(place))
                 path = _runnable_path(call, result)
                 if path is not None:
@@ -2354,10 +2403,10 @@ class RecipeCursor:
                 doubted = set(self._doubtful)
                 origins = self._note_texts(command, targets)
                 self._note_own(command, origins)
-                start = _starts_in(command) if origins else None
                 for written, turns in origins.items():
                     if not _is_runnable_target(written):
                         continue
+                    start = _starts_for(command, written)
                     # A target that still holds a shell expansion (`"$S/x.sh"`, `$(pwd)/x.py`, a
                     # backtick) names a path only the MODEL's shell resolved. The harness re-runs
                     # a pending target in a fresh shell where `S` is unset, gets `/x.sh`, and
@@ -2457,7 +2506,7 @@ class RecipeCursor:
                 found[path] = None
         found |= dict.fromkeys(changed, None)
         for path, turns in found.items():
-            at = self._at(start, path)
+            at = self._at(_starts_for(command, path), path)
             self._texts[at] = turns
             if turns is not True and at.startswith("?/"):  # it may be any file of that name
                 same = _basename_any(path)
@@ -2467,9 +2516,9 @@ class RecipeCursor:
     def _note_own(self, command: str, origins: dict[str, bool | None]) -> None:
         """Note the texts that a command of the turn wrote. A copy is none: it holds a text that is
         known by then, or one that something else has put into its source."""
-        start, made = _starts_in(command), _made_from(command)
+        made = _made_from(command)
         for path in (path for path, turns in origins.items() if turns):
-            at, first = self._at(start, path), path
+            at, first = self._at(_starts_for(command, path), path), path
             seen: set[str] = set()
             while first in made and made[first][1] and made[first][0] and first not in seen:
                 seen.add(first)
@@ -2477,7 +2526,10 @@ class RecipeCursor:
             if seen and first not in made:
                 continue
             added = first not in made or re.search(r">>|\btee\s+-", command)
-            if not added or self._held.get(at) in self._own:
+            if _gives_all_of(command, at) or (
+                _writes_nothing_else(command, path)
+                and (not added or self._held.get(at) in self._own)
+            ):
                 self._own.add(_digest(at))
 
     def _note_parts(self, command: str, start: str | None) -> set[str]:
@@ -2551,7 +2603,9 @@ class RecipeCursor:
         """Which of the scripts that share a name a command may run, by their paths, or, with
         ``sure``, runs. In doubt all of them, as if they were one."""
         among = {path for path in self._places if _basename_any(path) == base}
-        if command is None or not self._apart(base) or _HIDES_A_FOLDER.search(command):
+        if command is None or not self._apart(base):
+            return among
+        if _HIDES_A_FOLDER.search(without_texts(command)):
             return among
         folder: str | None = ""
         named: set[str] = set()
@@ -2593,10 +2647,16 @@ class RecipeCursor:
     def _ran_text(self, command: str | None, path: str) -> str | None:
         """The text that a command has run at ``path``, or None if that may be another one than
         the file holds now."""
-        base, now = os.path.basename(path), _digest(path)
-        if command is None or _is_changed(command, base, False, well=True):
+        base, now, before = os.path.basename(path), _digest(path), self._held.get(path, "")
+        if command is None:
             return None
-        before = self._held.get(path, "")
+        if before == now and self._apart(base):  # was it only its namesake that was written?
+            written = {w for w in _shell_write_targets(command) if _basename_any(w) == base}
+            places = {self._at(_starts_for(command, word), word) for word in written}
+            if places and path not in places and not any(p.startswith("?/") for p in places):
+                return now
+        if _is_changed(command, base, False, well=True):
+            return None
         if before != now and _writes_after_its_run(command, base):
             return None
         if self._late and before and base not in map(_basename_any, _shell_write_targets(command)):

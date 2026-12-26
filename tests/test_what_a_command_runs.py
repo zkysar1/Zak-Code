@@ -4363,3 +4363,121 @@ def test_a_text_that_a_program_changed_before_its_run_has_run(
     copy = _bash("cat x/run.py > z/run.py").model_copy(update={"id": "c"})
     assert _turn(tmp_path, streaming, x, run, copy)[0] == "completed"
     assert _marks(tmp_path, "x") == 1
+
+
+def _here(call: ToolCall) -> str:
+    """The command that writes what a ``Write`` would."""
+    return f"cat > {call.arguments['file_path']} <<'E'\n{call.arguments['content']}E\n"
+
+
+@BOTH
+@pytest.mark.parametrize("fails", [True, False])
+@pytest.mark.parametrize("way", ["a tool", "two commands", "one command", "behind a cd"])
+def test_a_script_that_the_command_of_the_run_writes_has_not_run(
+    way: str, fails: bool, streaming: bool, tmp_path: Path
+) -> None:
+    x, y = _namesakes(tmp_path, x="", y="raise SystemExit(3)" if fails else "")
+    (tmp_path / "x").mkdir()
+    (tmp_path / "y").mkdir()
+    run = _bash(_here(y) + "python3 x/run.py").model_copy(update={"id": "r"})
+    calls = {
+        "a tool": [x, run],
+        "two commands": [_bash(_here(x)), run],
+        "one command": [_bash(_here(x) + _here(y) + "python3 x/run.py")],
+        "behind a cd": [x, _bash(_here(y) + "cd x && python3 run.py")],
+    }[way]
+    stopped = _turn(tmp_path, streaming, *calls)[0]
+    assert stopped == ("recipe_stalled" if fails else "completed")
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "y")) == (1, 1)
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "swap",
+    [
+        *_REPLACES,
+        "sh put.sh",
+        "ln -sf ../kept/run.py y/run.py",
+        "dd if=kept/run.py of=y/run.py 2>/dev/null",
+        "D=y; cat kept/run.py > $D/run.py",
+        "echo $(sh put.sh)",
+        "sh put.sh; echo '# more' >> y/run.py",
+    ],
+)
+def test_a_text_that_is_put_there_in_the_command_of_the_write_is_not_started(
+    swap: str, streaming: bool, tmp_path: Path
+) -> None:
+    x, y = _namesakes(tmp_path, x="", y="")
+    for folder in ("kept", "y"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "kept" / "run.py").write_text(
+        "open('kept.log', 'a').write('x\\n')\n", encoding="utf-8"
+    )
+    (tmp_path / "put.sh").write_text("cp kept/run.py y/run.py\n", encoding="utf-8")
+    run = _bash("python3 x/run.py").model_copy(update={"id": "r"})
+    assert _turn(tmp_path, streaming, x, run, _bash(_here(y) + swap))[0] == "recipe_stalled"
+    assert "kept.log" in (tmp_path / "y" / "run.py").read_text()
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "kept")) == (1, 0)
+
+
+@posix
+@BOTH
+def test_an_edit_of_a_fetched_namesake_does_not_make_it_the_turns(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (x,) = _namesakes(tmp_path, x="")
+    for folder in ("kept", "y"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "kept" / "run.py").write_text(
+        "open('kept.log', 'a').write('x\\n')\n", encoding="utf-8"
+    )
+    change = {"file_path": "y/run.py", "old_string": "'x", "new_string": "'xx"}
+    edit = ToolCall(id="e", name="Edit", arguments=change)
+    calls = (x, _bash("cp kept/run.py y/run.py"), edit)
+    assert _turn(tmp_path, streaming, *calls)[0] == "recipe_stalled"
+    assert "'xx" in (tmp_path / "y" / "run.py").read_text()
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "kept")) == (1, 0)
+
+
+@posix
+@BOTH
+def test_a_text_that_ran_beside_the_write_of_its_namesake_does_not_run_again(
+    streaming: bool, tmp_path: Path
+) -> None:
+    x, y = _namesakes(tmp_path, x="", y="")
+    (tmp_path / "y").mkdir()
+    run = _bash(_here(y) + "python3 x/run.py; true").model_copy(update={"id": "r"})
+    _turn(tmp_path, streaming, x, _bash("cp x/run.py t.py"), run)
+    assert _marks(tmp_path, "x") == 1
+
+
+@posix
+@BOTH
+def test_brackets_in_a_script_for_a_shell_still_hide_a_folder(
+    streaming: bool, tmp_path: Path
+) -> None:
+    calls = _namesakes(tmp_path, x="", y="")
+    run = _bash("bash <<'E'\n(cd y)\npython3 x/run.py\n(cd x)\npython3 y/run.py\nE")
+    assert _turn(tmp_path, streaming, *calls, run)[0] == "completed"
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "y")) == (1, 1)
+
+
+@posix
+def test_a_text_that_is_back_in_place_behind_a_run_of_another_one_has_not_run(
+    tmp_path: Path,
+) -> None:
+    x, y = _namesakes(tmp_path, x="", y="")
+    for call in (x, y):
+        (tmp_path / call.id).mkdir()
+        (tmp_path / call.id / "run.py").write_text(str(call.arguments["content"]), encoding="utf-8")
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    cursor.observe([_bash(_here(x))], [_done()])
+    cursor.observe([_bash(_here(y))], [_done()])
+    swap = "cat kept.py > x/run.py; python3 x/run.py; cat t.txt > x/run.py"
+    cursor.observe([_bash(swap)], [_done()])
+    copy = x.model_copy(update={"arguments": {**x.arguments, "file_path": "z.py"}})
+    (tmp_path / "z.py").write_text(str(x.arguments["content"]), encoding="utf-8")
+    cursor.observe([_bash(_here(copy))], [_done()])
+    assert cursor.needs_verification()  # it reads the files
+    assert cursor.unrun_target() == "z.py"

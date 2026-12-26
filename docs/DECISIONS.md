@@ -29701,6 +29701,8 @@ Amended 2026-12-25: a run of one script says nothing about another one of the sa
 - Judged by its path, a script can look as if it had never run while a command has put another text there in
   a way that the gate does not read. So the gate also keeps a hash of each text that the turn wrote
   (`_note_own`), and of scripts that share a name the harness runs only one that still holds such a text.
+  A text that a command wrote is only kept if it stands in the command, in a here-document say, or if
+  nothing else in the command can have put another one there. An edit of a fetched file is no such text.
   About any other the model is asked, also if it was a formatter of the turn that changed it.
 - A run in the background counts for the text that the file held when it was started (`_ran_text`).
 - Not done: a write to one script of a name still drops what is known of a background run of the other, so
