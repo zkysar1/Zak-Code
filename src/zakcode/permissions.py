@@ -381,6 +381,16 @@ PROTECTED_PATH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"(?:^|[\\/\s\"'=>])(?:\.venv|venv|site-packages)[\\/]", re.IGNORECASE),
         "virtualenv / installed packages",
     ),
+    (
+        # The say inbox — the file a permission prompt reads its answer from. A write to it via
+        # a file tool never auto-allows: it escalates to a prompt (a hard DENY in ``autonomous``),
+        # so an agent's own file tools cannot author the say the prompt answers from. Deliberately
+        # NOT write-only (not in :data:`_WRITE_ONLY_PROTECTED`): the inbox is consumed, not read,
+        # so a read of it is not a legitimate operation either. ``.say`` at the workspace root only
+        # (a path segment); look-alikes like ``.sayfile`` / ``x.say`` / ``.say.bak`` do NOT match.
+        re.compile(r"(?:^|[\\/\s\"'=>])\.say(?=$|[\\/\s\"'])", re.IGNORECASE),
+        "the say inbox (.say)",
+    ),
     # ``.claude/`` is deliberately NOT a built-in protected class (ADR-0029). The agent's
     # config — skills, rules, CLAUDE.md, the settings files themselves — is agent-editable by
     # default; a framework that wants any of it protected declares ``deny Edit|Write(glob)``
