@@ -305,6 +305,11 @@ NEVER = [
     ("true | b || a", []),
     ("true > log || a", []),
     ("if true; then a; fi || b", []),
+    # What runs `true` can fail itself, as `sudo -n true` does where it needs a password.
+    ("nice -n x true || a", []),
+    ("(nice -n x true) || a", []),
+    ("nice -n x bash -c true || a", []),
+    ("true && nice -n x true || a", []),
 ]
 
 
@@ -505,6 +510,7 @@ RUNS = [
     "true || ./a.sh && python3 a.py",
     "cd . || exit 1; python3 a.py",
     "[ -f a.py ] || echo no; python3 a.py",
+    "nice -n x true || python3 a.py",  # `nice` wants a number, and fails
 ]
 #: Each of these ends with 0, with the script untouched.
 RUNS_NOTHING = [

@@ -2402,6 +2402,7 @@ def test_an_answer_does_not_settle_what_failed_or_must_print_or_was_not_asked() 
         ("cd . || exit 1; python3 edit.py", True),
         ("[ -f edit.py ] || echo missing; python3 edit.py", True),
         ("false || ./edit.py", True),
+        ("sudo -n true || ./edit.py", True),
         ("true || ./edit.py && python3 edit.py", True),
         ("python3 edit.py -c config.yaml", True),
         ("python3 edit.py -m fast", True),

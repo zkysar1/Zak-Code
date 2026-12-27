@@ -274,7 +274,7 @@ def _fails(step: Step) -> bool:
 
 
 def _cannot_fail(found: list[Step]) -> bool:
-    """Whether ``found`` is a bare ``true`` or ``:``, which can end only with 0."""
+    """Whether ``found`` is one ``true`` or ``:``. A bare one can end only with 0."""
     return (
         len(found) == 1
         and found[0].proven
@@ -285,6 +285,13 @@ def _cannot_fail(found: list[Step]) -> bool:
 
 def _next_is(pending: _Pieces, *operators: str) -> bool:
     return bool(pending) and pending[0][0] == "operator" and pending[0][1] in operators
+
+
+def _next_is_bare(pending: _Pieces) -> bool:
+    """Whether the next command is a ``true`` or ``:`` with nothing in front of it, in a group or
+    not. What stands there can fail: ``sudo -n true``."""
+    words = (text for kind, text in pending if kind == "word" and text != "{")
+    return next(words, "") in ("true", ":")
 
 
 def _skip_line_ends(pending: _Pieces) -> None:
@@ -377,19 +384,20 @@ def _and_or(pending: _Pieces) -> tuple[bool, list[Step]]:
     nobody knows which side it was, unless the other one cannot end with 0: ``a || exit 1``. Or
     unless ``a`` cannot fail: behind ``true ||`` nothing runs."""
     group = pending[0] == ("word", "{")  # it may end with such a list: `{ a; b && c; }`
-    found = _pipe(pending)
+    bare, found = _next_is_bare(pending), _pipe(pending)
     one = bool(found) and not group
-    sure = _cannot_fail(found)  # whether the list up to here ends with 0, whatever happens in it
+    # Whether the list up to here ends with 0, whatever happens in it.
+    sure = bare and _cannot_fail(found)
     while _next_is(pending, "&&", "||"):
         one = False
         either = pending.popleft()[1] == "||"
-        other = _pipe(pending)
+        bare, other = _next_is_bare(pending), _pipe(pending)
         if either and not any(step.proven and _fails(step) for step in other):
             found = _unproven(found)
         if either and sure:
             other = [step._replace(never=True) for step in other]
         else:
-            sure = _cannot_fail(other) and (either or sure)
+            sure = bare and _cannot_fail(other) and (either or sure)
         found += _unproven(other) if either else other
     return one, found
 

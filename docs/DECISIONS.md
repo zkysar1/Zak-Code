@@ -30186,9 +30186,10 @@ before and 543 do now. A printed status is held against bash as well: 120 more r
 its commands can end.
 
 Amended 2026-12-25, second: three more spellings of a command that only looks at a script do not count as a
-run of it. Behind `true ||` or `: ||` nothing runs, so no command there counts for a script; what a suite
-prints is read as before. Python's `-m` and `-c` are read with their value in the same word and behind
-other flags (`-mpy_compile`, `-Bc'print(1)'`). And `bash -o noexec` checks like `bash -n`.
+run of it. Behind a bare `true ||` or `: ||` nothing runs, so no command there counts for a script. Behind
+`sudo -n true ||` one counts as before, since `sudo` can fail. What a suite prints is read as before. Python's
+`-m` and `-c` are read with their value in the same word and behind other flags (`-mpy_compile`,
+`-Bc'print(1)'`). And `bash -o noexec` checks like `bash -n`.
 
 ## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
 
