@@ -135,11 +135,18 @@ clone the host-framework repo, run `zakcode cli` inside it, answer the folder-tr
 1. `uv tool install "zakcode[server,google] @ git+https://github.com/zkysar1/Zak-Code.git"`
    (`zakcode[server] @ …` for non-Vertex providers; zakcode is not on a package index, so a
    bare `zakcode[google]` finds nothing — ADR-0340) — the tool is installed ONCE, globally; the host-framework clone is a **workspace**, never the tool's source tree.
-2. Clone the host-framework repo into its own directory; `cd` there; `zakcode cli`.
-3. Answer the **workspace hooks** folder-trust prompt (`1` = always) — that single keystroke is
-   what used to be the silent `ZAKCODE_SETTINGS_HOOKS` failure.
-4. `/start <agent-name> …` — the skill runs immediately as that turn.
-5. For unattended/autonomous operation THREE levers matter, and every default assumes a
+2. Clone the host-framework repo into its own directory.
+3. Declare in its settings what the runtime does not know (ADR-0474):
+   - each directory outside the clone that the file tools may reach, under
+     `permissions.additionalDirectories` in `.claude/settings.local.json`, for that machine alone
+     (`--extra-root <dir>` does the same on `zakcode cli`; the web app has no such flag);
+   - a path name that is no path on the disk: the framework's own PreToolUse hook has to answer it
+     with `updatedInput`. Without the hook, a `Write` under that name makes a directory of that name;
+   - what a new chat offers: `conversationStarters` in `.zakcode/settings.json`.
+4. `cd` there; `zakcode cli`. Answer the **workspace hooks** folder-trust prompt (`1` = always) —
+   that single keystroke is what used to be the silent `ZAKCODE_SETTINGS_HOOKS` failure.
+5. `/start <agent-name> …` — the skill runs immediately as that turn.
+6. For unattended/autonomous operation THREE levers matter, and every default assumes a
    supervised human turn (measured 2026-08-20):
    - `ZAKCODE_PERMISSION_MODE` — default `ask` blocks on a human at every gated tool call
      (and fails closed with no terminal); `autonomous` is the unattended posture, with

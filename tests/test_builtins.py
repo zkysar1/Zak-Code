@@ -775,10 +775,11 @@ def test_first_missing_component_and_guess_relative(tmp_path) -> None:
     (root / "agents" / "coach").mkdir(parents=True)
     roots = [root]
     # Relative: the first component is what is missing.
-    assert _first_missing_component("world/x.yaml", roots) == (root, "world")
+    assert _first_missing_component("world/x.yaml", roots) == (root, ("world", "x.yaml"))
     # Absolute, deep: the anchor is the deepest EXISTING ancestor.
     p = root / ".agent-data" / "agents" / "coach" / "sessions" / "abc" / "f"
-    assert _first_missing_component(str(p), roots) == (root / ".agent-data", "agents")
+    end = ("agents", "coach", "sessions", "abc", "f")
+    assert _first_missing_component(str(p), roots) == (root / ".agent-data", end)
     # Only the leaf missing -> None (that is the sibling branch's case).
     assert _first_missing_component("agents/coach/nothing.yaml", roots) is None
     assert _first_missing_component(str(root / "agents" / "coach" / "nothing.yaml"), roots) is None

@@ -12,7 +12,7 @@ from __future__ import annotations
 import difflib
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from zakcode._subprocess import find_bash
@@ -707,77 +707,73 @@ def _enoent_fix(output: str, root: Path, extra_roots: list[Path]) -> str | None:
         # the leading token: `memo-list.sh` beside `memo-read.sh`), a directory guessed at
         # the wrong place (`ls world/` for `.project-data/world`), or a deliberate check of
         # an optional file — which gets no hint, because there is no lead.
-        same_words = _reordered_siblings(parent, name)
-        kin = [k for k in _prefix_siblings(parent, name) if k not in same_words]
-        if same_words:
-            # The words are right and the order is not: name the real file FIRST, as a
-            # path the model can paste, and keep the leading-token family as an aside.
-            rel_parent = _guess_relative(str(parent), roots)
-            paths = [f"{rel_parent}/{s}" if rel_parent not in ("", ".") else s for s in same_words]
-            kin_note = f" (other names there: {', '.join(kin[:4])})" if kin else ""
-            return (
-                f"'{path}' does not exist, but the same words in another order do: "
-                f"{', '.join(paths[:3])} — use that exactly as written{kin_note}."
-            )
-        near = _near_siblings(parent, name)
-        if near:
-            # Spelled almost the same: the likeliest meaning of a typo or a misremembered
-            # name, so it leads, as a path the model can paste; the first-word family, which
-            # shares a word and not the spelling, stays an aside.
-            rel_parent = _guess_relative(str(parent), roots)
-            paths = [f"{rel_parent}/{s}" if rel_parent not in ("", ".") else s for s in near]
-            others = [k for k in kin if k not in near]
-            kin_note = f" (other names there: {', '.join(others[:4])})" if others else ""
-            return (
-                f"'{path}' does not exist, but a name spelled almost the same does: "
-                f"{', '.join(paths[:3])} — use that exactly as written if it is the one you "
-                f"meant{kin_note}."
-            )
-        if kin:
-            return (
-                f"'{path}' does not exist; that directory holds "
-                f"{', '.join(kin[:5])} — use one of those instead of inventing a name."
-            )
-        dir_hits = [h for r in roots for h in _locate_all(r, name, dirs=True)]
-        if dir_hits:
-            return (
-                f"'{path}' does not exist, but a directory named '{name}' does: "
-                f"{', '.join(dir_hits[:3])} — use that path instead of guessing another."
-            )
-        return None
+        lead = _sibling_lead(path, name, parent, roots[0]) or _family_lead(path, name, parent)
+        if lead:
+            return lead
+        dir_hits = _directories_named(name, roots)
+        return _same_named_directory_hint(path, name, dir_hits, roots) if dir_hits else None
     # The guessed DIRECTORY does not exist. Name the first component that is missing and
     # where a directory of that name really is: `.data/groups/<name>/runs/<id>/x`
     # fails at `.data/groups`, and `groups/` lives at the workspace root (measured
     # 2026-08-29: touch/grep/ls on an invented prefix of this shape, four times in one hour,
     # none of them a name the file search could lead on — the file was about to be created).
+    # The parts after it say which directory is meant, also when it goes by another name there.
     # A same-named FILE elsewhere is the more specific lead and keeps the first word; the
-    # prefix diagnosis rides beside it, and stands alone only when there is no file lead.
-    prefix_note = ""
-    missing = _first_missing_component(path, roots)
-    if missing is not None:
-        anchor, part = missing
-        dir_hits = [h for r in roots for h in _locate_all(r, part, dirs=True)]
-        if dir_hits:
-            anchor_rel = _guess_relative(str(anchor), roots)
-            missing_txt = f"{anchor_rel}/{part}" if anchor_rel not in ("", ".") else part
-            prefix_note = (
-                f"'{missing_txt}' is the first missing part of that path, but a directory "
-                f"named '{part}' does exist: {', '.join(dir_hits[:3])} — rebuild the path "
-                "from there instead of guessing another prefix"
+    # prefix diagnosis rides beside it when more of the path bears it out than that one name,
+    # and stands alone only when there is no file lead.
+    hint = _wrong_prefix_hint(path, name, found, roots) if found else None
+    prefix_note, borne_out = "", False
+    gap = _first_missing_component(path, roots)
+    if gap is not None:
+        anchor, parts = gap
+        missing, at, kept = _kept_elsewhere(parts, roots)
+        rebuilt = [(r, PurePosixPath(rel, *parts[at + 1 :]).as_posix()) for r, rel in kept]
+        if missing == 0:
+            # The very path meant, at any depth, where a search by the last name ends early in a
+            # big workspace or stops at another file of the same name.
+            files = [(r, rel) for r, rel in rebuilt if (r / rel).is_file()]
+            if files:
+                return _wrong_prefix_hint(path, name, files, roots)
+            return _same_named_directory_hint(path, name, rebuilt, roots)
+        if missing == 1:
+            # The directory is there and the name in it is not: answered as if it were typed there.
+            there = [
+                (typed, (r / rel).parent)
+                for typed, (r, rel) in zip(_as_typed(rebuilt, roots), rebuilt, strict=True)
+            ]
+            for typed, directory in there:
+                hint = hint or _sibling_lead(typed, name, directory, roots[0])
+            for typed, directory in there if at == 0 else []:
+                hint = hint or _family_lead(typed, name, directory)
+        if kept:
+            borne_out = len(parts) - at - 1 > missing
+            how = (
+                "instead of guessing another prefix" if borne_out else "if it is the one you meant"
             )
-    hint: str | None = None
-    if found:
-        hint = _wrong_prefix_hint(path, name, found, roots)
-    else:
+            anchor_rel = _guess_relative(str(anchor), roots)
+            missing_txt = f"{anchor_rel}/{parts[0]}" if anchor_rel not in ("", ".") else parts[0]
+            prefix_note = (
+                f"'{missing_txt}' is the first missing part of that path, but a directory named "
+                f"'{parts[at]}' does exist: {', '.join(_as_typed(kept[:3], roots))} — rebuild the "
+                f"path from there {how}"
+            )
+    if hint is None:
         by_name, _ = suggest(path, roots[0], roots[1:], soft=True)
-        if by_name:
+        # This search goes deeper than the walk above, so it can hold the very name asked for.
+        same = [(roots[0], p) for p in by_name if Path(p).name == name]
+        files = [(r, p) for r, p in same if (r / p).is_file()]
+        if files:
+            hint = _wrong_prefix_hint(path, name, files, roots)
+        elif same:
+            hint = _same_named_directory_hint(path, name, same, roots)
+        elif by_name:
             hint = (
                 f"'{path}' does not exist and nothing in the workspace is named '{name}'; "
                 f"closest names: {', '.join(by_name[:5])} — pick one of those or `ls` the "
                 "directory before inventing a third."
             )
     if hint:
-        return f"{hint} ({prefix_note}.)" if prefix_note else hint
+        return f"{hint} ({prefix_note}.)" if borne_out else hint
     if prefix_note:
         return f"'{path}' does not exist: {prefix_note}."
     return None
@@ -786,13 +782,105 @@ def _enoent_fix(output: str, root: Path, extra_roots: list[Path]) -> str | None:
 _TOKEN_SPLIT_RE = re.compile(r"[-_.]")
 
 
+def _directories_named(name: str, roots: list[Path], limit: int = 3) -> list[tuple[Path, str]]:
+    """The directories of that name: a root itself, then up to ``limit`` below each root."""
+    own = [(r, ".") for r in roots if r.resolve().name == name]
+    return own + [(r, rel) for r in roots for rel in _locate_all(r, name, limit, dirs=True)]
+
+
+def _kept_elsewhere(
+    parts: tuple[str, ...], roots: list[Path]
+) -> tuple[int, int, list[tuple[Path, str]]]:
+    """Where the missing end of a guessed path is kept: ``(missing, at, directories)``.
+
+    The directories have the name of ``parts[at]``, and ``missing`` of the parts after it are not
+    below them. The fewest missing parts win, then the longest end: a directory that is kept under
+    another one answers to the first part, and one that has another name there to the part after it.
+    """
+    missing, at = len(parts), 0
+    directories: list[tuple[Path, str]] = []
+    for i, name in enumerate(parts[:-1]):
+        for r, rel in _directories_named(name, roots, _FIND_MAX_DIRS):
+            here, left = r / rel, len(parts) - i - 1
+            for part in parts[i + 1 :]:
+                here = here / part
+                if not _exists(here):
+                    break
+                left -= 1
+            if left < missing:
+                missing, at, directories = left, i, []
+            if (left, i) == (missing, at):
+                directories.append((r, rel))
+        if missing == 0:
+            break
+    return missing, at, directories
+
+
+def _sibling_lead(path: str, name: str, directory: Path, workspace: Path) -> str | None:
+    """The hint for a name that ``directory`` does not hold, when one it does hold has the same
+    words or almost the same spelling."""
+    same_words = _reordered_siblings(directory, name)
+    kin = [k for k in _prefix_siblings(directory, name) if k not in same_words]
+    shown = _guess_relative(str(directory), [workspace])
+    if same_words:
+        # The words are right and the order is not: name the real file FIRST, as a
+        # path the model can paste, and keep the leading-token family as an aside.
+        paths = [f"{shown}/{s}" if shown not in ("", ".") else s for s in same_words]
+        kin_note = f" (other names there: {', '.join(kin[:4])})" if kin else ""
+        return (
+            f"'{path}' does not exist, but the same words in another order do: "
+            f"{', '.join(paths[:3])} — use that exactly as written{kin_note}."
+        )
+    near = _near_siblings(directory, name)
+    if near:
+        # Spelled almost the same: the likeliest meaning of a typo or a misremembered
+        # name, so it leads, as a path the model can paste; the first-word family, which
+        # shares a word and not the spelling, stays an aside.
+        paths = [f"{shown}/{s}" if shown not in ("", ".") else s for s in near]
+        others = [k for k in kin if k not in near]
+        kin_note = f" (other names there: {', '.join(others[:4])})" if others else ""
+        return (
+            f"'{path}' does not exist, but a name spelled almost the same does: "
+            f"{', '.join(paths[:3])} — use that exactly as written if it is the one you "
+            f"meant{kin_note}."
+        )
+    return None
+
+
+def _family_lead(path: str, name: str, directory: Path) -> str | None:
+    """The hint for a name that ``directory`` does not hold, from the names that share its first
+    word."""
+    kin = _prefix_siblings(directory, name)
+    if not kin:
+        return None
+    return (
+        f"'{path}' does not exist; that directory holds "
+        f"{', '.join(kin[:5])} — use one of those instead of inventing a name."
+    )
+
+
+def _as_typed(found: list[tuple[Path, str]], roots: list[Path]) -> list[str]:
+    """Each hit as a command can name it: from the workspace root, or whole under another root."""
+    return [rel if r == roots[0] else (r / rel).as_posix() for r, rel in found]
+
+
+def _same_named_directory_hint(
+    path: str, name: str, found: list[tuple[Path, str]], roots: list[Path]
+) -> str:
+    """The hint for a missing path whose last name a directory elsewhere has."""
+    return (
+        f"'{path}' does not exist, but a directory named '{name}' does: "
+        f"{', '.join(_as_typed(found[:3], roots))} — use that path instead of guessing another."
+    )
+
+
 def _wrong_prefix_hint(
     path: str, name: str, found: list[tuple[Path, str]], roots: list[Path]
 ) -> str:
     """The hint for a same-named file found elsewhere — with its neighbours sharing the
     leading token, which are usually the family the model wanted (`lesson-store.py`
     found beside `lesson-store-add.sh`)."""
-    hits = [rel if r == roots[0] else (r / rel).as_posix() for r, rel in found]
+    hits = _as_typed(found, roots)
     first_root, first_rel = found[0]
     kin = _prefix_siblings((first_root / first_rel).parent, name)
     kin_note = f" (similar names there: {', '.join(kin[:5])})" if kin else ""
@@ -831,9 +919,9 @@ def _guess_relative(path: str, roots: list[Path]) -> str:
     return p.as_posix().lstrip("./")
 
 
-def _first_missing_component(path: str, roots: list[Path]) -> tuple[Path, str] | None:
-    """(deepest existing ancestor, first missing component) of a guessed path, or None
-    when only its last component is missing — that is the typo / optional-file case,
+def _first_missing_component(path: str, roots: list[Path]) -> tuple[Path, tuple[str, ...]] | None:
+    """(deepest existing ancestor, the parts from the first missing one on) of a guessed path,
+    or None when only its last component is missing — that is the typo / optional-file case,
     which the sibling branch answers. Relative paths are read against the first root."""
     p = Path(path)
     if p.is_absolute():
@@ -848,7 +936,7 @@ def _first_missing_component(path: str, roots: list[Path]) -> tuple[Path, str] |
         except OSError:
             return None
         if not exists:
-            return None if i == len(parts) - 1 else (cur, part)
+            return None if i == len(parts) - 1 else (cur, parts[i:])
         cur = nxt
     return None
 

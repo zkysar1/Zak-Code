@@ -24485,8 +24485,8 @@ prefixes, the three pass-through pins went red.
 
 ## ADR-0378: the shell's not-found answer names the script the model meant
 
-**Amended by ADR-0474 (2026-12-27):** the lead for shape 4 below is gone with the prefixes it read. The walk names a file
-that exists by its path, as in shape 2.
+**Amended by ADR-0474 (2026-12-27):** the lead for shape 4 below reads no declared prefix any more. It finds the
+directory by its name, or by the parts of the path that come after it.
 
 **Context.** Measured 2026-11-10 on ten worker sessions of a host framework over a week: about 150
 commands named a script or command that does not exist, in five shapes. (1) A name spelled almost
@@ -30681,7 +30681,7 @@ rules.
 
 By now a workspace can declare each of these for itself:
 - a directory outside the workspace: `permissions.additionalDirectories` in a settings file (ADR-0375), or
-  `--extra-root` when the process starts;
+  `--extra-root` on `zakcode cli` (`zakcode webapp` has no such flag);
 - a path that stands for another: a PreToolUse hook that answers with `updatedInput`;
 - a file that must not go where it was sent: the same hook, which denies the write and says where it belongs;
 - the first lines of a new chat: `conversationStarters` (ADR-0473).
@@ -30693,15 +30693,27 @@ Decision.
 2. `--skill-dir` still makes the repository that holds the directory a root, because a skill's own files are there. It
    no longer adds the directories that a file in that repository names.
 3. A test holds what such a hook needs from the runtime, through a whole `Agent`. The rewrite reaches `Read`, `Grep`,
-   `Glob` and `LS`, inside the workspace and in an added directory. The roots and the protected paths judge the
-   rewritten path like any other. A write that the hook refuses writes nothing, and the model reads the hook's words.
+   `Glob` and `LS`, inside the workspace and in an added directory, and a `Write` lands where it was moved. The roots,
+   the protected paths and the next hook judge the rewritten path like any other. A write that the hook refuses writes
+   nothing, and the model reads the hook's words.
+4. The shell's hint for a missing file reads the directories, where it read a table of names. It takes the path from
+   its first missing part on, and looks each of these parts up as a directory, the workspace roots themselves
+   included. The directory meant is the one below which the fewest of the parts after it are missing; between two of
+   those, the one that has more of the path to go by. So a directory that goes by another name is found by the parts
+   after it. What exists below it is named by its exact path, however deep it lies. A name that is not there is
+   answered from the names that are, as if it had been typed there. A directory that has only the name, and nothing of
+   the rest, is named where there is no other lead. Two things the hint said were not true, and are put right: that
+   nothing has the name of a file which only its second, deeper search had found, and the path of a hit in another
+   root, which was given from that root.
 
-What it costs. A workspace that relied on the old code and declares nothing loses it: its files outside the workspace
-are refused, its path names are not found, and a new chat offers nothing. So the change waits for those workspaces
-to declare theirs. The shell's hint still names an existing file that was typed under such a name by its exact path
-(0.1 to 0.5 s on a checkout of 1,100 directories with 18,000 more beside them), because the walk looks for the file's
-own name. For a misspelled one it now names the directory, and no longer the file whose name is spelled almost the
-same.
+What it costs. A workspace that relied on the old code and declares nothing loses it. Its files outside the workspace
+are refused, and a new chat offers nothing. Its path names are plain paths: a `Read` under one finds no file, a
+`Write` under one succeeds and makes a directory of that name, and a note that is filed too high is written. So the
+change waits for those workspaces to declare theirs. The hint has lost one case: a directory outside the workspace,
+typed under another name and with nothing after it that exists there (`ls shared/` for `~/notes`). Nothing on the disk
+ties the two names together, so there is no hint, or it names another directory called `shared`. And the hint takes
+longer, because it reads directories where it read a table: 0.1 to 0.5 s on a checkout of 1,100 directories with
+18,000 more beside them, and up to 1.5 s on a busy machine.
 
 What was considered and not done.
 - A setting that maps a path name to a directory. Claude Code has none, so a workspace that runs under both needs the
@@ -30713,8 +30725,9 @@ The proof. `tests/test_a_hook_says_what_a_path_stands_for.py` runs a real hook s
 the same calls without the hook as the control. The framework that the four places were made for was run on this code
 with its own hooks, on a copy, in the two layouts it is used in, by a scripted model: 13 calls that read, list, search
 and write under its path names and under the real paths. They ended as on the code before, one by one, and the note
-that was filed one directory too high was refused by the framework's hook. The one difference is the hint above. 22
-faults planted one at a time in the code that is left, from the roots a flag or a settings file names to the words of
-the hint, each turned a test red.
+that was filed one directory too high was refused by the framework's hook. The one difference is the hint's words. 35
+more shell commands were answered by both codes in these two layouts. Every file the hint named before it names now,
+and in five it names the file where it named none, or another. 48 faults planted one at a time in the code that is
+left, from the roots a flag or a settings file names to the words of the hint, each turned a test red.
 
 Not verified: a deployed server, and that framework's hooks on Windows.
