@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 from zakcode import _launch_env  # noqa: F401
 from zakcode.additional_directories import load_additional_directories
 from zakcode.agent.budget import IterationBudget
-from zakcode.agent.compact import Compactor
+from zakcode.agent.compact import Compactor, is_summary
 from zakcode.agent.loop import (
     _LENGTH_FINISH_REASONS,
     AgentLoop,
@@ -2398,7 +2398,7 @@ class Agent:
     def _recent_user_text(self) -> str:
         """The most recent user message text (the query that motivated a skill), or ''."""
         for message in reversed(self.session.messages):
-            if message.role == "user" and message.text:
+            if message.role == "user" and message.text and not is_summary(message):
                 return message.text
         return ""
 

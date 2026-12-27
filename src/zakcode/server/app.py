@@ -83,6 +83,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from zakcode import __version__
 from zakcode._subprocess import create_group_subprocess_exec, terminate_process_tree
+from zakcode.agent.compact import is_summary
 from zakcode.agent.loop import (
     TurnResult,
     harness_skill_turn_text,
@@ -840,7 +841,12 @@ def _chat_title(session: Session, redact: Callable[[str], str]) -> str:
     text = session.title
     if not text:
         text = session.task or next(
-            (m.text for m in session.messages if m.role == "user" and m.text.strip()), ""
+            (
+                m.text
+                for m in session.messages
+                if m.role == "user" and m.text.strip() and not is_summary(m)
+            ),
+            "",
         )
         text = typed_command(text) or text
     line = " ".join(redact(text).split())
@@ -1390,8 +1396,8 @@ def create_app(
 
         for index, message in enumerate(messages):
             ends_at(index)
-            if message.role not in ("user", "assistant"):
-                continue
+            if message.role not in ("user", "assistant") or is_summary(message):
+                continue  # a compaction summary is not a spoken turn
             text = message.text
             if not text.strip():
                 continue  # a tool-only or empty turn is not a spoken one

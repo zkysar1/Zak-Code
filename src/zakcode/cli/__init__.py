@@ -58,6 +58,7 @@ from rich.text import Text
 
 from zakcode import __version__
 from zakcode._launch_env import launch_trusted_plugins, pin_grant_in_environment
+from zakcode.agent.compact import is_summary
 from zakcode.background import prepare_restart
 from zakcode.build_info import (
     build_dir,
@@ -1930,8 +1931,8 @@ def _render_transcript(
 
     for index, msg in enumerate(messages):
         ends_up_to(index)
-        if msg.role not in ("user", "assistant"):
-            continue
+        if msg.role not in ("user", "assistant") or is_summary(msg):
+            continue  # a compaction summary is not a line anyone said
         role = msg.role
         tool_count = len(msg.tool_uses) if role == "assistant" else 0
         text = msg.text.strip()

@@ -81,10 +81,40 @@ def test_summary_message_shape() -> None:
         c = Compactor(CompactionConfig(preserve_recent=2))
         result = await c.compact(_convo(6), summarize=_summarize)
         head = result.messages[0]
-        assert head.role == "system"
+        assert head.role == "user" and head.written_by == "harness"
         assert head.text.startswith(SUMMARY_MARKER)
         assert CONTINUATION_NOTE.strip() in head.text
         assert "summary of 4 messages" in head.text
+
+    asyncio.run(scenario())
+
+
+def test_summary_reaches_the_provider_in_the_user_role() -> None:
+    from zakcode.providers.litellm_provider import LiteLLMProvider
+
+    async def scenario() -> None:
+        c = Compactor(CompactionConfig(preserve_recent=2))
+        result = await c.compact(_convo(6), summarize=_summarize)
+        wire = LiteLLMProvider._translate_messages(result.messages, "the system prompt")
+        carrying = [w for w in wire if SUMMARY_MARKER in str(w["content"])]
+        assert [w["role"] for w in carrying] == ["user"]
+        assert [w["role"] for w in wire].count("system") == 1  # only the real system prompt
+
+    asyncio.run(scenario())
+
+
+def test_a_summary_saved_as_a_system_message_is_still_recognised_and_folded() -> None:
+    async def scenario() -> None:
+        old = Message.system(f"{SUMMARY_MARKER}\nearlier work{CONTINUATION_NOTE}")
+        assert is_summary(old)
+        said = Message.user(f"{SUMMARY_MARKER}\nsaid by a person")  # no harness mark
+        assert not is_summary(said)
+        c = Compactor(CompactionConfig(preserve_recent=2))
+        grown = [old, *_convo(6)]
+        result = await c.compact(grown, summarize=_summarize)
+        assert result.compacted is True
+        assert [m for m in result.messages if is_summary(m)] == [result.messages[0]]
+        assert result.messages[0].role == "user"
 
     asyncio.run(scenario())
 

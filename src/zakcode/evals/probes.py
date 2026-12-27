@@ -289,9 +289,11 @@ async def _probe_long_horizon_compaction(workspace: str) -> str:
         assert result.stop_reason == "completed", result.stop_reason
     assert provider.summarize_calls >= 1, "expected at least one compaction summarization"
     # After compaction the session begins with the model-written summary.
-    assert any(
-        m.role == "system" and "summary" in m.text.lower() for m in agent.session.messages
-    ), "a leading summary message should be present after compaction"
+    from zakcode.agent.compact import is_summary
+
+    assert any(is_summary(m) for m in agent.session.messages), (
+        "a leading summary message should be present after compaction"
+    )
     return f"history compacted ({provider.summarize_calls} summarization pass(es)); turns completed"
 
 
