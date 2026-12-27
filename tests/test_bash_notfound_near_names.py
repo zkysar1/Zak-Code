@@ -253,7 +253,7 @@ async def test_one_directory_name_in_common_is_no_proof(tmp_path) -> None:
     ctx = ToolContext(workspace_root=workspace)
     outside = (tmp_path / "elsewhere" / "app" / "scripts").as_posix()
     for command, closest in (
-        (f"bash {outside}/reset-db.sh", "test/fixtures/scripts/db-reset.sh"),
+        (f'bash "{outside}/reset-db.sh"', "test/fixtures/scripts/db-reset.sh"),
         ("bash deploy/scripts/push-release.sh", "vendor/lib/scripts/release-push.sh"),
         ("bash deploy/scripts/db-rest.sh", "test/fixtures/scripts/db-reset.sh"),
         ("cat config/settings.yaml", "examples/demo/config/setting.yaml"),
@@ -266,7 +266,7 @@ async def test_one_directory_name_in_common_is_no_proof(tmp_path) -> None:
         note = "'config' is the first missing part" in res.fix
         assert note == command.startswith("cat config/"), command
     # and what a path outside the workspace has in common with it is chance
-    res = await BashTool().execute({"command": f"cat {outside}/db-rest.sh"}, ctx)
+    res = await BashTool().execute({"command": f'cat "{outside}/db-rest.sh"'}, ctx)
     assert res.is_error and res.fix is None
 
 
