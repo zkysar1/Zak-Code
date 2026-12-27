@@ -30701,18 +30701,21 @@ Decision.
    included. One walk of each root answers for all of them, however long the path is. The directory meant is the one
    that has the most of the path below it, part after part; between two of those, the one with the earlier name. So a
    directory that goes by another name is found by the parts after it.
-   - Where the whole rest of the path exists, it is named by its exact path. The others of its name come after it:
-     files after a file, directories and files after a directory. The directory it starts from must lie where the walk
-     goes, four levels down and 800 directories at the most. What is below that directory is found at any depth.
-   - Where only the name is not there, what is like it in that directory comes first among the closest names, and is
-     offered as one of those and no more. A path outside every root gets none of these.
-   - A directory that shares only the last name, or that has the rest of the path under another first part, is offered
-     "if it is the one you meant". After `rm -r tmp/old/build`, a model that is told to use `web/build` removes the
-     wrong one.
+   - A file that has the whole rest of the path is named by its exact path, and so is a directory that has it under
+     the name of the first missing part. The others of that name come after it. The directory it starts from must lie
+     where the walk goes, four levels down and 800 directories at the most. What is below that one is found at any
+     depth.
+   - Without one of these, a file of that name that the walk meets is the lead, as before.
+   - Everything else is one of the closest names, and no more: a directory that has only the last name, one that has
+     the rest of the path under another first part, and what is like the last name in the directory that the path
+     leads to. What has the most of the path comes first. After `rm -r tmp/old/build`, a model that is told to use
+     `web/build` removes the wrong one. A path outside every root leads to no directory here: its `scripts` is not
+     the workspace's.
    - The note that says where the missing directory is stands beside every lead but an exact path, as before. The
      first missing part is looked up by its name alone, and a later one counts with the part after it.
-   Two things the hint said were not true, and are put right: that nothing has the name of a file which only its
-   second, deeper search had found, and the path of a hit in another root, which was given from that root.
+   All this is for a path whose directory is missing. Where the directory is there and only the last name is not, the
+   answer is the one it was. Two things the hint said were not true, and are put right: that nothing has a name which
+   its second, deeper search had just found, and the path of a hit in another root, which was given from that root.
 
 What it costs. A workspace that relied on the old code and declares nothing loses it. Its files outside the workspace
 are refused, and a new chat offers nothing. Its path names are plain paths: a `Read` under one finds no file, a
@@ -30739,7 +30742,7 @@ with its own hooks, on a copy, in the two layouts it is used in, by a scripted m
 and write under its path names and under the real paths. They ended as on the code before, one by one, and the note
 that was filed one directory too high was refused by the framework's hook. The one difference is the hint's words. 35
 more shell commands were answered by both codes in these two layouts. Every file the hint named before it names now,
-and in four it names the file where it named none, or another. 71 faults planted one at a time in the code that is
+and in four it names the file where it named none, or another. 74 faults planted one at a time in the code that is
 left, from the roots a flag or a settings file names to the words of the hint, each turned a test red.
 
 Not verified: a deployed server, and that framework's hooks on Windows.

@@ -137,7 +137,7 @@ async def test_a_file_typed_under_a_directory_kept_elsewhere_is_named_by_its_pat
     res = await BashTool().execute({"command": "ls shared/scripts"}, ctx)
     assert res.is_error
     scripts = (store / "scripts").as_posix()
-    assert res.fix is not None and f"a directory named 'scripts' does: {scripts} —" in res.fix
+    assert res.fix is not None and f"closest names: {scripts} — pick one" in res.fix
 
 
 async def test_a_name_kept_deeper_than_the_first_search_goes_is_said_to_exist(tmp_path) -> None:
@@ -147,12 +147,14 @@ async def test_a_name_kept_deeper_than_the_first_search_goes_is_said_to_exist(tm
     (deep / "deep-dir").mkdir(parents=True)
     (deep / "deep-note.md").write_text("hello\n", encoding="utf-8")
     ctx = ToolContext(workspace_root=tmp_path)
-    res = await BashTool().execute({"command": "cat shared/deep-note.md"}, ctx)
-    assert res.is_error
-    assert res.fix is not None and "a file named 'deep-note.md' does: a/b/c/d/e/" in res.fix
-    res = await BashTool().execute({"command": "ls shared/deep-dir"}, ctx)
-    assert res.is_error
-    assert res.fix is not None and "a directory named 'deep-dir' does: a/b/c/d/e/" in res.fix
+    for command, name in (
+        ("cat shared/deep-note.md", "deep-note.md"),
+        ("ls shared/deep-dir", "deep-dir"),
+    ):
+        res = await BashTool().execute({"command": command}, ctx)
+        assert res.is_error and res.fix is not None, command
+        lead = f"'shared/{name}' does not exist; closest names: a/b/c/d/e/{name} — pick one"
+        assert res.fix.startswith(lead), command
 
 
 async def test_the_rest_of_a_path_is_looked_up_under_a_directory_of_that_name(tmp_path) -> None:
@@ -169,10 +171,11 @@ async def test_the_rest_of_a_path_is_looked_up_under_a_directory_of_that_name(tm
     assert res.is_error and res.fix is not None
     assert "does: store/shared/a/b/c/d/e/note.md, docs/note.md —" in res.fix
     assert "use 'store/shared/a/b/c/d/e/note.md' exactly as written" in res.fix
+    assert "first missing part" not in res.fix  # that place is the answer, and needs no other
     res = await BashTool().execute({"command": "ls shared/a/b/c/d/e/pages"}, ctx)
     assert res.is_error and res.fix is not None
     assert "a directory named 'pages' does: store/shared/a/b/c/d/e/pages —" in res.fix
-    assert "first missing part" not in res.fix  # that place is the answer, and needs no other
+    assert "first missing part" not in res.fix
     # every directory of that name is asked, and not only as many as a hint lists
     last = tmp_path / "z" / "b" / "c" / "d" / "kept"
     for directory in (last, *(tmp_path / f"app{i}" / "kept" for i in range(4))):
@@ -208,12 +211,11 @@ async def test_what_is_at_the_end_of_the_path_leads_the_others_of_that_name(tmp_
     for command, lead in (
         ("cat app/tests/conftest.py", "does: third_party/pkg/tests/conftest.py, conftest.py —"),
         ("cat old/config/app.yaml", "does: vendor/pkg/config/app.yaml, settings/app.yaml —"),
-        ("ls old/pkg/config", "named 'config' does: vendor/pkg/config, etc/config —"),
+        ("ls old/pkg/config", "; closest names: vendor/pkg/config, etc/config —"),
         # a name that stands in the path twice is looked up at both places
         ("cat old/notes/new/notes/leaf.md", "does: store/notes/leaf.md, leaf.md —"),
-        # a directory that leads does not hide a file of that name
-        ("ls wrong/a/report", "does: out/a/report (a file has that name too: data/report) —"),
-        ("cat wrong/b/report", "a file named 'report' does: data/report —"),
+        # a file of that name still leads, whatever directory has the name too
+        ("cat wrong/a/report", "a file named 'report' does: data/report —"),
         ("touch report/new.md", "a directory named 'report' does exist: out/a/report —"),
     ):
         res = await BashTool().execute({"command": command}, ctx)
@@ -223,27 +225,65 @@ async def test_what_is_at_the_end_of_the_path_leads_the_others_of_that_name(tmp_
 
 async def test_a_directory_of_the_same_name_is_offered_and_no_more(tmp_path) -> None:
     """`rm -r tmp/old/build` in a workspace with a `web/build`: the name is all that the two have in
-    common, and a model that is told to use that path removes the wrong one. A directory is given
-    that way only where the first missing part is found, with all of the rest below it."""
+    common, and a model that is told to use that path removes the wrong one. It is one of the
+    closest names, and hides none of the others. A directory is given as the one meant only where
+    the first missing part is found, with all of the rest below it."""
     workspace = tmp_path / "ws"
-    for directory in ("web/build", "store/shared/a/pages", "deep/b/c/d/e/dist"):
+    for directory in ("web/build", "lib/a/draft", "deep/b/c/d/e/dist", "store/shared/a/pages"):
         (workspace / directory).mkdir(parents=True)
-    (workspace / "docs").mkdir()
-    (workspace / "docs" / "pages").write_text("x\n", encoding="utf-8")
+    for name in ("report", "run-job", "log", "pages"):
+        (workspace / "out" / name).mkdir(parents=True)
+    for name in (
+        "store/shared/report.sh",
+        "store/shared/run-jobs",
+        "deep/b/c/d/e/log",
+        "docs/pages",
+        "docs/a/pages",
+    ):
+        (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / name).write_text("x\n", encoding="utf-8")
     ctx = ToolContext(workspace_root=workspace)
     outside = (tmp_path / "elsewhere" / "app").as_posix()
-    offered, given = "if it is the one you meant.", "instead of guessing another."
-    for command, lead in (
-        ("rm -r tmp/old/build", f"does: web/build — use that path {offered}"),
-        (f'rm -r "{outside}/build"', f"does: web/build — use that path {offered}"),
-        ("rm -r tmp/old/dist", f"does: deep/b/c/d/e/dist — use that path {offered}"),
-        ("rm -r notes/a/pages", f"name too: docs/pages) — use that path {offered}"),
-        ("rm -r shared/a/pages", f"name too: docs/pages) — use that path {given}"),
+    for command, closest in (
+        ("rm -r tmp/old/build", "web/build"),
+        (f'rm -r "{outside}/build"', "web/build"),
+        ("rm -r tmp/old/dist", "deep/b/c/d/e/dist"),
+        # all of the rest is there, and another directory stands where the first missing part is
+        ("rm -r tmp/a/draft", "lib/a/draft"),
+        # what is like the name where the path leads comes before a directory that has the name
+        ("cat shared/run-job", "store/shared/run-jobs, out/run-job"),
+        ("cat shared/report", "out/report, store/shared/report.sh"),
+        ("cat shared/log", "out/log, deep/b/c/d/e/log"),
     ):
         res = await BashTool().execute({"command": command}, ctx)
         assert res.is_error and res.fix is not None, command
-        assert lead in res.fix, command
-        assert ("does: store/shared/a/pages" in res.fix) == command.endswith("/a/pages"), command
+        assert f"' does not exist; closest names: {closest} — pick one of those" in res.fix, command
+        assert "use that path" not in res.fix, command
+    res = await BashTool().execute({"command": "rm -r shared/a/pages"}, ctx)
+    assert res.is_error and res.fix is not None
+    files = "(a file has that name too: docs/a/pages, docs/pages)"
+    assert f"does: store/shared/a/pages, out/pages {files} — use that path instead" in res.fix
+
+
+async def test_a_directory_that_cannot_be_looked_into_breaks_no_answer(
+    tmp_path, monkeypatch
+) -> None:
+    """With the right to list a directory and not to enter it, its entries have names, and every
+    question about one of them is refused. The hint is given on an error, and never raises one."""
+    locked = tmp_path / "locked" / "build"
+    locked.mkdir(parents=True)
+    stat = os.stat
+
+    def refused(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if str(path) == str(locked):
+            raise PermissionError(13, "Permission denied", str(path))
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", refused)
+    ctx = ToolContext(workspace_root=tmp_path)
+    res = await BashTool().execute({"command": "rm -r tmp/old/build"}, ctx)
+    assert res.is_error
+    assert res.fix is not None and "; closest names: locked/build —" in res.fix
 
 
 async def test_a_wrong_name_is_answered_from_the_directory_kept_elsewhere(tmp_path) -> None:
@@ -314,7 +354,7 @@ async def test_where_the_missing_directory_is_stays_beside_every_other_lead(tmp_
     for command, lead, where in (
         ("touch shared/newrun.txt", "closest names: src/newrunner.py —", ".data/shared"),
         ("cat groups/foo/README.md", "a file named 'README.md' does: docs/README.md —", "x/groups"),
-        ("ls groups/docs", "a directory named 'docs' does: docs —", "x/groups"),
+        ("ls groups/docs", "closest names: docs —", "x/groups"),
     ):
         res = await BashTool().execute({"command": command}, ctx)
         assert res.is_error and res.fix is not None, command
@@ -361,10 +401,11 @@ async def test_a_directory_that_has_another_name_is_found_by_the_parts_after_it(
     ctx = ToolContext(workspace_root=tmp_path)
     for command, lead, first in (
         ("cat shared/notes/a/b/c/d/leaf.md", "file named 'leaf.md' does: store/notes/a/b/", False),
-        ("ls shared/notes/a/b", "a directory named 'b' does: store/notes/a/b —", False),
+        ("ls shared/notes/a/b", "closest names: store/notes/a/b —", False),
         ("touch shared/notes/a/b/new/x.md", "named 'notes' does exist: store/notes —", False),
+        ("touch /no-such-place/notes/a/x/y", "named 'notes' does exist: store/notes —", False),
         # one part on either side: the first missing one is looked up, beside any other lead
-        ("cat shared/leaf.md", "a file named 'leaf.md' does: store/notes/a/b/c/d/leaf.md —", True),
+        ("cat shared/leaf.md", "; closest names: store/notes/a/b/c/d/leaf.md —", True),
         ("cat shared/scripts/record-lesons.sh", "names: store/scripts/record-lessons.sh —", True),
         ("touch shared/notes/x.md", "'shared' is the first missing part of that path", True),
     ):
@@ -372,6 +413,7 @@ async def test_a_directory_that_has_another_name_is_found_by_the_parts_after_it(
         assert res.is_error and res.fix is not None, command
         assert lead in res.fix, command
         assert ("named 'shared' does exist: src/shared —" in res.fix) == first, command
+        assert "//" not in res.fix, command
 
 
 async def test_a_workspace_root_answers_to_its_own_name(tmp_path) -> None:

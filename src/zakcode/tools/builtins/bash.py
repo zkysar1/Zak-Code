@@ -753,76 +753,65 @@ def _enoent_fix(output: str, root: Path, extra_roots: list[Path]) -> str | None:
     # 2026-08-29: touch/grep/ls on an invented prefix of this shape, four times in one hour,
     # none of them a name the file search could lead on — the file was about to be created).
     # The parts after it say which directory of that name is meant, and find one that goes by
-    # another name. What has the whole rest of the path is the lead. Without it a same-named FILE
-    # elsewhere is the more specific one and keeps the first word; the prefix diagnosis rides
-    # beside it, and stands alone only when there is no file lead.
+    # another name. Where that component is found with all of the rest below it, that is the lead.
+    # Without it a same-named FILE elsewhere is the more specific one and keeps the first word, and
+    # everything else is one of the closest names. The prefix diagnosis rides beside these two, and
+    # stands alone only when there is neither.
     prefix_note = ""
-    nameless: list[tuple[Path, str]] = []  # the path below a directory that lacks only the name
-    namesakes: list[tuple[Path, str]] = []  # the directories that have the name and no more of it
+    # Each place it can mean: which of its parts is found first, and how many at the end are not.
+    ends: dict[tuple[Path, str], tuple[int, int]] = {}
     missing = _first_missing_component(path, roots)
     if missing is not None:
         anchor, parts = missing
         kept = _kept_elsewhere(parts, roots)
-        # One place answers to each of its directories' names, and is one lead: the longest match.
-        ends: dict[tuple[Path, str], tuple[int, int]] = {}
         for at, upto, r, rel in kept:
-            ends.setdefault((r, PurePosixPath(rel, *parts[at + 1 :]).as_posix()), (at, upto))
-        last = len(parts) - 1
-        namesakes = [end for end, (at, _) in ends.items() if at == last]
-        exact = [end for end, (at, upto) in ends.items() if at < last < upto]
-        if exact:
-            # The very path meant, at any depth below that directory, where the search by the last
-            # name can end before it. What has only the name comes after it.
-            files = [(r, rel) for r, rel in exact if (r / rel).is_file()]
-            if files:
-                found = list(dict.fromkeys([*files, *found]))
-                return _wrong_prefix_hint(path, name, found, roots)
-            sure = ends[exact[0]][0] == 0
-            return _same_named_directory_hint(
-                path, name, [*exact, *namesakes], roots, sure=sure, files=found
-            )
-        if not Path(guess).is_absolute():
-            nameless = [end for end, (_, upto) in ends.items() if upto == last]
+            # One place answers to each of its directories' names. The longest match is the lead.
+            end = (r, PurePosixPath(rel, *parts[at + 1 :]).as_posix())
+            ends.setdefault(end, (at, len(parts) - upto))
+        whole = [end for end, (_, left) in ends.items() if left == 0]
+        files = [(r, rel) for r, rel in whole if os.path.isfile(r / rel)]
+        dirs = [end for end in whole if end not in files]
+        # These can lie deeper than the search by the last name goes.
+        found = list(dict.fromkeys([*files, *found]))
+        if dirs and ends[dirs[0]][0] == 0:
+            return _same_named_directory_hint(path, name, dirs, roots, files=found)
+        if files:
+            return _wrong_prefix_hint(path, name, found, roots)
         # The first missing part is looked up by its name alone, as it always was. A later one,
         # such as `scripts`, is in every workspace: that takes two parts in a row.
         at, upto = kept[0][:2] if kept else (-1, 0)
         if at == 0 or upto - at > 1:
             dir_hits = [(r, rel) for a, u, r, rel in kept if (a, u) == (at, upto)]
-            anchor_rel = _guess_relative(str(anchor), roots)
-            missing_txt = f"{anchor_rel}/{parts[0]}" if anchor_rel not in ("", ".") else parts[0]
+            first = PurePosixPath(_guess_relative(str(anchor), roots), parts[0]).as_posix()
             prefix_note = (
-                f"'{missing_txt}' is the first missing part of that path, but a directory "
+                f"'{first}' is the first missing part of that path, but a directory "
                 f"named '{parts[at]}' does exist: {', '.join(_as_typed(dir_hits[:3], roots))} — "
                 "rebuild the path from there instead of guessing another prefix"
             )
     hint: str | None = None
     if found:
         hint = _wrong_prefix_hint(path, name, found, roots)
-    elif namesakes:
-        hint = _same_named_directory_hint(path, name, namesakes, roots, sure=False)
     else:
+        # What has more of the path comes first: a directory of that name, or a name like it where
+        # only the name is not there. A few names in common are no proof that it is the one meant
+        # (`rm -r tmp/old/build` beside a `web/build`): each is offered, and no more.
+        nearest: list[tuple[Path, str]] = []
+        for (r, rel), (_, left) in ends.items():
+            if left == 0:
+                nearest.append((r, rel))
+            elif left == 1 and not Path(guess).is_absolute():
+                there = (r / rel).parent
+                for s in (*_reordered_siblings(there, name), *_near_siblings(there, name)):
+                    nearest.append((r, PurePosixPath(rel).with_name(s).as_posix()))
         by_name, _ = suggest(path, roots[0], roots[1:], soft=True)
-        # This search goes deeper than the walk above, so it can hold the very name asked for.
-        same = [(roots[0], p) for p in by_name if Path(p).name == name]
-        files = [(r, p) for r, p in same if (r / p).is_file()]
-        # What is like the name where the rest of the path leads, before what is like it anywhere.
-        # A few names in common are no proof that it is the one meant: it is offered, and no more.
-        alike = [
-            (r, PurePosixPath(rel).with_name(s).as_posix())
-            for r, rel in nameless
-            for siblings in (_reordered_siblings, _near_siblings)
-            for s in siblings((r / rel).parent, name)
-        ]
-        closest = list(dict.fromkeys([*_as_typed(alike, roots), *by_name]))
-        if files:
-            hint = _wrong_prefix_hint(path, name, files, roots)
-        elif same:
-            hint = _same_named_directory_hint(path, name, same, roots, sure=False)
-        elif closest:
+        closest = list(dict.fromkeys([*_as_typed(nearest, roots), *by_name]))
+        if closest:
+            # The very name can be among them: a directory, or a file deeper than the walk above.
+            known = any(Path(p).name == name for p in closest)
+            nothing = "" if known else f" and nothing in the workspace is named '{name}'"
             hint = (
-                f"'{path}' does not exist and nothing in the workspace is named '{name}'; "
-                f"closest names: {', '.join(closest[:5])} — pick one of those or `ls` the "
-                "directory before inventing a third."
+                f"'{path}' does not exist{nothing}; closest names: {', '.join(closest[:5])} — "
+                "pick one of those or `ls` the directory before inventing a third."
             )
     if hint:
         return f"{hint} ({prefix_note}.)" if prefix_note else hint
@@ -877,17 +866,15 @@ def _same_named_directory_hint(
     found: list[tuple[Path, str]],
     roots: list[Path],
     *,
-    sure: bool = True,
     files: list[tuple[Path, str]] | None = None,
 ) -> str:
-    """The hint for a missing path whose last name a directory elsewhere has. Not ``sure``: it is
-    offered, and no more, because after `rm -r tmp/old/build` a model that takes `web/build` for
-    the one meant removes the wrong one. ``files``: those of the same name, after it."""
+    """The hint for a missing path whose last name a directory elsewhere has. ``files``: those of
+    the same name, after it."""
     also = f" (a file has that name too: {', '.join(_as_typed(files[:3], roots))})" if files else ""
     return (
         f"'{path}' does not exist, but a directory named '{name}' does: "
-        f"{', '.join(_as_typed(found[:3], roots))}{also} — use that path "
-        + ("instead of guessing another." if sure else "if it is the one you meant.")
+        f"{', '.join(_as_typed(found[:3], roots))}{also} — use that path instead of "
+        "guessing another."
     )
 
 
