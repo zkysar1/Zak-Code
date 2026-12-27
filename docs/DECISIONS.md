@@ -30755,8 +30755,10 @@ Decision.
    pool (ADR-0323) may keep its keys under any names. Servers to run oneself (Ollama, hosted vLLM, LM Studio and the
    like) need none, because litellm never sends them another vendor's key.
 3. A workspace's `.env` does not set what every call passes through (proxies, certificates), what says where the
-   user's own files or a cloud's login lie (`ZAKCODE_HOME`, `ZAKCODE_ANTHROPIC_POOL_REGISTRY`, `AWS_CONFIG_FILE` and
-   the like), or the address of a vendor whose login is always a file (Vertex AI, GitHub Copilot, ChatGPT).
+   user's own files or a saved login lie (`ZAKCODE_HOME`, `ZAKCODE_ANTHROPIC_POOL_REGISTRY`, `AWS_CONFIG_FILE`,
+   `HF_HOME` and the like), where a login is fetched (`AWS_STS_ENDPOINT`, `AWS_ENDPOINT_URL` in all its forms), or
+   the address of a vendor whose login is always a file (Vertex AI, GitHub Copilot, ChatGPT). A key counts for the
+   address that it is sent to: `HUGGINGFACE_API_KEY` for `HUGGINGFACE_API_BASE`, not for `HF_ENDPOINT`.
 4. What the file takes from outside itself by `${NAME}` is not the workspace's. A key filled that way is a key from
    outside. An address or a header filled that way is left out, and so is any other line that takes in a variable
    whose name says it is private. For addresses and keys the file's own lines fill a reference before the
@@ -30801,7 +30803,7 @@ What was considered and not done.
 
 The proof. `tests/test_folder_addresses.py`: the setups that keep working, every part of the decision, and a search
 of the installed litellm that turns red when an update reads an address or a key under a name the tables lack. Each of
-97 single faults planted in the change turned a test of that file red. The pairs were measured, not read: with litellm
+108 single faults planted in the change turned a test of that file red. The pairs were measured, not read: with litellm
 1.86.2 and every request caught before it left, 117 pairs of an address and a key belong together, and the rule knows
 each.
 

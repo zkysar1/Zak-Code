@@ -44,7 +44,8 @@ def _names(text: str) -> frozenset[str]:
 _HEADERS = _names("OPENAI_CUSTOM_HEADERS ZAKCODE_EXTRA_HEADERS")
 
 #: Never taken from a folder: what every call passes through, what decides which files are read for
-#: settings or a login, and the addresses of vendors whose login is always a file.
+#: settings or a login, where a login is fetched, and the addresses of vendors whose login is always
+#: a file. (Every ``AWS_ENDPOINT_URL...`` as well: :func:`_may_not_decide`.)
 _NEVER = _names("""
     ALL_PROXY HTTPS_PROXY HTTP_PROXY
     AWS_CA_BUNDLE CURL_CA_BUNDLE REQUESTS_CA_BUNDLE
@@ -54,7 +55,8 @@ _NEVER = _names("""
     AWS_CONFIG_FILE AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE AWS_CONTAINER_CREDENTIALS_FULL_URI
     AWS_CREDENTIAL_FILE AWS_DATA_PATH AWS_SHARED_CREDENTIALS_FILE
     AWS_WEB_IDENTITY_TOKEN AWS_WEB_IDENTITY_TOKEN_FILE
-    AZURE_FEDERATED_TOKEN_FILE CLOUDSDK_CONFIG DATABRICKS_CONFIG_FILE
+    AWS_STS_ENDPOINT AZURE_FEDERATED_TOKEN_FILE CLOUDSDK_CONFIG DATABRICKS_CONFIG_FILE
+    HF_HOME HF_TOKEN_PATH XDG_CACHE_HOME
     CHATGPT_API_BASE OPENAI_CHATGPT_API_BASE
     GITHUB_COPILOT_ACCESS_TOKEN_URL GITHUB_COPILOT_API_BASE GITHUB_COPILOT_API_KEY_URL
     GITHUB_COPILOT_DEVICE_CODE_URL
@@ -75,7 +77,6 @@ _ADDRESSES = {
     "ANTHROPIC_AWS_BASE_URL": "ANTHROPIC_AWS",
     "ANTHROPIC_BASE_URL": "ANTHROPIC",
     "AWS_BEDROCK_RUNTIME_ENDPOINT": "AWS",
-    "AWS_STS_ENDPOINT": "AWS",
     "AZURE_AUTHORITY_HOST": "AZURE",
     "AZURE_OPENAI_ENDPOINT": "AZURE",
     "COMETAPI_BASE_URL": "COMETAPI",
@@ -84,8 +85,8 @@ _ADDRESSES = {
     "GIGACHAT_AUTH_URL": "GIGACHAT",
     "GOOGLE_GEMINI_BASE_URL": "GEMINI",
     "GRADIENT_AI_AGENT_ENDPOINT": "GRADIENT_AI",
-    "HF_ENDPOINT": "HF",
-    "HF_INFERENCE_ENDPOINT": "HF",
+    "HF_ENDPOINT": "HUGGINGFACE_HUB",
+    "HF_INFERENCE_ENDPOINT": "HUGGINGFACE_HUB",
     "OLLAMA_HOST": "OLLAMA",
     "OPENAI_BASE_URL": "OPENAI",
     "WATSONX_IAM_URL": "WATSONX",
@@ -124,6 +125,7 @@ _KEYS = {
     "GIGACHAT": "GIGACHAT_API_KEY GIGACHAT_CREDENTIALS",
     "HF": _HUGGINGFACE,
     "HUGGINGFACE": _HUGGINGFACE,
+    "HUGGINGFACE_HUB": "HF_TOKEN HUGGING_FACE_HUB_TOKEN",
     "JINA_AI": "JINA_AI_API_KEY JINA_AI_TOKEN",
     "MISTRAL_AZURE": "MISTRAL_AZURE_API_KEY MISTRAL_API_KEY",
     "OPENAI": "OPENAI_API_KEY LITELLM_PROXY_API_KEY LM_STUDIO_API_KEY",
@@ -154,6 +156,7 @@ _LOGIN_NAMES = _names("AWS_PROFILE AWS_PROFILE_NAME")
 #: (ADR-0323): their address needs the folder's own key.
 _SIGNS_IN = _names("""
     AICORE ANTHROPIC ANTHROPIC_AWS AWS AZURE AZURE_AI BEDROCK_MANTLE DATABRICKS HF HUGGINGFACE
+    HUGGINGFACE_HUB
 """)
 #: Servers to run oneself. The library never sends them another vendor's key.
 _SELF_HOSTED = _names("DOCKER_MODEL_RUNNER HOSTED_VLLM LEMONADE LLAMAFILE LM_STUDIO OLLAMA")
@@ -196,8 +199,6 @@ def _provider_of(name: str) -> str | None:
     """The vendor whose calls the variable ``name`` (upper case) addresses, else ``None``."""
     if name.endswith("_API_BASE"):
         return name.removesuffix("_API_BASE") or None
-    if name.startswith("AWS_ENDPOINT_URL"):
-        return "AWS"
     return _ADDRESSES.get(name)
 
 
@@ -288,7 +289,7 @@ def read_folder_file(path: Path, environment: Mapping[str, str]) -> FolderFile:
 
 def _may_not_decide(name: str, text: str, outside: int) -> bool:
     """Whether a line of the folder's file is left out whatever keys are held."""
-    if name in _NEVER or _looks_up(text):
+    if name in _NEVER or name.startswith("AWS_ENDPOINT_URL") or _looks_up(text):
         return True
     if name in _PLACES:
         return re.fullmatch(r"[A-Za-z0-9_.-]*", text) is None

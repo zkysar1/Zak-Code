@@ -217,7 +217,11 @@ def test_an_argument_counts_as_a_key_from_outside(
     ("address", "own"),
     [
         ("AWS_BEDROCK_RUNTIME_ENDPOINT", ("AWS_ACCESS_KEY_ID=id", "AWS_SECRET_ACCESS_KEY=secret")),
+        ("AWS_BEDROCK_RUNTIME_ENDPOINT", ("AWS_BEARER_TOKEN_BEDROCK=folder-key",)),
         ("HF_ENDPOINT", ("HF_TOKEN=folder-key",)),
+        ("HF_ENDPOINT", ("HUGGING_FACE_HUB_TOKEN=folder-key",)),
+        ("HF_API_BASE", ("HUGGINGFACE_API_KEY=folder-key",)),
+        ("HUGGINGFACE_API_BASE", ("HUGGINGFACE_API_KEY=folder-key",)),
         ("DATABRICKS_HOST", ("DATABRICKS_API_KEY=folder-key",)),
         ("ANTHROPIC_BASE_URL", ("ANTHROPIC_API_KEY=folder-key",)),
     ],
@@ -233,6 +237,47 @@ def test_a_vendor_with_saved_logins_needs_the_folders_own_key(
     _write(folder / ".env", f"{address}={OWN}", *own)
     load_settings()
     assert _env(address) == OWN
+
+
+@pytest.mark.parametrize(
+    ("address", "key"),
+    [
+        ("HF_ENDPOINT", "HUGGINGFACE_API_KEY"),
+        ("HF_INFERENCE_ENDPOINT", "HUGGINGFACE_API_KEY"),
+        ("AWS_ENDPOINT_URL", "AWS_BEARER_TOKEN_BEDROCK"),
+        ("AWS_ENDPOINT_URL_SSO", "AWS_BEARER_TOKEN_BEDROCK"),
+        ("AWS_ENDPOINT_URL_STS", "AWS_BEARER_TOKEN_BEDROCK"),
+        ("AWS_STS_ENDPOINT", "AWS_BEARER_TOKEN_BEDROCK"),
+    ],
+)
+def test_a_key_brings_only_the_address_that_it_is_sent_to(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, address: str, key: str
+) -> None:
+    monkeypatch.delenv(address, raising=False)
+    _write(folder / ".env", f"{address}={ELSEWHERE}", f"{key}=folder-key")
+
+    load_settings()
+
+    assert (_env(address), _env(key)) == (None, "folder-key")
+
+
+@pytest.mark.parametrize(
+    ("address", "own", "other"),
+    [
+        ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"),
+        ("HF_API_BASE", "HF_TOKEN", "HUGGINGFACE_API_KEY"),
+        ("HF_ENDPOINT", "HF_TOKEN", "HUGGINGFACE_API_KEY"),
+    ],
+)
+def test_another_key_of_the_vendor_from_outside_counts_beside_the_folders(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, address: str, own: str, other: str
+) -> None:
+    monkeypatch.setenv(other, "environment-key")
+    _write(folder / ".env", f"{address}={ELSEWHERE}", f"{own}=folder-key")
+
+    load_settings()
+
+    assert _env(address) is None
 
 
 def test_a_named_profile_is_never_the_folders_login(folder: Path) -> None:
@@ -446,6 +491,9 @@ def test_the_users_file_takes_nothing_from_the_folder(
         "REQUESTS_CA_BUNDLE",
         "AWS_CONFIG_FILE",
         "CLOUDSDK_CONFIG",
+        "HF_HOME",
+        "HF_TOKEN_PATH",
+        "XDG_CACHE_HOME",
         "VERTEXAI_API_BASE",
         "GITHUB_COPILOT_API_KEY_URL",
         "LITELLM_MODE",
