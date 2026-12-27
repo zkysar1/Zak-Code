@@ -191,26 +191,59 @@ async def test_the_rest_of_a_path_is_looked_up_under_a_directory_of_that_name(tm
 async def test_what_is_at_the_end_of_the_path_leads_the_others_of_that_name(tmp_path) -> None:
     """The last directory and the name are right, and what stands before them is not. That one is
     the likelier one, and no more than that: the others of its name are still listed."""
-    for name in ("conftest.py", "third_party/pkg/tests/conftest.py", "settings/app.yaml"):
+    for directory in ("etc/config", "vendor/pkg/config", "out/a/report"):
+        (tmp_path / directory).mkdir(parents=True)
+    for name in (
+        "conftest.py",
+        "third_party/pkg/tests/conftest.py",
+        "settings/app.yaml",
+        "vendor/pkg/config/app.yaml",
+        "data/report",
+        "leaf.md",
+        "store/notes/leaf.md",
+    ):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text("x\n", encoding="utf-8")
-    for directory in ("etc/config", "vendor/pkg/config", "data", "out/a/report"):
-        (tmp_path / directory).mkdir(parents=True)
-    (tmp_path / "vendor" / "pkg" / "config" / "app.yaml").write_text("x\n", encoding="utf-8")
-    (tmp_path / "data" / "report").write_text("x\n", encoding="utf-8")
     ctx = ToolContext(workspace_root=tmp_path)
     for command, lead in (
         ("cat app/tests/conftest.py", "does: third_party/pkg/tests/conftest.py, conftest.py —"),
         ("cat old/config/app.yaml", "does: vendor/pkg/config/app.yaml, settings/app.yaml —"),
         ("ls old/pkg/config", "named 'config' does: vendor/pkg/config, etc/config —"),
-        # a directory of that name there does not hide a file of that name
-        ("cat wrong/a/report", "a file named 'report' does: data/report —"),
-        ("cat wrong/a/report", "a directory named 'a' does exist: out/a —"),
+        # a name that stands in the path twice is looked up at both places
+        ("cat old/notes/new/notes/leaf.md", "does: store/notes/leaf.md, leaf.md —"),
+        # a directory that leads does not hide a file of that name
+        ("ls wrong/a/report", "does: out/a/report (a file has that name too: data/report) —"),
+        ("cat wrong/b/report", "a file named 'report' does: data/report —"),
         ("touch report/new.md", "a directory named 'report' does exist: out/a/report —"),
     ):
         res = await BashTool().execute({"command": command}, ctx)
         assert res.is_error and res.fix is not None, command
         assert lead in res.fix, command
+
+
+async def test_a_directory_of_the_same_name_is_offered_and_no_more(tmp_path) -> None:
+    """`rm -r tmp/old/build` in a workspace with a `web/build`: the name is all that the two have in
+    common, and a model that is told to use that path removes the wrong one. A directory is given
+    that way only where the first missing part is found, with all of the rest below it."""
+    workspace = tmp_path / "ws"
+    for directory in ("web/build", "store/shared/a/pages", "deep/b/c/d/e/dist"):
+        (workspace / directory).mkdir(parents=True)
+    (workspace / "docs").mkdir()
+    (workspace / "docs" / "pages").write_text("x\n", encoding="utf-8")
+    ctx = ToolContext(workspace_root=workspace)
+    outside = (tmp_path / "elsewhere" / "app").as_posix()
+    offered, given = "if it is the one you meant.", "instead of guessing another."
+    for command, lead in (
+        ("rm -r tmp/old/build", f"does: web/build — use that path {offered}"),
+        (f'rm -r "{outside}/build"', f"does: web/build — use that path {offered}"),
+        ("rm -r tmp/old/dist", f"does: deep/b/c/d/e/dist — use that path {offered}"),
+        ("rm -r notes/a/pages", f"name too: docs/pages) — use that path {offered}"),
+        ("rm -r shared/a/pages", f"name too: docs/pages) — use that path {given}"),
+    ):
+        res = await BashTool().execute({"command": command}, ctx)
+        assert res.is_error and res.fix is not None, command
+        assert lead in res.fix, command
+        assert ("does: store/shared/a/pages" in res.fix) == command.endswith("/a/pages"), command
 
 
 async def test_a_wrong_name_is_answered_from_the_directory_kept_elsewhere(tmp_path) -> None:
@@ -240,8 +273,8 @@ async def test_a_wrong_name_is_answered_from_the_directory_kept_elsewhere(tmp_pa
 
 async def test_one_directory_name_in_common_is_no_proof(tmp_path) -> None:
     """`bash deploy/scripts/push-release.sh` in a workspace with another `scripts` somewhere, and a
-    script of the same words in it. A lead that said "use that exactly as written" had a different
-    script run: a similar name is offered as the closest one, and the reader looks for itself."""
+    script of the same words in it. A model that is told "use that exactly as written" runs another
+    script. So a similar name is offered as the closest one, and the reader looks for itself."""
     workspace = tmp_path / "ws"
     for name in (
         "test/fixtures/scripts/db-reset.sh",
