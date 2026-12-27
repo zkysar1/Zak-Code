@@ -527,7 +527,13 @@ to action. Focus rings are `--focus` gold, as everywhere in the family.
   screen is not the active one, that chat (ADR-0345).
 - **Empty state** — centered `✦` + name (`--font-display`, 30px) + `{model} · session
   {id8}` + hint, plus three sample-prompt pills that prefill the composer (never send);
-  removed on first append.
+  removed on first append. Where the workspace offers first lines of its own
+  (`conversationStarters`, ADR-0473), a panel stands in place of the hint and the pills:
+  `--surface`, a 3px `--brand` edge on the left, at most 34rem wide. It holds the title (17px,
+  weight 600), the paragraphs, a filled `--brand` button per line, which does send, and in 12px
+  `--muted` what a button does. The terminal prints the same under its welcome box and after
+  `/clear`: the title in `warn`, each line to type in bold with its label dim beside it, and the
+  paragraphs dim.
 - **User line** — gutter `›` and text in `--user` (orange, weight 700 / 600, ADR-0186); no bubble — the
   bright short line *is* the turn separator. As in the terminal, the first line ends with the
   grey wall-clock stamp `(HH:MM)` of the frame's `at`, and a message past six lines folds to a

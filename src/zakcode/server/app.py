@@ -31,7 +31,7 @@ Endpoints (see ``docs/ARCHITECTURE.md`` — Server API surface):
 * ``POST /interrupt``         — stop one chat's turn, or ask through the ``.interrupt`` file
 * ``GET  /watch/{id}``        — read-only SSE tail of a session (``POST …/marker``: a notice on it)
 * ``POST /say``, ``/nudge``, ``/observe`` — queue a message, a suggestion, a perception frame
-* ``GET  /workspace/summary``, ``/workspace/agents``, ``/sidecar/health`` — workspace state
+* ``GET  /workspace/summary``, ``/workspace/starters``, ``/sidecar/health`` — workspace state
 * ``GET  /knowledge/*``       — the workspace's projected knowledge bundle
 * ``POST /run/stop``, ``/budget``   — end the run gracefully; set its spend limit
 * ``GET  /schema/events``     — the event JSON Schema (``GET /`` is the bundled web page)
@@ -70,7 +70,7 @@ import re
 import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
@@ -100,6 +100,7 @@ from zakcode.artifacts import (
 from zakcode.background import BackgroundTasks
 from zakcode.build_info import install_changed
 from zakcode.config import Settings, load_settings
+from zakcode.conversation_starters import conversation_starters
 from zakcode.events import AgentEvent
 from zakcode.hooks import HookEvent, HookManager, LifecyclePayload
 from zakcode.hooks.settings_loader import SettingsHooks
@@ -141,7 +142,6 @@ from zakcode.server.wire import (
     events_schema,
 )
 from zakcode.session.atomic_write import write_text_atomic
-from zakcode.session.framework_agents import start_line, startable_agents
 from zakcode.session.observation_inbox import (
     EARLIER_UNREAD_SLICE,
     KIND_URGENT,
@@ -2575,20 +2575,16 @@ def create_app(
             "session_id": _current_session_id(),
         }
 
-    @app.get("/workspace/agents")
-    def workspace_agents() -> dict[str, Any]:
-        """The framework agents a new chat can start, each with its start line (ADR-0351).
+    @app.get("/workspace/starters")
+    def workspace_starters() -> dict[str, Any]:
+        """What the workspace offers a chat with nothing in it (ADR-0473).
 
-        The page offers them on a chat with nothing in it and sends the line a button names.
-        ``[]`` when the workspace runs no framework or has no agent yet. Read on every ask, so
-        an agent made in one chat is offered in the next.
+        A title, its paragraphs, and the first lines on offer, each with a label. The page shows
+        them and sends the line a button names. ``starters`` is empty when there is nothing to
+        offer. Read on every ask, so a line declared in one chat is offered in the next.
         """
-        return {
-            "agents": [
-                {"name": name, "start": start_line(name)}
-                for name in startable_agents(_workspace_root)
-            ]
-        }
+        offer = conversation_starters(_workspace_root)
+        return {"title": "", "text": [], "starters": []} if offer is None else asdict(offer)
 
     @app.get("/sidecar/health")
     def sidecar_health() -> dict[str, Any]:
