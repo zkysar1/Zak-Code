@@ -20,18 +20,19 @@ one ``*`` in it, and holds ``{name}`` where the name goes that the ``*`` stands 
     {"each": "reviewers/*.md", "label": "Review as {name}", "prompt": "/review-as {name}"}
 
 It is offered once for every name on the disk, in the order of the names, so a file added or taken
-away changes the offer and nobody edits the settings. A name that is not one plain word (letters,
-digits, ``.``, ``_`` and ``-``) is left out: it goes into a line that is sent, so it must not change
-what the line says.
+away changes the offer and nobody edits the settings. A path that ends in ``/`` names directories
+only. A name that is not one plain word (letters, digits, ``.``, ``_`` and ``-``) is left out: it
+goes into a line that is sent, so it must not change what the line says.
 
 The files are the hook loader's, in its order, and the last one that declares the key decides
 alone. ``null`` declares nothing, as an absent key does, and an empty list offers nothing. The key
 is Zak Code's own, so its place is ``.zakcode/settings.json``, which Claude Code never reads.
 
 Read from the disk on every ask: what a workspace offers can change while a server runs, and three
-small files cost nothing beside opening a chat. Nothing here raises: an offer is a help, never a
-reason for a chat to fail. A file that does not parse is skipped without a word, because the hook
-loader already reports it; a value of the wrong shape is skipped and named in a warning.
+small files cost nothing beside opening a chat. Nothing here raises, and every text it hands out can
+be encoded: an offer is a help, never a reason for a chat to fail. A file that does not parse is
+skipped without a word, because the hook loader already reports it; a value of the wrong shape is
+skipped and named in a warning.
 """
 
 from __future__ import annotations
@@ -53,6 +54,10 @@ _PARAGRAPH_BREAK = re.compile(r"\n\s*\n")
 
 #: A name that can stand in a line as it is: one word, with no markup in it.
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+#: What is taken out of every text, tab and line end aside: a control character, which a terminal
+#: obeys and does not print, and half a surrogate pair, which cannot be encoded.
+_NOT_SHOWN = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
 @dataclass(frozen=True)
@@ -108,16 +113,14 @@ def _declared(workspace_root: Path) -> tuple[ConversationStarters | None, list[s
         words = {"title": "", "text": ""}
         for name in words:
             given = value.get(name)
-            if isinstance(given, str):
-                words[name] = given.strip()
-            elif given is not None:
+            words[name] = _shown(given)
+            if not isinstance(given, str | None):
                 complaints.append(f"{where}.{name}: not text; left out")
         starters: list[Starter] = []
         for index, entry in enumerate(entries):
             here = f"{where}.starters[{index}]"
             entry = entry if isinstance(entry, dict) else {}
-            parts = (entry.get("label"), entry.get("prompt"))
-            label, prompt = (p.strip() if isinstance(p, str) else "" for p in parts)
+            label, prompt = _shown(entry.get("label")), _shown(entry.get("prompt"))
             if not (label and prompt):
                 complaints.append(f"{here}: needs a label and a prompt; skipped")
             elif entry.get("each") is None:
@@ -139,19 +142,35 @@ def _declared(workspace_root: Path) -> tuple[ConversationStarters | None, list[s
     return offer, complaints
 
 
+def _shown(value: object) -> str:
+    """``value`` without what no screen can show; empty when it is not text."""
+    return _NOT_SHOWN.sub("", value).strip() if isinstance(value, str) else ""
+
+
 def _names(workspace_root: Path, each: object) -> list[str] | None:
     """What the ``*`` of ``each`` stands for in every path that is there, sorted.
 
-    ``None`` when ``each`` is not a path in the workspace with one ``*``.
+    ``None`` when ``each`` is not a path in the workspace with one ``*`` and no other wildcard. A
+    backslash is refused with them: on Windows it leads out of the workspace past the ``..`` check.
     """
-    path = PurePosixPath(each) if isinstance(each, str) else PurePosixPath()
+    each = each if isinstance(each, str) else ""
+    path = PurePosixPath(each)
     pattern = path.as_posix()  # as pathlib spells what it finds: no "./" and no "//"
-    if pattern.count("*") != 1 or path.is_absolute() or ".." in path.parts or "[" in pattern:
+    if (
+        pattern.count("*") != 1
+        or path.is_absolute()
+        or ".." in path.parts
+        or any(c in pattern for c in "[?\\")
+    ):
         return None
     before, after = pattern.split("*")
     try:
-        found = [p.relative_to(workspace_root).as_posix() for p in workspace_root.glob(pattern)]
-    except (OSError, ValueError, NotImplementedError):
+        found = [
+            p.relative_to(workspace_root).as_posix()
+            for p in workspace_root.glob(pattern)
+            if not each.endswith("/") or p.is_dir()
+        ]
+    except (OSError, ValueError, NotImplementedError, RecursionError):  # the last: a deep path
         return []
     names = (p[len(before) : len(p) - len(after)] for p in found)
     return sorted(name for name in names if _NAME.fullmatch(name))

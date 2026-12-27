@@ -383,8 +383,8 @@
     }
     .pill:hover { color: var(--fg); border-color: var(--brand); }
     /* The workspace's own first lines (ADR-0473) take the place of the page's line and its
-       suggestions while they show: each of those invites another first message. */
-    #empty.offering .h, #empty.offering .pills { display: none; }
+       suggestions, which follow them, while they show: each of those invites another first message. */
+    #empty .offer:not([hidden]) ~ .h, #empty .offer:not([hidden]) ~ .pills { display: none; }
     #empty .offer {
       max-width: 34rem; margin: 1.25rem auto 0; padding: .9rem 1.1rem; text-align: left;
       background: var(--surface); border: 1px solid var(--line-strong);
@@ -542,8 +542,6 @@
         <div class="spark" aria-hidden="true">✦</div>
         <div class="t">__ZAKCODE_BRAND_NAME__</div>
         <div class="m" id="empty-meta"></div>
-        <div class="h">__ZAKCODE_BRAND_LINE__</div>
-        <div class="pills">__ZAKCODE_BRAND_SUGGESTIONS__</div>
         <div class="offer" id="starters" hidden>
           <div class="offer-t" id="starters-title"></div>
           <div id="starters-text"></div>
@@ -551,6 +549,8 @@
           <p class="offer-how">A button sends its line as this chat's first message, such as
             <code id="starter-line"></code>. You can type it instead.</p>
         </div>
+        <div class="h">__ZAKCODE_BRAND_LINE__</div>
+        <div class="pills">__ZAKCODE_BRAND_SUGGESTIONS__</div>
       </div>
     </div>
   </main>
@@ -1864,7 +1864,6 @@
     const offering = offer.starters.length > 0;
     starterLine.textContent = offering ? offer.starters[0].prompt : "";
     startersPanel.hidden = !offering;
-    emptyState.classList.toggle("offering", offering);
   }
 
   // ── session bootstrap + socket ──

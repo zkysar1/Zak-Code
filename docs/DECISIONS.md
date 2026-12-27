@@ -30615,15 +30615,20 @@ Decision.
 2. A line that is offered for each of several files is declared once, with `each`: a path in the workspace with
    one `*` in it. The line is offered for every name the `*` stands for, with the name in place of `{name}`. So
    the offer of ADR-0351 is one entry in a settings file, and it follows the folders without anybody editing it.
-   A name that is not one plain word is left out, because it goes into a line that is sent.
+   A path that ends in `/` names directories only. A name that is not one plain word is left out, because it goes
+   into a line that is sent.
 3. `GET /workspace/starters` hands the offer out, in place of `GET /workspace/agents`, which nothing but the page
    asked. The page shows the title, the paragraphs and one button per line, in place of its own line and
    suggestions, and a button sends its line as the chat's first message. The terminal prints the same under its
    welcome box and after `/clear`, with a line to type where the page has a button. A resumed chat gets none.
 4. The files are read on every ask, never cached, so the next new chat shows a saved change.
-5. A value of the wrong shape is skipped and named in a warning; nothing in the offer can stop a chat.
-6. The offer of ADR-0351 stays for a workspace whose settings declare no starters, in the same shape
-   (`session/framework_agents.py`). It goes once the workspaces that rely on it declare their own.
+5. A value of the wrong shape is skipped and named in a warning; nothing in the offer can stop a chat. Control
+   characters and halves of surrogate pairs are taken out of every text. A terminal obeys the first, so the line
+   a person reads could differ from the one on offer; the second cannot be encoded, so printing one, or
+   answering the page with it, raised.
+6. The offer of ADR-0351 stays for a workspace whose settings declare no starters
+   (`session/framework_agents.py`). It goes once the workspaces that rely on it declare their own. The page keeps
+   its buttons; the terminal prints a line to type for each agent, where one sentence named them all.
 
 What was considered and not done.
 - A command that prints the offer, as the status line has one. It would start a process for every new chat and
@@ -30635,12 +30640,18 @@ What was considered and not done.
   never replace it or take it away.
 - Showing the offer beside the page's suggestions. ADR-0351 hides them because each is another first message;
   that holds for any workspace that says how a chat should start.
+- Every line written out on the page. The first stands under the buttons as the example, and each shows when the
+  pointer rests on its button. On a touch screen the others are first seen as the message they send. The terminal
+  prints them all.
+- A limit on the number of lines or on their length. The page sends at most 2,000 characters of any message, so a
+  longer line arrives cut there; a line to start with is short.
 
 The proof. The new tests read the settings files, the `each` lines, the endpoint, the page and the terminal.
-36 faults planted in the code one at a time each turned one of them red, and the code without a fault stays
-green. The whole suite passes: 12,319 tests, two of which measure time and needed a second run on a busy
-machine. The cockpit's test with a real tmux passes (6 tests, `ZAKCODE_COCKPIT_E2E=1`). In headless Chrome 154,
-at 1280 and at 390 pixels, the title, the paragraphs and the buttons stand in the window without a sideways
-scroll and without an error in the console, and a button sends its line.
+50 faults planted in the code one at a time each turned one of them red, and the code without a fault stays
+green. The whole suite passed before the review of this change (12,319 tests, two of which measure time and
+needed a second run on a busy machine); what the review changed runs through it in CI. The cockpit's test with a
+real tmux passes (6 tests, `ZAKCODE_COCKPIT_E2E=1`). In headless Chrome 154, at 1280 and at 390 pixels, the
+title, the paragraphs and the buttons stand in the window without a sideways scroll and without an error in the
+console, and a button sends its line. Where nothing is offered, the page's own line and suggestions show.
 
 Not verified: a deployed server, and a workspace that declares its own lines in daily use.

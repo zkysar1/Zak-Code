@@ -83,18 +83,35 @@ def test_the_last_file_that_declares_the_offer_decides_alone(tmp_path: Path, lat
 
 
 def test_null_in_a_later_file_declares_nothing_and_an_empty_list_offers_nothing(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     offering(tmp_path, {"starters": [KIM]}, file=".claude/settings.json")
     offering(tmp_path, None)
     assert prompts(tmp_path) == ["/review-as kim"]
     offering(tmp_path, {"starters": []})
     assert conversation_starters(tmp_path) is None
+    assert caplog.records == []  # neither is a mistake to name
 
 
 def test_the_title_and_the_text_may_be_left_out(tmp_path: Path) -> None:
     offer = conversation_starters(offering(tmp_path, {"starters": [KIM]}))
     assert offer == ConversationStarters("", (), (Starter("Review as Kim", "/review-as kim"),))
+
+
+def test_what_no_screen_can_show_is_taken_out_of_every_text(tmp_path: Path) -> None:
+    """Half a surrogate pair cannot be encoded: printing it, or sending it to the page, raises. A
+    control character is obeyed: a terminal can clear the line, hide it or move back over it."""
+    hidden = "\ud83d\x1b\x9b\x07\r\x7f"
+    value = {
+        "title": f" Pick{hidden} one ",
+        "text": f"First.{hidden}\n \n\tSecond \U0001f600.{hidden}",
+        "starters": [{"label": f"{hidden} Review as Kim", "prompt": f"/review-as {hidden}kim"}],
+    }
+    assert conversation_starters(offering(tmp_path, value)) == ConversationStarters(
+        "Pick one",
+        ("First.", "Second \U0001f600."),  # a whole pair is one character, and stays
+        (Starter("Review as Kim", "/review-as kim"),),
+    )
 
 
 def test_a_saved_change_is_offered_at_the_next_ask(tmp_path: Path) -> None:
@@ -124,18 +141,20 @@ def test_a_line_is_offered_for_each_name_the_workspace_holds(tmp_path: Path) -> 
 @pytest.mark.parametrize(
     ("each", "names"),
     [
-        ("reviewers/*", ["ada", "lee"]),
-        ("reviewers/*/", ["ada", "lee"]),
+        ("reviewers/*", ["README.md", "ada", "lee"]),
+        ("reviewers/*/", ["ada", "lee"]),  # directories only
         ("./reviewers//*/notes.md", ["ada", "lee"]),
         ("reviewers/l*/notes.md", ["ee"]),
         ("reviewers/ada/*.md", ["notes"]),
         ("*/ada", ["reviewers"]),
         ("nobody/*/notes.md", []),
+        pytest.param("*" + "/y" * 2000, [], id="more-parts-than-pathlib-can-follow"),
     ],
 )
 def test_the_name_is_what_the_star_stands_for(tmp_path: Path, each: str, names: list[str]) -> None:
     for name in ("ada", "lee"):
         reviewer(tmp_path, name)
+    (tmp_path / "reviewers" / "README.md").write_text("not a reviewer\n", encoding="utf-8")
     offering(tmp_path, {"starters": [{"each": each, "label": "{name}", "prompt": "{name}"}]})
     assert prompts(tmp_path) == names
 
@@ -160,7 +179,9 @@ def test_a_name_that_is_not_one_plain_word_is_left_out(tmp_path: Path, name: str
         "../*",
         "reviewers/../../*",
         "/*",
+        "..\\*",  # Windows reads the backslash as a separator
         "[ab]*",
+        "reviewers/a?a*",
         "",
         7,
     ],

@@ -19,7 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.test_conversation_starters import KIM, LEE, offering
-from tests.test_webclient_turn_clock import _NODE, _PRELUDE, _page_script
+from tests.test_webclient_turn_clock import _INDEX, _NODE, _PRELUDE, _page_script
 from zakcode.config import Settings
 from zakcode.server.app import create_app
 from zakcode.session.store import SessionStore
@@ -60,10 +60,10 @@ function __look() {
   const texts = (id) => document.getElementById(id).children.map((n) => n.textContent);
   return {
     offered: !document.getElementById("starters").hidden,
-    offering: document.getElementById("empty").classList.contains("offering"),
     title: document.getElementById("starters-title").textContent,
     text: texts("starters-text"),
     buttons: texts("starter-buttons"),
+    hints: document.getElementById("starter-buttons").children.map((n) => n.title),
     line: document.getElementById("starter-line").textContent,
   };
 }
@@ -141,13 +141,22 @@ def test_a_new_chat_offers_each_line_in_place_of_its_suggestions(tmp_path: Path)
     shown = _page(tmp_path, _ANSWER)
     assert shown["seen"] == {
         "offered": True,
-        "offering": True,  # the class that hides the page's own line and the suggestions
         "title": "Pick a reviewer before you ask",
         "text": _ANSWER["text"],
         "buttons": ["Review as Kim", "Review as Lee"],
+        "hints": ["/review-as kim", "/review-as lee"],
         "line": "/review-as kim",
     }
     assert shown["posted"] == []  # an offer, never a send of its own
+
+
+def test_the_page_hides_its_own_line_and_suggestions_while_the_offer_shows() -> None:
+    """The style rule reaches what follows the panel in the page, so the order counts too."""
+    page = _INDEX.read_text(encoding="utf-8")
+    offer = "#empty .offer:not([hidden])"
+    assert f"{offer} ~ .h, {offer} ~ .pills {{ display: none; }}" in page
+    panel, line, pills = (page.index(f'<div class="{name}"') for name in ("offer", "h", "pills"))
+    assert panel < line < pills
 
 
 @needs_node
@@ -169,10 +178,10 @@ def test_with_nothing_to_offer_the_start_screen_is_as_it_was(
     shown = _page(tmp_path, offer)
     assert shown["seen"] == {
         "offered": False,
-        "offering": False,
         "title": "",
         "text": [],
         "buttons": [],
+        "hints": [],
         "line": "",
     }
     assert shown["posted"] == []
