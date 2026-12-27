@@ -230,7 +230,7 @@ def _fill(raw: str, *known: Mapping[str, _Line]) -> _Line:
     return "".join([*parts, raw[end:]]), outside
 
 
-def _spelled(name: str) -> str:
+def environ_name(name: str) -> str:
     """``name`` as ``os.environ`` holds it: Windows keeps every name in upper case."""
     return name.upper() if os.name == "nt" else name
 
@@ -241,7 +241,7 @@ def read_user_file(path: Path, environment: Mapping[str, str]) -> dict[str, str]
     lines: dict[str, _Line] = {}
     for name, raw in _lines(path):
         lines[name] = _fill(raw, outside, lines)
-    return {_spelled(name): text for name, (text, _) in lines.items()}
+    return {environ_name(name): text for name, (text, _) in lines.items()}
 
 
 class FolderFile(NamedTuple):
@@ -274,7 +274,7 @@ def read_folder_file(path: Path, environment: Mapping[str, str]) -> FolderFile:
         lines[name] = _fill(raw, lines, outside) if is_address_or_key(name) else plain[name]
     file = FolderFile({}, set(), {})
     for name, (text, level) in lines.items():
-        spelled, upper = _spelled(name), name.upper()
+        spelled, upper = environ_name(name), name.upper()
         if spelled in environment:
             continue
         if _may_not_decide(upper, text, level):

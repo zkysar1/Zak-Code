@@ -32,6 +32,7 @@ from zakcode.folder_addresses import (
     BORROWED,
     FOLDER,
     FolderFile,
+    environ_name,
     ignored_addresses,
     is_address_or_key,
     read_folder_file,
@@ -1161,6 +1162,7 @@ def env_source(name: str) -> str:
     story for "why is it using that key on this machine" — surfaced in the
     ``zakcode info`` key panel. Accurate after a ``load_settings()`` call.
     """
+    name = environ_name(name)
     if name in _ENV_SOURCES:
         return _ENV_SOURCES[name]
     if name in os.environ:
