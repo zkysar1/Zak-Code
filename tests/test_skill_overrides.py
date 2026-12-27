@@ -188,7 +188,11 @@ def test_a_value_of_the_wrong_shape_is_skipped_and_named(
     )
 
 
-@pytest.mark.parametrize("text", ["{not json", "[]", "3", "", '"off"', "[" * 100_000])
+@pytest.mark.parametrize(
+    "text",
+    ["{not json", "[]", "3", "", '"off"', "[" * 100_000],
+    ids=["not-json", "list", "number", "empty", "string", "deep-nesting"],
+)
 def test_a_file_that_cannot_be_taken_changes_nothing(tmp_path: Path, text: str) -> None:
     root = _workspace(tmp_path, {"archive": "off"}, file=".zakcode/settings.json")
     (root / ".claude" / "settings.json").write_text(text, encoding="utf-8")
