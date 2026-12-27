@@ -309,8 +309,8 @@ def said_before(lines: Iterable[str], kept: Sequence[Message]) -> list[Message]:
     by its event time, and everything above it is what the history lost. A kept message can miss
     from the file (the loop replaced it, ADR-0045, or has not written it yet); the next one is
     looked for then, and those passed over are counted back. With none found, the lines no newer
-    than the first kept message are the ones before it. A message that is in the file twice (ADR-0206,
-    one-time effect) is given once, and a line that cannot be read is passed over.
+    than the first kept message are the ones before it. A message that is in the file twice
+    (ADR-0206, one-time effect) is given once, and a line that cannot be read is passed over.
     """
     said: list[Message] = []
     place: dict[tuple[str, str, str], int] = {}  # time alone can be shared: a clock can be coarse
