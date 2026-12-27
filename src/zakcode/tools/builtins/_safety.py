@@ -6,9 +6,9 @@ path and rejects anything that escapes the workspace root.
 
 Multi-root support (M-3): :func:`resolve_in_workspace_roots` accepts a list of
 allowed roots. A path is accepted if it resolves under ANY of them; the first
-matching root wins for relative-path interpretation. This enables cross-repo skill
-execution (e.g. a host-framework skill reading files from the framework repo, an external
-world directory, and an external meta directory — all separate filesystem roots).
+matching root wins for relative-path interpretation. This lets one session work in more
+than one directory (e.g. a skill that reads files in the repository it belongs to and in a
+data directory beside it — separate filesystem roots).
 
 The module also holds the checks ``Write`` and ``Edit`` run before any bytes land:
 :func:`check_literal_content`, :func:`diagnose_python_syntax`, :func:`check_skill_format` and

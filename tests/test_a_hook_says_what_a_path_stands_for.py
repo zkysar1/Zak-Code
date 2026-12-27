@@ -1,12 +1,12 @@
 """A workspace's own hook says what a path stands for, and the file tools follow it (ADR-0474).
 
 A workspace can give one of its directories a short name that is no path on the disk, and its
-PreToolUse hook turns that name into the directory it stands for, as it does under Claude Code.
-Zak Code knows no such name. These tests pin what the hook needs from here, through a whole Agent:
-the rewrite reaches each of the four tools that look (``Read``, ``Grep``, ``Glob``, ``LS``), also
-when it leads into a directory the settings add (ADR-0375); the rewritten path is judged like any
-other, by the roots and by the protected-path floor; and a ``Write`` the hook refuses writes
-nothing and puts the hook's words before the model.
+PreToolUse hook turns that name into the directory it stands for. Zak Code knows no such name.
+These tests pin what the hook needs from here, through a whole Agent: the rewrite reaches each of
+the four tools that look (``Read``, ``Grep``, ``Glob``, ``LS``), also when it leads into a directory
+the settings add (ADR-0375); the rewritten path is judged like any other, by the roots and by the
+protected-path floor; and a ``Write`` the hook refuses writes nothing and puts the hook's words
+before the model.
 """
 
 from __future__ import annotations
@@ -138,10 +138,9 @@ async def test_a_rewrite_out_of_every_root_is_refused(ws: Path, tmp_path: Path) 
 
 
 async def test_a_rewrite_onto_a_protected_path_is_refused(ws: Path) -> None:
-    kept = _shelf(ws / ".data")
-    (kept / ".env").write_text("KEY=value\n", encoding="utf-8")
-    is_error, output = await _call(ws, "Read", {"path": "shelf/.env"}, shelf=kept)
-    assert is_error and "KEY=value" not in output
+    kept = _shelf(ws / ".env")  # what is asked for is no protected path; where it leads is one
+    is_error, output = await _call(ws, "Read", {"path": "shelf/a.md"}, shelf=kept)
+    assert is_error and "a hook rewrote 'Read' into a read of a protected path" in output
 
 
 async def test_a_write_the_hook_refuses_writes_nothing_and_says_where(ws: Path) -> None:

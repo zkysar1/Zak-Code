@@ -120,8 +120,10 @@ async def test_a_file_typed_under_a_directory_kept_elsewhere_is_named_by_its_pat
     res = await BashTool().execute({"command": "bash shared/scripts/net-ssh.sh 'echo ok'"}, ctx)
     assert res.is_error
     assert res.data is not None and res.data.get("script_path_missing") is True
-    assert res.fix is not None and (store / "scripts" / "net-ssh.sh").as_posix() in res.fix
+    script = (store / "scripts" / "net-ssh.sh").as_posix()
+    assert res.fix is not None and f"a file named 'net-ssh.sh' does: {script}" in res.fix
     # not only a script run: `cat` runs, fails with "No such file", and is answered the same way
     res = await BashTool().execute({"command": "cat shared/notes.txt"}, ctx)
     assert res.is_error
-    assert res.fix is not None and (store / "notes.txt").as_posix() in res.fix
+    notes = (store / "notes.txt").as_posix()
+    assert res.fix is not None and f"a file named 'notes.txt' does: {notes}" in res.fix

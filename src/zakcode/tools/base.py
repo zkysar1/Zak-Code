@@ -293,10 +293,9 @@ class ToolContext(BaseModel):
 
     ``extra_workspace_roots`` (M-3 multi-root sandbox) extends the sandbox to
     additional trusted filesystem roots. When non-empty, file tools accept paths
-    under any of ``[workspace_root] + extra_workspace_roots``. This enables
-    cross-repo skill execution where a skill needs to read/write across the primary
-    workspace and one or more external directories (e.g. a host framework's skill
-    accessing the framework's repo and its separate state directories).
+    under any of ``[workspace_root] + extra_workspace_roots``. This lets one session
+    work across the primary workspace and one or more external directories (e.g. a skill
+    that works in the repository it belongs to and in a data directory beside it).
     """
 
     model_config = {"arbitrary_types_allowed": True}

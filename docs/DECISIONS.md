@@ -14264,7 +14264,9 @@ discovery has instead of assuming the built-ins fill the budget.
 
 ## ADR-0229: a not-found answer searches each workspace root under its own ignore rules
 
-Status: accepted. 2026-09-23.
+Status: accepted. 2026-09-23. Superseded in part by ADR-0474 (2026-12-27): each root is still searched under its own
+ignore rules, but the runtime no longer reads the file named below; the workspace's settings or `--extra-root` name
+such a directory.
 
 Context. A host framework keeps its world and meta under `.agent-data/`, a directory the checkout's
 .gitignore excludes, and zakcode adds both as extra workspace roots from the framework's
@@ -14303,7 +14305,8 @@ root by the checkout's rules, dropping the suffix tier, and turning soft ignore 
 
 ## ADR-0230: a host framework's product repositories are workspace roots
 
-Status: accepted. 2026-09-23.
+Status: superseded by ADR-0474 (2026-12-27): the workspace's settings (ADR-0375) or `--extra-root` name these
+directories. Accepted 2026-09-23.
 
 Context. A host framework's `agents/<name>/local-paths.conf` names the directories its agent works in:
 `WORLD_PATH`, `META_PATH`, and `AGENT_WRITE_PATH`, the product repositories the agent changes,
@@ -17427,7 +17430,8 @@ is 5245 passed, 16 skipped.
 
 ## ADR-0282: the file tools open the host framework's `world/` and `meta/` prefixes where the workspace declares them
 
-**Status:** Accepted (2026-10-11)
+**Status:** Superseded by ADR-0474 (2026-12-27): what a path name of the workspace's own stands for is its hook's to
+say. Accepted 2026-10-11
 
 **Context.** A host framework names its files with two virtual prefixes. Its own file hook rewrites `world/…` to
 the `WORLD_PATH` and `meta/…` to the `META_PATH` of `agents/<name>/local-paths.conf` before its tools run, and
@@ -22345,7 +22349,8 @@ the file alone was read from the update's code, not run.
 
 ## ADR-0351: a new chat in a workspace with framework agents offers to start one, and says what is lost without it
 
-Status: accepted. 2026-11-01.
+Status: superseded by ADR-0473 (2026-12-26), which has the workspace's settings say what a new chat offers, and by
+ADR-0474 (2026-12-27), which took out the offer that ADR-0473 had kept. Accepted 2026-11-01.
 
 Context. A workspace that runs the framework keeps its agents under `agents/<name>/`. Its rules and
 skills reach every chat, but an agent's identity and what it has learned (its knowledge, its
@@ -22665,7 +22670,7 @@ the REPL's keyboard seam against a scripted agent and a scripted provider.
 
 ## ADR-0355: a note filed one directory above the host framework's knowledge tree is refused, and the refusal names the path that is read
 
-**Status:** Accepted (2026-10-31)
+**Status:** Superseded by ADR-0474 (2026-12-27): the framework's own hook refuses such a write. Accepted 2026-10-31
 
 **Context.** A host framework keeps its knowledge tree at `<world>/knowledge/tree/`: its scripts register a
 note's `file` as `world/knowledge/tree/…`, and its tree readers, the export that builds the member-facing
@@ -24448,7 +24453,7 @@ there is allowed under `acceptEdits` and asked about under `ask`.
 
 ## ADR-0377: Glob, Grep and LS open the `world/` and `meta/` prefixes too
 
-**Status:** Accepted (2026-11-10)
+**Status:** Superseded by ADR-0474 (2026-12-27), as ADR-0282 is. Accepted 2026-11-10
 
 **Context.** ADR-0282 made `Read`, `Edit` and `Write` rewrite a leading `world/` or `meta/` to the directory the
 workspace's `agents/*/local-paths.conf` declares for it, and listed `Glob`, `Grep` and `LS` under "Not covered".
@@ -24479,6 +24484,9 @@ the other 61 of the file's 63 tests stayed green; with the rewrite applied to ev
 prefixes, the three pass-through pins went red.
 
 ## ADR-0378: the shell's not-found answer names the script the model meant
+
+**Amended by ADR-0474 (2026-12-27):** the lead for shape 4 below is gone with the prefixes it read. The walk names a file
+that exists by its path, as in shape 2.
 
 **Context.** Measured 2026-11-10 on ten worker sessions of a host framework over a week: about 150
 commands named a script or command that does not exist, in five shapes. (1) A name spelled almost
@@ -30628,7 +30636,8 @@ Decision.
    answering the page with it, raised.
 6. The offer of ADR-0351 stays for a workspace whose settings declare no starters
    (`session/framework_agents.py`). It goes once the workspaces that rely on it declare their own. The page keeps
-   its buttons; the terminal prints a line to type for each agent, where one sentence named them all.
+   its buttons; the terminal prints a line to type for each agent, where one sentence named them all. (ADR-0474
+   took it out.)
 
 What was considered and not done.
 - A command that prints the offer, as the status line has one. It would start a process for every new chat and
@@ -30643,8 +30652,8 @@ What was considered and not done.
 - Every line written out on the page. The first stands under the buttons as the example, and each shows when the
   pointer rests on its button. On a touch screen the others are first seen as the message they send. The terminal
   prints them all.
-- A limit on the number of lines or on their length. The page sends at most 2,000 characters of any message, so a
-  longer line arrives cut there; a line to start with is short.
+- A limit on the number of lines or on their length. The server keeps the first 2,000 characters of any message, so
+  a longer line arrives cut there; a line to start with is short.
 
 The proof. The new tests read the settings files, the `each` lines, the endpoint, the page and the terminal.
 50 faults planted in the code one at a time each turned one of them red, and the code without a fault stays
@@ -30655,3 +30664,57 @@ title, the paragraphs and the buttons stand in the window without a sideways scr
 console, and a button sends its line. Where nothing is offered, the page's own line and suggestions show.
 
 Not verified: a deployed server, and a workspace that declares its own lines in daily use.
+
+## ADR-0474: the runtime holds nothing of one framework's layout
+
+Status: accepted. 2026-12-27. Supersedes ADR-0230, ADR-0282, ADR-0355 and ADR-0377, the fourth lead of ADR-0378, and
+the offer of ADR-0351 that ADR-0473 (6) had kept.
+
+Context. Zak Code stands where Claude Code stands: under any workspace, knowing none of them. Four places in the code
+knew one framework all the same. They read that framework's own path file and made the directories in it workspace
+roots (ADR-0230). The file tools, the permission policy and the shell's missing-file hint turned two of its path names
+into directories (ADR-0282, ADR-0377, ADR-0378). `Write` refused a note that was filed one directory above its tree
+(ADR-0355). A new chat offered to start the agents in its folders (ADR-0351). Each had repaired a failure that was
+measured. Each was also a second copy of a rule that the framework keeps itself, in the hooks and settings that Claude
+Code runs. Two copies can differ, and a workspace that uses the same names for something else got that framework's
+rules.
+
+By now a workspace can declare each of these for itself:
+- a directory outside the workspace: `permissions.additionalDirectories` in a settings file (ADR-0375), or
+  `--extra-root` when the process starts;
+- a path that stands for another: a PreToolUse hook that answers with `updatedInput`;
+- a file that must not go where it was sent: the same hook, which denies the write and says where it belongs;
+- the first lines of a new chat: `conversationStarters` (ADR-0473).
+
+Decision.
+1. The four places are gone, with the modules `virtual_paths` and `session/framework_agents`. A path means what the
+   file system says, a workspace has the roots that its settings and its flags name, and a new chat offers what the
+   settings declare.
+2. `--skill-dir` still makes the repository that holds the directory a root, because a skill's own files are there. It
+   no longer adds the directories that a file in that repository names.
+3. A test holds what such a hook needs from the runtime, through a whole `Agent`. The rewrite reaches `Read`, `Grep`,
+   `Glob` and `LS`, inside the workspace and in an added directory. The roots and the protected paths judge the
+   rewritten path like any other. A write that the hook refuses writes nothing, and the model reads the hook's words.
+
+What it costs. A workspace that relied on the old code and declares nothing loses it: its files outside the workspace
+are refused, its path names are not found, and a new chat offers nothing. So the change waits for those workspaces
+to declare theirs. The shell's hint still names an existing file that was typed under such a name by its exact path
+(0.1 to 0.5 s on a checkout of 1,100 directories with 18,000 more beside them), because the walk looks for the file's
+own name. For a misspelled one it now names the directory, and no longer the file whose name is spelled almost the
+same.
+
+What was considered and not done.
+- A setting that maps a path name to a directory. Claude Code has none, so a workspace that runs under both needs the
+  hook as well, and the two could differ.
+- Reading the path file for one more release, with a warning. The warning would stand in a log that nobody reads, and
+  the change can wait instead.
+
+The proof. `tests/test_a_hook_says_what_a_path_stands_for.py` runs a real hook script in a workspace of its own, with
+the same calls without the hook as the control. The framework that the four places were made for was run on this code
+with its own hooks, on a copy, in the two layouts it is used in, by a scripted model: 13 calls that read, list, search
+and write under its path names and under the real paths. They ended as on the code before, one by one, and the note
+that was filed one directory too high was refused by the framework's hook. The one difference is the hint above. 22
+faults planted one at a time in the code that is left, from the roots a flag or a settings file names to the words of
+the hint, each turned a test red.
+
+Not verified: a deployed server, and that framework's hooks on Windows.
