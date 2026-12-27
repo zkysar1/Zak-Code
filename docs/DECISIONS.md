@@ -30702,15 +30702,16 @@ Decision.
    that has the most of the path below it, part after part; between two of those, the one with the earlier name. So a
    directory that goes by another name is found by the parts after it.
    - A file that has the whole rest of the path is named by its exact path, and so is a directory that has it under
-     the name of the first missing part. The others of that name come after it. The directory it starts from must lie
-     where the walk goes, four levels down and 800 directories at the most. What is below that one is found at any
-     depth.
+     the name of the first missing part. The others of that name that the walk meets come after it. The directory it
+     starts from must lie where the walk goes, four levels down and 800 directories at the most. What is below that
+     one is found at any depth.
    - Without one of these, a file of that name that the walk meets is the lead, as before.
    - Everything else is one of the closest names, and no more: a directory that has only the last name, one that has
      the rest of the path under another first part, and what is like the last name in the directory that the path
      leads to. What has the most of the path comes first. After `rm -r tmp/old/build`, a model that is told to use
-     `web/build` removes the wrong one. A path outside every root leads to no directory here: its `scripts` is not
-     the workspace's.
+     `web/build` removes the wrong one.
+   - A path that starts outside every root leads to no directory here: `../web` is not the workspace's `web`. It gets
+     a file of that name, the closest names of the second search, and the note.
    - The note that says where the missing directory is stands beside every lead but an exact path, as before. The
      first missing part is looked up by its name alone, and a later one counts with the part after it.
    All this is for a path whose directory is missing. Where the directory is there and only the last name is not, the
@@ -30742,7 +30743,7 @@ with its own hooks, on a copy, in the two layouts it is used in, by a scripted m
 and write under its path names and under the real paths. They ended as on the code before, one by one, and the note
 that was filed one directory too high was refused by the framework's hook. The one difference is the hint's words. 35
 more shell commands were answered by both codes in these two layouts. Every file the hint named before it names now,
-and in four it names the file where it named none, or another. 74 faults planted one at a time in the code that is
+and in four it names the file where it named none, or another. 77 faults planted one at a time in the code that is
 left, from the roots a flag or a settings file names to the words of the hint, each turned a test red.
 
 Not verified: a deployed server, and that framework's hooks on Windows.

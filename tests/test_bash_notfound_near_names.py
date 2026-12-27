@@ -155,6 +155,14 @@ async def test_a_name_kept_deeper_than_the_first_search_goes_is_said_to_exist(tm
         assert res.is_error and res.fix is not None, command
         lead = f"'shared/{name}' does not exist; closest names: a/b/c/d/e/{name} — pick one"
         assert res.fix.startswith(lead), command
+    # five others are listed before it, and it is still not said that nothing has the name
+    (tmp_path / "x").mkdir()
+    for i in range(1, 6):
+        (tmp_path / "x" / f"deep-dir-{i}").mkdir()
+    res = await BashTool().execute({"command": "ls shared/deep-dir"}, ctx)
+    assert res.is_error and res.fix is not None
+    assert res.fix.startswith("'shared/deep-dir' does not exist; closest names: x/deep-dir-1, ")
+    assert "a/b/c/d/e/deep-dir" not in res.fix
 
 
 async def test_the_rest_of_a_path_is_looked_up_under_a_directory_of_that_name(tmp_path) -> None:
@@ -243,10 +251,8 @@ async def test_a_directory_of_the_same_name_is_offered_and_no_more(tmp_path) -> 
         (workspace / name).parent.mkdir(parents=True, exist_ok=True)
         (workspace / name).write_text("x\n", encoding="utf-8")
     ctx = ToolContext(workspace_root=workspace)
-    outside = (tmp_path / "elsewhere" / "app").as_posix()
     for command, closest in (
         ("rm -r tmp/old/build", "web/build"),
-        (f'rm -r "{outside}/build"', "web/build"),
         ("rm -r tmp/old/dist", "deep/b/c/d/e/dist"),
         # all of the rest is there, and another directory stands where the first missing part is
         ("rm -r tmp/a/draft", "lib/a/draft"),
@@ -254,6 +260,11 @@ async def test_a_directory_of_the_same_name_is_offered_and_no_more(tmp_path) -> 
         ("cat shared/run-job", "store/shared/run-jobs, out/run-job"),
         ("cat shared/report", "out/report, store/shared/report.sh"),
         ("cat shared/log", "out/log, deep/b/c/d/e/log"),
+        # a path that starts outside the workspace leads to nothing in it
+        ("rm -r ../web/build", "web/build"),
+        (f'rm -r "{tmp_path.as_posix()}/web/build"', "web/build"),
+        ("cat ../deep/b/c/d/e/log", "out/log, deep/b/c/d/e/log"),
+        ("cat ../shared/run-job", "out/run-job, store/shared/run-jobs"),
     ):
         res = await BashTool().execute({"command": command}, ctx)
         assert res.is_error and res.fix is not None, command
@@ -431,6 +442,7 @@ async def test_a_workspace_root_answers_to_its_own_name(tmp_path) -> None:
         ("touch store/new/x.md", f"named 'store' does exist: {store.as_posix()} — rebuild"),
         ("ls app", "a directory named 'app' does: ., src/app —"),
         ("ls app/docs", "a directory named 'docs' does: src/app/docs —"),
+        (f'ls "{store.as_posix()}/app/docs"', "a directory named 'docs' does: src/app/docs —"),
         ("cat app/notes.md", "a file named 'notes.md' does: notes.md —"),
         ("touch app/new/x.md", "a directory named 'app' does exist: ., src/app — rebuild"),
     ):

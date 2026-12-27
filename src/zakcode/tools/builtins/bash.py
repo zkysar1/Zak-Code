@@ -764,10 +764,12 @@ def _enoent_fix(output: str, root: Path, extra_roots: list[Path]) -> str | None:
     if missing is not None:
         anchor, parts = missing
         kept = _kept_elsewhere(parts, roots)
-        for at, upto, r, rel in kept:
-            # One place answers to each of its directories' names. The longest match is the lead.
-            end = (r, PurePosixPath(rel, *parts[at + 1 :]).as_posix())
-            ends.setdefault(end, (at, len(parts) - upto))
+        # A path that starts outside every root means none of these: `../web` is not our `web`.
+        if any(anchor.resolve().is_relative_to(r.resolve()) for r in roots):
+            for at, upto, r, rel in kept:
+                # One place answers to each of its directories' names. The longest match leads.
+                end = (r, PurePosixPath(rel, *parts[at + 1 :]).as_posix())
+                ends.setdefault(end, (at, len(parts) - upto))
         whole = [end for end, (_, left) in ends.items() if left == 0]
         files = [(r, rel) for r, rel in whole if os.path.isfile(r / rel)]
         dirs = [end for end in whole if end not in files]
@@ -799,7 +801,7 @@ def _enoent_fix(output: str, root: Path, extra_roots: list[Path]) -> str | None:
         for (r, rel), (_, left) in ends.items():
             if left == 0:
                 nearest.append((r, rel))
-            elif left == 1 and not Path(guess).is_absolute():
+            elif left == 1:
                 there = (r / rel).parent
                 for s in (*_reordered_siblings(there, name), *_near_siblings(there, name)):
                     nearest.append((r, PurePosixPath(rel).with_name(s).as_posix()))
