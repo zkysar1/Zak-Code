@@ -345,6 +345,81 @@ def test_agent_zakpick_failover_is_fallback_only(tmp_path: Path) -> None:
     assert agent._model_failover(RequestFailed("boom")) is None
 
 
+@pytest.mark.parametrize(
+    ("fallback", "window"),
+    [
+        ("openai/gpt-6-luna", 163_840),  # its own is 922,000, so the failed route's holds
+        ("openai/gpt-4o", 128_000),  # its own is smaller, so it keeps that
+    ],
+)
+def test_failover_never_widens_the_window(tmp_path: Path, fallback: str, window: int) -> None:
+    from zakcode.providers.base import RequestFailed
+
+    agent = zakcode.Agent(default_model="zakpick", workspace_root=tmp_path, fallback_model=fallback)
+    agent.loop.provider = agent._main_provider_for("deep_code")  # what a turn does first
+    assert agent.loop.provider.capabilities().context_window == 163_840
+    switched = agent._model_failover(RequestFailed("boom"))
+    assert switched is not None
+    assert switched[0].model_id() == fallback
+    assert switched[0].capabilities().context_window == window
+
+
+@pytest.mark.parametrize(("summarize", "follows"), [("claude-sonnet-5-5", True), ("gpt-4o", False)])
+def test_failover_takes_over_the_summaries_of_the_failed_model(
+    tmp_path: Path, summarize: str, follows: bool
+) -> None:
+    from zakcode.providers.base import RequestFailed
+
+    source = "anthropic" if follows else "openai"
+    agent = zakcode.Agent(
+        default_model="zakpick",
+        workspace_root=tmp_path,
+        fallback_model="openai/gpt-6-luna",
+        zakpick_models={"summarize": {"model": summarize, "source": source}},
+    )
+    agent.loop.provider = agent._main_provider_for("deep_code")
+    assert agent._model_failover(RequestFailed("boom")) is not None
+    assert (agent.loop._summarizer_provider is None) is follows  # None: the loop's own provider
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_route_chosen_after_a_failover_has_a_failover_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    # Both routes are on the account that ran dry. The turn begins as quick_code and fails over;
+    # then the conversation passes a quarter of the window, and deep_code is refused as well.
+    from zakcode.providers.base import LLMResult, QuotaExhausted, ToolCall
+    from zakcode.providers.litellm_provider import LiteLLMProvider
+
+    asked: list[str] = []
+
+    async def acomplete(self: LiteLLMProvider, messages: object, **kw: object) -> LLMResult:
+        asked.append(self.model)
+        if self.model != "openai/gpt-6-luna":
+            raise QuotaExhausted("no credit left")
+        if len(asked) == 2:  # an unknown tool: its error is the result, and the turn goes on
+            return LLMResult(tool_calls=[ToolCall(id="c1", name="nope", arguments={})])
+        return LLMResult(text="done")
+
+    def count_tokens(self: LiteLLMProvider, messages: object, **kw: object) -> int:
+        return 50_000 if len(asked) > 1 else 10
+
+    monkeypatch.setattr(LiteLLMProvider, "acomplete", acomplete)
+    monkeypatch.setattr(LiteLLMProvider, "astream", Provider.astream)
+    monkeypatch.setattr(LiteLLMProvider, "count_tokens", count_tokens)
+    agent = zakcode.Agent(
+        default_model="zakpick", workspace_root=tmp_path, fallback_model="openai/gpt-6-luna"
+    )
+    agent.loop.difficulty_classifier = None  # by length: a short request is quick_code
+    if stream:
+        done = [event async for event in agent.loop.astream_turn("hi")][-1]
+    else:
+        done = await agent.loop.arun_turn("hi")
+    assert (done.stop_reason, done.routed_category) == ("completed", "deep_code")
+    assert asked == ["anthropic/claude-sonnet-5-5", "openai/gpt-6-luna"] * 2
+    assert agent.loop.provider.capabilities().context_window == 163_840  # held again
+
+
 def test_non_zakpick_unaffected(tmp_path: Path) -> None:
     # An explicit model leaves zakpick entirely off — the legacy single-provider path.
     agent = zakcode.Agent(default_model="ollama_chat/qwen2.5", workspace_root=tmp_path)

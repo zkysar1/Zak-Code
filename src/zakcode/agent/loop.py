@@ -3380,7 +3380,7 @@ class AgentLoop:
         self._input_changes_said = False
         # Runtime model failover seam (PKG-AUTO): on a NON-rate-limit provider failure
         # the loop asks this callback for a replacement ``(provider, description)`` —
-        # once per turn, and on the streaming path only before any event reached the
+        # once per chosen route, and on the streaming path only before any event reached the
         # client (a mid-stream retry would re-yield text already rendered). ``None``
         # (default, and always for injected/test providers) = unchanged behavior.
         self.model_failover = model_failover
@@ -10321,7 +10321,7 @@ class AgentLoop:
         iterations = 0
         stop_reason = "max_iterations"
         turn_error = ""
-        failed_over = False  # runtime model failover fires at most once per turn
+        failed_over = False  # runtime model failover fires at most once per chosen route
         turn_end_vetoes = 0  # TURN_END vetoes consumed this turn (bounded by the budget)
         self._vetoes_without_skill = 0  # the ADR-0187 fence's count; a skill call resets it
         self._lap_work_calls = 0  # ADR-0438: the fence's lap, and the calls the turn has made
@@ -10561,6 +10561,7 @@ class AgentLoop:
                 )
                 if category != main_category:
                     self.provider = self.main_provider_for(category)
+                    failed_over = False  # it may be the model that failed (ADR-0479)
                     self._window()  # the routed model must have a known window (ADR-0066)
                     main_category = category
                     self._note("route", category, category=category)
@@ -10652,7 +10653,7 @@ class AgentLoop:
                             error=str(exc),
                         )
                         continue
-                    # Runtime model failover (PKG-AUTO): once per turn, a NON-rate-limit
+                    # Runtime model failover (PKG-AUTO): once per chosen route, a NON-rate-limit
                     # failure may swap to a replacement provider and retry in place.
                     # (A RateLimited reaching here already exhausted its retry budget —
                     # waiting longer, not switching, is its remedy; spec: non-rate-limit.
@@ -12186,7 +12187,7 @@ class AgentLoop:
             iterations = 0
             stop_reason = "max_iterations"
             turn_error = ""
-            failed_over = False  # runtime model failover fires at most once per turn
+            failed_over = False  # runtime model failover fires at most once per chosen route
             turn_end_vetoes = 0  # TURN_END vetoes consumed this turn (bounded by the budget)
             self._vetoes_without_skill = 0  # the ADR-0187 fence's count; a skill call resets it
             self._lap_work_calls = 0  # ADR-0438: the fence's lap, and the turn's calls
@@ -12462,6 +12463,7 @@ class AgentLoop:
                     )
                     if category != main_category:
                         self.provider = self.main_provider_for(category)
+                        failed_over = False  # it may be the model that failed (ADR-0479)
                         self._window()  # the routed model must have a known window (ADR-0066)
                         main_category = category
                         self._note("route", category, category=category)

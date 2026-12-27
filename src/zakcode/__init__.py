@@ -1338,7 +1338,7 @@ class Agent:
             compactor=self.compactor,
             summarizer_provider=summarizer_provider,
             summarizer_thinking=summarizer_thinking,
-            # Runtime model failover (PKG-AUTO): once per turn, on a non-rate-limit
+            # Runtime model failover (PKG-AUTO): once per chosen route, on a non-rate-limit
             # provider failure, the loop may swap to a new provider we build here.
             # None when the provider was injected (it can't be rebuilt from settings).
             model_failover=(None if self._provider_injected else self._model_failover),
@@ -1835,9 +1835,24 @@ class Agent:
         else:
             return None
         logger.warning("model failover: %s -> %s (%s) after: %s", failed, new_model, reason, exc)
-        provider = self._provider_for(new_model)
+        provider = self._provider_for(new_model, context_window=self._failover_window(new_model))
+        # A summarizer on the model that failed would fail as well, and a compaction would write no
+        # summary (ADR-0083). The replacement writes the summaries.
+        summarizer = self.loop._summarizer_provider
+        if summarizer is not None and summarizer.model_id() == self.loop.provider.model_id():
+            self.loop._summarizer_provider = None
         self._active_model = new_model
         return provider, f"{failed} -> {new_model} ({reason})"
+
+    def _failover_window(self, new_model: str) -> int | None:
+        """The window of the route that failed, where it is smaller than ``new_model``'s own.
+
+        The compactor goes by the window. On its own larger one a replacement would let the prompt
+        grow far past the point the configured route is held to.
+        """
+        held = self.loop.provider.capabilities().context_window
+        own = self._provider_for(new_model).capabilities().context_window
+        return held if held and own and held < own else None
 
     def _provider_for(
         self,

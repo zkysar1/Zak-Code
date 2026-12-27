@@ -30731,3 +30731,47 @@ tests). On the workspace measured above, with the framework's 56 skills at `name
 characters, and all 10 of its own skills keep their description.
 
 Not verified: a workspace that uses the setting in daily use.
+
+## ADR-0479: a failover keeps the failed route's window and takes over its summaries
+
+Status: accepted. 2026-12-27. Amends ADR-0009 (what a failover under zakpick hands the loop).
+
+Context. A compaction is due at a share of the model's context window, and a deployment names that window for each
+route, well under the model's own. A failover gave the loop the replacement on the replacement's own window: after
+`claude-sonnet-5-5` at 163,840 tokens, `gpt-6-luna` came at 922,000, and the next compaction was due at 829,800
+tokens instead of 139,264. The summarizer stayed where the configuration had it. Where that is the model that
+failed, as with one model for every category, each summary failed too, and a compaction only dropped old tool
+outputs (ADR-0083). And when the turn then changed category, it chose the failed route again, had used the one
+failover a turn had, and ended with `provider_error`.
+
+Decision.
+1. The replacement runs at the failed route's window where that is smaller than its own
+   (`Agent._failover_window`). A smaller window of its own stays.
+2. A summarizer on the model that failed is dropped, and the loop's own provider writes the summaries. A summarizer
+   on another model stays.
+3. Each route that a turn chooses has a failover of its own. It was one for the whole turn.
+
+What was considered and not done.
+- No change of route after a failover. A route that refused a single call comes back with the next category, and
+  where the fallback is the dearer model, that return saves most of the cost.
+- A setting for the fallback's window. The number already stands with the routes.
+
+Consequences.
+- A replacement with the larger window does not get to use it.
+- A route that is chosen again and still fails costs one refused call for each change of category. A turn changes
+  category when the conversation passes a quarter of the window, after a compaction, or on a sign of trouble. Rate
+  limits, timeouts and server errors are waited out and never fail over (ADR-0070, ADR-0224), so no such call is a
+  long wait.
+- Once dropped, the summarizer stays dropped for the life of the agent, also when the configured route is back: the
+  model that leads the conversation writes the summaries. A served session builds an agent for every turn, so each
+  turn begins on the configured routes.
+- Only the model's name is compared. A summarizer on another model of the same empty account is kept, and its
+  summaries fail as before. Sub-agents, `deep_think` and the classify call keep their routes, as before.
+- A deployment can look for the name `_failover_window` in an installed build to learn whether it has this.
+
+The proof. `tests/test_zakpick.py`: the window, the summarizer, and a turn that changes category after a failover, on
+both turn paths. Six faults planted one at a time each turned one of them red. A replay with the real loop and
+scripted answers, 363 calls after the failure: on `gpt-6-luna` the longest prompt was 137,938 tokens, and 827,029
+before.
+
+Not verified: a failover on a live account, and how good the fallback model's summaries are.
