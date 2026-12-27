@@ -30698,28 +30698,37 @@ Decision.
    nothing, and the model reads the hook's words.
 4. The shell's hint for a missing file reads the directories, where it read a table of names. It takes the path from
    its first missing part on, and looks each of these parts up as a directory, the workspace roots themselves
-   included. The directory meant is the one below which the fewest of the parts after it are missing; between two of
-   those, the one that has more of the path to go by. So a directory that goes by another name is found by the parts
-   after it. What exists below it is named by its exact path, however deep it lies. A name that is not there is
-   answered from the names that are, as if it had been typed there. A directory that has only the name, and nothing of
-   the rest, is named where there is no other lead. Two things the hint said were not true, and are put right: that
-   nothing has the name of a file which only its second, deeper search had found, and the path of a hit in another
-   root, which was given from that root.
+   included. One walk of each root answers for all of them, however long the path is. The directory meant is the one
+   that has the most of the path below it, part after part; between two of those, the one with the earlier name. So a
+   directory that goes by another name is found by the parts after it.
+   - Where the whole rest of the path exists, it is named by its exact path, and what only has the name comes after
+     it. The directory it starts from must lie where the walk goes, four levels down and 800 directories at the most.
+     What is below that directory is found at any depth.
+   - Where only the name is not there, what is like it in that directory comes first among the closest names, and is
+     offered as one of those and no more. A path outside every root gets none of these.
+   - The note that says where the missing directory is stands beside every lead but an exact path, as before. The
+     first missing part is looked up by its name alone, and a later one counts with the part after it.
+   Two things the hint said were not true, and are put right: that nothing has the name of a file which only its
+   second, deeper search had found, and the path of a hit in another root, which was given from that root.
 
 What it costs. A workspace that relied on the old code and declares nothing loses it. Its files outside the workspace
 are refused, and a new chat offers nothing. Its path names are plain paths: a `Read` under one finds no file, a
 `Write` under one succeeds and makes a directory of that name, and a note that is filed too high is written. So the
-change waits for those workspaces to declare theirs. The hint has lost one case: a directory outside the workspace,
-typed under another name and with nothing after it that exists there (`ls shared/` for `~/notes`). Nothing on the disk
-ties the two names together, so there is no hint, or it names another directory called `shared`. And the hint takes
-longer, because it reads directories where it read a table: 0.1 to 0.5 s on a checkout of 1,100 directories with
-18,000 more beside them, and up to 1.5 s on a busy machine.
+change waits for those workspaces to declare theirs. The hint has lost one case: a directory outside the workspace
+that goes by another name, typed with too little after it that exists there (`ls shared/` for `~/notes`, or a new file
+in `shared/plans/` for `~/notes/plans`). Nothing on the disk ties the two names together, so there is no hint, or it
+names another directory called `shared`. And the hint takes longer, because it reads directories where it read a
+table. On a checkout of 1,100 directories with 18,000 more beside them it took up to 0.7 s where the file exists. For
+a name that no file has it took 1.5 to 2.7 s, because the second search then runs to its own limits, two seconds or
+40,000 files, as it does for any other path that is nowhere.
 
 What was considered and not done.
 - A setting that maps a path name to a directory. Claude Code has none, so a workspace that runs under both needs the
   hook as well, and the two could differ.
 - Reading the path file for one more release, with a warning. The warning would stand in a log that nobody reads, and
   the change can wait instead.
+- A similar name given as the file that was meant, where the path leads to its directory. Every workspace has a
+  `scripts` or a `config` somewhere, and a model that follows such a lead runs another script.
 
 The proof. `tests/test_a_hook_says_what_a_path_stands_for.py` runs a real hook script in a workspace of its own, with
 the same calls without the hook as the control. The framework that the four places were made for was run on this code
@@ -30727,7 +30736,7 @@ with its own hooks, on a copy, in the two layouts it is used in, by a scripted m
 and write under its path names and under the real paths. They ended as on the code before, one by one, and the note
 that was filed one directory too high was refused by the framework's hook. The one difference is the hint's words. 35
 more shell commands were answered by both codes in these two layouts. Every file the hint named before it names now,
-and in five it names the file where it named none, or another. 48 faults planted one at a time in the code that is
+and in four it names the file where it named none, or another. 62 faults planted one at a time in the code that is
 left, from the roots a flag or a settings file names to the words of the hint, each turned a test red.
 
 Not verified: a deployed server, and that framework's hooks on Windows.

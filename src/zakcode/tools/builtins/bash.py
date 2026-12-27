@@ -12,6 +12,8 @@ from __future__ import annotations
 import difflib
 import os
 import re
+from collections.abc import Container, Iterator
+from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -129,6 +131,16 @@ def _locate_all(root: Path, name: str, limit: int = 3, *, dirs: bool = False) ->
         return []
     root = root.resolve()
     hits: list[str] = []
+    for directory, entry, is_dir in _entries(root):
+        if entry == name and is_dir == dirs:
+            hits.append((directory / name).relative_to(root).as_posix())
+            if len(hits) >= limit:
+                break
+    return hits
+
+
+def _entries(root: Path) -> Iterator[tuple[Path, str, bool]]:
+    """The walk of :func:`_locate_all`: ``(directory, name, is_dir)`` of each entry it meets."""
     level = [root]
     visited = 0
     depth = 0
@@ -137,7 +149,7 @@ def _locate_all(root: Path, name: str, limit: int = 3, *, dirs: bool = False) ->
         for directory in level:
             visited += 1
             if visited > _FIND_MAX_DIRS:
-                return hits
+                return
             try:
                 entries = sorted(os.scandir(directory), key=lambda e: e.name)
             except OSError:
@@ -147,10 +159,7 @@ def _locate_all(root: Path, name: str, limit: int = 3, *, dirs: bool = False) ->
                     is_dir = entry.is_dir()
                 except OSError:
                     continue
-                if entry.name == name and is_dir == dirs:
-                    hits.append((directory / name).relative_to(root).as_posix())
-                    if len(hits) >= limit:
-                        return hits
+                yield directory, entry.name, is_dir
                 if (
                     is_dir
                     and depth < _FIND_MAX_DEPTH
@@ -160,7 +169,6 @@ def _locate_all(root: Path, name: str, limit: int = 3, *, dirs: bool = False) ->
                     below.append(directory / entry.name)
         level = below
         depth += 1
-    return hits
 
 
 def _locate_basename(root: Path, name: str) -> str | None:
@@ -707,73 +715,110 @@ def _enoent_fix(output: str, root: Path, extra_roots: list[Path]) -> str | None:
         # the leading token: `memo-list.sh` beside `memo-read.sh`), a directory guessed at
         # the wrong place (`ls world/` for `.project-data/world`), or a deliberate check of
         # an optional file — which gets no hint, because there is no lead.
-        lead = _sibling_lead(path, name, parent, roots[0]) or _family_lead(path, name, parent)
-        if lead:
-            return lead
-        dir_hits = _directories_named(name, roots)
+        same_words = _reordered_siblings(parent, name)
+        kin = [k for k in _prefix_siblings(parent, name) if k not in same_words]
+        rel_parent = _guess_relative(str(parent), roots[:1])
+        if same_words:
+            # The words are right and the order is not: name the real file FIRST, as a
+            # path the model can paste, and keep the leading-token family as an aside.
+            paths = [f"{rel_parent}/{s}" if rel_parent not in ("", ".") else s for s in same_words]
+            kin_note = f" (other names there: {', '.join(kin[:4])})" if kin else ""
+            return (
+                f"'{path}' does not exist, but the same words in another order do: "
+                f"{', '.join(paths[:3])} — use that exactly as written{kin_note}."
+            )
+        near = _near_siblings(parent, name)
+        if near:
+            # Spelled almost the same: the likeliest meaning of a typo or a misremembered
+            # name, so it leads, as a path the model can paste; the first-word family, which
+            # shares a word and not the spelling, stays an aside.
+            paths = [f"{rel_parent}/{s}" if rel_parent not in ("", ".") else s for s in near]
+            others = [k for k in kin if k not in near]
+            kin_note = f" (other names there: {', '.join(others[:4])})" if others else ""
+            return (
+                f"'{path}' does not exist, but a name spelled almost the same does: "
+                f"{', '.join(paths[:3])} — use that exactly as written if it is the one you "
+                f"meant{kin_note}."
+            )
+        if kin:
+            return (
+                f"'{path}' does not exist; that directory holds "
+                f"{', '.join(kin[:5])} — use one of those instead of inventing a name."
+            )
+        dir_hits = _directories_named([name], roots)
         return _same_named_directory_hint(path, name, dir_hits, roots) if dir_hits else None
     # The guessed DIRECTORY does not exist. Name the first component that is missing and
     # where a directory of that name really is: `.data/groups/<name>/runs/<id>/x`
     # fails at `.data/groups`, and `groups/` lives at the workspace root (measured
     # 2026-08-29: touch/grep/ls on an invented prefix of this shape, four times in one hour,
     # none of them a name the file search could lead on — the file was about to be created).
-    # The parts after it say which directory is meant, also when it goes by another name there.
-    # A same-named FILE elsewhere is the more specific lead and keeps the first word; the
-    # prefix diagnosis rides beside it when more of the path bears it out than that one name,
-    # and stands alone only when there is no file lead.
-    hint = _wrong_prefix_hint(path, name, found, roots) if found else None
-    prefix_note, borne_out = "", False
-    gap = _first_missing_component(path, roots)
-    if gap is not None:
-        anchor, parts = gap
-        missing, at, kept = _kept_elsewhere(parts, roots)
-        rebuilt = [(r, PurePosixPath(rel, *parts[at + 1 :]).as_posix()) for r, rel in kept]
-        if missing == 0:
-            # The very path meant, at any depth, where a search by the last name ends early in a
-            # big workspace or stops at another file of the same name.
-            files = [(r, rel) for r, rel in rebuilt if (r / rel).is_file()]
-            if files:
-                return _wrong_prefix_hint(path, name, files, roots)
-            return _same_named_directory_hint(path, name, rebuilt, roots)
-        if missing == 1:
-            # The directory is there and the name in it is not: answered as if it were typed there.
-            there = [
-                (typed, (r / rel).parent)
-                for typed, (r, rel) in zip(_as_typed(rebuilt, roots), rebuilt, strict=True)
-            ]
-            for typed, directory in there:
-                hint = hint or _sibling_lead(typed, name, directory, roots[0])
-            for typed, directory in there if at == 0 else []:
-                hint = hint or _family_lead(typed, name, directory)
-        if kept:
-            borne_out = len(parts) - at - 1 > missing
-            how = (
-                "instead of guessing another prefix" if borne_out else "if it is the one you meant"
-            )
+    # The parts after it say which directory of that name is meant, and find one that goes by
+    # another name. A same-named FILE elsewhere is the more specific lead and keeps the first
+    # word; the prefix diagnosis rides beside it, and stands alone only when there is no file lead.
+    prefix_note = ""
+    whole: list[tuple[Path, str]] = []  # the path below a directory that has all of it
+    nameless: list[tuple[Path, str]] = []  # and below one that lacks only the last name
+    missing = _first_missing_component(path, roots)
+    if missing is not None:
+        anchor, parts = missing
+        kept = _kept_elsewhere(parts, roots)
+        # One place answers to each of its directories' names, and is one lead.
+        ends = dict.fromkeys(
+            (upto, r, PurePosixPath(rel, *parts[at + 1 :]).as_posix()) for at, upto, r, rel in kept
+        )
+        whole = [(r, rel) for upto, r, rel in ends if upto == len(parts)]
+        files = [(r, rel) for r, rel in whole if (r / rel).is_file()]
+        if files:
+            # The very path meant, at any depth below that directory, where the search by the last
+            # name can end before it. The files that have only the name come after it.
+            found = list(dict.fromkeys([*files, *found]))
+            return _wrong_prefix_hint(path, name, found, roots)
+        if not Path(guess).is_absolute():
+            nameless = [(r, rel) for upto, r, rel in ends if upto == len(parts) - 1]
+        # The first missing part is looked up by its name alone, as it always was. A later one,
+        # such as `scripts`, is in every workspace: that takes two parts in a row. A directory
+        # that has all of the path is the lead itself, unless a file has the name.
+        at, upto = kept[0][:2] if kept else (-1, 0)
+        if (at == 0 or upto - at > 1) and (found or upto < len(parts)):
+            dir_hits = [(r, rel) for a, u, r, rel in kept if (a, u) == (at, upto)]
             anchor_rel = _guess_relative(str(anchor), roots)
             missing_txt = f"{anchor_rel}/{parts[0]}" if anchor_rel not in ("", ".") else parts[0]
             prefix_note = (
-                f"'{missing_txt}' is the first missing part of that path, but a directory named "
-                f"'{parts[at]}' does exist: {', '.join(_as_typed(kept[:3], roots))} — rebuild the "
-                f"path from there {how}"
+                f"'{missing_txt}' is the first missing part of that path, but a directory "
+                f"named '{parts[at]}' does exist: {', '.join(_as_typed(dir_hits[:3], roots))} — "
+                "rebuild the path from there instead of guessing another prefix"
             )
-    if hint is None:
+    hint: str | None = None
+    if found:
+        hint = _wrong_prefix_hint(path, name, found, roots)
+    elif whole:
+        hint = _same_named_directory_hint(path, name, whole, roots)
+    else:
         by_name, _ = suggest(path, roots[0], roots[1:], soft=True)
         # This search goes deeper than the walk above, so it can hold the very name asked for.
         same = [(roots[0], p) for p in by_name if Path(p).name == name]
         files = [(r, p) for r, p in same if (r / p).is_file()]
+        # What is like the name where the rest of the path leads, before what is like it anywhere.
+        # A few names in common are no proof that it is the one meant: it is offered, and no more.
+        alike = [
+            (r, PurePosixPath(rel).with_name(s).as_posix())
+            for r, rel in nameless
+            for siblings in (_reordered_siblings, _near_siblings)
+            for s in siblings((r / rel).parent, name)
+        ]
+        closest = list(dict.fromkeys([*_as_typed(alike, roots), *by_name]))
         if files:
             hint = _wrong_prefix_hint(path, name, files, roots)
         elif same:
             hint = _same_named_directory_hint(path, name, same, roots)
-        elif by_name:
+        elif closest:
             hint = (
                 f"'{path}' does not exist and nothing in the workspace is named '{name}'; "
-                f"closest names: {', '.join(by_name[:5])} — pick one of those or `ls` the "
+                f"closest names: {', '.join(closest[:5])} — pick one of those or `ls` the "
                 "directory before inventing a third."
             )
     if hint:
-        return f"{hint} ({prefix_note}.)" if borne_out else hint
+        return f"{hint} ({prefix_note}.)" if prefix_note else hint
     if prefix_note:
         return f"'{path}' does not exist: {prefix_note}."
     return None
@@ -782,81 +827,36 @@ def _enoent_fix(output: str, root: Path, extra_roots: list[Path]) -> str | None:
 _TOKEN_SPLIT_RE = re.compile(r"[-_.]")
 
 
-def _directories_named(name: str, roots: list[Path], limit: int = 3) -> list[tuple[Path, str]]:
-    """The directories of that name: a root itself, then up to ``limit`` below each root."""
-    own = [(r, ".") for r in roots if r.resolve().name == name]
-    return own + [(r, rel) for r in roots for rel in _locate_all(r, name, limit, dirs=True)]
+def _directories_named(names: Container[str], roots: list[Path]) -> list[tuple[Path, str]]:
+    """The directories with one of those names: a root itself, and what one walk below it meets."""
+    hits: list[tuple[Path, str]] = []
+    for r in roots:
+        top = r.resolve()
+        for directory, entry, is_dir in chain([(top.parent, top.name, True)], _entries(top)):
+            if is_dir and entry in names:
+                hits.append((r, (directory / entry).relative_to(top).as_posix()))
+    return hits
 
 
-def _kept_elsewhere(
-    parts: tuple[str, ...], roots: list[Path]
-) -> tuple[int, int, list[tuple[Path, str]]]:
-    """Where the missing end of a guessed path is kept: ``(missing, at, directories)``.
+def _kept_elsewhere(parts: tuple[str, ...], roots: list[Path]) -> list[tuple[int, int, Path, str]]:
+    """The directories that the missing end of a guessed path can mean, the likeliest first.
 
-    The directories have the name of ``parts[at]``, and ``missing`` of the parts after it are not
-    below them. The fewest missing parts win, then the longest end: a directory that is kept under
-    another one answers to the first part, and one that has another name there to the part after it.
+    ``(at, upto, root, directory)``: the directory has the name of ``parts[at]``, and what it holds
+    goes on as far as ``parts[at:upto]``. The most parts in a row lead, then the first name. A
+    directory that is kept under another one answers to the first part, and one that has another
+    name there to a part after it.
     """
-    missing, at = len(parts), 0
-    directories: list[tuple[Path, str]] = []
-    for i, name in enumerate(parts[:-1]):
-        for r, rel in _directories_named(name, roots, _FIND_MAX_DIRS):
-            here, left = r / rel, len(parts) - i - 1
-            for part in parts[i + 1 :]:
-                here = here / part
-                if not _exists(here):
-                    break
-                left -= 1
-            if left < missing:
-                missing, at, directories = left, i, []
-            if (left, i) == (missing, at):
-                directories.append((r, rel))
-        if missing == 0:
-            break
-    return missing, at, directories
-
-
-def _sibling_lead(path: str, name: str, directory: Path, workspace: Path) -> str | None:
-    """The hint for a name that ``directory`` does not hold, when one it does hold has the same
-    words or almost the same spelling."""
-    same_words = _reordered_siblings(directory, name)
-    kin = [k for k in _prefix_siblings(directory, name) if k not in same_words]
-    shown = _guess_relative(str(directory), [workspace])
-    if same_words:
-        # The words are right and the order is not: name the real file FIRST, as a
-        # path the model can paste, and keep the leading-token family as an aside.
-        paths = [f"{shown}/{s}" if shown not in ("", ".") else s for s in same_words]
-        kin_note = f" (other names there: {', '.join(kin[:4])})" if kin else ""
-        return (
-            f"'{path}' does not exist, but the same words in another order do: "
-            f"{', '.join(paths[:3])} — use that exactly as written{kin_note}."
-        )
-    near = _near_siblings(directory, name)
-    if near:
-        # Spelled almost the same: the likeliest meaning of a typo or a misremembered
-        # name, so it leads, as a path the model can paste; the first-word family, which
-        # shares a word and not the spelling, stays an aside.
-        paths = [f"{shown}/{s}" if shown not in ("", ".") else s for s in near]
-        others = [k for k in kin if k not in near]
-        kin_note = f" (other names there: {', '.join(others[:4])})" if others else ""
-        return (
-            f"'{path}' does not exist, but a name spelled almost the same does: "
-            f"{', '.join(paths[:3])} — use that exactly as written if it is the one you "
-            f"meant{kin_note}."
-        )
-    return None
-
-
-def _family_lead(path: str, name: str, directory: Path) -> str | None:
-    """The hint for a name that ``directory`` does not hold, from the names that share its first
-    word."""
-    kin = _prefix_siblings(directory, name)
-    if not kin:
-        return None
-    return (
-        f"'{path}' does not exist; that directory holds "
-        f"{', '.join(kin[:5])} — use one of those instead of inventing a name."
-    )
+    places: dict[str, list[int]] = {}
+    for i, part in enumerate(parts):
+        places.setdefault(part, []).append(i)
+    kept: list[tuple[int, int, Path, str]] = []
+    for r, rel in _directories_named(places, roots):
+        for at in places[(r.resolve() / rel).name]:
+            here, upto = r / rel, at + 1
+            while upto < len(parts) and _exists(here := here / parts[upto]):
+                upto += 1
+            kept.append((at, upto, r, rel))
+    return sorted(kept, key=lambda k: (k[0] - k[1], k[0]))
 
 
 def _as_typed(found: list[tuple[Path, str]], roots: list[Path]) -> list[str]:
