@@ -303,10 +303,6 @@ class ToolContext(BaseModel):
 
     workspace_root: Path
     extra_workspace_roots: list[Path] = Field(default_factory=list)
-    #: The directory each host-framework virtual prefix (``world``, ``meta``) stands for, read
-    #: from the workspace's ``agents/*/local-paths.conf`` (ADR-0282). The file tools rewrite a
-    #: path that opens with one before confining it. Empty for a workspace that declares none.
-    virtual_roots: dict[str, Path] = Field(default_factory=dict)
     spawner: SubAgentSpawner | None = None
     #: The task batches that ran to their end in this turn (ADR-0382), by a digest of what each
     #: one runs: the time it returned, the head of its output and the output's length. The loop

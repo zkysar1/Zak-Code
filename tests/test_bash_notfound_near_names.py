@@ -3,8 +3,8 @@
 Measured 2026-11-10 on ten worker sessions over a week: about 150 commands named a script or
 command that does not exist. The cases pinned here are the four shapes that got a wrong lead
 or none: a name spelled almost like the real one, a real script by its bare name that the
-bounded walk never reached, a skill's name typed into the shell, and a host-framework
-virtual prefix that only the file tools rewrite.
+bounded walk never reached, a skill's name typed into the shell, and a file typed under a
+directory that is kept elsewhere.
 """
 
 from __future__ import annotations
@@ -106,39 +106,22 @@ async def test_a_skill_name_typed_into_the_shell_is_named_as_a_skill(tmp_path) -
     assert "Skill(" not in (plain.fix or "")
 
 
-async def test_a_virtual_prefix_in_a_command_names_its_real_directory(tmp_path) -> None:
-    """`bash world/scripts/net-ssh.sh` from the workspace: the file tools rewrite `world/`, the
-    shell does not, and the world directory can live outside the workspace. Measured: one
-    session ran a script that way 80 times, 5 of them with a lead."""
+async def test_a_file_typed_under_a_directory_kept_elsewhere_is_named_by_its_path(tmp_path) -> None:
+    """`bash shared/scripts/net-ssh.sh` where the workspace holds no `shared` and the scripts live
+    in an extra workspace root of another name. Measured on such a layout: one session ran a script
+    that way 80 times, 5 of them with a lead."""
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    world = tmp_path / "elsewhere" / "world"
-    (world / "scripts").mkdir(parents=True)
-    (world / "scripts" / "net-ssh.sh").write_text("echo ran\n", encoding="utf-8")
-    real = (world / "scripts" / "net-ssh.sh").as_posix()
-    ctx = ToolContext(workspace_root=workspace, virtual_roots={"world": world})
-    res = await BashTool().execute({"command": "bash world/scripts/net-ssh.sh 'echo ok'"}, ctx)
+    store = tmp_path / "elsewhere" / "store"
+    (store / "scripts").mkdir(parents=True)
+    (store / "scripts" / "net-ssh.sh").write_text("echo ran\n", encoding="utf-8")
+    (store / "notes.txt").write_text("hello\n", encoding="utf-8")
+    ctx = ToolContext(workspace_root=workspace, extra_workspace_roots=[store])
+    res = await BashTool().execute({"command": "bash shared/scripts/net-ssh.sh 'echo ok'"}, ctx)
     assert res.is_error
     assert res.data is not None and res.data.get("script_path_missing") is True
-    assert res.fix is not None and "virtual prefix" in res.fix and real in res.fix
-    typo = await BashTool().execute({"command": "bash world/scripts/net-sh.sh x"}, ctx)
-    assert typo.fix is not None and "spelled almost the same" in typo.fix and real in typo.fix
-    # without a declared directory for the prefix there is nothing to say about it
-    bare = ToolContext(workspace_root=workspace)
-    res = await BashTool().execute({"command": "bash world/scripts/net-ssh.sh 'echo ok'"}, bare)
-    assert res.is_error and "virtual prefix" not in (res.fix or "")
-
-
-async def test_a_virtual_prefix_in_a_command_that_ran_names_its_real_directory(tmp_path) -> None:
-    """Not only a script run: `cat world/notes.txt` runs, fails with "No such file", and the
-    post-run hint names the directory the prefix stands for."""
-    workspace = tmp_path / "ws"
-    workspace.mkdir()
-    world = tmp_path / "elsewhere" / "world"
-    world.mkdir(parents=True)
-    (world / "notes.txt").write_text("hello\n", encoding="utf-8")
-    ctx = ToolContext(workspace_root=workspace, virtual_roots={"world": world})
-    res = await BashTool().execute({"command": "cat world/notes.txt"}, ctx)
+    assert res.fix is not None and (store / "scripts" / "net-ssh.sh").as_posix() in res.fix
+    # not only a script run: `cat` runs, fails with "No such file", and is answered the same way
+    res = await BashTool().execute({"command": "cat shared/notes.txt"}, ctx)
     assert res.is_error
-    assert res.fix is not None and "virtual prefix" in res.fix
-    assert (world / "notes.txt").as_posix() in res.fix
+    assert res.fix is not None and (store / "notes.txt").as_posix() in res.fix

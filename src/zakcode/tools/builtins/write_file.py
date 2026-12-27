@@ -1,8 +1,8 @@
 """The ``Write`` tool: write a whole text file in the workspace, atomically.
 
 Before any bytes land it refuses the mistakes models make: a shell command given as the content,
-Python that does not compile, a ``SKILL.md`` that no session could load or that names a host
-which does not exist, and a note filed outside the host framework's knowledge tree.
+Python that does not compile, and a ``SKILL.md`` that no session could load or that names a host
+which does not exist.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ from zakcode.tools.builtins._safety import (
     check_literal_content,
     check_skill_claims,
     check_skill_format,
-    check_tree_note_layout,
     diagnose_python_syntax,
     resolve_path,
 )
@@ -95,20 +94,11 @@ class WriteFileTool(Tool):
             return ToolResult.error(claims[0], data={"refusal": "skill_claims", "hosts": claims[1]})
 
         try:
-            resolved = resolve_path(
-                path, ctx.workspace_root, ctx.extra_workspace_roots, ctx.virtual_roots
-            )
+            resolved = resolve_path(path, ctx.workspace_root, ctx.extra_workspace_roots)
         except PathEscapeError as exc:
             return ToolResult.error(str(exc))
         except Exception as exc:  # noqa: BLE001 - handlers must never raise
             return ToolResult.error(f"Failed to resolve path {path!r}: {exc}")
-
-        # A note filed one directory above the host framework's tree is refused before the
-        # parent directories below are created for it (ADR-0355).
-        misplaced = check_tree_note_layout(resolved, ctx.virtual_roots)
-        if misplaced is not None:
-            message, fix = misplaced
-            return ToolResult.error(message, data={"refusal": "tree_layout"}, fix=fix)
 
         try:
             if resolved.is_dir():

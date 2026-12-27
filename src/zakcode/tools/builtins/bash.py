@@ -29,7 +29,6 @@ from zakcode.tools.base import (
 )
 from zakcode.tools.builtins._proc import CommandTimeout, run_capturing
 from zakcode.tools.builtins._suggest import suggest
-from zakcode.virtual_paths import expand_virtual_prefix
 
 # Default and hard-cap timeouts, in seconds. The cap is generous so a real build/test suite
 # can finish with an explicit ``timeout`` instead of always failing -- the prior 60s hard cap
@@ -672,35 +671,6 @@ def _skill_as_command_fix(output: str, exit_code: int, resolver: Any) -> str | N
     )
 
 
-def _virtual_prefix_lead(path: str, virtual_roots: dict[str, Path]) -> str | None:
-    """Where a host-framework virtual path really is, for a shell command (ADR-0282), else None.
-
-    Read/Edit/Write rewrite a leading ``world/`` or ``meta/`` to the directory the workspace
-    declares for it; a shell command reaches bash as written, so `bash world/scripts/x.sh`
-    opens a path relative to the cwd, where no `world/` exists. Measured 2026-11-10 (ten worker
-    sessions, a week): one session ran one `world/scripts/` script that way 80 times, and 5 of
-    them got a lead.
-    """
-    if not virtual_roots:
-        return None
-    rel = path[2:] if path.startswith("./") else path
-    real = expand_virtual_prefix(rel, virtual_roots)
-    if real == rel:
-        return None
-    prefix = rel.split("/", 1)[0]
-    target = Path(real)
-    said = f"'{prefix}/' is a virtual prefix: the file tools rewrite it, the shell does not"
-    where = target.as_posix()
-    if _exists(target):
-        return f"{said}. In a command, write the directory it stands for: {where} exists."
-    near = _near_siblings(target.parent, target.name) if target.parent.is_dir() else []
-    if near:
-        paths = ", ".join((target.parent / n).as_posix() for n in near[:3])
-        return f"{said}, and {where} does not exist either; spelled almost the same: {paths}."
-    stands = Path(virtual_roots[prefix]).as_posix()
-    return f"{said}; it stands for {stands}, and {where} does not exist."
-
-
 def _enoent_fix(output: str, root: Path, extra_roots: list[Path]) -> str | None:
     """Name where a missing file actually is, or its nearest names — else None.
 
@@ -1097,12 +1067,7 @@ def _cwd_following_cds(prefix: str, root: Path) -> Path | None:
     return cwd
 
 
-def _script_path_missing(
-    command: str,
-    root: Path,
-    extra_roots: list[Path],
-    virtual_roots: dict[str, Path] | None = None,
-) -> str | None:
+def _script_path_missing(command: str, root: Path, extra_roots: list[Path]) -> str | None:
     """The refusal for a script invocation naming a file that does not exist, else None.
 
     Measured 2026-08-29 (eight worker sessions, 24 h): 13 of 340 `bash|python3 <path>`
@@ -1138,9 +1103,7 @@ def _script_path_missing(
         # the shell stayed put, which the last-`cd` reading shows better.
         base = followed if os.path.isdir(followed) else base
         where = f"'{path}' does not exist" + ("" if base == root else f" under {base}")
-        lead = _virtual_prefix_lead(path, virtual_roots or {}) or _enoent_fix(
-            f"bash: {path}: No such file or directory", base, list(extra_roots)
-        )
+        lead = _enoent_fix(f"bash: {path}: No such file or directory", base, list(extra_roots))
         return f"{where}, so `{interp} {path}` was not run — nothing in this command ran. " + (
             lead or "`ls` the directory before guessing another name."
         )
@@ -1212,10 +1175,7 @@ class BashTool(Tool):
                 typed, data={"command": command, "tool_typed_as_command": True}, fix=typed
             )
         missing = _script_path_missing(
-            command,
-            Path(str(ctx.workspace_root)),
-            list(ctx.extra_workspace_roots),
-            ctx.virtual_roots,
+            command, Path(str(ctx.workspace_root)), list(ctx.extra_workspace_roots)
         )
         if missing is not None:
             return ToolResult.error(
@@ -1339,7 +1299,6 @@ class BashTool(Tool):
                 _interpreter_mismatch_fix(command)
                 or _posix_exit_fix(command, output, exit_code, Path(str(ctx.workspace_root)))
                 or _skill_as_command_fix(output, exit_code, ctx.skill_resolver)
-                or _virtual_prefix_lead(_enoent_path(output) or "", ctx.virtual_roots)
                 or _enoent_fix(output, Path(str(ctx.workspace_root)), ctx.extra_workspace_roots)
                 or _module_not_found_fix(
                     command, output, Path(str(ctx.workspace_root)), ctx.extra_workspace_roots
