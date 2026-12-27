@@ -105,7 +105,7 @@ jobs:
       - name: Configure AWS credentials (OIDC, keyless)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::891377285145:role/ayoai-zds-ci-alert-oidc
+          role-to-assume: arn:aws:iam::891377285145:role/ayoai-zds-ci-zak-code-publish-oidc
           aws-region: us-east-2
 
       - name: Build the candidate and publish it to the dev channel

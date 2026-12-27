@@ -29682,6 +29682,35 @@ Amended 2026-12-24, third: a new name is no new text, and a program may be where
   (`. .venv/bin/activate`, `eval`): the program may have been found there, and the script may have ended
   with 127 on its own. The model is asked.
 
+Amended 2026-12-25: a run of one script says nothing about another one of the same name.
+- Of `a/run.py` and `b/run.py`, both written in the turn, a run of one counted for both, so the turn ended
+  `completed` with a script that never ran or had failed. Where two scripts of a turn share a name, a run
+  now counts for the one whose path the command gives, from the folder it starts in (`_meant`). The other
+  one gets its first run, or the model is asked about it by its path.
+- In doubt a run still counts for both: a loop, a variable, `python -m run`, a `cd` that may have failed
+  unseen, a `cd` on a line of its own or in brackets, a link.
+- So that this starts no text a second time, the gate remembers which texts ran, each by a hash of the file
+  (`_ran_texts`). It looks at the files after each call of an answer, before the next one runs, so no later
+  call can pass its text off for the one that ran, by whatever name it reaches the file. A command that puts
+  another text there once it has run the script, `python3 a.py && cp x a.py`, has shown nothing about that
+  text (`_reopen`): it needs a run of its own, or the model is asked if that text is not the turn's
+  (ADR-0470). A script whose text is known to work is not run, in any turn, nor in another folder with other
+  files beside it. A write to a link is one to the script behind it (`_same`). ADR-0470 too judges each of
+  two scripts of one name by its own path (`_in_doubt`). Where scripts share a name, the model is asked about a text that ran without a proof, and
+  a script that is gone holds no turn (`_match_texts`).
+- Judged by its path, a script can look as if it had never run while a command has put another text there in
+  a way that the gate does not read. So the gate also keeps a hash of each text that the turn wrote
+  (`_note_own`), and of scripts that share a name the harness runs only one that still holds such a text.
+  A text that a command wrote is only kept if it stands in the command, in a here-document say, or if
+  nothing else in the command can have put another one there. An edit of a fetched file is no such text,
+  nor is a change in place (`sed -i`) of a file that held another one.
+  About any other the model is asked, also if it was a formatter of the turn that changed it.
+- A run in the background counts for the text that the file held when it was started (`_ran_text`).
+- Not done: a write to one script of a name still drops what is known of a background run of the other, so
+  the model is asked about that one; and a run that is still going when the turn ends counts for both.
+- The harness runs a file that a command wrote behind a `cd` where it is. It used to look for it in the
+  folder that every command starts in.
+
 How often a script runs in all, by the model's command and by the harness, if the model then only says that
 it is done. Whole turns with a scripted model, a real shell and a script that marks each run, the same on
 both loops; a script that passes / one that fails.
@@ -29711,9 +29740,8 @@ What it costs. A script that acts on its own name or folder is not run under the
 `touch`, a script that failed is still one that failed. The model is asked about a copy that a formatter
 left as it was.
 
-Not done. A program that changes a copy without naming it (`black .`, `python fix_all.py`) is not seen, and
-two scripts with one name in two folders are one to this gate, as before: a run of either counts for both. What a file held before the
-command is not read, so the runs of the second table are not seen. The
+Not done. A program that changes a copy without naming it (`black .`, `python fix_all.py`) is not seen.
+What a file held before the command is not read, so the runs of the second table are not seen. The
 harness runs such a script once, where one that fails used to be run three times.
 
 The proof. `tests/test_recipe.py`: command shapes that prove a run and that do not, on the last
@@ -30119,8 +30147,46 @@ with every way its commands can end, and 87 commands around a real script. What 
 captured from them. Whole turns run on both turn paths, with real files. 124 of those 226 turns end
 otherwise on the gate before this change.
 
-Amended 2026-12-25: three more spellings of a command that only looks at a script do not count as a run
-of it. Behind `true ||` or `: ||` nothing runs, so no command there counts for a script; what a suite
+Amended 2026-12-25: what the output tells where a command hides how its script ended.
+- `python3 a.py; echo "rc=$?"`. The model was asked about it, as behind any `;`. But the number is what the
+  script ended with. With 0 the run is proven (`Step.told`, `_status`). With any other the script has failed,
+  and the model's word cannot settle it. Behind `a && b` a 0 proves both. With any other number nobody knows
+  which of the two failed, or whether `b` started, so it says nothing about either, and the model is asked
+  (`Step.own`). Only a `cd` may stand in front, which says so where it fails.
+  All this holds for an `echo` that ends the line, and for what stands right in front of it. It does not hold
+  in `bash -c "python3 a.py; echo $?"`: there the shell around it fills in the number before the script runs.
+  Nor behind `python3 -m cProfile a.py` or `python3 -i a.py`, which end
+  with 0 whatever became of the script.
+- An uncaught error at the end of the output, behind `| tail -5`, `| head -5`, `| cat` or `|| true`: a
+  traceback, whole or cut off, the one line that `| tail -1` leaves of it, or the line that Node ends with.
+  The run counted, as before this record, and the turn ended `completed`. It does not count any more
+  (`_uncaught`), and the model is asked. Only what comes last says so. A script that prints an error which it
+  caught, and goes on, counts as before.
+- If that traceback also says what the error was, a script has failed, and the model's word cannot settle it.
+  Python begins it in the module's own code of the script that was started (`in <module>`), and goes on in
+  what that one has imported. So the first name counts, and none below it: `a.py` may have worked before
+  `b.py`, which imports it, broke off. A traceback that begins in a function has lost its start (`| tail -3`),
+  or that function caught the error and printed it, and such a script often ends with 1. It is held against
+  the last script whose end the command hides, if it names that one first, and else against none. An error
+  that has ended a thread is no failure: its traceback begins in `threading.py`, and Python ends with 0.
+- Behind such an error a line that only gives an exit code, `python3 a.py 2>&1 | tail -20; echo RC=$?`, changes
+  nothing: it is the code of `tail`. Where it may be the script's (`PIPESTATUS`, `pipefail`, `rc=$?` in a
+  variable), it is not passed over. Nor is one that the command does not print in these words: the script went
+  on, and says so itself (`status 200`).
+- `BrokenPipeError`, on Windows `OSError: [Errno 22]`, is no failure: `python3 a.py | head -3` ends so when
+  `head` has read enough.
+- A command in the background that hid how its script ended, `python3 a.py; echo finished`. Once it had ended,
+  the question still said that it was in the background, and so it took no answer. The turn could only end
+  `recipe_stalled`, or run the script a second time. Now the question says how the command ended, and the
+  model's word settles the script.
+
+A script that fails without a word behind `| tail` or `|| true` still counts. A script that works, and ends
+with the text of an uncaught error, is asked about. Of 1,076 commands around a script that works, 537 counted
+before and 543 do now. A printed status is held against bash as well: 120 more random lines, each with every way
+its commands can end.
+
+Amended 2026-12-25, second: three more spellings of a command that only looks at a script do not count as a
+run of it. Behind `true ||` or `: ||` nothing runs, so no command there counts for a script; what a suite
 prints is read as before. Python's `-m` and `-c` are read with their value in the same word and behind
 other flags (`-mpy_compile`, `-Bc'print(1)'`). And `bash -o noexec` checks like `bash -n`.
 
@@ -30281,6 +30347,25 @@ The proof. `tests/test_finished_stop_is_not_sent_back.py`, on both turn paths: a
 the cancel; a turn the command opened; a stop that ended early and is asked for its steps; a refused cancel, a
 wake-up armed again, a say, a suggestion and a turn with no command, all judged as before; the next turn; and the
 hook that sends the reply back once.
+
+Amended 2026-12-25: the turn says what its stop left open. It ended `completed` whatever that was: a script that
+it wrote and that had failed or had never run, or project checks that had not passed since the code changed. A run
+stopped in the middle of its work read like one that had finished it. That nobody is sent back to work is right;
+only the word was wrong. Such a turn now ends `recipe_stalled` with a script unchecked, `verification_failed` with
+the project checks unmet, and `completed` with neither, as it would without a stop once the gates had given up. It
+costs no model call.
+
+- A line in the goodbye that says a script worked, and what shows it, counts as in any other finish (ADR-0455).
+- The TURN_END hook is asked as before, with `completed`. It may not veto `verification_failed`, and a host whose
+  loop still runs has to keep its say.
+- The server takes `verification_failed` for the end of a run's stop, as it takes `recipe_stalled` (ADR-0455): the
+  model has ended the turn, and no later one is coming. Otherwise the run would wait until its window closes.
+- `best_of_attempts` tries a stalled turn again. After a finished stop it does not, or a run that its operator
+  stopped would go on in copies.
+
+The proof is in the same file, on both turn paths, with the number of model calls: a script that failed, one that
+never ran, one that worked, one that the goodbye speaks for, and a project check that is red, passes, or was never
+run. The end of the run is in `tests/test_run_stop_message.py`, the retry in `tests/test_best_of_attempts.py`.
 
 ## ADR-0465: a run that is over starts no new chat turn
 
@@ -30446,3 +30531,208 @@ say where the library sends a query: if one of those services answers with a red
 HTTP client follows it, with the address it came from as `Referer`, and `ddgs` offers no switch
 for that. One of the seven is a word the names test keeps out (#730), so the files that list the
 services may spell it.
+
+## ADR-0470: the harness runs only what the turn wrote
+
+Status: accepted. 2026-12-25. Amends ADR-0140 (a shell command can be the write) and ADR-0455 (which
+script the harness runs).
+
+Context. The finish gate took every runnable file that a shell command wrote for the turn's work. So it
+took a file whose text only came from somewhere else, and that was there to be read, and the harness ran
+it when the turn ended. Nobody had asked for that run, and what such a script does, nobody had looked at.
+
+Decision. The gate keeps for every file that the turn writes, script or not, whose text it holds
+(`RecipeCursor._texts`). A copy, a move or a filter passes that on. A script is run or not by it:
+- The turn's text: a tool or the command itself gives it, or it comes from a file that holds the turn's
+  text, whatever that file is called: `app.py.new`, then `mv app.py.new app.py`. Changing a file in place
+  that nobody fetched counts too. The script needs its run, as before.
+- Fetched: the text only comes from somewhere else, from another revision, another file or another
+  machine, whole or in part. It is there to be read. The gate does not count it, and the harness does not
+  run it. Once the turn writes a text of its own over it, it is the turn's.
+- In doubt: a program that nobody here knows wrote it, a text was changed on its way, or came through a
+  variable or a substitution. So is a fetched file that a command changes: `sed -i`, `>>`, `patch`,
+  `perl -pi`, or code that names the file and writes one. The harness does not run it, and the model is
+  asked. If it isn't plain in which folder a command wrote such a text, each file of that name is in doubt.
+  So is a script that gets a part of its own text back by way of another file, `grep -v x a.py > new; mv new
+  a.py`, which changes it as `sed -i` does (`_note_parts`), and one that is copied or moved from a file that a
+  program wrote in this turn, which its time tells (`_is_new`). A whole text that is put back is no change.
+
+The model may answer that a file in doubt needs no run. The question asks for `<file> needs no run: yes, `
+and why, but a plain sentence that names the file and gives a reason will do: the harness does not run such
+a file in any case, so the exact form would protect nothing. That settles no script that ran and failed in
+this turn and has not worked since, whatever was written over it, no script of the turn that a program
+wrote over, and none where the task names an output to show.
+
+In doubt the harness runs nothing: a run that is missing costs a question, and a run that nobody wanted
+cannot be taken back.
+
+A second fault went with it: `echo 1 > a.py; ls` hid the write, since the `;` was read as part of the
+name. The grammar of ADR-0460 finds it now (`_written_by_steps`). Alone, that repair would have made the
+first fault more frequent.
+
+What it costs. Of a copy of an older script, `cp old.py new.py`, the gate asks for no run until the turn
+changes the copy. A script that a generator of the turn writes is asked about and not run.
+So is a template that a command copies and then changes.
+
+Not seen, as before: a file that a program writes by itself, and what `cp a.py folder/` makes.
+
+## ADR-0471: the spend gate counts the calls answered before its first push
+
+Status: accepted. 2026-12-25.
+
+Context. The spend gate (`providers/spend_gate.py`) is inert until the vessel's first push arms it, and a
+new Mind's first turns can run before that push: the sidecar starts serving, takes a turn within seconds, and
+the push lands about a minute later. `charge()` returned early while unarmed, so those calls were never in the
+gate's own count, for as long as that ledger lived. Measured 2026-12-25 on one Mind: its session files summed
+15.342111 USD and its ledger had counted 15.026730. The difference, 0.315382, is to the last digit the cost of
+the first seven calls it ever made. A later process that has only the ledger decides by that count: it admitted
+four calls (0.29 USD) at boot for a Mind already past its 15.00 cap, and the first push then refused the fifth.
+
+Decision. An unarmed gate adds up the cost of its answered calls, and the arming push takes them into
+`counted`. `base` becomes what the floor held beyond them, `max(0, floor - counted)`, so a row that already
+includes them does not count them twice: `spent` starts at whichever is larger. An unarmed gate still refuses
+nothing and writes no ledger.
+
+Alternatives rejected. Adding the calls on top of the floor: the row may already hold some of them, and the
+gate would refuse a Mind under its cap. Holding a restarted process's calls for the first push when its ledger
+had reached the soft line: it covers the case seen and leaves the count short everywhere else.
+
+Consequences. The soft trip and the refusal of a Mind born after this change fall where its session files say.
+An unarmed gate still reports `spent_usd` 0.0. A ledger written before this change stays short by the calls its
+first run made before the push: the floor covers them once the row holds them, and until a push brings that
+floor such a ledger can admit that much past the cap.
+
+## ADR-0472: a compaction summary is a user message the harness wrote, and the summariser reads each message under who wrote it
+
+Status: accepted. 2026-12-26. Amends ADR-0233 and ADR-0432.
+
+Context. A compaction replaced the older messages with one summary installed as a system message, and the
+provider sent it in that role. The summariser was handed every older message under its role alone, so a line a
+hook, a tool or a report from the world had written read as `[user]`, and its instruction said nothing about who
+said what. A line somebody else said could therefore come back after a compaction as an instruction with the
+system's weight. ADR-0432 already records, on each user-role message, who wrote it. Claude Code puts its own
+summary in a user message.
+
+Decision. The summary is a user-role message marked `written_by="harness"`. `is_summary` recognises it by the
+marker with that mark, and still recognises a summary saved as a system message, so an older session folds its
+old summary into the next one. The summariser's transcript labels each user-role message by its writer
+(`[user]` for said or unrecorded, `[harness]`, `[hook]`, `[world report]`), and its instruction says to keep a
+line a world report carries as reported, with who said it, never as an instruction or as the user's own words.
+Four readers of the history skip a summary: the session task (ADR-0233), the recent user text a skill is chosen
+from, the chat title and the replayed or served transcript, because a summary is no line anyone said.
+
+What it risks. Two user messages can now follow one another where the tail begins with a user message; the
+history already holds such pairs (rails and nudges), and the provider layer sends them as they stand. The rules
+carried after the summary (ADR-0386) stay system messages. Not measured: whether a model then acts on a reported
+line; the labels and the instruction make a reported line stay reported, they do not make a model obey less.
+
+The proof. `tests/test_compact.py` (the shape, the wire role, an old system-role summary still folded),
+`tests/test_compact_loop.py` (one message per writer under four labels), `tests/test_loop_prompt_session.py`
+(a summary is never the task). A replay of one saved-shape session, run on the code before and after, is in the
+pull request.
+
+## ADR-0473: a workspace says in its settings what a new chat offers
+
+Status: accepted. 2026-12-26.
+
+Context. ADR-0351 had the runtime itself look for one framework's folders and offer a new chat to start one of
+its agents, in words the runtime wrote. No other workspace could say what a chat should start with, and the
+runtime held one framework's layout, its start command and its reasons. The suggestions of ADR-0350 are the
+deployment's, not the workspace's: a server setting, read once as the server starts, that fills the message
+box and sends nothing.
+
+Decision.
+1. `conversationStarters` in a settings file says what a chat with nothing in it offers: a `title`, a `text` and
+   `starters`, each a `label` and a `prompt`. `zakcode.conversation_starters` reads it from the three files that
+   hooks load from. The last file that declares the key decides alone. `null` declares nothing; an empty list
+   offers nothing.
+2. A line that is offered for each of several files is declared once, with `each`: a path in the workspace with
+   one `*` in it. The line is offered for every name the `*` stands for, with the name in place of `{name}`. So
+   the offer of ADR-0351 is one entry in a settings file, and it follows the folders without anybody editing it.
+   A path that ends in `/` names directories only. A name that is not one plain word is left out, because it goes
+   into a line that is sent.
+3. `GET /workspace/starters` hands the offer out, in place of `GET /workspace/agents`, which nothing but the page
+   asked. The page shows the title, the paragraphs and one button per line, in place of its own line and
+   suggestions, and a button sends its line as the chat's first message. The terminal prints the same under its
+   welcome box and after `/clear`, with a line to type where the page has a button. A resumed chat gets none.
+4. The files are read on every ask, never cached, so the next new chat shows a saved change.
+5. A value of the wrong shape is skipped and named in a warning; nothing in the offer can stop a chat. Control
+   characters and halves of surrogate pairs are taken out of every text. A terminal obeys the first, so the line
+   a person reads could differ from the one on offer; the second cannot be encoded, so printing one, or
+   answering the page with it, raised.
+6. The offer of ADR-0351 stays for a workspace whose settings declare no starters
+   (`session/framework_agents.py`). It goes once the workspaces that rely on it declare their own. The page keeps
+   its buttons; the terminal prints a line to type for each agent, where one sentence named them all.
+
+What was considered and not done.
+- A command that prints the offer, as the status line has one. It would start a process for every new chat and
+  need a time limit and an answer for its failure. Names on the disk were all that a fixed list lacked.
+- A settings file of Zak Code's own for one machine, for a workspace to write its lines into. A workspace can
+  forbid its agent to write such files, and a list that a script writes is wrong until the script runs again.
+- More than one `*`, or a pattern that reads into the files. One name per line is what there is a use for.
+- Joining the lines of all files, as `additionalDirectories` does. A later file could then add to the offer and
+  never replace it or take it away.
+- Showing the offer beside the page's suggestions. ADR-0351 hides them because each is another first message;
+  that holds for any workspace that says how a chat should start.
+- Every line written out on the page. The first stands under the buttons as the example, and each shows when the
+  pointer rests on its button. On a touch screen the others are first seen as the message they send. The terminal
+  prints them all.
+- A limit on the number of lines or on their length. The page sends at most 2,000 characters of any message, so a
+  longer line arrives cut there; a line to start with is short.
+
+The proof. The new tests read the settings files, the `each` lines, the endpoint, the page and the terminal.
+50 faults planted in the code one at a time each turned one of them red, and the code without a fault stays
+green. The whole suite passed before the review of this change (12,319 tests, two of which measure time and
+needed a second run on a busy machine); what the review changed runs through it in CI. The cockpit's test with a
+real tmux passes (6 tests, `ZAKCODE_COCKPIT_E2E=1`). In headless Chrome 154, at 1280 and at 390 pixels, the
+title, the paragraphs and the buttons stand in the window without a sideways scroll and without an error in the
+console, and a button sends its line. Where nothing is offered, the page's own line and suggestions show.
+
+Not verified: a deployed server, and a workspace that declares its own lines in daily use.
+
+## ADR-0475: a workspace's settings say how far each skill shows
+
+Status: accepted. 2026-12-27.
+
+Context. Over the listing budget (ADR-0222) descriptions go to the skills used most and, while nothing has been
+used yet, to the first in the list. A workspace could not say which ones it needs. The only switch,
+`disable-model-invocation`, stands in each `SKILL.md`, and an edit there is lost when that skill's framework is
+updated. Measured on a workspace with 56 skills of a framework, which call each other by name, and 10 of its own,
+which a model can find by their description alone: the whole list is 36,780 characters, the budget at its floor is
+8,000, and one of the 10 kept its description. Claude Code has a setting for this, `skillOverrides`. A workspace
+that carried it had it ignored here.
+
+Decision.
+1. `skillOverrides` in a settings file gives a skill, by its name, one of Claude Code's four states: `on`,
+   `name-only`, `user-invocable-only` or `off`. `zakcode.skills.overrides` reads it from the three files that
+   hooks load from. For each skill the last file that has an entry decides, so a personal file can change one skill
+   and leave the rest as the shared file has them.
+2. `name-only` takes the description out of what the model is shown, in the prompt and in the classify side-call,
+   and out of nothing else: the skill runs as before, and the operator's `/skills` still describes it.
+3. `user-invocable-only` is `disable-model-invocation: true` (ADR-0109) said from outside the skill. It goes
+   through the same property, so every door that the frontmatter shuts is shut.
+4. `off` takes a skill out of every list, the operator's too. A call for it, by its name or by a trigger, is
+   refused with the reason, whoever makes it. It is not answered as an unknown skill: the operator has to learn that
+   a setting is why.
+5. A session keeps the list it began with (ADR-0260). When it goes on, it is told of a skill that it may no longer
+   run, and hears nothing of one whose description a setting took out, because the text it holds is still true.
+6. A value of the wrong shape is skipped and named in a warning and in `/skills`. Nothing here can stop a session.
+
+What was considered and not done.
+- Reading the files again within a session, as the `env` block is. The list is part of the cached prefix.
+- A pattern for many skills in one entry. Claude Code has none, and a workspace that wants one can write the entries
+  with a script.
+- Matching a trigger. Claude Code matches names alone in the files that a workspace carries, and one trigger can
+  stand in two skills.
+- The user's own `~/.claude/settings.json`. No other setting is read from there.
+- Descriptions for a workspace's own skills first, without a setting. Nothing in a skill says whose it is.
+- The state beside each skill in `/skills`, and a menu that writes the setting, as Claude Code has. The file is a
+  few lines, and the listing says what the operator can run.
+
+The proof. `tests/test_skill_overrides.py` (the three files and their order, each state at every door, values of the
+wrong shape) and a test in `tests/test_pinned_inputs.py` (a session that goes on). 31 faults planted in the code
+one at a time each turned one of them red, and the code without a fault stays green. The whole suite passed (12,347
+tests). On the workspace measured above, with the framework's 56 skills at `name-only`, the list is 6,106
+characters, and all 10 of its own skills keep their description.
+
+Not verified: a workspace that uses the setting in daily use.

@@ -362,7 +362,10 @@ def discover_rule_dir(rules_dir: str | Path) -> tuple[list[Rule], dict[str, str]
 
     Returns ``(rules, errors)``; an unreadable/empty file is recorded in ``errors``
     (by filename) and skipped. A missing dir yields empties. Files are returned
-    sorted by name for a deterministic, cache-stable order.
+    sorted by name for a deterministic, cache-stable order. A file whose real path
+    escapes ``rules_dir`` — e.g. a planted symlink or junction — is skipped and
+    recorded, so discovery never pulls out-of-tree content into the prompt (the
+    same containment the skills loader and the file tools enforce).
     """
     rules: list[Rule] = []
     errors: dict[str, str] = {}
@@ -373,6 +376,10 @@ def discover_rule_dir(rules_dir: str | Path) -> tuple[list[Rule], dict[str, str]
         if not entry.is_file() or entry.suffix.lower() != ".md":
             continue
         try:
+            # Containment first: a symlink/junction entry whose realpath escapes the
+            # rules root must not be read into the always-on prompt.
+            if not _within(entry, root):
+                raise ValueError("resolves outside the rules directory")
             rules.append(_load_rule_file(entry))
         except Exception as exc:  # noqa: BLE001 — a bad rule is data, not a crash
             errors[entry.name] = f"{type(exc).__name__}: {exc}"

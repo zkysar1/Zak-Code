@@ -59,6 +59,25 @@ def test_build_system_keys_the_guide_fold_by_the_sessions_first_user_message(
     assert agent.loop._build_system() == keyed  # the first ask keys the fold for the session
 
 
+def test_a_summary_is_never_the_task_or_the_recent_user_text(tmp_path: Path) -> None:
+    # ADR-0472: the summary is a user-role message the harness wrote, so it is neither what the
+    # session is for nor the query that motivated a skill.
+    from zakcode.agent.compact import SUMMARY_MARKER
+    from zakcode.messages import Message
+
+    agent = Agent(
+        provider=ScriptedProvider(script=[reply("ok")]),
+        settings=Settings(default_model="scripted/test", workspace_root=tmp_path),
+    )
+    loop = agent.loop
+    loop.session.add_message(Message.user(f"{SUMMARY_MARKER}\nearlier work", written_by="harness"))
+    assert loop._session_task() is None
+    assert agent._recent_user_text() == ""
+    loop.session.add_message(Message.user("fix the parser"))
+    assert loop._session_task() == "fix the parser"
+    assert agent._recent_user_text() == "fix the parser"
+
+
 def test_a_compaction_leaves_the_fold_where_the_first_ask_put_it(tmp_path: Path) -> None:
     # ADR-0233: a compaction summarizes the first ask away. Read from the history after that,
     # the task was whatever user message the compaction kept, and the system prompt moved

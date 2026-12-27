@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 from zakcode import _launch_env  # noqa: F401
 from zakcode.additional_directories import load_additional_directories
 from zakcode.agent.budget import IterationBudget
-from zakcode.agent.compact import Compactor
+from zakcode.agent.compact import Compactor, is_summary
 from zakcode.agent.loop import (
     _LENGTH_FINISH_REASONS,
     AgentLoop,
@@ -63,6 +63,7 @@ from zakcode.providers.routing import DifficultyVerdict
 from zakcode.session.status_file import get_writer as _status_writer
 from zakcode.session.store import Session, SessionStore
 from zakcode.skills.fit import SkillFit, measure_skill_fit
+from zakcode.skills.overrides import OFF, USER_ONLY
 from zakcode.tools.base import SampleCutOff, SkillLoad, SkillResolver
 from zakcode.tools.builtins.default_registry import (
     default_registry,
@@ -1003,9 +1004,11 @@ class Agent:
                 f"rule {r.name}": r.content for r in rules if r is not None
             }
         if self.skill_registry is not None:
+            # A skill listed by name only (ADR-0475) stands here with its description: a line
+            # that a settings file shortens is nothing the model has to be told.
+            described = dict(self.skill_registry.catalog())
             prompt_input_items["extra_instructions"] = {
-                f"skill {name}": description
-                for name, description in self.skill_registry.model_catalog()
+                f"skill {name}": described[name] for name, _ in self.skill_registry.model_catalog()
             }
         if identity is not None or enable_identity:
             prompt_input_items["identity"] = {"identity": self.identity} if self.identity else {}
@@ -2120,6 +2123,15 @@ class Agent:
         skill = registry.resolve(name) if registry is not None else None
         if skill is None:
             return SkillLoad(found=False, name=name)
+        if skill.state == OFF:
+            return SkillLoad(
+                found=True,
+                name=skill.name,
+                denied_reason=(
+                    f"/{skill.name} is turned off in this workspace's settings (skillOverrides), "
+                    "so nobody can run it here. Do not retry."
+                ),
+            )
         # Honor Claude Code's ``user-invocable: false``: such a skill is internal — reached by
         # another skill chaining to it (or the model's use_skill), never by a human typing
         # ``/<name>``. Refuse only the human COMMAND path; the model's tool path may still chain.
@@ -2149,11 +2161,12 @@ class Agent:
             if typed is not None:
                 logger.info("skill %r use_skill answered: the operator typed it", skill.name)
                 return SkillLoad(found=True, name=skill.name, body=typed, pointer=True)
+            said_by = "skillOverrides" if skill.state == USER_ONLY else "disable-model-invocation"
             return SkillLoad(
                 found=True,
                 name=skill.name,
                 denied_reason=(
-                    f"/{skill.name} is user-only (disable-model-invocation): the operator types "
+                    f"/{skill.name} is user-only ({said_by}): the operator types "
                     "it in their terminal; it cannot be run from here. Tell them — do not retry."
                 ),
             )
@@ -2398,7 +2411,7 @@ class Agent:
     def _recent_user_text(self) -> str:
         """The most recent user message text (the query that motivated a skill), or ''."""
         for message in reversed(self.session.messages):
-            if message.role == "user" and message.text:
+            if message.role == "user" and message.text and not is_summary(message):
                 return message.text
         return ""
 
@@ -2428,7 +2441,8 @@ class Agent:
         """Run one user turn asynchronously. ``written_by`` is who wrote ``user_text`` (ADR-0432).
 
         Seam B: when the turn STALLS and ``best_of_attempts > 1`` with a ``verify_command`` set, fan
-        out best-of-N isolated retries and adopt (diff-apply) the first that verifies.
+        out best-of-N isolated retries and adopt (diff-apply) the first that verifies. Not after an
+        operator's finished stop: what it left open stays open (ADR-0464).
         """
         self.refresh_settings_hooks()  # ADR-0079: a hook registered since last turn fires now
         self._begin_skill_turn()  # new top-level turn: refill the skills budget, forget loads
@@ -2440,6 +2454,7 @@ class Agent:
             self.settings.best_of_attempts > 1
             and self.settings.verify_command
             and result.stop_reason in _STALL_STOPS
+            and not self.loop._stop_is_done()
         ):
             from zakcode.agent.best_of_attempts import run_best_of_attempts
 

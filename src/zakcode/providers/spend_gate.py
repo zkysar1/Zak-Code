@@ -10,7 +10,9 @@ calls themselves.
 INERT UNTIL ARMED. Zak-Code ``main`` reaches every sidecar at its next boot, so a gate that
 armed itself would change every running Mind at once. It arms only when the vessel pushes the
 Mind's budget (``POST /budget``): the cap, the reserve, and what the vessel's row says this
-Mind has already spent (the floor). The row stays the one source of truth for the cap.
+Mind has already spent (the floor). The row stays the one source of truth for the cap. Until
+then the gate refuses nothing and writes nothing; it only adds up what the answered calls cost,
+so the arming push does not lose them.
 
 Once armed:
 
@@ -29,10 +31,11 @@ Once armed:
   the run's graceful ending with reason ``mind_budget_cap``. The reserve is what that ending may
   spend.
 
-``spent = max(base + counted, floor)``. ``base`` is the floor when the gate armed, ``counted``
-is what this process charged since, and ``floor`` is the newest value the vessel pushed. The
-row lags and under-reads, so a push can raise ``spent`` and never lowers it. The one
-exception is a floor BELOW ``base``: the row started a new period, so the gate re-bases.
+``spent = max(base + counted, floor)``. ``counted`` is what has been charged, the calls
+answered before the first push included, ``base`` is what the floor held beyond those calls
+when the gate armed, and ``floor`` is the newest value the vessel pushed. The row lags and
+under-reads, so a push can raise ``spent`` and never lowers it. The one exception is a floor
+BELOW ``base``: the row started a new period, so the gate re-bases.
 
 THE SOFT TRIP is a fact about the cap the gate holds now. The ledger keeps it set across a
 restart, so a trip an earlier cap left would keep a raised cap from ever starting its ending.
@@ -192,6 +195,7 @@ class SpendGate:
         self._base = 0.0
         self._floor = 0.0
         self._counted = 0.0
+        self._before_arming = 0.0  # calls answered while unarmed, counted by the arming push
         self._refused = 0
         self._unpriced = 0
         self._soft_fired = False
@@ -236,8 +240,11 @@ class SpendGate:
         with self._lock:
             if not self._armed or self._load_failed or floor < self._base:
                 # First push, a re-arm after an unreadable ledger, or a new period on the row.
-                self._base = floor
-                self._counted = 0.0
+                # Calls answered before the first push were spent too. The row may already hold
+                # some of them, so the base gives them up rather than count them twice.
+                self._counted = self._before_arming
+                self._base = max(0.0, floor - self._counted)
+                self._before_arming = 0.0
                 self._soft_fired = False
                 self._load_failed = False
             self._armed = True
@@ -343,11 +350,15 @@ class SpendGate:
             )
 
     def charge(self, usage: Any) -> None:
-        """Count one answered or cut call. ``usage`` is a :class:`~zakcode.usage.Usage` or None."""
+        """Count one answered or cut call. ``usage`` is a :class:`~zakcode.usage.Usage` or None.
+
+        An unarmed gate only adds the cost up, for the push that arms it.
+        """
         with self._lock:
-            if not self._armed:
-                return
             cost = _money(getattr(usage, "cost_usd", None)) if usage is not None else None
+            if not self._armed:
+                self._before_arming += cost or 0.0
+                return
             if usage is None or cost is None or getattr(usage, "cost_unpriced", False):
                 self._unpriced += 1
             self._counted += cost or 0.0
