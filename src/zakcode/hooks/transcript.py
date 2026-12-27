@@ -308,8 +308,8 @@ def said_before(lines: Iterable[str], kept: Sequence[Message]) -> list[Message]:
     The kept tail was written to the file when it happened, so its first message is found there
     by its event time, and everything above it is what the history lost. A kept message can miss
     from the file (the loop replaced it, ADR-0045, or has not written it yet); the next one is
-    looked for then, and those passed over are counted back. With none found, the lines older than
-    the first kept message are the ones before it. A message that is in the file twice (ADR-0206,
+    looked for then, and those passed over are counted back. With none found, the lines no newer
+    than the first kept message are the ones before it. A message that is in the file twice (ADR-0206,
     one-time effect) is given once, and a line that cannot be read is passed over.
     """
     said: list[Message] = []
@@ -329,4 +329,4 @@ def said_before(lines: Iterable[str], kept: Sequence[Message]) -> list[Message]:
     for passed, key in enumerate(keys):
         if key in place:
             return said[: max(place[key] - passed, 0)]
-    return [message for message in said if not keys or message.created_at < keys[0][0]]
+    return [message for message in said if not keys or message.created_at <= keys[0][0]]

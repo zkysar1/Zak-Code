@@ -164,9 +164,11 @@ def test_a_kept_message_that_was_replaced_is_not_shown_twice() -> None:
 
 
 def test_a_kept_message_the_record_does_not_hold_yet_leaves_all_that_is_older() -> None:
-    old, new = Message.user("old"), Message.user("new")
-    later = Message.user("later")
-    assert _said(said_before(_lines(old, later), [new])) == ["old"]
+    old, tick, new, later = (Message.user(text) for text in ("old", "tick", "new", "later"))
+    old.created_at = "2026-01-01T00:00:00+00:00"
+    tick.created_at = new.created_at = "2026-01-01T00:00:01+00:00"  # a clock can be coarse
+    later.created_at = "2026-01-01T00:00:02+00:00"
+    assert _said(said_before(_lines(old, tick, later), [new])) == ["old", "tick"]
     assert _said(said_before(_lines(old), [])) == ["old"]
 
 
