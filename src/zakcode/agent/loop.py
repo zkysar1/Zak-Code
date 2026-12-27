@@ -225,6 +225,7 @@ from zakcode.messages import (
 )
 from zakcode.permissions import PermissionMode, PermissionPolicy
 from zakcode.providers.base import (
+    AuthError,
     Capabilities,
     ContentFiltered,
     ContextWindowExceeded,
@@ -4097,8 +4098,11 @@ class AgentLoop:
                 parts.append(f"[{label}]\n" + "\n".join(lines))
         return "\n\n".join(parts)
 
-    async def _summarize_for_compaction(self, messages: list[Message]) -> str:
-        """Summarize older messages via the model (the compactor's summarize callback).
+    async def _summarize_for_compaction(
+        self, messages: list[Message], summarizer: Provider | None = None
+    ) -> str:
+        """Summarize older messages via the model (the compactor's summarize callback):
+        ``summarizer``, else the configured one, else the loop's own.
 
         Overflow-proof by construction: the reactive recovery path compacts only AFTER a
         :class:`ContextWindowExceeded`, so the messages handed here can exceed the
@@ -4123,7 +4127,7 @@ class AgentLoop:
             "Be concise but complete; omit pleasantries. Output only "
             "the summary, inside <summary></summary>."
         )
-        summarizer = self._summarizer_provider or self.provider
+        summarizer = summarizer or self._summarizer_provider or self.provider
         caps = summarizer.capabilities()
         window = caps.context_window or self._window()
         # ADR-0275: room to think and still finish the summary. Every ask carries it, the
@@ -5029,15 +5033,33 @@ class AgentLoop:
             window: int | None = self.provider.capabilities().context_window
         except NotImplementedError:
             window = None
-        summarizer = self._summarizer_provider or self.provider  # the one the summary asks
 
-        async def summarize(old: list[Message]) -> str:
+        async def ask(summarizer: Provider, old: list[Message]) -> str:
             # Every slice and fold of the summary shows in the status file as one side call
             # (ADR-0276). Unmarked, an 11-minute compaction read as a turn between steps.
             with _status_writer().side_call(
                 self.session.id, "summarizer", model=summarizer.model_id()
             ):
-                return await self._summarize_for_compaction(old)
+                return await self._summarize_for_compaction(old, summarizer)
+
+        async def summarize(old: list[Message]) -> str:
+            # ADR-0479: these refusals stand however often the same model is asked, so the loop's
+            # own provider writes this summary. The next compaction asks the summarizer first again.
+            summarizer = self._summarizer_provider or self.provider
+            try:
+                return await ask(summarizer, old)
+            except (AuthError, QuotaExhausted, RequestFailed) as exc:
+                if summarizer is self.provider:
+                    raise
+                said = (
+                    f"{summarizer.model_id()} refused the summary; "
+                    f"{self.provider.model_id()} writes it"
+                )
+                logger.warning("compaction: %s (%s)", said, exc)
+                self._note("intervention", said, kind="summarizer_refused", error=str(exc))
+                if self._status_sink is not None:
+                    self._status_sink(f"compaction: {said}")
+            return await ask(self.provider, old)
 
         # ADR-0423: lookups that brought back nothing are neither summarized nor kept, and each
         # turn end moves back by the messages dropped before it (ADR-0361).

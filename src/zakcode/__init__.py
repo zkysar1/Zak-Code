@@ -304,6 +304,11 @@ class SkillInvocation:
 _SKILL_SUGGEST_RATIO = 0.72
 _SKILL_AUTOCORRECT_RATIO = 0.8
 
+#: The smallest window a failover holds its replacement to (ADR-0479). Below it a window is a small
+#: model's limit rather than a choice about cost, and a skill that model could load would no longer
+#: fit beside the larger answer room of the replacement.
+_MIN_FAILOVER_WINDOW = 100_000
+
 
 def _skill_digest(body: str) -> str:
     """The reload dedup's fingerprint of a skill body (ADR-0063)."""
@@ -1836,23 +1841,22 @@ class Agent:
             return None
         logger.warning("model failover: %s -> %s (%s) after: %s", failed, new_model, reason, exc)
         provider = self._provider_for(new_model, context_window=self._failover_window(new_model))
-        # A summarizer on the model that failed would fail as well, and a compaction would write no
-        # summary (ADR-0083). The replacement writes the summaries.
-        summarizer = self.loop._summarizer_provider
-        if summarizer is not None and summarizer.model_id() == self.loop.provider.model_id():
-            self.loop._summarizer_provider = None
         self._active_model = new_model
         return provider, f"{failed} -> {new_model} ({reason})"
 
     def _failover_window(self, new_model: str) -> int | None:
-        """The window of the route that failed, where it is smaller than ``new_model``'s own.
+        """The window of the route that failed, where it is smaller than ``new_model``'s own, and
+        no less than :data:`_MIN_FAILOVER_WINDOW` (ADR-0479).
 
         The compactor goes by the window. On its own larger one a replacement would let the prompt
         grow far past the point the configured route is held to.
         """
-        held = self.loop.provider.capabilities().context_window
+        failed = self.loop.provider.capabilities().context_window
         own = self._provider_for(new_model).capabilities().context_window
-        return held if held and own and held < own else None
+        if not failed or not own:
+            return None
+        held = max(failed, _MIN_FAILOVER_WINDOW)
+        return held if held < own else None
 
     def _provider_for(
         self,

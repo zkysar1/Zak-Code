@@ -346,40 +346,74 @@ def test_agent_zakpick_failover_is_fallback_only(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("fallback", "window"),
+    ("fallback", "failed", "window"),
     [
-        ("openai/gpt-6-luna", 163_840),  # its own is 922,000, so the failed route's holds
-        ("openai/gpt-4o", 128_000),  # its own is smaller, so it keeps that
+        ("openai/gpt-6-luna", 120_000, 120_000),  # its own is 922,000, so the failed route's holds
+        ("openai/gpt-4o", 150_000, 128_000),  # its own is smaller, so it keeps that
+        ("openai/gpt-6-luna", 32_768, 100_000),  # a skill would not fit beside its answer room
     ],
 )
-def test_failover_never_widens_the_window(tmp_path: Path, fallback: str, window: int) -> None:
+def test_failover_holds_the_window_of_the_route_that_failed(
+    tmp_path: Path, fallback: str, failed: int, window: int
+) -> None:
     from zakcode.providers.base import RequestFailed
 
-    agent = zakcode.Agent(default_model="zakpick", workspace_root=tmp_path, fallback_model=fallback)
-    agent.loop.provider = agent._main_provider_for("deep_code")  # what a turn does first
-    assert agent.loop.provider.capabilities().context_window == 163_840
+    # Two routes: the session starts on deep_code at 163,840, and quick_code is the one that fails.
+    quick = {"model": "claude-haiku-5-5", "source": "anthropic", "context_window": failed}
+    agent = zakcode.Agent(
+        default_model="zakpick",
+        workspace_root=tmp_path,
+        fallback_model=fallback,
+        zakpick_models={"quick_code": quick},
+    )
+    assert agent.provider.capabilities().context_window == 163_840
+    agent.loop.provider = agent._main_provider_for("quick_code")  # what a turn does first
+    assert agent.loop.provider.capabilities().context_window == failed
     switched = agent._model_failover(RequestFailed("boom"))
     assert switched is not None
     assert switched[0].model_id() == fallback
     assert switched[0].capabilities().context_window == window
 
 
-@pytest.mark.parametrize(("summarize", "follows"), [("claude-sonnet-5-5", True), ("gpt-4o", False)])
-def test_failover_takes_over_the_summaries_of_the_failed_model(
-    tmp_path: Path, summarize: str, follows: bool
+@pytest.mark.parametrize("summarizer", ["claude-sonnet-5-5", "claude-haiku-5-5"])
+@pytest.mark.parametrize("refused", [True, False])
+async def test_a_failover_replaces_the_summarizer_only_where_it_is_refused_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, summarizer: str, refused: bool
 ) -> None:
-    from zakcode.providers.base import RequestFailed
+    # The main route is refused and fails over. Its account may be empty, and then a summarizer on
+    # any of its models is refused as well; or the one call was, and the summarizer still answers.
+    from zakcode.messages import Message
+    from zakcode.providers.base import LLMResult, QuotaExhausted
+    from zakcode.providers.litellm_provider import LiteLLMProvider
 
-    source = "anthropic" if follows else "openai"
+    asked: list[str] = []
+
+    async def acomplete(self: LiteLLMProvider, messages: object, **kw: object) -> LLMResult:
+        asked.append(self.model)
+        if refused and self.model.startswith("anthropic/"):
+            raise QuotaExhausted("no credit left")
+        return LLMResult(text="<summary>" + "what was done and what is left. " * 40 + "</summary>")
+
+    monkeypatch.setattr(LiteLLMProvider, "acomplete", acomplete)
+    monkeypatch.setattr(LiteLLMProvider, "astream", Provider.astream)
     agent = zakcode.Agent(
         default_model="zakpick",
         workspace_root=tmp_path,
+        enable_compaction=True,
         fallback_model="openai/gpt-6-luna",
-        zakpick_models={"summarize": {"model": summarize, "source": source}},
+        zakpick_models={"summarize": {"model": summarizer, "source": "anthropic"}},
     )
     agent.loop.provider = agent._main_provider_for("deep_code")
-    assert agent._model_failover(RequestFailed("boom")) is not None
-    assert (agent.loop._summarizer_provider is None) is follows  # None: the loop's own provider
+    switched = agent._model_failover(QuotaExhausted("no credit left"))
+    assert switched is not None
+    agent.loop.provider = switched[0]
+    for i in range(20):
+        agent.session.messages.append(Message.user(f"question {i} " + "x" * 8_000))
+        agent.session.messages.append(Message.assistant_text(f"answer {i}"))
+    assert await agent.loop.compact_now(trigger="auto") is True
+    assert "what was done" in agent.session.messages[0].text
+    first = f"anthropic/{summarizer}"
+    assert asked == ([first, "openai/gpt-6-luna"] if refused else [first])
 
 
 @pytest.mark.parametrize("stream", [False, True])

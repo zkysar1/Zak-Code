@@ -73,11 +73,13 @@ from zakcode.agent.loop import (
 from zakcode.hooks import HookEvent, LifecyclePayload
 from zakcode.messages import Message, ToolResultBlock, ToolUseBlock
 from zakcode.providers.base import (
+    AuthError,
     Capabilities,
     ContextWindowExceeded,
     LLMResult,
     Provider,
     ProviderStreamEvent,
+    QuotaExhausted,
     RateLimited,
     RequestFailed,
     StreamDone,
@@ -771,6 +773,80 @@ def test_compact_now_elides_old_tool_outputs_when_the_summarizer_fails(tmp_path:
     )
     assert _output(loop.session.messages[7]).startswith(ELISION_MARKER)
     assert len(loop.session.messages) == 14  # nothing summarized away, nothing dropped
+
+
+class _FailsOnce(_SummarizerProvider):
+    """Its first ask raises ``error``; later ones are answered."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(["from the summarizer"], tokens=100_000)
+        self.error = error
+
+    async def acomplete(
+        self, messages: list[Message], *, system: str | None = None, tools: Any = None, **kw: Any
+    ) -> LLMResult:
+        result = await super().acomplete(messages, system=system, tools=tools, **kw)
+        if len(self.seen) == 1:
+            raise self.error
+        return result
+
+    def model_id(self) -> str:
+        return "cheap/x"
+
+
+def _loop_with_summarizer(provider: Provider, summarizer: Provider, tmp_path: Path) -> AgentLoop:
+    loop = AgentLoop(
+        provider,
+        ToolRegistry(),
+        Session(cwd=str(tmp_path), model="test"),
+        workspace_root=tmp_path,
+        compactor=Compactor(CompactionConfig()),
+        summarizer_provider=summarizer,
+    )
+    loop.session.messages.extend(_history(5))
+    return loop
+
+
+@pytest.mark.parametrize(
+    "error",
+    [RequestFailed("no such model"), AuthError("bad key"), QuotaExhausted("no credit left")],
+    ids=lambda error: type(error).__name__,
+)
+def test_the_loops_own_model_writes_a_summary_that_the_summarizer_is_refused(
+    tmp_path: Path, error: Exception
+) -> None:
+    # ADR-0479: an elision keeps every message, so after a failover the prompt grew past the window.
+    provider = _SummarizerProvider(["from the loop's own model"], tokens=100_000)
+    summarizer = _FailsOnce(error)
+    loop = _loop_with_summarizer(provider, summarizer, tmp_path)
+    said: list[str] = []
+    loop._status_sink = said.append
+
+    assert asyncio.run(loop.compact_now(trigger="auto")) is True
+    assert "from the loop's own model" in loop.session.messages[0].text
+    assert any("cheap/x refused the summary" in line for line in said)
+
+    loop.session.messages.extend(_history(5))  # the next summary asks the summarizer first again
+    assert asyncio.run(loop.compact_now(trigger="auto")) is True
+    assert "from the summarizer" in loop.session.messages[0].text
+    assert (len(summarizer.seen), len(provider.seen)) == (2, 1)
+
+
+def test_only_a_refused_summarizer_is_stood_in_for(tmp_path: Path) -> None:
+    provider = _SummarizerProvider(["unused"], tokens=100_000)
+    loop = _loop_with_summarizer(provider, _FailsOnce(ContextWindowExceeded("long")), tmp_path)
+    assert asyncio.run(loop.compact_now(trigger="auto")) is False
+    assert "summarizer failed (ContextWindowExceeded: long)" in loop.last_compaction
+    assert provider.seen == []
+
+
+def test_a_refused_model_is_not_asked_for_the_same_summary_twice(tmp_path: Path) -> None:
+    # Where every category names one model, the summarizer is the loop's own provider.
+    provider = _FailsOnce(QuotaExhausted("no credit left"))
+    loop = _loop_with_summarizer(provider, provider, tmp_path)
+    assert asyncio.run(loop.compact_now(trigger="auto")) is False
+    assert "summarizer failed (QuotaExhausted: no credit left)" in loop.last_compaction
+    assert len(provider.seen) == 1
 
 
 def test_elide_now_reaches_the_tail(tmp_path: Path) -> None:
