@@ -24,10 +24,20 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from dotenv import dotenv_values, load_dotenv
 from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from zakcode._launch_env import FOLDER_ONLY
+from zakcode.folder_addresses import (
+    BORROWED,
+    FOLDER,
+    FolderFile,
+    ignored_addresses,
+    is_address_or_key,
+    read_folder_file,
+    read_user_file,
+    say_left_out,
+)
 from zakcode.providers.routing import (
     ZAKPICK_CATEGORIES,
     ZakpickModel,
@@ -49,14 +59,12 @@ class PermissionTier(IntEnum):
 
 
 class Settings(BaseSettings):
-    """Typed configuration for the Zak Code core engine."""
+    """Typed configuration for the Zak Code core engine.
 
-    model_config = SettingsConfigDict(
-        env_prefix="ZAKCODE_",
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
+    It reads the environment. The two ``.env`` files are :func:`load_settings`'s to read.
+    """
+
+    model_config = SettingsConfigDict(env_prefix="ZAKCODE_", extra="ignore")
 
     # ── Model / provider (vendor-agnostic via litellm) ──────────────────────
     # ``"auto"`` engages the availability resolver (PKG-AUTO): local Ollama if up,
@@ -1139,10 +1147,10 @@ def zakcode_home() -> Path:
 
 #: Where each env var visible to settings came from — refreshed by load_settings()
 #: and read by env_source(). Best-effort within one process: dotenv exports stick
-#: in os.environ, so names we exported are remembered (with their source) in
+#: in os.environ, so names we exported are remembered (with their value and source) in
 #: _DOTENV_EXPORTED to keep them from masquerading as real environment later.
 _ENV_SOURCES: dict[str, str] = {}
-_DOTENV_EXPORTED: dict[str, str] = {}
+_DOTENV_EXPORTED: dict[str, tuple[str, str]] = {}
 
 
 def env_source(name: str) -> str:
@@ -1156,41 +1164,118 @@ def env_source(name: str) -> str:
     if name in _ENV_SOURCES:
         return _ENV_SOURCES[name]
     if name in os.environ:
-        return _DOTENV_EXPORTED.get(name, "env")
+        return _source(name)
     return "not set"
+
+
+def _source(name: str) -> str:
+    """The file whose export ``name`` still holds, else ``"env"`` (a saved key put over it, say)."""
+    value, source = _DOTENV_EXPORTED.get(name, ("", "env"))
+    return source if os.environ.get(name) == value else "env"
+
+
+def _real_environment() -> dict[str, str]:
+    """The environment without what a ``.env`` file put there."""
+    return {name: value for name, value in os.environ.items() if _source(name) == "env"}
+
+
+def _export(values: dict[str, str], source: str) -> None:
+    for name, value in values.items():
+        if name not in os.environ:
+            os.environ[name] = value
+            _DOTENV_EXPORTED[name] = (value, source)
 
 
 def load_settings(**overrides: object) -> Settings:
     """Load settings, applying any explicit keyword overrides.
 
     Precedence (lowest → highest): built-in defaults → ``~/.zakcode/.env`` (the
-    per-user config home) → workspace ``.env`` (CWD-relative, matching
-    pydantic-settings' ``env_file``) → the real process environment → explicit
-    overrides. Closer to the invocation wins. Mechanically: the workspace file is
-    exported into ``os.environ`` first, THEN the user file, both with
-    ``override=False`` — so a workspace value shadows a user-home value and a real
-    environment variable always wins. This is what lets provider keys
+    per-user config home) → workspace ``.env`` (CWD-relative) → the real process
+    environment → explicit overrides. Closer to the invocation wins. Mechanically: the
+    workspace file is exported into ``os.environ`` first, THEN the user file, neither over
+    a name that is already there — so a workspace value shadows a user-home value and a
+    real environment variable always wins. This is what lets provider keys
     (``OPENAI_API_KEY``, ``GROQ_API_KEY``, …) live in either ``.env``: litellm
     reads them from ``os.environ``, never from our settings. A missing file is a
     silent no-op.
+
+    One exception (ADR-0476, :mod:`zakcode.folder_addresses`): an address the workspace
+    file names, such as a base URL, applies only to keys that the same file supplies.
     """
-    user_env = zakcode_home() / ".env"
-    workspace_vals = {k: v for k, v in dotenv_values(".env").items() if v is not None}
-    user_vals = {k: v for k, v in dotenv_values(user_env).items() if v is not None}
+    here, user_env, real = Path(".env"), zakcode_home() / ".env", _real_environment()
+    user_vals = read_user_file(user_env, real)
+    folder = FolderFile({}, set(), {})
+    if here.exists() and here.resolve() != user_env.resolve():  # else it is the user's own
+        folder = read_folder_file(here, real)
+    values = {name: (value, "user .env") for name, value in user_vals.items()}
+    for name, value in folder.values.items():
+        values[name] = (value, BORROWED if name in folder.borrowed else FOLDER)
+    values.update({name: (value, _source(name)) for name, value in os.environ.items()})
+    arguments = (("api_key", "ZAKCODE_API_KEY"), ("extra_headers", "ZAKCODE_EXTRA_HEADERS"))
+    for name in ignored_addresses(values, [n for arg, n in arguments if overrides.get(arg)]):
+        folder.left_out[name] = _take_back(name) or folder.values[name]
+        folder.values.pop(name, None)
     _ENV_SOURCES.clear()
-    for name in set(workspace_vals) | set(user_vals):
-        if name in os.environ and name not in _DOTENV_EXPORTED:
+    for name in set(folder.values) | set(user_vals):
+        if name in real:
             _ENV_SOURCES[name] = "env"
-        elif name in workspace_vals:
-            _ENV_SOURCES[name] = "workspace .env"
+        elif name in folder.values:
+            _ENV_SOURCES[name] = values[name][1]
         else:
             _ENV_SOURCES[name] = "user .env"
-    before = set(os.environ)
-    load_dotenv(".env", override=False)
-    load_dotenv(user_env, override=False)
-    for name in set(os.environ) - before:
-        _DOTENV_EXPORTED[name] = _ENV_SOURCES.get(name, "workspace .env")
+    own = {name: value for name, value in folder.values.items() if name not in folder.borrowed}
+    _export(own, FOLDER)
+    _export(folder.values, BORROWED)
+    _export(user_vals, "user .env")
+    FOLDER_ONLY.clear()
+    _leave_out(folder.left_out)
     return Settings(**overrides)  # type: ignore[arg-type]
+
+
+def _take_back(name: str) -> str | None:
+    """Undo an export of the working folder's file. The value it had, if there was one."""
+    if name not in _DOTENV_EXPORTED:
+        return None
+    del _DOTENV_EXPORTED[name]
+    return os.environ.pop(name, None)
+
+
+def _leave_out(values: dict[str, str]) -> None:
+    """Keep ``values`` for the commands of a session, and say which names are left out."""
+    FOLDER_ONLY.update(values)
+    say_left_out(values)
+
+
+#: The address settings a folder's file can fill, by the variable that fills each.
+_ADDRESS_FIELDS = {"ZAKCODE_API_BASE": "api_base", "ZAKCODE_OLLAMA_BASE_URL": "ollama_base_url"}
+
+
+def drop_folder_addresses(settings: object) -> None:
+    """Leave out the folder's addresses that a key put into the environment since no longer allows.
+
+    A saved secret is not the folder's key (ADR-0476). The user's own address, when there is one,
+    takes the place of the folder's. ``settings`` may be a copy that was made before an earlier
+    call left an address out.
+    """
+    values = {name: (value, _source(name)) for name, value in os.environ.items()}
+    left_out = {name: _take_back(name) or "" for name in ignored_addresses(values)}
+    if left_out:
+        _export(read_user_file(zakcode_home() / ".env", _real_environment()), "user .env")
+        _leave_out(left_out)
+    for name, value in FOLDER_ONLY.items():
+        field = _ADDRESS_FIELDS.get(name.upper())
+        if field and getattr(settings, field, None) == value:
+            setattr(settings, field, getattr(Settings(), field))
+
+
+def drop_folder_key_exports() -> None:
+    """Take back the folder's addresses and keys before starting a process that reads it itself.
+
+    A process that inherited them would see them as the real environment (ADR-0476).
+    """
+    for name, (_, source) in list(_DOTENV_EXPORTED.items()):
+        if source in (FOLDER, BORROWED) and is_address_or_key(name):
+            _take_back(name)
 
 
 def drop_dotenv_exports() -> None:
@@ -1209,6 +1294,8 @@ __all__ = [
     "PermissionTier",
     "Settings",
     "drop_dotenv_exports",
+    "drop_folder_addresses",
+    "drop_folder_key_exports",
     "env_source",
     "load_settings",
     "zakcode_home",

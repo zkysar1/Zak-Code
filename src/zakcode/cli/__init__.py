@@ -96,6 +96,7 @@ from zakcode.config import (
     PermissionTier,
     Settings,
     drop_dotenv_exports,
+    drop_folder_key_exports,
     env_source,
     load_settings,
     zakcode_home,
@@ -1889,9 +1890,11 @@ def _restart_into_new_build(console: Console, agent: Any) -> None:
     sys.stdout.flush()
     sys.stderr.flush()
     pin_grant_in_environment()  # the new build gets the plugin-trust grant this one launched with
+    drop_folder_key_exports()  # and reads this folder's addresses and keys itself (ADR-0476)
     try:
         os.execv(sys.executable, _exec_argv([sys.executable, "-m", "zakcode", *args]))
     except OSError as exc:
+        load_settings()  # this process goes on, so it needs them again
         get_writer().set_idle(agent.session.id)  # still serving, so no longer "restarting"
         notice_error(console, "restart failed — still on the previous build", str(exc))
 
@@ -3479,8 +3482,8 @@ def _build_chat_agent(
     # labels here, before the Agent logs its startup model while it is built (ADR-0314).
     set_provider_labels(settings.provider_labels)
     # The transcript store (~/.zakcode/sessions): persists every turn so -s can resume it later.
-    # Opened after the load, so a ZAKCODE_HOME that a .env names holds the transcript, and a
-    # restart into a new build, which inherits it, finds the session there (ADR-0437).
+    # Opened after the load, so a ZAKCODE_HOME that the user's .env names holds the transcript,
+    # and a restart into a new build, which inherits it, finds the session there (ADR-0437).
     store = SessionStore()
     session = store.load(session_id) if session_id else None
     return Agent(
@@ -3696,6 +3699,7 @@ def chat(
         from zakcode.cli.cockpit import launch_cockpit
 
         root = Path(workspace).resolve() if workspace else load_settings().workspace_root
+        drop_folder_key_exports()  # the chat reads its own folder's addresses and keys (ADR-0476)
         launch_cockpit(Path(root))
         return
     if obstacle == "no-tmux":
