@@ -30684,3 +30684,50 @@ title, the paragraphs and the buttons stand in the window without a sideways scr
 console, and a button sends its line. Where nothing is offered, the page's own line and suggestions show.
 
 Not verified: a deployed server, and a workspace that declares its own lines in daily use.
+
+## ADR-0475: a workspace's settings say how far each skill shows
+
+Status: accepted. 2026-12-27.
+
+Context. Over the listing budget (ADR-0222) descriptions go to the skills used most and, while nothing has been
+used yet, to the first in the list. A workspace could not say which ones it needs. The only switch,
+`disable-model-invocation`, stands in each `SKILL.md`, and an edit there is lost when that skill's framework is
+updated. Measured on a workspace with 56 skills of a framework, which call each other by name, and 10 of its own,
+which a model can find by their description alone: the whole list is 36,780 characters, the budget at its floor is
+8,000, and one of the 10 kept its description. Claude Code has a setting for this, `skillOverrides`. A workspace
+that carried it had it ignored here.
+
+Decision.
+1. `skillOverrides` in a settings file gives a skill, by its name, one of Claude Code's four states: `on`,
+   `name-only`, `user-invocable-only` or `off`. `zakcode.skills.overrides` reads it from the three files that
+   hooks load from. For each skill the last file that has an entry decides, so a personal file can change one skill
+   and leave the rest as the shared file has them.
+2. `name-only` takes the description out of what the model is shown, in the prompt and in the classify side-call,
+   and out of nothing else: the skill runs as before, and the operator's `/skills` still describes it.
+3. `user-invocable-only` is `disable-model-invocation: true` (ADR-0109) said from outside the skill. It goes
+   through the same property, so every door that the frontmatter shuts is shut.
+4. `off` takes a skill out of every list, the operator's too. A call for it, by its name or by a trigger, is
+   refused with the reason, whoever makes it. It is not answered as an unknown skill: the operator has to learn that
+   a setting is why.
+5. A session keeps the list it began with (ADR-0260). When it goes on, it is told of a skill that it may no longer
+   run, and hears nothing of one whose description a setting took out, because the text it holds is still true.
+6. A value of the wrong shape is skipped and named in a warning and in `/skills`. Nothing here can stop a session.
+
+What was considered and not done.
+- Reading the files again within a session, as the `env` block is. The list is part of the cached prefix.
+- A pattern for many skills in one entry. Claude Code has none, and a workspace that wants one can write the entries
+  with a script.
+- Matching a trigger. Claude Code matches names alone in the files that a workspace carries, and one trigger can
+  stand in two skills.
+- The user's own `~/.claude/settings.json`. No other setting is read from there.
+- Descriptions for a workspace's own skills first, without a setting. Nothing in a skill says whose it is.
+- The state beside each skill in `/skills`, and a menu that writes the setting, as Claude Code has. The file is a
+  few lines, and the listing says what the operator can run.
+
+The proof. `tests/test_skill_overrides.py` (the three files and their order, each state at every door, values of the
+wrong shape) and a test in `tests/test_pinned_inputs.py` (a session that goes on). 31 faults planted in the code
+one at a time each turned one of them red, and the code without a fault stays green. The whole suite passed (12,347
+tests). On the workspace measured above, with the framework's 56 skills at `name-only`, the list is 6,106
+characters, and all 10 of its own skills keep their description.
+
+Not verified: a workspace that uses the setting in daily use.

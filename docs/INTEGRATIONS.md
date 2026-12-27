@@ -153,7 +153,8 @@ precedence: bundled → `~/.config/zakcode/skills` → `<workspace>/.zakcode/ski
 compatibility). The frontmatter parser reads `name`/`description`/`version`/
 `allowed-tools` and **tolerates any extra keys** (`user-invocable`, `triggers`,
 `forged`, …). The `name` + `description` catalog goes into the cacheable prompt tier;
-the body loads on demand.
+the body loads on demand. A settings file can shorten or hide a skill's line in it with
+Claude Code's `skillOverrides` (ADR-0475), which leaves the `SKILL.md` as it is.
 
 A framework can **author** skills two ways: write `SKILL.md` files directly (they
 are discovered next session), or call `zakcode.skills.save_skill(...)` (validates a
