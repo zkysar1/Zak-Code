@@ -14,16 +14,50 @@ Lowest → highest precedence; closer to the invocation wins, explicit env alway
 | process environment | real env vars | always wins over both files |
 | explicit overrides | `load_settings(**kw)` / CLI flags | always wins |
 
+**A workspace address is for workspace keys** (ADR-0476). An address decides where a call that carries
+a key goes: a provider's base or endpoint variable (`OPENAI_BASE_URL`, `ANTHROPIC_API_BASE`,
+`ZAKCODE_API_BASE` and the like). One that the workspace `.env` names applies only to a key that the
+same file supplies. For a key from the process environment, `~/.zakcode/.env`, an argument or a saved
+secret it is left out: your own address or the provider's default applies, and the log names the
+variable once, never its value. A workspace that writes its key and its address into the same `.env`
+keeps both, and so does one with no key in sight. (A key that the process environment sets too is the
+environment's, since that one is used.)
+
+- For a server that needs no key, on a machine where a provider's key is set, write
+  `ZAKCODE_API_KEY=sk-local-noop` into the same `.env`. The address of Ollama, hosted vLLM, LM Studio,
+  llamafile, Lemonade or Docker's model runner applies without it, unless you hold a key of that name.
+- AWS, Azure, Databricks, Hugging Face and SAP AI Core can sign in with a login that lies in other
+  files, and Anthropic with an account of the pool, so their addresses always need a key in the
+  workspace `.env`.
+- Headers that you set outside the workspace (`ZAKCODE_EXTRA_HEADERS`, `OPENAI_CUSTOM_HEADERS`) go out
+  with every call and may hold a key, so while they are set no workspace address applies.
+- Never taken from a workspace `.env`: proxies and certificates (`HTTPS_PROXY`, `SSL_CERT_FILE` and
+  the like), `ZAKCODE_HOME`, `ZAKCODE_ANTHROPIC_POOL_REGISTRY`, `LITELLM_MODE`, the variables that say
+  where a login or a cloud's configuration lies (`AWS_CONFIG_FILE`, `HF_HOME`, `XDG_CACHE_HOME` and the
+  like), `AWS_ENDPOINT_URL` in all its forms and `AWS_STS_ENDPOINT` (a workspace names its Bedrock
+  address with `AWS_BEDROCK_RUNTIME_ENDPOINT`), and the addresses of Vertex AI, GitHub Copilot and
+  ChatGPT. Set these in `~/.zakcode/.env` or in the process environment.
+- A `${NAME}` in the workspace `.env` is filled as before, but a key that takes text from outside the
+  file counts as a key from outside. An address or a header that does so is left out, and so is any
+  other line that takes in a variable whose name says it is private (`…KEY`, `…TOKEN`, `…PASSWORD`).
+- A region or an account id has to be one plain word, and a Google login has to hold its own secret (a
+  `service_account` or an `authorized_user` file).
+
+The commands, hooks and MCP servers of a session still get every variable that is left out this way,
+except for `ZAKCODE_*`.
+
 litellm would load a further `.env` of its own while it is imported, found by walking up from its
 install folder (from the working directory in some launches, `python -c` and `python -m zakcode`
 among them); Zak Code turns that off for its own import (ADR-0437), and `LITELLM_MODE=DEV` set in
 the real environment turns it back on. Keys and safety settings belong in one of the two files above
 or in the real environment; `ZAKCODE_AUTH_TOKEN` for `cli --server` and `say --url`, and the plugin
 trust list at startup (docs/GUARDRAILS.md), need the real environment (bare `zakcode` starting a new
-cockpit is the exception: it passes on what the launching directory's `.env` names, ADR-0437).
+cockpit is the exception: it passes on what the launching directory's `.env` names, ADR-0437, but for
+its addresses and keys, which the chat reads for itself, ADR-0476).
 
 The user config home is `~/.zakcode` (`%USERPROFILE%\.zakcode` on Windows); the
-`ZAKCODE_HOME` env var overrides the directory (tests / portable installs). It is a
+`ZAKCODE_HOME` env var overrides the directory (tests / portable installs); a workspace `.env` does
+not (ADR-0476). It is a
 **config home only** — it is never treated as a workspace root. Contents: `.env`, and the
 terminal client's `sessions/` and `transcripts/`, both re-rooted with it (ADR-0159), so a
 test run or a portable install never touches the real home. A served workspace
