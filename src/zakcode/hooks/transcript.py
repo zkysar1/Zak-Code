@@ -56,6 +56,7 @@ from typing import Any
 
 from zakcode.messages import (
     Message,
+    Role,
     TextBlock,
     ThinkingBlock,
     ToolResultBlock,
@@ -136,7 +137,7 @@ def _line_for(
     # ``message.role`` mirrors the line ``type`` ("assistant" or "user"); a tool turn is a
     # "user" line in CC, so it reports role "user" too.
     msg_role = "assistant" if line_type == "assistant" else "user"
-    return {
+    line = {
         "type": line_type,
         "message": {"role": msg_role, "content": content},
         "timestamp": timestamp,
@@ -145,6 +146,9 @@ def _line_for(
         "parentUuid": None,
         "cwd": cwd,
     }
+    if message.written_by is not None:
+        line["writtenBy"] = message.written_by  # who wrote it (ADR-0432), for :func:`said_before`
+    return line
 
 
 def render_claude_code_transcript(
@@ -267,3 +271,62 @@ def render_compaction_rows(
 
 
 __all__ = ["render_claude_code_transcript", "render_compaction_rows"]
+
+
+def _message_of(row: Any) -> Message | None:
+    """The message one transcript line was written from, as far as a reader needs it: its role,
+    its text, its time and who wrote it. ``None`` for a line that is no message (a compaction's
+    two rows) and for one of an unknown shape."""
+    if not isinstance(row, dict) or row.get("isCompactSummary"):
+        return None
+    line_type, body, stamp = row.get("type"), row.get("message"), row.get("timestamp")
+    if line_type not in ("user", "assistant") or not isinstance(body, dict):
+        return None
+    role: Role = "assistant" if line_type == "assistant" else "user"
+    if not isinstance(stamp, str):
+        return None
+    content = body.get("content")
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        return None
+    # Tool output rides on a user line too: it has no text block, so it reads as nothing said.
+    texts = [b.get("text") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+    writer = row.get("writtenBy")
+    return Message(
+        role=role,
+        blocks=[TextBlock(text=text) for text in texts if isinstance(text, str)],
+        created_at=stamp,
+        written_by=writer if isinstance(writer, str) else None,
+    )
+
+
+def said_before(lines: Iterable[str], kept: Sequence[Message]) -> list[Message]:
+    """The messages of a transcript file that a compaction took out of the live history: those
+    that stand in ``lines`` before ``kept``, the messages the history still holds (ADR-0480).
+
+    The kept tail was written to the file when it happened, so its first message is found there
+    by its event time, and everything above it is what the history lost. A kept message can miss
+    from the file (the loop replaced it, ADR-0045, or has not written it yet); the next one is
+    looked for then, and those passed over are counted back. With none found, the lines no newer
+    than the first kept message are the ones before it. A message that is in the file twice
+    (ADR-0206, one-time effect) is given once, and a line that cannot be read is passed over.
+    """
+    said: list[Message] = []
+    place: dict[tuple[str, str, str], int] = {}  # time alone can be shared: a clock can be coarse
+    for line in lines:
+        try:
+            message = _message_of(json.loads(line))
+        except ValueError:
+            continue
+        if message is None:
+            continue
+        key = (message.created_at, message.role, message.text)
+        if key not in place:
+            place[key] = len(said)
+            said.append(message)
+    keys = [(m.created_at.replace("+00:00", "Z"), m.role, m.text) for m in kept]
+    for passed, key in enumerate(keys):
+        if key in place:
+            return said[: max(place[key] - passed, 0)]
+    return [message for message in said if not keys or message.created_at <= keys[0][0]]

@@ -30903,6 +30903,45 @@ none of 121 file writes was cut off.
 
 Not verified: a failover on a live account, and how good the fallback model's summaries are.
 
+## ADR-0480: a reader sees what was said before a compaction
+
+Status: accepted. 2026-12-27. Amends ADR-0041 (where a conversation's text comes from) and ADR-0206 (its "nothing
+here reads the file back").
+
+Context. A compaction puts a summary in place of the older messages, so that the model's prompt fits. The route
+that shows a conversation to a person, `GET /sessions/{id}/transcript`, read the same list. So a compaction also
+took a person's line and the answer to it off the page, and out of any copy made through the route. Measured on a
+served workspace: of a chat of 48 messages the route gave 3, a hook's note and two closing lines. The record beside
+the store (ADR-0206) still held all of them.
+
+Decision.
+1. When the history holds a compaction summary, the route puts the messages that the summary replaced in front of the
+   kept ones. It reads them from the record. They go through the same steps as the others: text alone, redacted, a
+   skill turn as the command typed, `limit` counted from the end.
+2. The record hands over to the history at the first kept message that stands in both, found by its event time
+   (`said_before`). A kept message that the loop replaced (ADR-0045) or has not written yet is passed over, so
+   nothing is shown twice.
+3. A line of the record now names who wrote the message (`writtenBy`, ADR-0432) when that is known. A line written
+   before this has no such key and reads as a message stored before the mark.
+4. A chat that was never compacted is not read from the record, and one whose record is missing or can't be read is
+   shown as the history holds it, as before.
+
+What does not change. What the model is sent. `message_count`, which stays the length of the stored history. The
+ends of turns that a compaction dropped (ADR-0361): they are not in the record.
+
+What was considered and not done.
+- Keeping a second list of what was said in the session document. The record has it already, for old chats too.
+- A setting. Nobody wants a page that loses its lines.
+
+What it costs. A read of a compacted chat parses its whole record, a few megabytes for a long one. That is done in
+the route's worker thread and not on the event loop.
+
+The proof. `tests/test_transcript_after_compaction.py` runs the real loop through two compactions and reads the
+route: every line once and in order, tool output left out, a key redacted, a turn's end in its place, and the cases
+where the record is missing, torn or holds a window twice.
+
+Not verified: a deployed server.
+
 ## ADR-0481: a raw completion can be counted for a session
 
 Status: accepted. 2026-12-27.

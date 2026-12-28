@@ -69,7 +69,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -104,6 +104,7 @@ from zakcode.conversation_starters import conversation_starters
 from zakcode.events import AgentEvent
 from zakcode.hooks import HookEvent, HookManager, LifecyclePayload
 from zakcode.hooks.settings_loader import SettingsHooks
+from zakcode.hooks.transcript import said_before
 from zakcode.knowledge import okf_bundle, read_knowledge_bundle
 from zakcode.messages import Message, WrittenBy
 from zakcode.permissions import PermissionOutcome, PermissionPrompter, PermissionRequest
@@ -862,6 +863,21 @@ def _chat_title(session: Session, redact: Callable[[str], str]) -> str:
     return (head.rsplit(" ", 1)[0] if " " in head else head[:_CHAT_TITLE_CHARS]) + "…"
 
 
+def _said_before_the_summary(record: Path, messages: Sequence[Message]) -> list[Message]:
+    """What was said before the compaction summary in ``messages``, read from the chat's
+    append-only ``record`` (ADR-0206, ADR-0480). Empty when nothing was summarized, and when the
+    record is not there or cannot be read: the chat is then shown as the history holds it."""
+    if not any(is_summary(message) for message in messages):
+        return []
+    kept = [m for m in messages if m.role != "system" and not is_summary(m)]
+    try:
+        with record.open(encoding="utf-8", errors="replace") as lines:
+            return said_before(lines, kept)
+    except OSError:
+        logger.warning("no record to read the start of a compacted chat from: %s", record.name)
+        return []
+
+
 def _turn_failure_error(exc: BaseException, redact: Callable[[str], str]) -> str:
     """The done frame's ``error`` for a turn that raised past the agent loop's own failure
     handling (ADR-0334): what was raised, on one line, redacted, cut at
@@ -1308,7 +1324,8 @@ def create_app(
         watch's ``since``: where the oldest turn the bus holds whole begins, ADR-0325), whether a
         turn is running (``running``) and which bus that is (``bus_epoch``, the name a watch
         response carries): the served page draws the saved messages older than the cut and lets
-        the watch replay draw the rest, so a reopened page shows the whole conversation. The
+        the watch replay draw the rest, so a reopened page shows the whole conversation. What a
+        compaction took out of the history stands first, read from the record (ADR-0480). The
         literal id ``current`` resolves to the workspace's current conversation (404 when there is
         none), like ``/watch/current``. A running turn the bus no longer holds the start of is read
         from its loop instead, with what its model call has written so far (``partial``, ADR-0363).
@@ -1381,11 +1398,17 @@ def create_app(
             elif latest:
                 bus_since = latest  # the tail of an ended, saved turn: drawn from here alone
 
+        # A compaction took the messages before its summary out of the chat the model is sent, not
+        # out of what was said: they come from the append-only record beside the store (ADR-0480).
+        stored = len(messages)
+        earlier = _said_before_the_summary(resolved_store.transcript_path(session.id), messages)
+        messages = [*earlier, *messages]
+
         # A turn's end goes after the messages it followed, counted among the spoken ones; an end
         # that names more messages than there are is not drawn (ADR-0361).
         placed: dict[int, list[TurnEnd]] = {}
         for kept in turn_ends:
-            placed.setdefault(kept.after, []).append(kept)
+            placed.setdefault(kept.after + len(earlier), []).append(kept)
         spoken: list[TranscriptMessage] = []
         ends: list[TranscriptTurnEnd] = []
 
@@ -1436,7 +1459,7 @@ def create_app(
             session_id=session.id,
             messages=spoken,
             ends=ends,
-            message_count=len(messages),
+            message_count=stored,
             bus_from=bus_from,
             bus_since=bus_since,
             bus_epoch=bus.epoch if bus is not None else None,
