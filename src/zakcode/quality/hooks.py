@@ -1,4 +1,5 @@
-"""A pluggable judge hook — the seam for nudging the engine's judgments later.
+"""A pluggable judge hook — the seam for nudging the engine's judgments. No hook ships with
+zakcode: an embedder registers its own.
 
 Register a global hook once (e.g. at config time) and every criteria-based judge — ``binary_judge``,
 ``pairwise_judge``, and everything built on them (the votes, the tournament, plan selection,

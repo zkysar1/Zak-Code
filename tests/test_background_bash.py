@@ -20,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -132,6 +133,52 @@ async def test_a_command_of_several_lines_without_a_space_runs_whole(
         await _settle(tasks, task)
         assert tasks.status(task) == ("completed", 0)
     assert sorted(path.name for path in work.iterdir()) == ["one", "two"]
+
+
+#: Git Bash takes an argument that a Windows program gives it for a pattern of file names.
+TEXTS = {
+    "two backslashes": "print('a\\\\nb', r'\\\\server\\share', '\\\\\\')\n",
+    "backslashes and quotes": 'x = "\\\\" + "\\"" + "\\\\\\""\n',
+    "a line that goes on": "a \\\nb \\\\\nc\n",
+    "patterns": "*.py ?? [a-z] {a,b} ~ $x `x` 'q' \"q\" @x\n",
+    "other letters": "ä \\\\ 你好 \\n 🙂\n",
+    "a long text": "".join(f"line {n}\n" for n in range(2_000)),
+}
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("text", TEXTS.values(), ids=TEXTS)
+async def test_a_text_in_a_command_arrives_as_it_was_written(
+    text: str, background: bool, tmp_path: Path
+) -> None:
+    session, tasks = _tasks(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir()
+    command = f"cat > a.txt <<'E'\n{text}E\nprintf x > end"
+    res = await BashTool().execute(
+        {"command": command, "run_in_background": background}, _ctx(work, tasks)
+    )
+    assert not res.is_error, res.output
+    for task in session.background_tasks if background else ():
+        await _settle(tasks, task)
+    assert (work / "a.txt").read_bytes().decode("utf-8") == text
+    assert (work / "end").exists()  # and what stands behind the text ran too
+
+
+async def test_a_command_runs_where_the_path_holds_an_apostrophe() -> None:
+    """Git Bash took it for a quotation mark, and what followed for one argument. (The folder of
+    the other tests has a space in its name on CI, which hides that.)"""
+    with tempfile.TemporaryDirectory(prefix="it's_{a,b}_") as folder:
+        session, tasks = _tasks(Path(folder))
+        res = await BashTool().execute(
+            {"command": "printf x > end; exit 3", "run_in_background": True},
+            _ctx(Path(folder), tasks),
+        )
+        assert not res.is_error, res.output
+        (task,) = session.background_tasks
+        await _settle(tasks, task)
+        assert tasks.status(task) == ("completed", 3)
+        assert (Path(folder) / "end").exists()
 
 
 async def test_the_record_round_trips_through_the_session_store(tmp_path: Path) -> None:
@@ -385,6 +432,30 @@ def test_a_task_gone_without_a_recorded_exit_is_lost_not_alive(tmp_path: Path) -
     assert "<status>lost</status>" in block and "without a recorded exit code" in block
     assert "may still be complete" in block  # the exit went unobserved; the work may not have
     assert task_status(record.model_copy(update={"stopped": True})) == ("killed", None)
+
+
+@pytest.mark.parametrize(("stopped", "status"), [(False, "completed"), (True, "killed")])
+def test_a_task_that_ends_while_its_status_is_read_is_not_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped: bool, status: str
+) -> None:
+    """There is no code yet, and then no process any more."""
+    record = BackgroundTask(
+        id="t1",
+        command="quick",
+        cwd=str(tmp_path),
+        output_file=str(tmp_path / "t1.out"),
+        exit_file=str(tmp_path / "t1.exit"),
+        pid=-1,
+        started_at="2026-12-25T00:00:00+00:00",
+        stopped=stopped,
+    )
+
+    def ends(task: BackgroundTask) -> bool:
+        Path(task.exit_file).write_text("3\n", encoding="utf-8")
+        return False
+
+    monkeypatch.setattr(background_module, "task_is_live", ends)
+    assert task_status(record) == (status, 3)
 
 
 # ── a child an earlier build started (the restart keeps the process) ──────────────

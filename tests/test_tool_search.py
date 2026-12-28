@@ -1,4 +1,9 @@
-"""Tests for tool_search + budgeted lazy MCP discovery (M5-4b)."""
+"""Tests for tool_search + budgeted lazy MCP discovery (M5-4b).
+
+The model is shown only so many MCP tools; the rest are registered but hidden. ``tool_search``
+finds a hidden one and loads it, hiding another MCP tool when the budget is full. Discovery counts
+every shown tool against the budget, the search only MCP tools.
+"""
 
 from __future__ import annotations
 

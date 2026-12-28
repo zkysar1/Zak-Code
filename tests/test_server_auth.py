@@ -1,5 +1,4 @@
-"""Tests for the server's multi-tenant hardening: bearer auth, the model allowlist,
-and the genericized WebSocket error frame.
+"""Tests for the server's multi-tenant hardening: bearer auth and the model allowlist.
 
 Hermetic: fake agent/provider factories (no network, no model) + a tmp-dir SessionStore.
 The auth middleware is only registered when ``Settings.auth_token`` is set, so the
@@ -45,20 +44,6 @@ class _EchoAgent:
         yield AgentDone(stop_reason="completed", iterations=1, usage=Usage(total_tokens=1))
 
 
-class _BoomAgent:
-    """Raises inside the stream, to exercise the WS error catch-all."""
-
-    def __init__(self, session: Session) -> None:
-        self.session = session
-
-    async def arun_turn(self, user_text: str) -> TurnResult:  # pragma: no cover - unused
-        return TurnResult(stop_reason="completed", iterations=1)
-
-    async def astream_turn(self, user_text: str) -> AsyncIterator[AgentEvent]:
-        yield AgentTextDelta(text="starting")
-        raise RuntimeError("secret path C:/Users/zak/.env leaked here")
-
-
 class _ScriptedProvider(Provider):
     def __init__(self, text: str = "ok") -> None:
         self._text = text
@@ -95,12 +80,6 @@ def _app(
         provider_factory=lambda m: _ScriptedProvider(),
     )
     return TestClient(app, raise_server_exceptions=False), store
-
-
-def _sid(store: SessionStore) -> str:
-    session = Session(cwd=".", model="scripted/test")
-    store.save(session)
-    return session.id
 
 
 # ── auth off: back-compat ────────────────────────────────────────────────────────
@@ -152,8 +131,7 @@ def test_non_bearer_scheme_rejected(tmp_path: Path) -> None:
 
 def test_token_matches_non_ascii_returns_false_without_raising() -> None:
     # A non-ASCII presented token must compare False, never raise: str hmac.compare_digest
-    # raises TypeError on non-ASCII, so we compare UTF-8 bytes. (HTTP headers can't carry
-    # non-ASCII, but the WS ``?token=`` query param can.)
+    # raises TypeError on non-ASCII, so we compare UTF-8 bytes.
     from zakcode.server.app import _extract_bearer, _token_matches
 
     assert _token_matches("tøken-with-ünicode", TOKEN) is False
@@ -176,7 +154,7 @@ def test_auth_token_never_in_config(tmp_path: Path) -> None:
     assert TOKEN not in json.dumps(body)
 
 
-# ── auth on: WebSocket ─────────────────────────────────────────────────────────────
+# ── the model allowlist ──────────────────────────────────────────────────────────
 
 
 def test_complete_disallowed_model_400(tmp_path: Path) -> None:
@@ -208,6 +186,3 @@ def test_empty_allowlist_permits_any_model(tmp_path: Path) -> None:
     client, _ = _app(tmp_path)  # no allowlist
     r = client.post("/complete", json={"prompt": "hi", "model": "openai/gpt-4o"})
     assert r.status_code == 200
-
-
-# ── WS error frame does not leak internals ─────────────────────────────────────────

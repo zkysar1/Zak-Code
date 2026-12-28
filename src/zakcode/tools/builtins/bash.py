@@ -1,4 +1,11 @@
-"""Run a shell command within the workspace (DANGER_FULL_ACCESS)."""
+"""The ``Bash`` tool: run a shell command from the workspace root (DANGER_FULL_ACCESS).
+
+The command runs under a real bash where one is installed. A call that cannot work is refused
+before it runs: a tool's name typed as a command, or a script path that does not exist. A
+command still running at its timeout moves to the background, where ``TaskOutput`` reads it. A
+failure whose cause is recognisable carries a fix, and output too long to show is saved to a
+file and shown in part. :mod:`zakcode.tools.builtins._proc` does the spawning.
+"""
 
 from __future__ import annotations
 

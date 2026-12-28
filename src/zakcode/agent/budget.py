@@ -5,7 +5,9 @@ every sub-agent it spawns. This is the mechanism that keeps delegation from
 multiplying cost: the *total* number of model iterations across the whole
 delegation tree is bounded by one pool, not by per-agent caps that would compound
 (a parent of 50 spawning 32 children of 50 each would be 1,600 iterations — a
-shared budget makes it 50, total).
+shared budget makes it 50, total). A total of 0 means no iteration limit, which is
+what the product passes: only SDK callers set ``Agent(max_iterations=...)``. The
+optional cost and token ceilings then bound the tree.
 
 Design (deliberately small and synchronous):
 

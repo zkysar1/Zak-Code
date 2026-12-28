@@ -346,16 +346,16 @@ class ThinkingThenFailProvider(FlakyStreamProvider):
 
 
 def test_thinking_only_stream_stays_retryable(fast_sleep: list[float]) -> None:
-    """Reasoning deltas must not consume the mid-stream retry budget.
+    """Reasoning deltas do not count as output the client has already rendered.
 
-    Twin of ``test_streaming_midstream_failure_is_terminal_not_retried`` above: there,
-    a delta the client *rendered as an answer* had escaped, so retrying would duplicate
-    it and the failure is terminal. A thinking delta is not an answer — nothing the
-    retry would duplicate — so ``received_any`` stays False and the turn recovers.
+    Twin of ``test_streaming_midstream_rate_limit_is_retried_and_the_partial_discarded``
+    above: there, text the client *rendered as an answer* had streamed, so the retry says
+    how much of it is thrown away. A thinking delta is not an answer — nothing the retry
+    would duplicate — so ``received_any`` stays False and nothing is reported discarded.
 
-    This is the property that makes a long reasoning phase safe: without it, a model
-    that thinks for two minutes and then hits a 429 would burn the whole turn, and the
-    longer it reasoned the more likely that became.
+    This is the property that makes a long reasoning phase safe: the loop switches to another
+    model only while ``received_any`` is False, so without it a model that thinks for two
+    minutes and then fails could not be switched away from.
     """
     provider = ThinkingThenFailProvider([], fail_midstream=RateLimited("429 mid-stream"))
     loop = _make_loop(provider)
@@ -363,7 +363,7 @@ def test_thinking_only_stream_stays_retryable(fast_sleep: list[float]) -> None:
 
     done = events[-1]
     assert done.stop_reason != "provider_error"
-    assert provider.stream_calls == 2  # retried, unlike the assistant-text case
+    assert provider.stream_calls == 2  # retried, as in the assistant-text case
     assert any(getattr(ev, "text", None) == "recovered" for ev in events)
 
 

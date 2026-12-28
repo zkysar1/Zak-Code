@@ -112,9 +112,11 @@ class __Node {
 const __body = new __Node("body");
 const __INSIDE = {
   "empty-meta": "empty",
-  "start-agents": "empty",
-  "start-agent-buttons": "start-agents",
-  "start-agent-line": "start-agents",
+  "starters": "empty",
+  "starters-title": "starters",
+  "starters-text": "starters",
+  "starter-buttons": "starters",
+  "starter-line": "starters",
 };
 const __byId = new Map();
 function __element(id) {

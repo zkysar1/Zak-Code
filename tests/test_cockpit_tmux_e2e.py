@@ -40,6 +40,7 @@ from typing import Any
 
 import pytest
 
+from tests.test_conversation_starters import offering
 from zakcode.session.say_inbox import served_url
 
 pytestmark = [
@@ -54,6 +55,8 @@ pytestmark = [
 #: The stand-in answers as a model the bundled price map knows, so the chat sizes its context and
 #: prices its turns as it would for a real one, while every call still lands on loopback.
 MODEL = "openai/gpt-4o"
+#: The first line the workspace offers a new chat: on the screen, it says the chat has started.
+OFFERED = "list what is still open here"
 #: The chat's screen is the top pane; the box a person types in is the one below it.
 SCREEN, BOX = "screen", "box"
 #: How long one step may take. Generous because a CI runner can be slow to start a process; a
@@ -172,15 +175,9 @@ def stand_in() -> Iterator[StandIn]:
 
 @pytest.fixture
 def workspace(tmp_path: Path) -> Path:
-    """A workspace that runs the framework, with one agent a new chat can start (ADR-0351)."""
-    ws = tmp_path / "ws"
-    skill = ws / ".claude" / "skills" / "start"
-    skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("---\nname: start\n---\n# /start\n", encoding="utf-8")
-    agent = ws / "agents" / "scout"
-    agent.mkdir(parents=True)
-    (agent / "self.md").write_text("# scout\n", encoding="utf-8")
-    return ws
+    """A workspace whose settings offer a new chat one first line (ADR-0473)."""
+    starter = {"label": "See what is open", "prompt": OFFERED}
+    return offering(tmp_path / "ws", {"title": "Start with this one", "starters": [starter]})
 
 
 @pytest.fixture
@@ -349,13 +346,13 @@ def _last_line(screen: str) -> str:
 # ── what a person sees ──────────────────────────────────────────────────────────────────────────
 
 
-def test_a_new_chat_in_the_cockpit_offers_the_workspace_s_agent(
+def test_a_new_chat_in_the_cockpit_offers_the_workspace_s_first_line(
     tmp_path: Path, workspace: Path, tmux_dir: Path, stand_in: StandIn
 ) -> None:
-    """The chat pane prints the start offer under its welcome box (ADR-0351, item 4)."""
+    """The chat pane prints the workspace's offer under its welcome box (ADR-0473)."""
     cockpit = _open(_env(tmp_path, tmux_dir, stand_in, "key-cockpit"), workspace, tmp_path)
-    screen = cockpit.wait_for("the start offer", lambda s: "/start scout --mode assistant" in s)
-    assert "Start an agent before you ask anything" in screen, cockpit.both()
+    screen = cockpit.wait_for("the offer", lambda s: OFFERED in s)
+    assert "Start with this one" in screen, cockpit.both()
 
 
 def test_a_line_typed_in_the_box_is_answered_on_the_screen(
@@ -363,7 +360,7 @@ def test_a_line_typed_in_the_box_is_answered_on_the_screen(
 ) -> None:
     """A line typed in the box reaches the model through the chat, and its reply is on screen."""
     cockpit = _open(_env(tmp_path, tmux_dir, stand_in, "key-cockpit"), workspace, tmp_path)
-    cockpit.wait_for("the chat starting", lambda s: "/start scout --mode assistant" in s)
+    cockpit.wait_for("the chat starting", lambda s: OFFERED in s)
     line = f"typed in the box {uuid.uuid4().hex[:6]}"
     cockpit.type_in_box(line)
     screen = cockpit.wait_for("the model's reply", lambda s: stand_in.reply in s)
@@ -426,7 +423,7 @@ def test_exit_in_the_box_ends_the_chat_and_ctrl_c_closes_the_cockpit(
     """``/exit`` ends the chat cleanly, the pane offers to relaunch it, and Ctrl-C there closes
     the whole cockpit, so a dead chat never strands the box."""
     cockpit = _open(_env(tmp_path, tmux_dir, stand_in, "key-cockpit"), workspace, tmp_path)
-    cockpit.wait_for("the chat starting", lambda s: "/start scout --mode assistant" in s)
+    cockpit.wait_for("the chat starting", lambda s: OFFERED in s)
     cockpit.type_in_box("/exit")
     screen = cockpit.wait_for("the chat ending", lambda s: "chat exited" in _last_line(s))
     assert "Traceback" not in screen, cockpit.both()
@@ -451,7 +448,7 @@ def test_the_cockpit_opens_when_a_person_s_tmux_counts_from_one(
         "set -g base-index 1\nsetw -g pane-base-index 1\n", encoding="utf-8"
     )
     cockpit = _open(env, workspace, tmp_path)
-    cockpit.wait_for("the start offer", lambda s: "/start scout --mode assistant" in s)
+    cockpit.wait_for("the offer", lambda s: OFFERED in s)
     # Window 1's second pane: so the tmux.conf was read, and the cursor is in the box.
     box = _tmux(
         env,

@@ -3,15 +3,17 @@
 The system prompt is assembled in two tiers separated by :data:`DYNAMIC_BOUNDARY`:
 
 * **STABLE** (cacheable prefix) — the agent **identity** (the operator-authored ``self.md``
-  when present, else a default line), behavior guidance, brief tool-use guidance, the safety
-  policy, and one line naming the **hidden tools** ``tool_search`` can load. The exposed tools
-  are not listed: their full schemas travel in the request's tool definitions (ADR-0453). This
-  text never changes within a conversation, so a provider can cache it and we never invalidate
-  that cache by reordering or mutating it.
-* **CONTEXT** (dynamic suffix) — per-session facts: the environment (OS, workspace root,
-  model) and discovered project-context files — the agent guides ``AGENTS.md`` / ``CLAUDE.md`` /
-  ``ZAK.md`` along the ancestor chain, plus the workspace ``README.md``. This sits *after* the
-  boundary so it can vary without touching the cached prefix.
+  when present, else a default line), behavior guidance, guidance on tools, evidence, planning
+  and skills, the safety policy, one line naming the **hidden tools** ``tool_search`` can load,
+  then the rules, the output style and the extra instructions (the skills catalog, or a
+  sub-agent's role). The exposed tools are not listed: their full schemas travel in the
+  request's tool definitions (ADR-0453). This text never changes within a conversation, so a
+  provider can cache it and we never invalidate that cache by reordering or mutating it.
+* **CONTEXT** (dynamic suffix) — per-session facts: the environment (OS, shell, workspace root,
+  model), discovered project-context files — the agent guides ``AGENTS.md`` / ``CLAUDE.md`` /
+  ``ZAK.md`` and the conventions in ``CONTRIBUTING.md`` along the ancestor chain, plus the
+  workspace ``README.md`` — and the workspace survey. This sits *after* the boundary so it can
+  vary without touching the cached prefix.
 
 Design rules carried over from ``docs/ARCHITECTURE.md`` and the reference study notes:
 
@@ -22,8 +24,8 @@ Design rules carried over from ``docs/ARCHITECTURE.md`` and the reference study 
   out-of-workspace guide is not trusted), de-duplicates by content hash, and enforces a per-file
   char cap plus a total cap so it can never blow the context window.
 
-This module is a pure string builder: no I/O beyond reading the project-context files for
-discovery, and no provider/vendor imports.
+This module is a pure string builder: no I/O beyond reading the project-context files and
+listing the workspace for the survey, and no provider/vendor imports.
 """
 
 from __future__ import annotations
@@ -251,10 +253,10 @@ _SAFETY = (
 class SystemPromptBuilder:
     """Assembles the ordered system prompt from settings, tools, and discovered context files.
 
-    ``extra_instructions`` (optional) is specialization text appended to the stable
-    (cacheable) tier — used by sub-agents to scope their behavior (e.g. a planner
-    told to produce a plan rather than edit files). It is constant for the builder's
-    lifetime, so it belongs in the cacheable prefix, not the dynamic suffix.
+    ``extra_instructions`` (optional) is text appended to the stable (cacheable) tier: the
+    skills catalog in a top-level agent, and in a sub-agent the text that scopes its behavior
+    (e.g. a planner told to produce a plan rather than edit files). It is constant for the
+    builder's lifetime, so it belongs in the cacheable prefix, not the dynamic suffix.
 
     ``rules`` (optional) is always-on, operator-authored guidance (see
     :mod:`zakcode.rules`) rendered into the same stable tier. Like
@@ -463,9 +465,10 @@ class SystemPromptBuilder:
         # session, a worker, an observer) keys its per-session state by it, and a model
         # asked "which
         # session are you?" answered from memory until it was written here (ADR-0072).
-        # The shell line steers the model to the right tool: on Windows the `bash` tool runs
-        # commands through cmd.exe, so bash-style single-quote quoting and ';' chaining fail —
-        # a common small-model trap (it retries the broken quoting until the stuck guard halts).
+        # The shell line steers the model to the right tool: on Windows without Git Bash the
+        # `Bash` tool runs commands through cmd.exe, so bash-style single-quote quoting and ';'
+        # chaining fail — a common small-model trap (it retries the broken quoting until the
+        # stuck guard halts). The line says so on every Windows host, Git Bash or not.
         if platform.system() == "Windows":
             shell = (
                 "the `Bash` tool runs commands through cmd.exe — prefer the `powershell` tool "

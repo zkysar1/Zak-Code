@@ -1,4 +1,6 @@
-"""Edge-case / failure-mode tests for the six built-in tools and path safety.
+"""Edge-case / failure-mode tests for the file, search and Bash built-ins, and for path safety.
+
+The tools covered are Read, Write, Edit, LS, Glob, Grep and Bash.
 
 Every test here is hermetic: the workspace is ``tmp_path`` wired through a
 :class:`ToolContext`, no network is touched, and no real model is invoked. The
@@ -440,8 +442,8 @@ async def test_bash_runs_in_workspace_cwd(ctx, tmp_path):
 
 
 # -- Windows shell-quoting fix rail (_windows_shell_fix) ---------------------
-# The bash tool runs under cmd.exe on Windows; a model trained on bash hits
-# quoting/not-found errors and retries the identical command until the stuck
+# With no Git Bash the Bash tool runs under cmd.exe on Windows; a model trained on bash
+# hits quoting/not-found errors and retries the identical command until the stuck
 # guard halts it. The fix rail names the real remedy so it can break the loop.
 # os.name is monkeypatched so both branches are exercised on any platform.
 

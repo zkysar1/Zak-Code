@@ -1,4 +1,9 @@
-"""Tests for the skills core (M7-1): frontmatter parse, lazy body, discovery."""
+"""Tests for the skills core (M7-1): frontmatter parse, lazy body, discovery.
+
+Only a skill's front matter is read when it is found. Its body is read on first use, and again when
+the file has changed. A later skills folder wins a name clash, and a link that leads out of the
+skills tree is neither read nor written through.
+"""
 
 from __future__ import annotations
 

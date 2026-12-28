@@ -141,6 +141,26 @@ def test_the_first_turn_after_a_restart_is_told_what_changed_once(tmp_path: Path
     assert third.provider.systems == first.provider.systems  # and the prompt still holds
 
 
+def test_a_restart_is_told_of_a_skill_turned_off_and_not_of_one_listed_by_name(
+    tmp_path: Path,
+) -> None:
+    """A settings file can take a skill's description out of the list (ADR-0475). The prompt that
+    this session keeps still has it, and it is still true, so there is nothing to say; a skill the
+    model can no longer run is another matter."""
+    first = _first_process(tmp_path)
+    settings = tmp_path / ".zakcode" / "settings.json"
+    _write(settings, '{"skillOverrides": {"helper": "name-only", "research": "name-only"}}')
+    again = _agent(tmp_path, _saved(first))
+    asyncio.run(again.loop.arun_turn("continue"))
+    assert _notices(again) == [] and again.provider.systems == first.provider.systems
+
+    _write(settings, '{"skillOverrides": {"helper": "off"}}')
+    third = _agent(tmp_path, _saved(again))
+    asyncio.run(third.loop.arun_turn("continue"))
+    [notice] = _notices(third)
+    assert notice.endswith("\n\n- skill helper was removed.")
+
+
 def test_a_compaction_brings_the_prompt_up_to_the_workspace(tmp_path: Path) -> None:
     first = _first_process(tmp_path)
     _change(tmp_path)

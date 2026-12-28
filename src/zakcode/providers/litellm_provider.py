@@ -1,12 +1,30 @@
 """litellm-backed :class:`Provider` implementation.
 
-This is the ONLY module in zakcode that imports litellm. It translates the
-provider-neutral :class:`~zakcode.messages.Message` model into the OpenAI-shaped
-wire format litellm expects, performs the async completion call, and normalizes
-the response back into an :class:`~zakcode.providers.base.LLMResult`.
+It translates the provider-neutral :class:`~zakcode.messages.Message` model into the
+OpenAI-shaped wire format litellm expects, performs the async completion call, buffered or
+streamed, and normalizes the response back into an
+:class:`~zakcode.providers.base.LLMResult` or provider stream events. Only this module and
+``registry.py`` import litellm (``tests/test_contracts.py`` holds the list).
 
 litellm has no published type stubs, so calls into it are treated as ``Any`` and
 their results are validated/narrowed explicitly before use.
+
+Parts of this file, roughly in order:
+
+* set-up of litellm at import: its flags, the keepalive transport, and the watchers that log
+  what a request and its stream carry (``_watch_stream_events``, ``_watch_request_bodies``);
+* error texts and failed imports (``_page_text``, ``_failed_import``, ``_google_import_behind``);
+* rules by model name (``_is_openai_gpt5_fixed_temperature_model``,
+  ``_is_gemini_sampling_deprecated_model``, ``_is_anthropic_adaptive_thinking_model``,
+  ``_is_openai_gpt56_tools_effort_none_model``);
+* context-window discovery (``probe_served_window``, ``resolve_context_window``);
+* prompt-cache and tool-pairing helpers (``_supports_cache_control``,
+  ``_conversation_breakpoint``, ``_pair_tool_calls``);
+* :class:`LiteLLMProvider`: ``_translate_messages``; usage and cost (``_extract_usage``,
+  ``_litellm_token_cost``); ``_normalize``; the refusals it learns from (``_wants_effort_none``,
+  ``_refuse_rejected_field``, ``_refuse_stop``, ``_refuse_temperature``) and ``_map_error``;
+  ``_build_kwargs``, the one place every request is built; ``acomplete``; ``astream`` and its
+  per-chunk time bound (``_bounded_chunks``); ``count_tokens`` and ``capabilities``.
 """
 
 from __future__ import annotations
@@ -77,11 +95,12 @@ from zakcode.providers.base import (
 )
 from zakcode.providers.beta_headers import allow_provider_betas
 from zakcode.providers.endpoints import (
-    GENERIC_OPENAI_PROVIDERS,
     LocalOnlyViolation,
+    agent_region_is_plain,
     classify_destination,
     is_sentinel,
     model_uses_generic_endpoint,
+    provider_prefix,
 )
 from zakcode.providers.hipaa import (
     HipaaEndpointViolation,
@@ -426,9 +445,8 @@ def _expand_headers(headers: dict[str, str] | None) -> dict[str, str]:
 def _resolve_exc_type(*names: str) -> type[BaseException] | None:
     """Return the first attribute among ``names`` that is an exception class.
 
-    Tries ``litellm`` first, then the bundled ``litellm.exceptions`` /
-    ``openai`` namespaces if present. Any miss or non-exception value is skipped
-    so resolution never raises at import time.
+    Tries ``litellm`` first, then ``litellm.exceptions`` if present. Any miss or
+    non-exception value is skipped so resolution never raises at import time.
     """
     namespaces: list[Any] = [litellm]
     exceptions_mod = getattr(litellm, "exceptions", None)
@@ -737,14 +755,6 @@ def _is_openai_gpt56_tools_effort_none_model(model: str) -> bool:
 _EFFORT_NONE_REMEDY = "set reasoning_effort to 'none'"
 
 
-#: Re-exported from :mod:`zakcode.providers.endpoints`, which is the SINGLE SOURCE OF TRUTH.
-#: The allowlist and the ``local_only`` cost predicate must answer "where does this call
-#: actually go?" identically — a second copy here is how they drift into disagreeing, and a
-#: cost guarantee that disagrees with the router is not a guarantee. The names stay importable
-#: from this module because existing callers and tests reference them here.
-_GENERIC_OPENAI_PROVIDERS = GENERIC_OPENAI_PROVIDERS
-
-
 def _model_uses_generic_endpoint(model: str) -> bool:
     """Whether a configured generic ``api_base`` should be forwarded for ``model``.
 
@@ -753,7 +763,7 @@ def _model_uses_generic_endpoint(model: str) -> bool:
     True for the OpenAI-compatible generic path — a bare model name, or an
     ``openai`` / ``openai_like`` / ``hosted_vllm`` prefix (the local llama-server case the
     base is configured for). False for any NAMED provider (``anthropic/``, ``ollama_chat/``,
-    ``ollama_chat/``, …) that litellm routes via its own base URL; forwarding the local base
+    …) that litellm routes via its own base URL; forwarding the local base
     to one of those reroutes the call to the local server — the 2026-06-17 bug where
     ``groq/openai/gpt-oss-20b`` got the llama-server base, failed, and failed over to
     ``openai/gpt-4o-mini``.
@@ -1260,8 +1270,8 @@ class LiteLLMProvider(Provider):
         #: — measured 2026-08-28 on a self-hosted pod: 622 tokens generated, no text, no
         #: reasoning, no tool call, and nothing recorded to tell which channel they took.
         self.last_stream_sample: dict[str, Any] | None = None
-        #: Served-model names already announced by :meth:`_record_served` (ADR-0214). The
-        #: echo is recorded on EVERY result; this set keeps the operator-facing log to one
+        #: Served-model names already announced by :meth:`acomplete` (ADR-0214). The echo is
+        #: recorded on EVERY buffered result; this set keeps the operator-facing log to one
         #: line per distinct answerer instead of one line per call.
         self._served_seen: set[str] = set()
         #: (asked, answered) pairs already warned of by :meth:`_warn_on_fallback` (ADR-0305), so
@@ -2321,7 +2331,7 @@ class LiteLLMProvider(Provider):
         # Every completion path in the engine funnels through here, so this is the one
         # chokepoint that cannot be bypassed by a route nobody enumerated — runtime
         # failover, auto-resolution, a zakpick category, a sub-agent, a skill. The
-        # startup check in ZakCode._assert_local_only is the ANTICIPATION gate: it is
+        # startup check in Agent._assert_local_only is the ANTICIPATION gate: it is
         # louder and earlier, but it can only inspect the config it knows to look at.
         # Paired deliberately: anticipation gates warn early, application gates
         # are the guarantee. Overspending is irreversible, so the guarantee lives here.
@@ -2348,6 +2358,8 @@ class LiteLLMProvider(Provider):
                     f"covered in ZAKCODE_HIPAA_ALLOWED_MODELS, or unset ZAKCODE_HIPAA_MODE "
                     f"for a home that handles no patient data."
                 )
+        if not agent_region_is_plain(self.model):
+            raise RequestFailed(f"the region in the model name {self.model!r} is not a region")
         # Prompt caching (parity #2): stamp cache_control on the stable system prefix for
         # caching-capable Anthropic models, and on the conversation behind it (ADR-0385).
         # Mutates wire_messages in place; a no-op for every other backend and for a system
@@ -2405,10 +2417,13 @@ class LiteLLMProvider(Provider):
         # switch is rendered: "off" there (a category's thinking=false, the overflow retry's
         # per-call switch) wins over a depth, and a destination litellm does not flag
         # reasoning-capable — or a generic api_base — gets nothing rather than a 400.
+        # A depth given with this one call (ADR-0483) stands in for the configured one, so it
+        # meets the same rules, the refused-field filter below included. Left in ``kw`` it would
+        # pass them all, and come back on the call re-issued after a refusal.
         effort_kwargs = render_reasoning_effort(
             self.model,
             self.api_base,
-            self.reasoning_effort,
+            kw.pop("reasoning_effort", None) or self.reasoning_effort,
             merged_body,
             supports_reasoning=_litellm_supports_reasoning,
         )
@@ -2491,6 +2506,12 @@ class LiteLLMProvider(Provider):
         # and forcing a failover to the openai/gpt-4o-mini fallback.)
         if self.api_base is not None and _model_uses_generic_endpoint(self.model):
             call_kwargs["api_base"] = self.api_base
+            # A bare name goes out with its vendor, which litellm would otherwise look up in its
+            # lists (ADR-0476). The address speaks the OpenAI wire whatever the model behind it is
+            # called, but a name that litellm lists as Anthropic's goes there in Anthropic's.
+            if not provider_prefix(self.model):
+                vendor = "anthropic" if self.model in litellm.anthropic_models else "openai"
+                call_kwargs["model"] = f"{vendor}/{self.model}"
             # Only forward api_key ALONGSIDE a custom endpoint — the local/generic-server
             # case the placeholder key exists for. For a bare cloud model (no api_base),
             # omit it so litellm reads the REAL key from the standard env var (OPENAI_API_KEY,
@@ -2705,7 +2726,10 @@ class LiteLLMProvider(Provider):
         # and that stays the operator's.
         if self.hipaa_mode:
             ok, reason = check_chat_completions_only(
-                self.model, call_kwargs, route_mode=_litellm_route, api_base=self.api_base
+                call_kwargs["model"],
+                call_kwargs,
+                route_mode=_litellm_route,
+                api_base=self.api_base,
             )
             if not ok:
                 raise HipaaEndpointViolation(
@@ -3101,7 +3125,7 @@ class LiteLLMProvider(Provider):
     @staticmethod
     def _uncached_fraction(usage: Usage | None) -> float:
         """The share of the prompt the backend had to compute, per its usage; 1.0 when it
-        did not say, so an unreported cache never makes a measured wait look faster."""
+        did not say, so an unreported cache can make this backend look faster, never slower."""
         if usage is None or usage.prompt_tokens <= 0:
             return 1.0
         share = (usage.prompt_tokens - usage.cache_read_tokens) / usage.prompt_tokens

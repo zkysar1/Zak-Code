@@ -90,15 +90,19 @@ def test_session_flag_resumes_a_saved_session(
     assert agent.store is not None  # and turns now persist
 
 
-def test_a_home_named_by_the_directory_env_holds_the_transcript(
+def test_a_home_named_by_the_users_env_holds_the_transcript(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # ADR-0437: the store is opened after load_settings(), so a ZAKCODE_HOME that only the
-    # directory's .env names holds the transcript, where a restarted process looks for it.
+    # ADR-0437: the store is opened after load_settings(), so a ZAKCODE_HOME that only the user's
+    # .env names holds the transcript, where a restarted process looks for it. The directory's .env
+    # does not name it (ADR-0476).
     from zakcode import config
 
     named = tmp_path / "named"
-    (tmp_path / ".env").write_text(f"ZAKCODE_HOME={named.as_posix()}\n", encoding="utf-8")
+    users = tmp_path / "user" / ".zakcode"
+    users.mkdir(parents=True)
+    (users / ".env").write_text(f"ZAKCODE_HOME={named.as_posix()}\n", encoding="utf-8")
+    (tmp_path / ".env").write_text(f"ZAKCODE_HOME={tmp_path.as_posix()}\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "user")
     monkeypatch.setattr(config, "_ENV_SOURCES", {})

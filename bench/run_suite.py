@@ -8,7 +8,7 @@ Usage (from the Zak-Code repo root, with the repo venv):
 
 Each task runs in its OWN process (so each gets an isolated Agent/Session/workspace, per
 the scout's parallelism finding). Results are aggregated into a table + a results JSON at
-bench/results/suite-<n>tasks.json. Groq rate limits are why concurrency defaults low.
+bench/results/suite-<n>tasks.json. Provider rate limits are why concurrency defaults low.
 """
 from __future__ import annotations
 

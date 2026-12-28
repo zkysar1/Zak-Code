@@ -2,18 +2,17 @@
 """Reference-agent arm: run one bench task through the Claude Code CLI, verify it identically.
 
 WHY THIS EXISTS. The campaign's directive is "as good as claude code at being an agent", and
-until now nothing here measured Claude Code at all -- zakcode's scores were reported against no
-reference. A score of 20/20 means something very different if the reference agent also scores
-20/20 (the suite cannot discriminate) than if it scores 14/20 (zakcode is ahead).
+without this arm zakcode's scores are reported against no reference. A score of 20/20 means
+something very different if the reference agent also scores 20/20 (the suite cannot
+discriminate) than if it scores 14/20 (zakcode is ahead).
 
 WHAT THIS CANNOT DO, stated up front because the result is worthless if this is forgotten. It is
-NOT a loop-vs-loop comparison. Claude Code runs Claude models; zakcode's passes ran
-``zds-qwen3.5/3.6-35b`` on a local pod. Holding the model fixed is impossible on this box: there
-is no ANTHROPIC_API_KEY for zakcode to call a Claude model, and Claude Code cannot be pointed at
-the pod. ``providers/claude_code.py`` does not close the gap -- it is a text-in/text-out bridge
-needing a callable supplied by a live Claude Code session, not a headless provider. So every
-number this produces is CONFOUNDED BY MODEL, and the only claims it supports are about the
-SUITE's discriminating power, never about which agent loop is better.
+NOT a loop-vs-loop comparison. Here Claude Code runs a Claude model; zakcode's passes ran
+``zds-qwen3.5/3.6-35b`` on a local pod. ``providers/claude_code.py`` does not close the gap -- it
+is a text-in/text-out bridge needing a callable supplied by a live Claude Code session, not a
+headless provider. So every number this produces is CONFOUNDED BY MODEL, and the only claims it
+supports are about the SUITE's discriminating power, never about which agent loop is better.
+``cc_on_pod_census.py`` is the arm that holds the model fixed: it points Claude Code at the pod.
 
 Usage:  ./.venv/bin/python bench/run_claude_code.py bench/tasks/02-median-bug
 """

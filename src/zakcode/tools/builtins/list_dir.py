@@ -1,4 +1,7 @@
-"""List directory entries within the workspace."""
+"""The ``LS`` tool: list the entries of one directory in the workspace.
+
+Ignored entries are hidden and counted. When every entry is ignored, all of them are shown.
+"""
 
 from __future__ import annotations
 

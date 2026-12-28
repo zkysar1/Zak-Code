@@ -1,4 +1,9 @@
-"""Search file contents within the workspace using a pure-Python regex walk."""
+"""The ``Grep`` tool: search file contents in the workspace with a pure-Python regex walk.
+
+The walk runs on a worker thread and skips binary files, ignored paths and symlinked files. Long
+lines are clipped around the match, the matches and the output are capped, and only the first
+part of a very large file is scanned; the result says so when any of that left something out.
+"""
 
 from __future__ import annotations
 

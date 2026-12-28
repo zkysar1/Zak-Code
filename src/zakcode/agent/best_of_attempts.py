@@ -21,6 +21,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from zakcode._launch_env import child_environ
 from zakcode.quality import best_attempt
 
 logger = logging.getLogger(__name__)
@@ -126,7 +127,12 @@ def _verify(command: str, cwd: Path, *, timeout: int = 120) -> bool:
     """Run the verifier ``command`` in ``cwd``; ``True`` iff it exits 0. Never raises."""
     try:
         proc = subprocess.run(  # noqa: S602 — the verifier is operator-configured (verify_command)
-            command, shell=True, cwd=str(cwd), capture_output=True, timeout=timeout
+            command,
+            shell=True,
+            cwd=str(cwd),
+            env=child_environ(),
+            capture_output=True,
+            timeout=timeout,
         )
         return proc.returncode == 0
     except (subprocess.SubprocessError, OSError):

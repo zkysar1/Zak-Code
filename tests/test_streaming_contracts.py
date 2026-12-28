@@ -24,7 +24,7 @@ from zakcode.providers.base import (
 )
 from zakcode.usage import Usage
 
-# ── union round-trips (the property the future SSE/WS transport relies on) ────
+# ── union round-trips (the property the server's SSE stream relies on) ────────
 
 _PROVIDER_ADAPTER = pydantic.TypeAdapter(
     StreamTextDelta | StreamToolCallDelta | StreamUsage | StreamDone
