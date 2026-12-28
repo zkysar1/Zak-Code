@@ -20387,6 +20387,18 @@ ledger. A run with the pool off is unchanged. The registry copy and the vectors 
 fails a test, and a checkout of the source repository named in `ZAKCODE_POOL_SOURCE_CHECKOUT` shows when they have
 fallen behind; the policy has no other synchronization.
 
+**Amended 2026-12-28 (the vectors copy is a declared subset of the source's file).** The source's
+policy-vectors.json grew to 62 vectors at the source commit this mirror pins; 28 of them exercise policy this
+repository's Pool does not implement, and a full refresh of all 62 fails 27 of those 28. The copy is therefore a
+declared subset: the 34 vectors `tests/fixtures/anthropic_pool/SOURCE.json` pins, each verbatim from the source and
+all passing here, and the drift test now enforces that every pinned vector is present and unchanged in the source's
+file. The source snapshot vendored beside the fixture — what CI runs the drift test against, because this repository
+has no token that can clone the source — must hash to the `source_full_blob` SOURCE.json pins, so a stale or trimmed
+snapshot fails the parity job instead of proving less. The parity job also fails when any pinned vector's node id is
+absent from its run's output, so a vector that vanishes from the run fails the job rather than quietly testing fewer
+vectors. Bringing this Pool up to the source's full 62 (api_style routing, openai and local members, the credit_refusal
+matchers) is a feature build, filed separately, and is not a fixture fix.
+
 The proof. `tests/test_anthropic_pool_vectors.py` runs all 22 vectors against `Pool`, reading them the way the other
 runtime's runner does, with a control that flips one expected field and requires the mismatch to be reported.
 `tests/test_anthropic_pool_ring.py`, 25 tests, runs the real provider and litellm's real HTTP stack against a loopback

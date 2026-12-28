@@ -8,8 +8,9 @@ key.
 
 This module is the Python half of ONE policy. The policy text, the registry and the test vectors
 are authored with the other runtime's implementation, and the vectors are the contract:
-``tests/test_anthropic_pool_vectors.py`` runs every one of them against :class:`Pool`, so a rule is
-never changed in one place alone. ``anthropic_credit_registry.json`` beside this module is a
+``tests/test_anthropic_pool_vectors.py`` runs the pinned subset of them — every vector named in
+``tests/fixtures/anthropic_pool/SOURCE.json`` — against :class:`Pool`, so a rule is never changed
+in one place alone. ``anthropic_credit_registry.json`` beside this module is a
 verbatim copy of that registry, and ``tests/fixtures/anthropic_pool/SOURCE.json`` pins the git blob
 ids of both copied files.
 

@@ -200,8 +200,38 @@ jobs:
           PYTHONFAULTHANDLER: "1"
         run: |
           set -o pipefail
-          uv run --no-sync pytest -q -rs --basetemp "$RUNNER_TEMP/zak code tmp" tests/test_anthropic_pool_vectors.py | tee "$RUNNER_TEMP/pool-parity.txt"
-          # A skipped drift test makes this job green while proving nothing, so a skip fails it.
+          uv run --no-sync pytest -v -rs --basetemp "$RUNNER_TEMP/zak code tmp" tests/test_anthropic_pool_vectors.py | tee "$RUNNER_TEMP/pool-parity.txt"
+          # A skipped or missing vector makes this job green while proving nothing, so both fail it.
+          # The word "skipped" alone is not the proof: a vector can vanish from the run without the
+          # word ever appearing. The pinned node ids come from the same fixture the tests read, so
+          # the check cannot drift from the file that runs, and the count comes from SOURCE.json.
+          python3 - "$RUNNER_TEMP/pool-parity.txt" <<'PY' || exit 1
+          import json
+          import sys
+          from pathlib import Path
+
+          fixtures = Path("tests/fixtures/anthropic_pool")
+          vectors = json.loads((fixtures / "policy-vectors.json").read_text(encoding="utf-8"))
+          source = json.loads((fixtures / "SOURCE.json").read_text(encoding="utf-8"))
+          text = Path(sys.argv[1]).read_text(encoding="utf-8")
+          missing = [
+              f"test_vector[{v['name']}]"
+              for v in vectors
+              if f"test_vector[{v['name']}]" not in text
+          ]
+          if missing:
+              print("::error::these pinned vectors never ran:", ", ".join(missing))
+              sys.exit(1)
+          passed = sum(
+              1
+              for line in text.splitlines()
+              if " PASSED" in line
+              and line.startswith("tests/test_anthropic_pool_vectors.py::test_vector[")
+          )
+          if passed != source["vector_count"]:
+              print(f"::error::expected {source['vector_count']} passed vectors, saw {passed}")
+              sys.exit(1)
+          PY
           if grep -Eq '[0-9]+ skipped' "$RUNNER_TEMP/pool-parity.txt"; then
             echo "::error::the pool parity tests were skipped, so this job proved nothing"
             exit 1
@@ -212,8 +242,8 @@ jobs:
   # tests/test_ci_dev_channel_lane.py scans EVERY workflow file for these shapes and fails on a
   # writer its allowlist lacks, so a new writer is added there, with its reason, before it is added
   # here. That allowlist also holds the other workflow files' writers, which are not repeated here.
-  #   verify, update-e2e, cockpit-e2e, "Install uv" (enable-cache) .. the uv cache: GitHub's cache
-  #                                             store, scoped to the ref that saved it; not a channel
+  #   verify, update-e2e, cockpit-e2e, pool-parity, "Install uv" (enable-cache) .. the uv cache:
+  #                                             GitHub's cache store, scoped to the ref that saved it; not a channel
   #   verify, "Upload coverage report" ........ GitHub's artifact store, this run only; not a channel
   #   publish-sidecar, sha-keyed copy ......... a sha is unique per commit, lane-safe by construction;
   #                                             the job runs on a push to main only
@@ -381,7 +411,7 @@ jobs:
           fi
 
   # Single alert job that runs ONCE after the whole matrix (needs: verify + cockpit-e2e +
-  # publish-sidecar), not once per py-version cell. `failure()` here is true iff a job it
+  # pool-parity + publish-sidecar), not once per py-version cell. `failure()` here is true iff a job it
   # needs failed; cancelled runs (concurrency cancel-in-progress) are not failures,
   # so superseded pushes never alert. Gated to push-to-main so PR/feature-branch
   # runs (and fork PRs, which never receive secrets) stay quiet.
@@ -394,7 +424,7 @@ jobs:
   # CLI are pre-installed on ubuntu-latest; no checkout needed.
   alert-on-failure:
     name: Alert agent inbox on CI failure
-    needs: [verify, cockpit-e2e, publish-sidecar]
+    needs: [verify, cockpit-e2e, pool-parity, publish-sidecar]
     if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # OIDC keyless (g-010-82). A permissions block REPLACES the job's full
