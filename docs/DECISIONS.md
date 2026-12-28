@@ -30540,6 +30540,29 @@ HTTP client follows it, with the address it came from as `Referer`, and `ddgs` o
 for that. One of the seven is a word the names test keeps out (#730), so the files that list the
 services may spell it.
 
+## ADR-0469: a skill typed as a script is answered with the Skill call
+
+Status: accepted. 2026-12-25.
+
+Context. A model that knows a workspace skill sometimes types it as a script,
+`bash <scripts>/<skill>.sh`. ADR-0378 answers a skill typed as a bare command name, but not one
+with an extension or a directory: the script-path check (ADR-0106) refused the command without
+naming the skill, and when a script was spelled almost like it, offered that script instead. In one
+long run of a host framework, 3 of the 25 script names the model made up were the names of its own
+skills, and two of those three were offered a similarly named script.
+
+Decision. When a script that is run is not found and its name without the extension is a workspace
+skill, the hint says so first, with the Skill call. The script-path check says it before anything
+runs; after a run, the words of bash or Python for a file they could not open get it too, which
+covers a bare name and `./name.sh`. Nothing is added when a file of that name exists where the other
+hints look, behind a virtual prefix included, or when `cat`, `ls` or another tool could not find the
+path. Reading the words of the shell has two edges: a failed redirection is worded like a failed run
+and gets the sentence, and `sh name.sh` where sh is dash is worded differently and gets none.
+
+Consequences. The other hint stays after it, so a near script is still offered to a model that did
+mean a script. A script kept deeper than the bounded walk reaches can be answered with the skill of
+the same name; the sentence says "if that is what you meant".
+
 ## ADR-0470: the harness runs only what the turn wrote
 
 Status: accepted. 2026-12-25. Amends ADR-0140 (a shell command can be the write) and ADR-0455 (which
