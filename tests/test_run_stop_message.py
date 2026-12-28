@@ -566,17 +566,19 @@ def test_abnormal_stop_reason_after_taken_is_not_done(tmp_path: Path, reason: st
     assert endings == ["stopped"]
 
 
+@pytest.mark.parametrize("ended", ["recipe_stalled", "verification_failed"])
 def test_a_stalled_script_check_after_taken_is_done(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, ended: str
 ) -> None:
     """``recipe_stalled`` ends a turn the model itself had finished: only the check of a script it
-    wrote was not met. No later turn is coming to end ``completed``, so waiting for one would hold
-    the run open for the whole window."""
+    wrote was not met. So does ``verification_failed``, where it was the project's check. No later
+    turn is coming to end ``completed``, so waiting for one would hold the run open for the whole
+    window."""
     seen: list[str] = []
     app, endings = _build(
         tmp_path,
         reserve=5.0,
-        agent_for=lambda session: _StopReasonAgent(session, ["completed", "recipe_stalled"], seen),
+        agent_for=lambda session: _StopReasonAgent(session, ["completed", ended], seen),
     )
     assert write_say(say_path(tmp_path), "hello")
 
@@ -594,7 +596,7 @@ def test_a_stalled_script_check_after_taken_is_done(
     assert elapsed < 4.0, f"the stop took {elapsed:.1f}s on a 5s grace"
     assert endings == ["stopped"]
     done = _lines(caplog, "run ending: completed after")
-    assert len(done) == 1 and done[0].endswith("s (its turn ended recipe_stalled)"), done
+    assert len(done) == 1 and done[0].endswith(f"s (its turn ended {ended})"), done
 
 
 # ── slot contention ────────────────────────────────────────────────────────────

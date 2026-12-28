@@ -792,7 +792,7 @@ def test_the_stream_shows_the_check_and_each_wait_for_it(
 ) -> None:
     """Every attempt waits once, and the attempts are bounded as they were."""
     monkeypatch.setattr(bash_tool, "_DEFAULT_TIMEOUT", 0.1)
-    monkeypatch.setattr("zakcode.agent.loop.MAX_BLOCK_MS", 50)
+    monkeypatch.setattr("zakcode.agent.loop.CHECK_WAIT_MS", 50)
     _project(tmp_path, seconds=60)
     events: list[AgentEvent] = []
     provider, session = _Provider([_write(FINE)]), Session(cwd=str(tmp_path), model="test")

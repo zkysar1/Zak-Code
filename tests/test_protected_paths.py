@@ -90,6 +90,11 @@ def _matches(path: str) -> bool:
         "venv/lib/python3.11/x",
         "site-packages/requests/__init__.py",
         ".venv/lib/site-packages/foo",
+        # the say inbox — the file a permission prompt reads its answer from
+        ".say",
+        "/abs/ws/.say",
+        "dir/.say",
+        r"C:\ws\.say",
     ],
 )
 def test_protected_paths_match(path: str) -> None:
@@ -119,6 +124,11 @@ def test_protected_paths_match(path: str) -> None:
         "x/.claude/agents/self.md",
         ".claude/skills/google-drive-access/SKILL.md",
         "CLAUDE.md",
+        # say look-alikes: a differently-named file is not the inbox
+        ".sayfile",
+        ".sayx",
+        "x.say",
+        ".say.bak",
     ],
 )
 def test_lookalike_paths_do_not_match(path: str) -> None:
@@ -147,6 +157,32 @@ def test_protected_write_hard_denies_in_autonomous() -> None:
     for path in (".env", ".git/config", ".venv/bin/pip"):
         decision, _ = policy.decide(WRITE, {"path": path})
         assert decision is PermissionDecision.DENY, path
+
+
+def test_say_inbox_write_escalates_in_allow_mode() -> None:
+    # The say inbox is the file a permission prompt reads its answer from: a write to it via a
+    # file tool must never auto-allow, even under a loose mode or a session grant.
+    policy = PermissionPolicy(PermissionMode.ALLOW)
+    decision, reason = policy.decide(WRITE, {"path": ".say"})
+    assert decision is PermissionDecision.ASK
+    assert "say" in reason.lower()
+
+
+def test_say_inbox_write_hard_denies_in_autonomous() -> None:
+    policy = PermissionPolicy(PermissionMode.AUTONOMOUS)
+    decision, reason = policy.decide(WRITE, {"path": ".say"})
+    assert decision is PermissionDecision.DENY
+    assert "protected" in reason.lower()
+
+
+def test_say_inbox_session_grant_does_not_waive() -> None:
+    # A blanket write_file grant must not silently authorize a write to the inbox.
+    prompter = _ScriptedPrompter([PermissionOutcome.DENY_ONCE])
+    policy = PermissionPolicy(PermissionMode.ALLOW, prompter=prompter)
+    policy._session_allow.add("write_file")
+    allowed, _ = _auth(policy, WRITE, {"path": ".say"})
+    assert allowed is False
+    assert len(prompter.calls) == 1
 
 
 def test_normal_write_passes_through() -> None:

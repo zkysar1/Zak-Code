@@ -37,6 +37,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from zakcode.skills.overrides import NAME_ONLY, OFF, ON, USER_ONLY, load_skill_overrides
+
 logger = logging.getLogger("zakcode.skills")
 
 SKILL_FILENAME = "SKILL.md"
@@ -249,6 +251,8 @@ class Skill:
     def __init__(self, frontmatter: SkillFrontmatter, path: Path) -> None:
         self.frontmatter = frontmatter
         self.path = path  # the SKILL.md file
+        #: Its state in the workspace's ``skillOverrides`` (ADR-0475), set at discovery.
+        self.state: str = ON
         self._body: str | None = None
         #: The file's ``(mtime_ns, size)`` when ``_body`` was read (ADR-0245).
         self._body_stamp: tuple[int, int] | None = None
@@ -268,7 +272,11 @@ class Skill:
         (start/stop an agent). Such a skill is kept out of every seam the model reaches
         (the ``use_skill`` catalog and tool, the classifier's catalog, plan seeding); the
         human ``/<name>`` path is untouched. Absent or any other value → invocable.
+
+        False too for a skill that the workspace's settings hide from the model (ADR-0475).
         """
+        if self.state in (USER_ONLY, OFF):
+            return False
         flag = self.frontmatter.extras.get("disable_model_invocation", "")
         return str(flag).strip().lower() not in ("true", "yes", "1")
 
@@ -347,35 +355,45 @@ class SkillRegistry:
                 return skill
         return None
 
+    def _shown(self) -> list[Skill]:
+        """Every skill, in registration order, but the ones the settings turn off (ADR-0475).
+        :meth:`get` and :meth:`resolve` still find those, so a call for one is told why."""
+        return [s for s in self._skills.values() if s.state != OFF]
+
     def names(self) -> list[str]:
-        return list(self._skills)
+        return [s.name for s in self._shown()]
 
     def __len__(self) -> int:
-        return len(self._skills)
+        return len(self._shown())
 
     def catalog(self) -> list[tuple[str, str]]:
         """L0: ``(name, description)`` for every skill, in registration order."""
-        return [(s.name, s.description) for s in self._skills.values()]
+        return [(s.name, s.description) for s in self._shown()]
 
     def model_catalog(self) -> list[tuple[str, str]]:
         """L0 for the skills the MODEL may run (ADR-0109) — the catalog the system prompt and
         the classify side-call see. User-only skills (``disable-model-invocation: true``) are
         omitted, so the model is never offered, never nudged toward, and never implied into a
         skill ``use_skill`` would refuse. The operator-facing ``/skills`` listing keeps
-        :meth:`catalog`: they CAN type those.
+        :meth:`catalog`: they CAN type those. A skill that the settings list by name only has
+        no description here (ADR-0475).
         """
-        return [(s.name, s.description) for s in self._skills.values() if s.model_invocable]
+        return [
+            (s.name, "" if s.state == NAME_ONLY else s.description)
+            for s in self._shown()
+            if s.model_invocable
+        ]
 
     def user_only_names(self) -> list[str]:
         """Names of the skills the operator alone may run (``disable-model-invocation: true``)."""
-        return [s.name for s in self._skills.values() if not s.model_invocable]
+        return [s.name for s in self._shown() if not s.model_invocable]
 
     def user_only_catalog(self) -> list[tuple[str, str]]:
         """L0 for the skills the operator alone may run (ADR-0127) — shown to the classify
         side-call under its own heading, so a request for one is NAMED and handed to the
         operator instead of matched to the nearest skill the model may run.
         """
-        return [(s.name, s.description) for s in self._skills.values() if not s.model_invocable]
+        return [(s.name, s.description) for s in self._shown() if not s.model_invocable]
 
     def render_catalog(
         self, *, budget_chars: int | None = None, usage: Mapping[str, int] | None = None
@@ -393,7 +411,7 @@ class SkillRegistry:
         lines stay in registration order, so a change of rank moves the prompt only where
         a description is gained or lost. A note says how many entries are names only.
         """
-        if not self._skills:
+        if not self._shown():
             return ""
         head = [
             "Available skills (these are NOT tools — never emit a skill name as a tool "
@@ -668,7 +686,8 @@ def discover_skills(
     Later sources override earlier ones by name (so a project skill shadows a bundled
     one of the same name). ``extra_skill_dirs``, when provided, are scanned *after* the
     defaults — so an external skill directory (e.g. a host-framework ``skills/`` tree)
-    shadows same-named project skills. Returns ``(registry, errors)``.
+    shadows same-named project skills. Each skill then has the state that the workspace's
+    settings give it (:mod:`zakcode.skills.overrides`). Returns ``(registry, errors)``.
     """
     registry = SkillRegistry()
     all_errors: dict[str, str] = {}
@@ -680,6 +699,13 @@ def discover_skills(
         all_errors.update(errors)
         for skill in skills:
             registry.add(skill, replace=True)
+    states, errors = load_skill_overrides(Path(workspace_root))
+    all_errors.update(errors)
+    for where, why in errors.items():
+        logger.warning("%s: %s", where, why)
+    for name, state in states.items():
+        if (found := registry.get(name)) is not None:
+            found.state = state
     return registry, all_errors
 
 

@@ -58,6 +58,7 @@ from rich.text import Text
 
 from zakcode import __version__
 from zakcode._launch_env import launch_trusted_plugins, pin_grant_in_environment
+from zakcode.agent.compact import is_summary
 from zakcode.background import prepare_restart
 from zakcode.build_info import (
     build_dir,
@@ -95,16 +96,17 @@ from zakcode.config import (
     PermissionTier,
     Settings,
     drop_dotenv_exports,
+    drop_folder_key_exports,
     env_source,
     load_settings,
     zakcode_home,
 )
+from zakcode.conversation_starters import conversation_starters
 from zakcode.events import AgentDone, AgentToolCall, AgentToolResult
 from zakcode.permissions import PermissionOutcome, PermissionRequest, parse_permission_answer
 from zakcode.providers.base import ProviderError, UnknownContextWindow
 from zakcode.providers.labels import display_model_id, provider_label
 from zakcode.secrets import strip_url_credentials
-from zakcode.session.framework_agents import start_line, startable_agents
 
 if TYPE_CHECKING:
     from zakcode import Agent
@@ -1888,9 +1890,11 @@ def _restart_into_new_build(console: Console, agent: Any) -> None:
     sys.stdout.flush()
     sys.stderr.flush()
     pin_grant_in_environment()  # the new build gets the plugin-trust grant this one launched with
+    drop_folder_key_exports()  # and reads this folder's addresses and keys itself (ADR-0476)
     try:
         os.execv(sys.executable, _exec_argv([sys.executable, "-m", "zakcode", *args]))
     except OSError as exc:
+        load_settings()  # this process goes on, so it needs them again
         get_writer().set_idle(agent.session.id)  # still serving, so no longer "restarting"
         notice_error(console, "restart failed — still on the previous build", str(exc))
 
@@ -1930,8 +1934,8 @@ def _render_transcript(
 
     for index, msg in enumerate(messages):
         ends_up_to(index)
-        if msg.role not in ("user", "assistant"):
-            continue
+        if msg.role not in ("user", "assistant") or is_summary(msg):
+            continue  # a compaction summary is not a line anyone said
         role = msg.role
         tool_count = len(msg.tool_uses) if role == "assistant" else 0
         text = msg.text.strip()
@@ -2966,31 +2970,21 @@ def _print_banner(console: Console, agent: Agent) -> None:
         )
 
 
-def _print_start_agents(console: Console, workspace_root: Path) -> None:
-    """On a chat with nothing in it, offer the workspace's agents before anything is asked.
+def _print_starters(console: Console, workspace_root: Path) -> None:
+    """On a chat with nothing in it, print the first lines the workspace offers (ADR-0473).
 
-    The web page's offer, in the terminal (ADR-0351): an agent's identity and what it has learned
-    load only when it is started, so a question typed first is answered without them. Nothing is
-    printed where the workspace has no agent to start.
+    The web page's offer, in the terminal: the same title, lines and words, with a line to type
+    where the page has a button. Nothing is printed where the workspace offers nothing.
     """
-    agents = startable_agents(workspace_root)
-    if not agents:
+    offer = conversation_starters(workspace_root)
+    if offer is None:
         return
-    lines = [
-        Text(
-            f"Start an agent before you ask anything. This workspace has: {', '.join(agents)}.",
-            style="warn",
-        ),
-        Text.assemble(
-            ("  " + start_line(agents[0]), "bold"),
-            ("   or another agent named above" if len(agents) > 1 else "", "notice.dim"),
-        ),
-        Text(
-            "A question typed first is answered without the agent: none of its identity, "
-            "and none of what it has learned.",
-            style="notice.dim",
-        ),
+    lines = [Text(offer.title, style="warn")] if offer.title else []
+    lines += [
+        Text.assemble(("  " + starter.prompt, "bold"), ("   " + starter.label, "notice.dim"))
+        for starter in offer.starters
     ]
+    lines += [Text(paragraph, style="notice.dim") for paragraph in offer.text]
     console.print(Padding(Group(*lines), (0, 0, 0, 2)))
 
 
@@ -3488,8 +3482,8 @@ def _build_chat_agent(
     # labels here, before the Agent logs its startup model while it is built (ADR-0314).
     set_provider_labels(settings.provider_labels)
     # The transcript store (~/.zakcode/sessions): persists every turn so -s can resume it later.
-    # Opened after the load, so a ZAKCODE_HOME that a .env names holds the transcript, and a
-    # restart into a new build, which inherits it, finds the session there (ADR-0437).
+    # Opened after the load, so a ZAKCODE_HOME that the user's .env names holds the transcript,
+    # and a restart into a new build, which inherits it, finds the session there (ADR-0437).
     store = SessionStore()
     session = store.load(session_id) if session_id else None
     return Agent(
@@ -3705,6 +3699,7 @@ def chat(
         from zakcode.cli.cockpit import launch_cockpit
 
         root = Path(workspace).resolve() if workspace else load_settings().workspace_root
+        drop_folder_key_exports()  # the chat reads its own folder's addresses and keys (ADR-0476)
         launch_cockpit(Path(root))
         return
     if obstacle == "no-tmux":
@@ -3772,7 +3767,7 @@ def chat(
             # exactly as the in-REPL /resume does.
             _render_transcript(console, agent.session)
         else:
-            _print_start_agents(console, agent.settings.workspace_root)
+            _print_starters(console, agent.settings.workspace_root)
 
     # Start the live status file writer: one JSON file per session that an outside observer
     # can read to learn what the process is doing (ADR-0266). Fire-and-forget: a status
@@ -4096,7 +4091,7 @@ def chat(
                 zakpick_advisory[:] = [0, 0]
                 _rebind_status(agent)
                 notice_info(console, "started a fresh session")
-                _print_start_agents(console, agent.settings.workspace_root)
+                _print_starters(console, agent.settings.workspace_root)
                 continue
             if command == "/resume":
                 # In-REPL twin of the `-s/--session` startup flag (2026-08-24 operator

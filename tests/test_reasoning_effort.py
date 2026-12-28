@@ -252,6 +252,35 @@ def test_a_refused_depth_stays_out_of_every_later_request() -> None:
     assert REASONING_EFFORT_KWARG not in provider._build_kwargs(MSGS, None)
 
 
+# ── a depth given with one call (ADR-0483) ────────────────────────────────────
+
+
+def test_a_depth_given_with_a_call_goes_before_the_configured_one() -> None:
+    """Configured in the settings or for a category, it is the one level a provider holds."""
+    provider = _gemini3(reasoning_effort="high")
+    one_call = provider._build_kwargs(MSGS, None, reasoning_effort="low")
+    assert one_call[REASONING_EFFORT_KWARG] == "low"
+    assert provider._build_kwargs(MSGS, None)[REASONING_EFFORT_KWARG] == "high"
+
+
+def test_a_depth_given_with_a_call_meets_the_configured_ones_rules() -> None:
+    def sent(provider: LiteLLMProvider, tools: list[dict] | None = None, **kw: object) -> object:
+        kwargs = provider._build_kwargs(MSGS, tools, reasoning_effort="high", **kw)
+        return kwargs.get(REASONING_EFFORT_KWARG)
+
+    assert sent(_gemini3()) == "high"  # the control: here nothing stands against it
+    assert sent(LiteLLMProvider(model="openai/gpt-4.1", context_window=1_000_000)) is None
+    assert sent(LiteLLMProvider(model=POD_MODEL, api_base=POD, context_window=131072)) is None
+    assert sent(_gemini3(), extra_body=thinking_extra_body(False)) == GEMINI_THINKING_OFF_EFFORT
+    refused = _gemini3()
+    refused.rejected_request_fields.append("reasoning_effort")
+    assert sent(refused) is None
+    asked_for_none = LiteLLMProvider(model="openai/gpt-5.6-luna", context_window=400_000)
+    asked_for_none._effort_none_demanded_by_server = True
+    tool = {"type": "function", "function": {"name": "shell", "parameters": {"type": "object"}}}
+    assert sent(asked_for_none, [tool]) == "none"
+
+
 # ── litellm's own mapping, in the installed version ───────────────────────────
 
 

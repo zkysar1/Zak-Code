@@ -54,7 +54,7 @@ async def _answer(
     monkeypatch: pytest.MonkeyPatch,
 ) -> ToolResult:
     """The tool's answer for a task still running that is ``age_s`` old, with its wait cut
-    short so a whole ten-minute wait costs nothing here."""
+    short so a whole wait costs nothing here."""
     now = [1_000_000.0]
     tasks = _table(tmp_path, now)
     task = await tasks.start("sleep 30", cwd=str(tmp_path))
