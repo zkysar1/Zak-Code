@@ -25,9 +25,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Job-level ceiling (matters most for the Windows cell, which cannot use the
     # GNU `timeout` session watchdog below); per-test bound is pytest-timeout.
-    # Green verify jobs took 706-884 s on Windows and 444-612 s on Linux
-    # (56 jobs, 2026-10-30 to 2026-11-01), so 35 min gives the slowest about
-    # 2.4 times its run (ADR-0349).
+    # A green job takes about 6 minutes since the suite runs in eight workers
+    # (ADR-0466), so 35 min only ends one that hangs outside a test (ADR-0349).
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -69,9 +68,11 @@ jobs:
         # Session-level safety bound: PYTHONFAULTHANDLER + `timeout -s ABRT` make
         # any future hang fail in minutes with an all-thread traceback instead of
         # stalling silently to the runner ceiling (the failure class this PR fixes).
-        # Per-test bound is in pyproject (pytest-timeout, timeout=120). This step
-        # took 419-575 s on 42 green Linux jobs (2026-10-30 to 2026-11-01), so the
-        # bound is 1,200 s, about twice the slowest (ADR-0349).
+        # Per-test bound is in pyproject (pytest-timeout, timeout=120). A green step
+        # takes about 5 minutes, so the bound of 1,200 s (ADR-0349) leaves room.
+        #
+        # The suite runs in eight workers, a whole test file to each, with the same
+        # options as `uv run poe check` (ADR-0466 says what each option is for).
         #
         # --basetemp puts every tmp_path under a folder with a SPACE in its name, like a Windows
         # user's profile folder. A test that builds a command from a temp path must then quote
@@ -79,7 +80,7 @@ jobs:
         # did not, and a hint cut a path at its first space; found by hand on 2026-10-13).
         env:
           PYTHONFAULTHANDLER: "1"
-        run: timeout -s ABRT -k 30 1200 uv run --no-sync pytest -q --basetemp "$RUNNER_TEMP/zak code tmp" --cov=zakcode --cov-report=xml --cov-report=term
+        run: timeout -s ABRT -k 30 1200 uv run --no-sync pytest -q -n 8 --dist loadfile --max-worker-restart=0 --basetemp "$RUNNER_TEMP/zak code tmp" --cov=zakcode --cov-report=xml --cov-report=term
 
       - name: Pytest (Windows)
         if: runner.os == 'Windows'
@@ -89,7 +90,7 @@ jobs:
         # $env:RUNNER_TEMP inside the double quotes and hands pytest one argument.
         env:
           PYTHONFAULTHANDLER: "1"
-        run: uv run --no-sync pytest -q --basetemp "$env:RUNNER_TEMP\zak code tmp"
+        run: uv run --no-sync pytest -q -n 8 --dist loadfile --max-worker-restart=0 --basetemp "$env:RUNNER_TEMP\zak code tmp"
 
       - name: Upload coverage report
         # One cell is enough for the artifact (audit P2-1; acceptance 13).
@@ -265,8 +266,10 @@ jobs:
   # never packaged never reaches a running sidecar (the merged!=deployed gap that
   # forced a manual refresh for PR #156; g-364-42). `needs: verify` gates on the
   # full test matrix; the push+main `if` keeps it off PRs. OIDC-keyless via the
-  # shared zds CI role, which carries a scoped s3:PutObject inline policy
-  # (zds-ci-zak-code-s3-publish) for exactly the two prefixes written below.
+  # Zak-Code publish role (ayoai-zds-ci-zak-code-publish-oidc), trusted only by this
+  # repository's main and dev refs, with s3:PutObject on the artifact paths only
+  # (inline policy zds-ci-zak-code-s3-publish). The failure-alert job keeps its own
+  # send-mail-only role.
   publish-sidecar:
     name: Publish sidecar artifact to S3
     needs: verify
@@ -283,7 +286,7 @@ jobs:
       - name: Configure AWS credentials (OIDC, keyless)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::891377285145:role/ayoai-zds-ci-alert-oidc
+          role-to-assume: arn:aws:iam::891377285145:role/ayoai-zds-ci-zak-code-publish-oidc
           aws-region: us-east-2
 
       - name: Build sidecar tarball (git archive — source runtime; the box builds the uv venv)
@@ -343,8 +346,8 @@ jobs:
   # sha-keyed copy, never latest/: a build pin (a consumer that deploys one named commit) is a read of
   # zak-code-deployments/<sha>/, and a test run is armed on the dev build it tests, so a dev
   # commit needs an immutable copy of its own. The dev/ object moves to dev's tip only (the tip read
-  # in the publish step), as latest/ moves to main's tip only. OIDC-keyless via the same shared role,
-  # whose trust policy must name the dev ref: a run that cannot assume the role fails at its
+  # in the publish step), as latest/ moves to main's tip only. OIDC-keyless via the same publish role,
+  # whose trust policy names the dev ref: a run that cannot assume the role fails at its
   # credentials step and writes nothing.
   publish-dev-sidecar:
     name: Publish dev sidecar artifact to S3
@@ -362,7 +365,7 @@ jobs:
       - name: Configure AWS credentials (OIDC, keyless)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::891377285145:role/ayoai-zds-ci-alert-oidc
+          role-to-assume: arn:aws:iam::891377285145:role/ayoai-zds-ci-zak-code-publish-oidc
           aws-region: us-east-2
 
       - name: Build dev sidecar tarball (git archive — source runtime; the box builds the uv venv)

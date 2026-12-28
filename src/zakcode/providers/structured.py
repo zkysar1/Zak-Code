@@ -11,11 +11,11 @@ A small, dependency-light layer for asking a model for JSON and getting back a
 * :func:`extract_json` / :func:`coerce_structured` — pull the leading JSON value out of a
   model's text (tolerating a ```json fence or trailing prose) and, when a schema and
   ``jsonschema`` are available, validate it — raising :class:`StructuredValidationError`
-  on failure. ``jsonschema`` is an optional extra; without it, validation degrades to
-  extraction-only (the object is returned unverified rather than erroring), so the helper
-  works in a minimal install.
+  on failure. ``jsonschema`` is a core dependency, but its import is guarded: where it is
+  missing, validation degrades to extraction-only (the object is returned unverified rather
+  than erroring).
 
-This module depends only on pydantic + the stdlib (+ optional ``jsonschema``) and the
+This module depends only on pydantic + the stdlib (+ the guarded ``jsonschema``) and the
 :class:`~zakcode.providers.base.Provider` ABC; it imports no vendor/transport SDK, so any
 provider or caller can reuse it.
 """

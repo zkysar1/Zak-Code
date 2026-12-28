@@ -27,6 +27,13 @@ Robustness policy (corruption + version drift)
   temp file is removed and any pre-existing session file is preserved.
 * :meth:`SessionStore.list` returns only the ids of plain ``*.json`` files and
   silently skips in-progress temp files, directories, and unrelated entries.
+
+Cross-repo: the env-server's ``MindSessionFiles`` reads a served workspace's session files
+straight from disk to bill the Mind: ``created_at``, ``model``, and of each ``usages`` entry
+``model``, ``prompt_tokens``, ``completion_tokens``, ``cache_read_tokens`` and ``cost_usd``. It
+counts on ``usages`` being append-only, one entry per model call. The framework's
+``core/scripts/assistant-turn-freshness.py`` reads each message's ``role`` and ``created_at`` to
+see when the model last answered.
 """
 
 from __future__ import annotations
@@ -49,7 +56,7 @@ from zakcode.artifacts import ArtifactRef
 from zakcode.background import BackgroundTask
 from zakcode.config import zakcode_home
 from zakcode.messages import Message, ToolResultBlock
-from zakcode.session.atomic_write import replace_retrying
+from zakcode.session.atomic_write import read_text_retrying, replace_retrying
 from zakcode.tasks import TaskNetwork
 from zakcode.usage import Usage
 from zakcode.wakeup import Wakeup
@@ -60,8 +67,9 @@ logger = logging.getLogger(__name__)
 CURRENT_SCHEMA_VERSION = 1
 
 #: Stop reasons after which a transcript must not be continued verbatim on resume
-#: (ADR-0033): the loop ended the last turn by giving up, degenerating, or doom-looping,
-#: and the messages that produced that end are exactly what would be re-fed to the model.
+#: (ADR-0033): the last turn gave up, degenerated, doom-looped, or was sent back by Stop
+#: hooks again and again with no progress, and the messages that produced that end are
+#: exactly what would be re-fed to the model.
 RESUME_COMPACT_STOP_REASONS = frozenset({"gave_up", "degenerated", "doom_loop", "veto_stall"})
 
 #: Suffix marking an in-progress temp file written during an atomic save.
@@ -282,9 +290,9 @@ class Session(BaseModel):
     build: str = ""
     last_stop_reason: str = ""
     #: The provider's last REPORTED prompt size and the transcript length it was measured
-    #: at (ADR-0077). The pre-call compaction check estimates tokens locally (chars/4),
-    #: and id-dense tool output tokenizes ~1.6x denser than that, so a 131k window read
-    #: as "fine" until the provider rejected it. Anchoring the estimate on this measured
+    #: at (ADR-0077). The pre-call compaction check estimates tokens locally, and id-dense
+    #: tool output tokenizes denser than the estimate (~1.6x where it is chars/4), so a 131k
+    #: window read as "fine" until the provider rejected it. Anchoring the estimate on this measured
     #: figure — plus only the messages appended since — makes the check track the real
     #: occupancy (system prompt and tools included). Persisted so a RESUME is covered
     #: too: the turn that dies of its context is usually the first after one. Reset on
@@ -591,6 +599,9 @@ class SessionStore:
     def load(self, session_id: str) -> Session:
         """Load and return the session stored under ``session_id``.
 
+        On Windows the file refuses to open in the moment another thread saves the session, so
+        the read is retried (``read_text_retrying``, ADR-0326).
+
         Raises:
             SessionNotFound: no file exists for ``session_id``.
             SessionVersionError: the document declares a newer schema version
@@ -604,7 +615,7 @@ class SessionStore:
             raise SessionNotFound(session_id)
         path = self._path_for(session_id)
         try:
-            payload = path.read_text(encoding="utf-8")
+            payload = read_text_retrying(path)
         except FileNotFoundError as exc:
             raise SessionNotFound(session_id) from exc
         except UnicodeDecodeError as exc:

@@ -144,7 +144,7 @@ def test_unknown_event_type_is_dropped_not_passed_through() -> None:
 
 
 def test_session_rotated_marker_projects_to_safe_form_and_redacts() -> None:
-    # The watch meta-event (a driver session rotation) projects to its allow-listed
+    # The watch meta-event (another chat became the current one) projects to its allow-listed
     # SafeSessionRotated form; its reason is secret-redacted like every escaping text field.
     out = _proj().project(
         SimpleNamespace(event="session_rotated", reason=f"daemon restarted with {GSK}")
@@ -167,7 +167,7 @@ def test_session_rotated_marker_carries_no_ids_or_extra_fields() -> None:
 
 
 def test_user_message_marker_projects_to_safe_form_and_redacts() -> None:
-    # The watch/talk unification meta-event (the question the driver consumed) projects to
+    # The watch/talk unification meta-event (the question the turn took) projects to
     # its allow-listed SafeUserMessage form; the text is redacted as defense in depth even
     # though it already crossed the gateway's sanitization boundary.
     out = _proj().project(

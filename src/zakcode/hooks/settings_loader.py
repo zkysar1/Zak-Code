@@ -39,6 +39,8 @@ logger = logging.getLogger("zakcode.hooks.settings_loader")
 
 #: Claude Code settings.json event names -> HookEvent.  ``"Stop"`` maps to
 #: ``TURN_END`` (the seam a host framework's turn-end hook targets).
+#: Cross-repo: ``OnSkillSelected`` and ``ObservationReceived`` are Zak Code's own names, and the
+#: framework's ``.zakcode/settings.json`` declares a hook under each.
 _EVENT_MAP: dict[str, HookEvent] = {
     "PreToolUse": HookEvent.PRE_TOOL_USE,
     "PostToolUse": HookEvent.POST_TOOL_USE,

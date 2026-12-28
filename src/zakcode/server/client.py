@@ -1,14 +1,15 @@
 """A thin HTTP client for the Zak Code server.
 
-This is the other half of the three-layer bet: a client (the CLI today, a web/IDE
-client later) drives a **remote** engine over the *same* :data:`~zakcode.events.AgentEvent`
-stream it would consume in-process. :meth:`ServerClient.astream_turn` mirrors
+This is the other half of the three-layer bet: a client drives a **remote** engine over the
+*same* :data:`~zakcode.events.AgentEvent` stream it would consume in-process. Two parts of the
+CLI use it: ``zakcode cli --server``, which runs its turns on another server, and the cockpit's
+view of a served chat (:mod:`zakcode.cli.served_mirror`). :meth:`ServerClient.astream_turn` mirrors
 :meth:`zakcode.Agent.astream_turn` — an async iterator of ``AgentEvent`` — so the
 exact same renderer can display a local or a remote turn. That symmetry is what the
 parity test pins down.
 
 The client is transport-injectable: pass an ``httpx.AsyncClient`` (e.g. one backed
-by ``httpx.ASGITransport`` for hermetic tests, or a real one for ``zakcode webapp``).
+by ``httpx.ASGITransport`` for hermetic tests, or one with timeouts of its own).
 With none, it lazily creates a real client bound to ``base_url``.
 """
 
@@ -108,10 +109,10 @@ class ServerClient:
     async def publish_watch_marker(self, session_id: str, *, reason: str = "") -> None:
         """Publish a ``session_rotated`` meta-event to ``session_id``'s watch bus.
 
-        Lets the sidecar-driver tell watch observers it re-minted the session (e.g. after the
-        daemon dropped it), so they reconnect to ``current`` cleanly instead of treating the
-        stream close as an error. Raises on a non-2xx like the other calls — the driver decides
-        whether to swallow transport errors (a rotation marker must never break the serve loop).
+        For a client that replaced the session (e.g. after the server lost it): watch observers
+        reconnect to ``current`` cleanly instead of treating the stream close as an error. The
+        server publishes the same event itself when it makes another chat current. Raises on a
+        non-2xx like the other calls — the caller decides whether to swallow transport errors.
         """
         resp = await self._http().post(
             f"/watch/{session_id}/marker",
@@ -122,10 +123,10 @@ class ServerClient:
     async def publish_user_message(self, session_id: str, *, text: str) -> None:
         """Publish a ``user_message`` meta-event to ``session_id``'s watch bus.
 
-        Lets the sidecar-driver surface a consumed user say to watch observers BEFORE the
-        reply streams, so the shared transcript shows the question as well as the answer
-        (the watch/talk unification). Raises on a non-2xx like the other calls — the driver
-        decides whether to swallow transport errors (a marker must never break the serve loop).
+        Surfaces a user's line to watch observers BEFORE the reply streams, so the shared
+        transcript shows the question as well as the answer (the watch/talk unification).
+        Raises on a non-2xx like the other calls — the caller decides whether to swallow
+        transport errors.
         Not for a turn run through :meth:`astream_turn`: ``POST /chat/stream`` puts that turn's
         line on the bus itself (ADR-0325), and this one would show it twice.
         """

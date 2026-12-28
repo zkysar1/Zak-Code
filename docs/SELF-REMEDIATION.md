@@ -175,13 +175,14 @@ the venv, config) re-check the floor *even under an allow grant* — mirroring C
 > **Implemented** as a new tighten-only **protected-path floor** in `PermissionPolicy`
 > (`PROTECTED_PATH_PATTERNS` + `_protected_path_reason`, the `decide()` block after the
 > dependency gate): a write whose path matches a sensitive location — `.git/`, `.env` (not
-> `.env.example`), the venv (`.venv`/`venv`/`site-packages`), or the agent's own `.claude/`
-> config — never auto-allows. It escalates to a (session-grantable) prompt under
+> `.env.example`) or the venv (`.venv`/`venv`/`site-packages`) — never auto-allows. (The
+> agent's own `.claude/` config was in this floor too, until the workspace's permission rules
+> took it over.) It escalates to a (session-grantable) prompt under
 > `allow`/`acceptEdits`, and is a **hard DENY in `autonomous`**, even under a session grant or a
 > per-tool trust override (the grant fast-paths in `authorize()`/`auto_allows()` re-decide, and
 > it is re-applied to a PreToolUse-hook-rewritten call via `protected_path_reason`). This *is*
 > the breadth-downgrade: a blanket grant or loose-mode override can no longer carry sensitive-
-> write breadth past the floor — closing the self-permission-escalation (rewrite `.claude/`),
+> write breadth past the floor — closing the
 > secret-rewrite (`.env`), dependency-tamper (venv), and repo-corruption (`.git/`) vectors an
 > unattended agent must not reach. **Scope:** the floor governs the write/edit tools' path arg;
 > a *shell-driven* write to a protected path is NOT scanned (a path in an arbitrary command is

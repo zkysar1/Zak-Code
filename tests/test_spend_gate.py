@@ -12,6 +12,8 @@ What is pinned here, each with its positive control:
   stalled, or it was cancelled) is counted: at the usage it had reported, else as unpriced; a
   call that failed before its first chunk is not;
 * the ledger survives a new process, and a ledger that cannot be read fails CLOSED;
+* calls answered before the first push are counted once it arms, and only once when the floor
+  already holds them;
 * a refusal against a cap only the ledger holds waits, off the event loop and under one bound,
   for the vessel's first push and is then decided against the cap the gate holds, on both
   dispatch paths; every other call (unarmed, under the cap, already pushed to, unreadable ledger)
@@ -421,6 +423,37 @@ def test_the_ledger_survives_a_new_process(tmp_path: Path) -> None:
     second.charge(Usage(cost_usd=0.4))
     with pytest.raises(SpendCapReached):
         second.admit()
+
+
+def test_calls_answered_before_the_first_push_are_counted_once_it_arms(tmp_path: Path) -> None:
+    """A new Mind's first turns run before the vessel's first push arms the gate. They are spend:
+    dropped, the gate reads that much low for the Mind's whole life, and a later process that has
+    only the ledger admits calls for a Mind already at its cap."""
+    ledger = tmp_path / "run" / "spend-ledger.json"
+    first = SpendGate(ledger)
+    first.charge(Usage(cost_usd=0.25))
+    first.charge(Usage(cost_usd=0.05))
+    assert first.snapshot()["spent_usd"] == 0.0, "still inert while unarmed"
+    assert not ledger.exists(), "an unarmed gate writes nothing"
+
+    first.set_budget(cap_usd=15.0, reserve_usd=0.0, floor_usd=0.0)
+    assert first.snapshot()["spent_usd"] == pytest.approx(0.30)
+    first.charge(Usage(cost_usd=14.75))
+
+    second = SpendGate(ledger)  # a later process, before its own first push
+    assert second.snapshot()["spent_usd"] == pytest.approx(15.05)
+    with pytest.raises(SpendCapReached):
+        second.admit()
+
+
+def test_a_first_push_whose_floor_already_holds_those_calls_counts_them_once() -> None:
+    gate = SpendGate()
+    gate.charge(Usage(cost_usd=0.25))
+
+    gate.set_budget(cap_usd=15.0, reserve_usd=0.0, floor_usd=2.0)  # the row has this run's calls
+    assert gate.snapshot()["spent_usd"] == pytest.approx(2.0)
+    gate.charge(Usage(cost_usd=0.5))
+    assert gate.snapshot()["spent_usd"] == pytest.approx(2.5)
 
 
 def test_an_unreadable_ledger_fails_closed_until_a_push_rearms(tmp_path: Path) -> None:

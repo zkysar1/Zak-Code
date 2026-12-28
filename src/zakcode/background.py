@@ -59,7 +59,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from zakcode._subprocess import (
-    bash_argument,
+    bash_call,
     create_group_subprocess_exec,
     create_group_subprocess_shell,
     find_bash,
@@ -299,11 +299,13 @@ def task_status(task: BackgroundTask) -> tuple[str, int | None]:
     exited is reaped first (:func:`_reap_earlier_builds_child`), so its code is read here."""
     _reap_earlier_builds_child(task)
     code = _read_exit_code(task.exit_file)
-    if code is not None:
-        return ("killed" if task.stopped else "completed", code)
-    if task_is_live(task):
+    if code is None and task_is_live(task):
         return ("running", None)
-    return ("killed" if task.stopped else "lost", None)
+    if code is None:  # it may have ended between these two looks
+        code = _read_exit_code(task.exit_file)
+    if code is None:
+        return ("killed" if task.stopped else "lost", None)
+    return ("killed" if task.stopped else "completed", code)
 
 
 def output_tail(output_file: str, *, max_chars: int = MAX_OUTPUT_CHARS) -> str:
@@ -577,17 +579,17 @@ class BackgroundTasks:
         bash = find_bash()
         if bash is not None:
             # A wrapper shell runs the command, owns the redirect, and writes the exit code
-            # itself — so the exit is recorded even if THIS process is gone by then.
-            script = '"$4" -c "$1" >"$2" 2>&1; printf "%s\\n" "$?" >"$3"'
+            # itself — so the exit is recorded even if THIS process is gone by then. The space in
+            # front of its two files is for Git Bash, like that of the command (bash_call).
+            script = '"${@:3}" >"${1# }" 2>&1; printf "%s\\n" "$?" >"${2# }"'
             proc = await create_group_subprocess_exec(
                 bash,
                 "-c",
                 script,
                 "zakcode-task",
-                bash_argument(command),
-                output_file.as_posix(),
-                exit_file.as_posix(),
-                bash,
+                f" {output_file.as_posix()}",
+                f" {exit_file.as_posix()}",
+                *bash_call(bash, command),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 **spawn_kwargs,

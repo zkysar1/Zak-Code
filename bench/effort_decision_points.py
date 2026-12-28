@@ -5,7 +5,8 @@ client library in between (a library's 200 is not the provider's acceptance; see
 pre-registration log).
 
 Arms (the route and the effort are separated on purpose):
-  A  chat       /v1/chat/completions  reasoning_effort=none   what Zak-Code sends today
+  A  chat       /v1/chat/completions  reasoning_effort=none   first taken for what Zak-Code sends;
+                                      effort_product_route.py measured its tool calls on C's route
   B  resp-low   /v1/responses         reasoning.effort=low    tools WITH reasoning: only here
   C  resp-none  /v1/responses         reasoning.effort=none   route control (B's route, A's effort)
 
