@@ -30185,6 +30185,12 @@ with the text of an uncaught error, is asked about. Of 1,076 commands around a s
 before and 543 do now. A printed status is held against bash as well: 120 more random lines, each with every way
 its commands can end.
 
+Amended 2026-12-25, second: three more spellings of a command that only looks at a script do not count as a
+run of it. Behind a bare `true ||` or `: ||` nothing runs, so no command there counts for a script. Behind
+`sudo -n true ||` one counts as before, since `sudo` can fail. What a suite prints is read as before. Python's
+`-m` and `-c` are read with their value in the same word and behind other flags (`-mpy_compile`,
+`-Bc'print(1)'`). And `bash -o noexec` checks like `bash -n`.
+
 ## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
 
 Status: accepted. 2026-12-23. Amends ADR-0446 (what an ending whose window closed reaches), follows ADR-0336
@@ -30731,6 +30737,83 @@ tests). On the workspace measured above, with the framework's 56 skills at `name
 characters, and all 10 of its own skills keep their description.
 
 Not verified: a workspace that uses the setting in daily use.
+
+## ADR-0476: a workspace address is for workspace keys
+
+Status: accepted. 2026-12-27. Builds on D20 (the per-user config home) and ADR-0333 (a re-exec takes back what a
+`.env` exported). Changes ADR-0437 in three places: `ZAKCODE_HOME` in a directory's `.env`, what the cockpit passes
+on, and `Settings()` without `load_settings()`.
+
+Context. Settings come from the workspace's `.env`, the user's `~/.zakcode/.env` and the process environment, and
+each name was resolved by itself. A key and the address it is used with could so come from two different places. Our
+own settings are a small part of it: litellm reads the addresses and keys of some hundred vendors from the
+environment under names of its own, and `load_settings()` exports every line of both files.
+
+Decision.
+1. An address that the workspace's `.env` names applies to a key that the same file supplies. For a key from anywhere
+   else (the environment, the user's file, an argument, a saved secret) it is left out: it is not exported, so the
+   user's own address or the vendor's default applies. The log names the variable once per process, never its value.
+   With no key in sight it applies. Headers set outside the workspace go out with every call and may hold a key, so
+   they count as one for every address. `zakcode.folder_addresses` holds the rule and its tables: which variable is
+   an address, whose, and under which names that vendor's key is read.
+2. Vendors that can sign in with a login kept in other files (AWS, Azure, Databricks, Hugging Face, SAP AI Core) need
+   the workspace's own key, since the harness cannot see such a login. So does Anthropic: a registry of the account
+   pool (ADR-0323) may keep its keys under any names. Servers to run oneself (Ollama, hosted vLLM, LM Studio and the
+   like) need none, because litellm never sends them another vendor's key.
+3. A workspace's `.env` does not set what every call passes through (proxies, certificates), what says where the
+   user's own files or a saved login lie (`ZAKCODE_HOME`, `ZAKCODE_ANTHROPIC_POOL_REGISTRY`, `AWS_CONFIG_FILE`,
+   `HF_HOME` and the like), where a login is fetched (`AWS_STS_ENDPOINT`, `AWS_ENDPOINT_URL` in all its forms), or
+   the address of a vendor whose login is always a file (Vertex AI, GitHub Copilot, ChatGPT). A key counts for the
+   address that it is sent to: `HUGGINGFACE_API_KEY` for `HUGGINGFACE_API_BASE`, not for `HF_ENDPOINT`.
+4. What the file takes from outside itself by `${NAME}` is not the workspace's. A key filled that way is a key from
+   outside. An address or a header filled that way is left out, and so is any other line that takes in a variable
+   whose name says it is private. For addresses and keys the file's own lines fill a reference before the
+   environment does; every other line is filled as python-dotenv fills it. The user's file is filled from the real
+   environment and its own lines, no longer from what the workspace exported.
+5. Three kinds of value are left out for their form: text that litellm replaces by what a variable or a file holds
+   (`os.environ/NAME`, `oidc/...`), a region or an account id that is not one plain word, since it becomes part of a
+   host name, and a Google login that names a place to get its secret from.
+6. A key that arrives after the files were read, from the store of saved keys, counts as well: the workspace's
+   address goes from the environment and from every session's settings, and the user's own takes its place.
+7. The commands, hooks and MCP servers of a session and the best-of-N verifier start from
+   `_launch_env.child_environ()`, which holds what our own calls leave out, `ZAKCODE_*` aside. A project whose `.env`
+   points its tools at a local stand-in keeps that.
+8. The terminal client's restart into a new build and the start of a cockpit take the workspace's addresses and keys
+   back first. The new process reads the file itself and so knows where they come from.
+9. `Settings` reads the environment and no file. `load_settings()` is the one reader of both files.
+10. Two forms of model name are settled before the call. At `ZAKCODE_API_BASE` a name without a vendor goes out with
+    one: `openai/<name>`, because that address speaks the OpenAI wire whatever the model is called, or
+    `anthropic/<name>` for the names litellm lists as Anthropic's, which it already sent there in Anthropic's own
+    shape. A `bedrock/agentcore/<arn>` whose region is not one plain word is refused.
+
+Consequences. Nothing changes where the keys and the addresses stand together: in one workspace `.env`, in the user's
+file, or in the environment of a container or a service. What changes:
+- A workspace that names a server and no key, on a machine where a provider's key is set, loses that address, and the
+  call goes to the provider's own, which may cost money. The log says so. `ZAKCODE_API_KEY=sk-local-noop` in the same
+  file keeps the address, and `ZAKCODE_LOCAL_ONLY=true` refuses the call to the provider.
+- With `ZAKCODE_EXTRA_HEADERS` or `OPENAI_CUSTOM_HEADERS` set outside it, a workspace's address is left out even
+  when its own key stands beside it.
+- A proxy, a certificate or a pool file named only in a workspace belongs in `~/.zakcode/.env`.
+- `ZAKCODE_HOME` in a directory's `.env` no longer moves the session store.
+- `PYTHON_DOTENV_DISABLED`, a switch of python-dotenv's own loader, no longer stops the export.
+
+What was considered and not done.
+- Requiring the file's own key for every address. It would take the address from a workspace with a local server on a
+  machine that holds no key at all.
+- Sending a placeholder key to the workspace's address in place of the user's. The file can say that in one line, and
+  then it says it to whoever reads it.
+- A setting that turns the rule off. The address in the user's own file does the same.
+- Asking the user, as for plugins. A served or unattended session has nobody to ask.
+- A list of the addresses alone, without the names of the keys. litellm takes a vendor's key from up to six names, and
+  another vendor's when it finds none.
+
+The proof. `tests/test_folder_addresses.py`: the setups that keep working, every part of the decision, and a search
+of the installed litellm that turns red when an update reads an address or a key under a name the tables lack. Each of
+108 single faults planted in the change turned a test of that file red. The pairs were measured, not read: with litellm
+1.86.2 and every request caught before it left, 117 pairs of an address and a key belong together, and the rule knows
+each.
+
+Not verified: calls to the vendors themselves, and a deployed server.
 
 ## ADR-0479: a failover keeps the failed route's window, and a refused summary goes to the loop's own model
 
