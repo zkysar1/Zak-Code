@@ -30553,9 +30553,11 @@ skills, and two of those three were offered a similarly named script.
 
 Decision. When a script that is run is not found and its name without the extension is a workspace
 skill, the hint says so first, with the Skill call. The script-path check says it before anything
-runs; a shell or Python that could not open the file says it after a run, which covers a bare name
-and `./name.sh`. Nothing is added when a file of that name exists where the other hints look, behind
-a virtual prefix included, or when a path was read or listed rather than run.
+runs; after a run, the words of bash or Python for a file they could not open get it too, which
+covers a bare name and `./name.sh`. Nothing is added when a file of that name exists where the other
+hints look, behind a virtual prefix included, or when `cat`, `ls` or another tool could not find the
+path. Reading the words of the shell has two edges: a failed redirection is worded like a failed run
+and gets the sentence, and `sh name.sh` where sh is dash is worded differently and gets none.
 
 Consequences. The other hint stays after it, so a near script is still offered to a model that did
 mean a script. A script kept deeper than the bounded walk reaches can be answered with the skill of
