@@ -159,7 +159,14 @@ def _installed(tool_python: Path) -> dict[str, str]:
 
 
 def _locked(uv: str, checkout: Path) -> dict[str, str]:
-    """The project's own lock as ``{normalised name: pinned version}``."""
+    """The project's own lock as ``{normalised name: pinned version}``.
+
+    A package can be pinned once per resolution marker (anyio pins 4.14.2 for
+    ``python_full_version < '3.15'`` and 4.16.0 for ``>= '3.15'``). The tool environment
+    installs the pin whose marker matches the interpreter it runs on, so the export must be
+    filtered to the marker that matches *this* Python too — otherwise the dict collapses the
+    split and compares the installed pin against the wrong branch.
+    """
     out = _ok(
         [
             uv,
@@ -174,12 +181,29 @@ def _locked(uv: str, checkout: Path) -> dict[str, str]:
         ],
         cwd=checkout,
     )
+    pyver = sys.version_info
     pins: dict[str, str] = {}
     for line in out.splitlines():
-        found = re.match(r"^([A-Za-z0-9_.\-]+)==([^\s;]+)", line)
-        if found:
-            pins[_norm(found.group(1))] = found.group(2)
+        found = re.match(r"^([A-Za-z0-9_.\-]+)==([^\s;]+)(?:\s*;(.+))?$", line)
+        if not found:
+            continue
+        name, version, marker = _norm(found.group(1)), found.group(2), found.group(3)
+        if marker and not _marker_matches(marker, pyver):
+            continue
+        pins[name] = version
     return pins
+
+
+def _marker_matches(marker: str, pyver) -> bool:
+    """Evaluate an export marker (e.g. ``python_full_version < '3.15'``) against ``pyver``."""
+    from packaging.markers import Marker
+
+    try:
+        return Marker(marker).evaluate()
+    except Exception:
+        # An unparseable marker is not a reason to drop the pin; keep it so the
+        # comparison stays conservative (a false mismatch, not a silent pass).
+        return True
 
 
 #: Plain-Python packages near the leaves of the project's dependency tree. One held a release
