@@ -4,8 +4,8 @@ speaks for (ADR-0460).
 A finish gate sees one number for a whole command line. When that is 0, the commands it speaks for
 have run and ended with 0 themselves. ``a && b`` speaks for both, a list for its last entry (behind
 ``set -e`` for each) and a pipe for its last stage. ``a || b`` speaks for neither, ``a &`` for
-nothing. A command that is quoted, substituted or written into a here-document is text here, unless
-a shell is given it to run: ``bash -c "a"``, ``bash <<E``.
+nothing. Behind ``true ||`` nothing runs. A command that is quoted, substituted or written into a
+here-document is text here, unless a shell is given it to run: ``bash -c "a"``, ``bash <<E``.
 
 This reads the grammar that ``sh``, ``bash``, ``zsh`` and PowerShell share. Of what it does not
 follow, a loop, a condition or a function, it says that the exit status does not speak for it. No
@@ -42,6 +42,8 @@ class Step(NamedTuple):
     #: Whether a number other than 0 that it prints is this one's own. In ``a && b; echo $?`` nobody
     #: knows whether ``a`` or ``b`` failed, and ``b`` may never have started.
     own: bool = False
+    #: Whether it cannot have run: it stands behind ``true ||`` or ``: ||``.
+    never: bool = False
 
 
 #: What may stand in front of a command, runs it as it is and ends with its exit status, with those
@@ -222,7 +224,8 @@ def steps(command: str) -> list[Step]:
         parts = [[_bare(word) for word in part.split()] for part in _OPERATOR.split(command)]
         return [Step(words, False) for part in parts if (words := behind_the_front(part))]
     for i, step in enumerate(found):
-        if step.words[0] in _EXITS and step.words != ["exec"] and not _fails(step):
+        exits = step.words[0] in _EXITS and step.words != ["exec"] and not _fails(step)
+        if exits and not step.never:
             if step.words[0] == "exec":
                 step = Step(behind_the_front(step.words[1:]) or step.words, step.proven)
             return [*found[:i], step, *_unproven(found[i + 1 :])]  # `exit 0; pytest`
@@ -270,8 +273,25 @@ def _fails(step: Step) -> bool:
     return bool(re.fullmatch(r"(?:exit|return) [1-9]\d*|false", " ".join(step.words)))
 
 
+def _cannot_fail(found: list[Step]) -> bool:
+    """Whether ``found`` is one ``true`` or ``:``. A bare one can end only with 0."""
+    return (
+        len(found) == 1
+        and found[0].proven
+        and not found[0].writes  # a redirect can fail
+        and found[0].words in (["true"], [":"])
+    )
+
+
 def _next_is(pending: _Pieces, *operators: str) -> bool:
     return bool(pending) and pending[0][0] == "operator" and pending[0][1] in operators
+
+
+def _next_is_bare(pending: _Pieces) -> bool:
+    """Whether the next command is a ``true`` or ``:`` with nothing in front of it, in a group or
+    not. What stands there can fail: ``sudo -n true``."""
+    words = (text for kind, text in pending if kind == "word" and text != "{")
+    return next(words, "") in ("true", ":")
 
 
 def _skip_line_ends(pending: _Pieces) -> None:
@@ -361,16 +381,23 @@ def _list(pending: _Pieces, *, outermost: bool) -> list[Step]:
 
 def _and_or(pending: _Pieces) -> tuple[bool, list[Step]]:
     """Whether it is only one pipe, and its commands. ``a && b`` needs both sides. With ``a || b``
-    nobody knows which side it was, unless the other one cannot end with 0: ``a || exit 1``."""
+    nobody knows which side it was, unless the other one cannot end with 0: ``a || exit 1``. Or
+    unless ``a`` cannot fail: behind ``true ||`` nothing runs."""
     group = pending[0] == ("word", "{")  # it may end with such a list: `{ a; b && c; }`
-    found = _pipe(pending)
+    bare, found = _next_is_bare(pending), _pipe(pending)
     one = bool(found) and not group
+    # Whether the list up to here ends with 0, whatever happens in it.
+    sure = bare and _cannot_fail(found)
     while _next_is(pending, "&&", "||"):
         one = False
         either = pending.popleft()[1] == "||"
-        other = _pipe(pending)
+        bare, other = _next_is_bare(pending), _pipe(pending)
         if either and not any(step.proven and _fails(step) for step in other):
             found = _unproven(found)
+        if either and sure:
+            other = [step._replace(never=True) for step in other]
+        else:
+            sure = bare and _cannot_fail(other) and (either or sure)
         found += _unproven(other) if either else other
     return one, found
 
