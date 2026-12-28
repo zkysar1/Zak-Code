@@ -14,9 +14,10 @@ is the Java half. Change a rule there first, then here. The vectors are the cont
 ``tests/fixtures/anthropic_pool/SOURCE.json`` — against :class:`Pool`, so a rule is never changed
 in one place alone. That subset is the true, enforced story: this pool has no accounts of other
 providers and no per-account refusal matchers, and the test pins that every pinned vector runs and
-that the vendored source snapshot carries the source's full file. ``anthropic_credit_registry.json``
-beside this module is a verbatim copy of that registry, and ``tests/fixtures/anthropic_pool/SOURCE.json``
-pins the git blob ids of both copied files and says why the other vectors are left out.
+that the vendored source snapshot carries the source's full file.
+``anthropic_credit_registry.json`` beside this module is a verbatim copy of that registry, and
+``tests/fixtures/anthropic_pool/SOURCE.json`` pins the git blob ids of both copied files and says
+why the other vectors are left out.
 
 The policy, in the order a call meets it:
 
