@@ -186,7 +186,7 @@ from zakcode.agent.stuck import (
 )
 from zakcode.agent.trace import TurnTrace
 from zakcode.agent.verify import VerificationGate, derive_verify_command
-from zakcode.background import MAX_BLOCK_MS, BackgroundTasks, tasks_dir_for
+from zakcode.background import BackgroundTasks, tasks_dir_for
 from zakcode.build_info import install_changed, running_build
 from zakcode.config import PermissionTier, Settings, load_settings, zakcode_home
 from zakcode.events import (
@@ -360,6 +360,11 @@ MAX_COLLAPSE_NETS = 2
 
 #: The window :data:`MAX_COLLAPSE_NETS` is counted over: six hours.
 COLLAPSE_NET_WINDOW_SECONDS = 6 * 3600
+
+#: How long the harness itself waits at a time, in ms, for a project check that runs in the
+#: background (ADR-0458). Ten minutes, not the hour a model may ask for (ADR-0482): a check that
+#: never ends holds the turn for one such wait per attempt.
+CHECK_WAIT_MS = 600_000
 
 #: How many times per turn the loop tries to UNSTICK an exact-repeat doom loop with a targeted
 #: recovery nudge before giving up. A capable-but-confidently-wrong model (e.g. re-writing valid
@@ -8276,12 +8281,12 @@ class AgentLoop:
         return call, block
 
     def _harness_wait_call(self, task_id: str | None, call_id: str) -> ToolCall | None:
-        """A synthetic ``TaskOutput`` call that waits for the background command ``task_id``, as
-        long as one call may. ``None`` without one, or where it would raise a prompt."""
+        """A synthetic ``TaskOutput`` call that waits for the background command ``task_id``, for
+        :data:`CHECK_WAIT_MS`. ``None`` without one, or where it would raise a prompt."""
         tool = self.registry.get("TaskOutput")
         if task_id is None or tool is None or not self.registry.exposure_allows(tool.spec.name):
             return None
-        arguments = {"task_id": task_id, "timeout": MAX_BLOCK_MS}
+        arguments = {"task_id": task_id, "timeout": CHECK_WAIT_MS}
         if self.permission_policy is not None and not self.permission_policy.auto_allows(
             tool.spec, arguments
         ):

@@ -11383,6 +11383,8 @@ characters. That is an error which the model sees. Tests:
 `test_a_command_runs_where_the_path_holds_an_apostrophe` in `tests/test_background_bash.py`, and six
 in `tests/test_proc.py`.
 
+**Amended by ADR-0482 (2026-12-28):** the longest wait of `TaskOutput`, 600 s in point 5, is one hour.
+
 ## ADR-0192: a skill that fits is delivered whole — paging and the seeded skeleton are the shape of a body that cannot
 
 **Status:** Accepted (2026-09-18)
@@ -17051,6 +17053,9 @@ options above are listed as library-only, and the test checks that nothing outsi
 
 **Amended by ADR-0444 (2026-12-10):** decision 5 holds for the file's own fields. The side calls of a
 sub-agent registered for a delegation are counted into `delegation`, as its other model calls are.
+
+**Amended by ADR-0481 (2026-12-27):** the raw `/complete` endpoint can serve a session, so its call is marked as every
+other side call is, and the test's list of functions that make their calls for no session is gone.
 
 ## ADR-0277: the status file says where the plan stands and when it last moved
 
@@ -28890,6 +28895,8 @@ sheds the oldest first. A list too large to sit beside the newer one is not held
 saved frames from a busy run, where a change list was about two thirds of a frame, the newer frame still
 named 2558 of the older frames' 4819 changed units, against 2598 under the earlier merge.
 
+**Amended by ADR-0482 (2026-12-28):** a `TaskOutput` call that asks for it blocks for up to an hour, not 600 s.
+
 ## ADR-0445: the spend gate counts a stream that did not finish, and a price that is not finite is no price
 
 Status: accepted. 2026-12-10.
@@ -30872,3 +30879,185 @@ another model of the refused account: on `gpt-6-luna` the longest prompt was 135
 none of 121 file writes was cut off.
 
 Not verified: a failover on a live account, and how good the fallback model's summaries are.
+
+## ADR-0481: a raw completion can be counted for a session
+
+Status: accepted. 2026-12-27.
+
+Context. A program that runs inside a session's shell call can ask the model small questions through
+`POST /complete`, which runs no loop and no tools. The process's spend gate counted those calls and no session did:
+`GET /sessions/{id}`, the route a meter reads, never showed them. The server could not simply load the session, add
+the call and save it. The program runs inside a turn of that same session, the turn holds the session in memory,
+and its next save writes the whole document over the file.
+
+Decision.
+1. `session_id` in the body names the session that a call is counted for. Each model call becomes one entry in that
+   session's usage: the side call `complete`, with the model that answered. Nothing is said in the chat. Without the
+   field all is as before.
+2. The registry of running turns keeps, with each session's id, the session as its turn holds it. While a turn runs,
+   the call is added to that object and saved from it, so the route shows it at once and the turn's later saves keep
+   it. With no turn running it is added to the file. Which of the two it is, is looked up when the model has answered,
+   because a turn can begin or end meanwhile, and nothing is awaited between that look and the save.
+3. A call is counted as it ends and not with the answer, because a completion that ends in a 502 has cost something
+   too: an answer still invalid after its repair, a repair that met a provider error, an answer that a content filter
+   withheld (ADR-0290). `complete_structured` hands each call's usage on for this (`on_usage`).
+4. Before any model call an unknown session is a 404. One whose turn runs in another process on the workspace is a
+   409, as for a new name (ADR-0358): that turn's save would drop the call.
+5. The session's file keeps its time (ADR-0358). The chat list is ordered by it, and a side call is no message.
+6. When the call cannot be recorded, because the chat was deleted meanwhile or the disk is full, the answer still
+   goes out, since it is paid for, and the log names the session. A deleted chat is not written again.
+
+What holds for the limits. None of it changed, and tests now pin it.
+- The spend gate counts these calls and refuses them at its cap, with and without `session_id`. It stands in the
+  provider, and each attempt of a completion passes it.
+- `max_cost_usd` and `max_tokens` do not see them. They bound one turn: what its own loop and its sub-agents ask
+  for. No setting bounds what a session spends in all.
+
+What was considered and not done.
+- Adding the call to the running turn's own budget. The server would have to reach into the loop of a turn that it
+  only starts. The gate bounds the process.
+- Marking `system` for the prompt cache unasked. The provider marks a system prompt up to the line
+  `--- DYNAMIC_BOUNDARY ---` on the routes where it marks the conversation's own (ADR-0298), and that already held
+  here. A caller whose `system` starts with a long part that never changes ends that part with this line. Only the
+  caller knows where it ends, and writing text to the cache costs more than sending it once.
+- Serving the running turn's session from `GET /sessions/{id}`. Meters rely on that route serving the stored
+  document (`tests/test_session_usage_meter_premises.py`).
+- A lock against uploads. An upload to an idle session saves, from a thread of its own, the session it loaded at its
+  start, so a call counted in that moment is lost. A program that asks from a turn cannot meet this: an upload is
+  refused while a turn runs.
+
+The proof. `tests/test_server_complete.py` runs a turn in a shell call, through each of the three doors that a
+served turn comes by, while the program in the call asks twice, and reads the store again when the turn is over.
+Further tests: a turn that begins, and one that ends, while the model answers; a restart; a completion that fails
+in four ways; a deleted chat; the two refusals; the turn's limit with its control; the cache line.
+`tests/test_spend_gate.py` pins the gate's sum. 20 faults planted in the code one at a time each turned a test red,
+and the code without a fault stays green.
+
+Tried on 28 December 2026 with real providers, on a server started from this code: one completion each of three models
+stood in the session's usage afterwards, by model, with its tokens and its price.
+
+Not verified: a deployed server, and a provider's bill against what the session shows.
+
+## ADR-0482: one wait on a background command may last an hour
+
+Status: accepted. 2026-12-28. Amends ADR-0191, whose longest wait was 600 s. The harness's own wait of ADR-0458 keeps
+that length.
+
+Context. A program can wait for events on behalf of a session. It runs in the background (`Bash` with
+`run_in_background`), asks the model small questions meanwhile (`POST /complete`), and ends when it needs the session
+itself. That is one task, and the model waits for it with `TaskOutput`, ten minutes at most in one call. Each wait that
+ends is a model call over the whole conversation, only to learn that the program still runs. By then the provider's
+cache has run out, too: on an Anthropic model an entry lives five minutes (the vendor's page on prompt caching, read
+28 December 2026), so each of these calls writes the conversation to the cache again, at 1.25 times the price of input.
+
+Decision.
+1. `TaskOutput` waits for up to 3,600,000 ms, one hour, when its call asks for that (`MAX_BLOCK_MS`). A longer
+   `timeout` is cut to it, as before, and a call that names none still waits 30 s. One hour makes one model call of six,
+   and it stays under the two hours at which the monitor of ADR-0444 takes a held tool to be stuck.
+2. The tool's schema names the new maximum. No other text that the model reads changes: what `Bash` answers and the
+   nudge of ADR-0407 still name a wait of ten minutes. Who starts a program of this kind tells the model to wait longer.
+3. The harness's own wait for a project check (ADR-0458) stays at ten minutes and gets a constant of its own,
+   `CHECK_WAIT_MS`. A check that never ends would otherwise hold its turn for three hours, not for half an hour.
+
+What ends such a wait early.
+- The end of the command, or a message for the session (ADR-0433). The wait looks for both every 0.2 s.
+- An interrupt. It ends the turn, and the wait with it.
+- The end of a run that has an ending configured (`run_stop_message`), since that line is a message. With none,
+  `run_max_duration` interrupts the turn, and `POST /run/stop` lets it finish, so it lets the wait finish, too.
+- None of this ends the command. It runs until it ends by itself, `TaskStop` ends it, or its session is closed, and a
+  server closes no session when a run ends (ADR-0191). A program that waits has to notice that the run is over.
+
+What stays as it was.
+- Waits in a row are no stall while the command is younger than six hours (ADR-0410). That rule goes by the command's
+  age, not by the length of a wait. So seven hourly waits on one command go through, and the eighth is refused as a
+  repeat. With waits of ten minutes it is the thirty-eighth.
+- A sub-agent that waits calls no model, and that can now last an hour. The monitor of ADR-0444 looks for such calls
+  when it judges a delegation, and that record counts on ten minutes at most.
+
+Why not a longer shell call. `Bash` may take 600 s, and with a limit of hours the program could stand in the call
+itself. But the shell counts its `timeout` in seconds, and Claude Code counts it in milliseconds. A call that says
+120000 and means two minutes is held at ten minutes today, which `tests/test_builtins.py` pins. Under a limit of hours
+it would get all of them, and a command that hangs would hold its turn that long. `TaskOutput` counts milliseconds, and
+its wait ends whatever the command does.
+
+What was considered and not done.
+- A setting. A call says how long it wants to wait, so there is nothing left to set.
+- No limit. A wait on a command that hangs would hold its turn for good.
+- Keeping to Claude Code's number. Claude Code no longer has this tool (its tools reference, read 28 December 2026).
+
+The proof. `tests/test_an_hours_wait.py`: what a call gets that names no time, ten minutes, an hour, and more than an
+hour; what the schema says; the harness's own wait; six hourly waits in a row through the real tool and both turn paths,
+with no refusal and no nudge; and a real agent in an hour's wait on a real command, which an interrupt ends and the end
+of a run ends, the command still running. That a message ends the longest wait is in
+`tests/test_wait_ends_on_message.py`. 18 faults planted in the code one at a time each turned a test red, and the code
+without a fault stays green.
+
+Not verified: an hour's wait under a real model.
+
+## ADR-0483: a raw completion can name its own reasoning depth, and only its system part is marked for the cache
+
+Status: accepted. 2026-12-27. Amends ADR-0182 (a call can bring its own level) and ADR-0385 (a raw completion's
+conversation is not marked).
+
+Context. `POST /complete` asks a model one question. Two things about that call were decided for conversations.
+- How deep the model thinks came from `reasoning_effort`, one value for the whole process. With nothing set the
+  model's own default counts, and it differs: `medium` for Claude Opus 5.6 and 5.5, Sonnet 5.6 and Haiku 5.5, `high`
+  for every other Claude model that takes a level, Sonnet 5.5 among them (Anthropic's page
+  `docs/en/build-with-claude/effort`, read on this day). The caller of one question knows best how deep it should go,
+  and could not say it.
+- On a route that is Anthropic by name, a request marks the last answer of the assistant in it for the prompt cache,
+  so that the conversation's next call reads what this one wrote (ADR-0385). A raw completion has no next call. The
+  text was written at 1.25 times the input price, and nobody read it.
+
+Not every completion was marked. The mark never sits on a user message, so one with a `prompt` alone carried none.
+Two kinds did, when their `system` had the line `--- DYNAMIC_BOUNDARY ---`: `messages` with an answer of the
+assistant among them, and the repair of an answer that missed its schema, because it sends that answer back.
+
+Decision.
+1. `reasoning_effort` in the body is the depth of this one completion, its repair included. It takes the levels of
+   the setting and goes before every configured one. An unknown level, Anthropic's `max` among them, is a 400 before
+   any model call. Without the field all is as before.
+2. The provider takes a depth given with a call in the place of the configured one, so the same rules judge it. It is
+   sent only to a model that litellm flags as a reasoning model, never to a self-hosted server (ADR-0182). "Off" wins
+   over it. A provider that refuses the field by name is asked again without it (ADR-0181). Until now such a value went
+   to litellm past all three, and nothing in this repository gave one. The fourth rule held already: a server that
+   asked for `none` with tools gets `none` (ADR-0200).
+3. The provider that the server builds for `POST /complete` marks no conversation, whatever `cache_conversation`
+   says. The part of `system` up to the line is marked as before. A session's provider is built from the settings as
+   they are.
+
+What a caller should know. The requests were read off the wire with litellm 1.86.2 and canned answers, and what the API
+does with them is from Anthropic's pages, read on the same day. On 28 December three of them were tried on the real
+APIs and answered at the first go: `gpt-6-luna` at `none` without a schema, Claude Sonnet 5.5 at `medium` and Haiku 5.5
+at `low`, each with a schema that its answer kept. The rest was not tried.
+- litellm leaves out a level that it knows a model does not take, and the model then thinks at its own default. So
+  `none` never reaches Claude Sonnet 5.5, Haiku 5.5 or Sonnet 4.6, and `minimal` never reaches `gpt-5.6-luna`. The
+  least that these Claude models can be asked for is `low`, and `minimal` is sent to them as `low`.
+- litellm refuses `xhigh` for Claude Sonnet 4.6. That is a 502, with nothing sent.
+- A `schema` goes to Claude Sonnet 5.5, Haiku 5.5 and Haiku 4.5 as a tool. Without a level litellm forces the call of
+  that tool. With one it only offers it, so an answer can come as text, and the server checks it against the schema as
+  it checks every other. Sonnet 5.5 answers a forced call with a 400
+  (`docs/en/agents-and-tools/tool-use/define-tools`), so there a `schema` needs a level.
+- A level turns thinking on for Claude Sonnet 4.6 and Haiku 4.5, and a `schema` asks for temperature 0. With thinking
+  these two take no temperature but 1 (`docs/en/build-with-claude/thinking/reference/configuration`), so both together
+  should end in a 502 there. The setting does the same.
+- The level is part of what the cache compares. A call at another level can miss the cached `system` on Claude Opus 5,
+  Sonnet 5, Fable 5 and older models. Newer ones keep it
+  (`docs/en/build-with-claude/thinking/reference/context-and-caching`).
+
+What was considered and not done.
+- A second argument for the provider factory. Everybody who passes a factory of their own would have to take it, while
+  every provider already takes a keyword with a call.
+- A field that marks the conversation after all. A caller that sends a growing exchange through this route now pays the
+  plain input price for all of it each time. Such an exchange belongs in a session, where each turn reads the last.
+- The depth in the answer or in the usage entry. The caller knows what it asked for.
+
+The proof. `tests/test_server_complete.py` reads what litellm's own client sends, from the provider that the server
+builds itself. The depth: for a model of each of the two APIs that takes a level and for one that takes none, with the
+setting and without it, and the next completion back at the setting; an unknown level, with nothing sent; a provider
+that refuses the field; a repair. The cache: one exchange as a raw completion, and the same exchange as two turns of a
+session on the same server; a repair. `tests/test_reasoning_effort.py` holds the four rules of point 2. With the change
+taken out 9 of these tests turn red. 13 faults planted one at a time each turned a test red, and the code without a
+fault stays green.
+
+Not verified: what a lower level saves, and the cache rows of a real bill.

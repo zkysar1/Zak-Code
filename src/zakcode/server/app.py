@@ -27,7 +27,7 @@ Endpoints (see ``docs/ARCHITECTURE.md`` — Server API surface):
 * ``DELETE /sessions/{id}``   — move it to the workspace's trash
 * ``POST /chat``              — run one buffered turn → :class:`ChatResponse`
 * ``POST /chat/stream``       — run one turn, streaming ``AgentEvent``s as SSE
-* ``POST /complete``          — raw schema-valid completion (no tools / loop / session)
+* ``POST /complete``          — raw schema-valid completion (no tools / loop)
 * ``POST /interrupt``         — stop one chat's turn, or ask through the ``.interrupt`` file
 * ``GET  /watch/{id}``        — read-only SSE tail of a session (``POST …/marker``: a notice on it)
 * ``POST /say``, ``/nudge``, ``/observe`` — queue a message, a suggestion, a perception frame
@@ -108,6 +108,7 @@ from zakcode.knowledge import okf_bundle, read_knowledge_bundle
 from zakcode.messages import Message, WrittenBy
 from zakcode.permissions import PermissionOutcome, PermissionPrompter, PermissionRequest
 from zakcode.providers.base import Provider, ProviderError
+from zakcode.providers.routing import normalise_reasoning_effort
 from zakcode.providers.spend_gate import STOP_REASON as SPEND_STOP_REASON
 from zakcode.providers.spend_gate import decide_at_once, get_gate
 from zakcode.providers.structured import complete_structured, schema_error
@@ -177,6 +178,7 @@ from zakcode.session.say_inbox import (
     write_nudge,
     write_say,
 )
+from zakcode.session.status_file import get_writer as _status_writer
 from zakcode.session.store import (
     Session,
     SessionCorruptError,
@@ -554,13 +556,17 @@ def _default_provider_factory(settings: Settings) -> ProviderFactory:
     Deliberately NOT wrapped in the text-tool protocol — ``/complete`` is a raw completion (no
     tools) and the wrapper's tool-less branch is a literal passthrough anyway. A per-request
     ``model`` override swaps only the model via :meth:`Settings.model_copy`, preserving the rest
-    of the posture (including the excluded ``api_key``).
+    of the posture (including the excluded ``api_key``), all but one thing: the conversation of a
+    raw completion is never marked for the prompt cache. No later call would read it, and writing
+    it costs more than sending it (ADR-0483).
     """
     from zakcode.providers.litellm_provider import LiteLLMProvider
 
     def factory(model: str | None) -> Provider:
-        resolved = settings.model_copy(update={"default_model": model}) if model else settings
-        return LiteLLMProvider(resolved)
+        changed: dict[str, Any] = {"cache_conversation": False}
+        if model:
+            changed["default_model"] = model
+        return LiteLLMProvider(settings.model_copy(update=changed))
 
     return factory
 
@@ -996,8 +1002,10 @@ def create_app(
     # so REST/SSE refuse a second turn with 409 while one is running. In asyncio the
     # check-then-add in each endpoint is atomic (no await between them). The say consumer
     # honors the same set: it starts no turn while any session is in it, and its own turn's
-    # session is in it too, so a chat turn on that session is refused.
-    inflight: set[str] = set()
+    # session is in it too, so a chat turn on that session is refused. Each id keeps the session
+    # as its turn holds it: that turn saves it over the file, so ``POST /complete`` counts a call
+    # in this object while the turn runs (ADR-0481).
+    inflight: dict[str, Session] = {}
     # How each chat's newest turn here ended, whichever door it came by; None from its start until
     # it says. One that ends without saying (a crash, a refused command, a client that went away)
     # leaves None, never the reason of the turn before it (ADR-0457).
@@ -1607,7 +1615,7 @@ def create_app(
             # turn, whose first permission prompt would take it as a "no" (ADR-0462). Another chat's
             # turn never looks at the file.
             take_interrupt(interrupt_path(resolved_settings.workspace_root))
-        inflight.add(session.id)
+        inflight[session.id] = session
         turn_ends[session.id] = None
         stop = turn_stops[session.id] = asyncio.Event()
         return stop
@@ -1625,7 +1633,7 @@ def create_app(
             return
         del turn_stops[session_id]
         turn_agents.pop(session_id, None)
-        inflight.discard(session_id)
+        inflight.pop(session_id, None)
 
     def _turn_agent(
         session: Session,
@@ -1912,17 +1920,28 @@ def create_app(
 
     @app.post("/complete")
     async def complete(request: CompleteRequest) -> CompleteResponse:
-        """Raw schema-valid completion — NO tools, NO agent loop, NO session, NO permission gate.
+        """Raw schema-valid completion — NO tools, NO agent loop, NO permission gate.
 
         A thin proxy over a provider for callers that want bounded structured output (e.g. a
         semantic extractor): supply ``prompt`` or ``messages`` (+ optional ``schema``/``model``)
         and get back JSON the server validated. On a malformed request -> 400; on a provider
         error or schema-invalid output (after the bounded repair) -> 502 with a
-        ``{error, detail, raw_text}`` body. This endpoint never creates or touches a session.
+        ``{error, detail, raw_text}`` body. It creates no session and says nothing in one. With
+        ``session_id`` each model call, one that ends in a 502 included, is counted in that
+        session's usage (ADR-0481); before any call an unknown session is a 404, and one with a
+        turn in another process on this workspace a 409. ``reasoning_effort`` is the depth of this
+        one completion (ADR-0483); an unknown level is a 400 before any call.
         """
         _check_model(request.model)
+        session_id = request.session_id
+        if session_id is not None and session_id not in inflight:
+            refusal = _turn_refusal(session_id, "ask again")
+            if refusal is not None:
+                raise HTTPException(status_code=409, detail=refusal)
+            _load_session_or_404(session_id)
         try:
             messages = request.to_messages()
+            effort = normalise_reasoning_effort(request.reasoning_effort)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1937,6 +1956,19 @@ def create_app(
                     detail={"error": "invalid_schema", "detail": schema_problem, "raw_text": None},
                 )
 
+        def count(usage: Any) -> None:
+            if session_id is None:
+                return
+            # A running turn saves the session as it holds it, so the call goes into that object,
+            # not into the file. Looked up only now, with no await before the save: a turn can
+            # have begun or ended while the model answered.
+            try:
+                session = inflight.get(session_id) or resolved_store.load(session_id)
+                session.add_usage(usage, model=provider.model_id(), side_call="complete")
+                resolved_store.save(session, keep_time=True)
+            except Exception:  # noqa: BLE001 — the answer is paid for, so it still goes out
+                logger.exception("POST /complete: a call for session %s is not counted", session_id)
+
         # Build the provider AND run the completion inside ONE guard so a construction error
         # (e.g. a bad request.model) becomes a clean 502, never an unhandled 500.
         try:
@@ -1945,9 +1977,18 @@ def create_app(
             # gate's ledger holds is a 502 now, not a hold for the vessel's first push: a held
             # request is still billed when the push lands after its client has gone, and it keeps
             # the server from stopping inside the supervisor's timeout.
-            with decide_at_once():
+            with (
+                decide_at_once(),
+                _status_writer().side_call(session_id or "", "complete", model=provider.model_id()),
+            ):
                 result = await complete_structured(
-                    provider, messages, system=request.system, schema=request.schema_, max_repairs=1
+                    provider,
+                    messages,
+                    system=request.system,
+                    schema=request.schema_,
+                    max_repairs=1,
+                    on_usage=count,
+                    reasoning_effort=effort,
                 )
         except ProviderError as exc:
             raise HTTPException(
@@ -3230,7 +3271,7 @@ def create_app(
             bus.publish(
                 WatchMarkerRequest(event="user_message", text=fired_line(text) if wakeup else text)
             )
-        inflight.add(session.id)
+        inflight[session.id] = session
         turn_ends[session.id] = None
         _line_goes_to(session.id, text)
         # The turn's own Stop, which `POST /interrupt` naming this chat sets, as it sets a
@@ -3365,7 +3406,7 @@ def create_app(
                         restart_pending.set()
                     await _release_turn_agent(agent, session.id)
                 turn_agents.pop(session.id, None)  # in the step `running` ends, so they agree
-                inflight.discard(session.id)
+                inflight.pop(session.id, None)
                 # Host-neutral ending: check SEEN and DONE after every turn.
                 if run_ending_until is not None:
                     _check_run_ending_seen()

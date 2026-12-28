@@ -1371,6 +1371,7 @@ async def test_post_complete_is_refused_at_once_and_is_not_held_for_the_first_pu
         answered = await _bounded(client.post("/complete", json=body, headers=_auth()))
         assert answered.status_code == 200, answered.text
         assert wire.calls == 1, "the control: with room under the pushed cap the request is sent"
+        assert gate.snapshot()["spent_usd"] == pytest.approx(16.20), "$15.95 and the call's $0.25"
 
 
 class _OneCallAgent:
