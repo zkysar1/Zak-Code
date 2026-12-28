@@ -248,7 +248,10 @@ class CompleteRequest(BaseModel):
 
     Supply EITHER ``prompt`` (a single user turn) OR ``messages`` (a full exchange), not both
     and not neither. ``schema`` (a JSON Schema) requests schema-valid JSON; ``system`` is an
-    optional system prompt; ``model`` overrides the served model for this call.
+    optional system prompt; ``model`` overrides the served model for this call. ``session_id``
+    names the session the call is counted for, as a side call of it (ADR-0481).
+    ``reasoning_effort`` is the depth of this one completion, in the levels of the setting of that
+    name, and goes before every configured one (ADR-0483).
     """
 
     model_config = ConfigDict(populate_by_name=True)
@@ -260,6 +263,8 @@ class CompleteRequest(BaseModel):
     # via the alias while storing it as ``schema_``.
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
     model: str | None = None
+    session_id: str | None = None
+    reasoning_effort: str | None = None
 
     def to_messages(self) -> list[Message]:
         """Map the request to canonical :class:`~zakcode.messages.Message` objects.

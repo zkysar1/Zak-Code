@@ -186,7 +186,7 @@ from zakcode.agent.stuck import (
 )
 from zakcode.agent.trace import TurnTrace
 from zakcode.agent.verify import VerificationGate, derive_verify_command
-from zakcode.background import MAX_BLOCK_MS, BackgroundTasks, tasks_dir_for
+from zakcode.background import BackgroundTasks, tasks_dir_for
 from zakcode.build_info import install_changed, running_build
 from zakcode.config import PermissionTier, Settings, load_settings, zakcode_home
 from zakcode.events import (
@@ -225,6 +225,7 @@ from zakcode.messages import (
 )
 from zakcode.permissions import PermissionMode, PermissionPolicy
 from zakcode.providers.base import (
+    AuthError,
     Capabilities,
     ContentFiltered,
     ContextWindowExceeded,
@@ -359,6 +360,11 @@ MAX_COLLAPSE_NETS = 2
 
 #: The window :data:`MAX_COLLAPSE_NETS` is counted over: six hours.
 COLLAPSE_NET_WINDOW_SECONDS = 6 * 3600
+
+#: How long the harness itself waits at a time, in ms, for a project check that runs in the
+#: background (ADR-0458). Ten minutes, not the hour a model may ask for (ADR-0482): a check that
+#: never ends holds the turn for one such wait per attempt.
+CHECK_WAIT_MS = 600_000
 
 #: How many times per turn the loop tries to UNSTICK an exact-repeat doom loop with a targeted
 #: recovery nudge before giving up. A capable-but-confidently-wrong model (e.g. re-writing valid
@@ -3380,7 +3386,7 @@ class AgentLoop:
         self._input_changes_said = False
         # Runtime model failover seam (PKG-AUTO): on a NON-rate-limit provider failure
         # the loop asks this callback for a replacement ``(provider, description)`` —
-        # once per turn, and on the streaming path only before any event reached the
+        # once per chosen route, and on the streaming path only before any event reached the
         # client (a mid-stream retry would re-yield text already rendered). ``None``
         # (default, and always for injected/test providers) = unchanged behavior.
         self.model_failover = model_failover
@@ -4097,8 +4103,11 @@ class AgentLoop:
                 parts.append(f"[{label}]\n" + "\n".join(lines))
         return "\n\n".join(parts)
 
-    async def _summarize_for_compaction(self, messages: list[Message]) -> str:
-        """Summarize older messages via the model (the compactor's summarize callback).
+    async def _summarize_for_compaction(
+        self, messages: list[Message], summarizer: Provider | None = None
+    ) -> str:
+        """Summarize older messages via the model (the compactor's summarize callback):
+        ``summarizer``, else the configured one, else the loop's own.
 
         Overflow-proof by construction: the reactive recovery path compacts only AFTER a
         :class:`ContextWindowExceeded`, so the messages handed here can exceed the
@@ -4123,7 +4132,7 @@ class AgentLoop:
             "Be concise but complete; omit pleasantries. Output only "
             "the summary, inside <summary></summary>."
         )
-        summarizer = self._summarizer_provider or self.provider
+        summarizer = summarizer or self._summarizer_provider or self.provider
         caps = summarizer.capabilities()
         window = caps.context_window or self._window()
         # ADR-0275: room to think and still finish the summary. Every ask carries it, the
@@ -5029,15 +5038,33 @@ class AgentLoop:
             window: int | None = self.provider.capabilities().context_window
         except NotImplementedError:
             window = None
-        summarizer = self._summarizer_provider or self.provider  # the one the summary asks
 
-        async def summarize(old: list[Message]) -> str:
+        async def ask(summarizer: Provider, old: list[Message]) -> str:
             # Every slice and fold of the summary shows in the status file as one side call
             # (ADR-0276). Unmarked, an 11-minute compaction read as a turn between steps.
             with _status_writer().side_call(
                 self.session.id, "summarizer", model=summarizer.model_id()
             ):
-                return await self._summarize_for_compaction(old)
+                return await self._summarize_for_compaction(old, summarizer)
+
+        async def summarize(old: list[Message]) -> str:
+            # ADR-0479: these refusals stand however often the same model is asked, so the loop's
+            # own provider writes this summary. The next compaction asks the summarizer first again.
+            summarizer = self._summarizer_provider or self.provider
+            try:
+                return await ask(summarizer, old)
+            except (AuthError, QuotaExhausted, RequestFailed) as exc:
+                if summarizer is self.provider:
+                    raise
+                said = (
+                    f"{summarizer.model_id()} refused the summary; "
+                    f"{self.provider.model_id()} writes it"
+                )
+                logger.warning("compaction: %s (%s)", said, exc)
+                self._note("intervention", said, kind="summarizer_refused", error=str(exc))
+                if self._status_sink is not None:
+                    self._status_sink(f"compaction: {said}")
+            return await ask(self.provider, old)
 
         # ADR-0423: lookups that brought back nothing are neither summarized nor kept, and each
         # turn end moves back by the messages dropped before it (ADR-0361).
@@ -8254,12 +8281,12 @@ class AgentLoop:
         return call, block
 
     def _harness_wait_call(self, task_id: str | None, call_id: str) -> ToolCall | None:
-        """A synthetic ``TaskOutput`` call that waits for the background command ``task_id``, as
-        long as one call may. ``None`` without one, or where it would raise a prompt."""
+        """A synthetic ``TaskOutput`` call that waits for the background command ``task_id``, for
+        :data:`CHECK_WAIT_MS`. ``None`` without one, or where it would raise a prompt."""
         tool = self.registry.get("TaskOutput")
         if task_id is None or tool is None or not self.registry.exposure_allows(tool.spec.name):
             return None
-        arguments = {"task_id": task_id, "timeout": MAX_BLOCK_MS}
+        arguments = {"task_id": task_id, "timeout": CHECK_WAIT_MS}
         if self.permission_policy is not None and not self.permission_policy.auto_allows(
             tool.spec, arguments
         ):
@@ -10321,7 +10348,7 @@ class AgentLoop:
         iterations = 0
         stop_reason = "max_iterations"
         turn_error = ""
-        failed_over = False  # runtime model failover fires at most once per turn
+        failed_over = False  # runtime model failover fires at most once per chosen route
         turn_end_vetoes = 0  # TURN_END vetoes consumed this turn (bounded by the budget)
         self._vetoes_without_skill = 0  # the ADR-0187 fence's count; a skill call resets it
         self._lap_work_calls = 0  # ADR-0438: the fence's lap, and the calls the turn has made
@@ -10561,6 +10588,7 @@ class AgentLoop:
                 )
                 if category != main_category:
                     self.provider = self.main_provider_for(category)
+                    failed_over = False  # it may be the model that failed (ADR-0479)
                     self._window()  # the routed model must have a known window (ADR-0066)
                     main_category = category
                     self._note("route", category, category=category)
@@ -10652,7 +10680,7 @@ class AgentLoop:
                             error=str(exc),
                         )
                         continue
-                    # Runtime model failover (PKG-AUTO): once per turn, a NON-rate-limit
+                    # Runtime model failover (PKG-AUTO): once per chosen route, a NON-rate-limit
                     # failure may swap to a replacement provider and retry in place.
                     # (A RateLimited reaching here already exhausted its retry budget —
                     # waiting longer, not switching, is its remedy; spec: non-rate-limit.
@@ -12186,7 +12214,7 @@ class AgentLoop:
             iterations = 0
             stop_reason = "max_iterations"
             turn_error = ""
-            failed_over = False  # runtime model failover fires at most once per turn
+            failed_over = False  # runtime model failover fires at most once per chosen route
             turn_end_vetoes = 0  # TURN_END vetoes consumed this turn (bounded by the budget)
             self._vetoes_without_skill = 0  # the ADR-0187 fence's count; a skill call resets it
             self._lap_work_calls = 0  # ADR-0438: the fence's lap, and the turn's calls
@@ -12462,6 +12490,7 @@ class AgentLoop:
                     )
                     if category != main_category:
                         self.provider = self.main_provider_for(category)
+                        failed_over = False  # it may be the model that failed (ADR-0479)
                         self._window()  # the routed model must have a known window (ADR-0066)
                         main_category = category
                         self._note("route", category, category=category)

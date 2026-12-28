@@ -96,9 +96,11 @@ from zakcode.providers.base import (
 from zakcode.providers.beta_headers import allow_provider_betas
 from zakcode.providers.endpoints import (
     LocalOnlyViolation,
+    agent_region_is_plain,
     classify_destination,
     is_sentinel,
     model_uses_generic_endpoint,
+    provider_prefix,
 )
 from zakcode.providers.hipaa import (
     HipaaEndpointViolation,
@@ -2356,6 +2358,8 @@ class LiteLLMProvider(Provider):
                     f"covered in ZAKCODE_HIPAA_ALLOWED_MODELS, or unset ZAKCODE_HIPAA_MODE "
                     f"for a home that handles no patient data."
                 )
+        if not agent_region_is_plain(self.model):
+            raise RequestFailed(f"the region in the model name {self.model!r} is not a region")
         # Prompt caching (parity #2): stamp cache_control on the stable system prefix for
         # caching-capable Anthropic models, and on the conversation behind it (ADR-0385).
         # Mutates wire_messages in place; a no-op for every other backend and for a system
@@ -2413,10 +2417,13 @@ class LiteLLMProvider(Provider):
         # switch is rendered: "off" there (a category's thinking=false, the overflow retry's
         # per-call switch) wins over a depth, and a destination litellm does not flag
         # reasoning-capable — or a generic api_base — gets nothing rather than a 400.
+        # A depth given with this one call (ADR-0483) stands in for the configured one, so it
+        # meets the same rules, the refused-field filter below included. Left in ``kw`` it would
+        # pass them all, and come back on the call re-issued after a refusal.
         effort_kwargs = render_reasoning_effort(
             self.model,
             self.api_base,
-            self.reasoning_effort,
+            kw.pop("reasoning_effort", None) or self.reasoning_effort,
             merged_body,
             supports_reasoning=_litellm_supports_reasoning,
         )
@@ -2499,6 +2506,12 @@ class LiteLLMProvider(Provider):
         # and forcing a failover to the openai/gpt-4o-mini fallback.)
         if self.api_base is not None and _model_uses_generic_endpoint(self.model):
             call_kwargs["api_base"] = self.api_base
+            # A bare name goes out with its vendor, which litellm would otherwise look up in its
+            # lists (ADR-0476). The address speaks the OpenAI wire whatever the model behind it is
+            # called, but a name that litellm lists as Anthropic's goes there in Anthropic's.
+            if not provider_prefix(self.model):
+                vendor = "anthropic" if self.model in litellm.anthropic_models else "openai"
+                call_kwargs["model"] = f"{vendor}/{self.model}"
             # Only forward api_key ALONGSIDE a custom endpoint — the local/generic-server
             # case the placeholder key exists for. For a bare cloud model (no api_base),
             # omit it so litellm reads the REAL key from the standard env var (OPENAI_API_KEY,
@@ -2713,7 +2726,10 @@ class LiteLLMProvider(Provider):
         # and that stays the operator's.
         if self.hipaa_mode:
             ok, reason = check_chat_completions_only(
-                self.model, call_kwargs, route_mode=_litellm_route, api_base=self.api_base
+                call_kwargs["model"],
+                call_kwargs,
+                route_mode=_litellm_route,
+                api_base=self.api_base,
             )
             if not ok:
                 raise HipaaEndpointViolation(

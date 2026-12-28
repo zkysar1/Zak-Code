@@ -40,7 +40,7 @@ os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 # https://raw.githubusercontent.com/theskumar/python-dotenv/v1.2.2/src/dotenv/main.py
 os.environ["LITELLM_MODE"] = "PRODUCTION"
 
-from zakcode import config  # noqa: E402
+from zakcode import _launch_env, config  # noqa: E402
 from zakcode.messages import Message  # noqa: E402
 from zakcode.providers.base import Capabilities, LLMResult, Provider  # noqa: E402
 
@@ -82,6 +82,7 @@ def _restore_environment() -> Iterator[None]:
         mock.patch.dict(os.environ),
         mock.patch.dict(config._ENV_SOURCES),
         mock.patch.dict(config._DOTENV_EXPORTED),
+        mock.patch.dict(_launch_env.FOLDER_ONLY),
     ):
         yield
 

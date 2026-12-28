@@ -22,6 +22,7 @@ keeping its own copy.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 #: litellm providers that speak the generic OpenAI wire protocol and therefore accept an
@@ -90,6 +91,16 @@ def model_uses_generic_endpoint(model: str) -> bool:
 def is_ollama_model(model: str) -> bool:
     """Whether ``model`` is served by a local Ollama daemon."""
     return provider_prefix(model) in OLLAMA_PROVIDERS
+
+
+def agent_region_is_plain(model: str) -> bool:
+    """Whether a ``bedrock/agentcore/<arn>`` model names its region as one plain word.
+
+    litellm makes that region part of the host name of the call (ADR-0476). True for every other
+    model.
+    """
+    parts = model.partition("agentcore/")[2].split(":")
+    return len(parts) < 4 or re.fullmatch(r"[A-Za-z0-9-]*", parts[3]) is not None
 
 
 def _normalize_base(base: str) -> str:

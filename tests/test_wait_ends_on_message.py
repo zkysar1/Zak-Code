@@ -3,7 +3,8 @@
 A served mind's run is one turn, and a message written to the say inbox reaches it at an
 iteration boundary (ADR-0051), which a tool call still in flight holds off. TaskOutput waits up
 to MAX_BLOCK_MS for a background command that is still running, so an ending line queued during
-such a wait was read only when the wait ran out, up to ten minutes later, and a graceful stop
+such a wait was read only when the wait ran out, up to ten minutes later (one hour is the most
+since ADR-0482), and a graceful stop
 that needs most of a short window lost the window to the wait. The wait now asks the loop on
 every poll whether a message is waiting (the question the boundary asks, so a message the loop
 leaves in the slot never ends one) and returns the moment one is.
@@ -34,7 +35,7 @@ from zakcode.tools.builtins.task_output import TaskOutputTool
 
 #: The line a run's ending queues into the say inbox.
 ENDING = "The run is ending now: run your graceful stop."
-#: The ceiling for taking the ending. The wait it interrupts runs ten minutes and one poll is
+#: The ceiling for taking the ending. The wait it interrupts runs an hour and one poll is
 #: 0.2 s, so this sits far under the first and far over the second: a slow runner cannot flap it.
 TAKEN_WITHIN_S = 10.0
 
@@ -48,7 +49,7 @@ def _ctx(tmp_path: Path, tasks: BackgroundTasks, waiting: Callable[[], bool] | N
 
 
 async def _long_wait(task_id: str, ctx: ToolContext) -> tuple[ToolResult, float]:
-    """The model's ten-minute wait, bounded here so a wait that never ends fails fast."""
+    """The longest wait of a model, bounded here so a wait that never ends fails fast."""
     args = {"task_id": task_id, "timeout": MAX_BLOCK_MS}
     began = time.monotonic()
     try:
@@ -90,7 +91,7 @@ async def test_a_message_that_arrives_mid_wait_ends_it_within_a_poll(tmp_path: P
         still = tasks.status(task)[0]
     finally:
         await tasks.stop(task.id)
-    # Not before the message, and nowhere near the ten minutes the call asked for. The first half
+    # Not before the message, and nowhere near the hour the call asked for. The first half
     # reads the flag, not the clock: asyncio runs a timer that falls due within one clock tick
     # (https://github.com/python/cpython/blob/3.11/Lib/asyncio/base_events.py), so on a coarse
     # clock such as Windows' a 0.4 s lower bound on the elapsed time can read 0.39.
@@ -188,7 +189,7 @@ def test_a_line_typed_at_this_sessions_repl_is_waiting(tmp_path: Path) -> None:
     assert loop._message_waiting() is True
 
 
-# ── the whole path: an ending queued inside a ten-minute wait ───────────────────
+# ── the whole path: an ending queued inside the longest wait ────────────────────
 
 
 class _GracefulStop(Tool):
@@ -219,14 +220,14 @@ async def _stream(loop: AgentLoop, text: str) -> None:
 
 
 @pytest.mark.parametrize("streamed", [False, True], ids=["buffered turn", "streamed turn"])
-async def test_an_ending_queued_inside_a_ten_minute_wait_is_taken_and_the_stop_completes(
+async def test_an_ending_queued_inside_the_longest_wait_is_taken_and_the_stop_completes(
     tmp_path: Path, streamed: bool
 ) -> None:
     handoff = tmp_path / "handoff.yaml"
     script: list[LLMResult] = []
     provider = _Recording(script)
     loop, _session = _loop(provider, tmp_path, tools=[TaskOutputTool(), _GracefulStop(handoff)])
-    # The run's work: a command that outlasts the turn, and the model's ten-minute wait on it.
+    # The run's work: a command that outlasts the turn, and the model's longest wait on it.
     task = await loop.background_tasks.start("sleep 600", cwd=str(tmp_path))
     script += [
         _call("w1", "TaskOutput", task_id=task.id, block=True, timeout=MAX_BLOCK_MS),
@@ -241,7 +242,7 @@ async def test_an_ending_queued_inside_a_ten_minute_wait_is_taken_and_the_stop_c
             await asyncio.wait_for(turn, timeout=TAKEN_WITHIN_S)
         except TimeoutError:
             pytest.fail(
-                f"the turn was still inside its ten-minute wait {TAKEN_WITHIN_S:.0f} s after "
+                f"the turn was still inside its longest wait {TAKEN_WITHIN_S:.0f} s after "
                 "the ending was queued"
             )
         elapsed = time.monotonic() - began

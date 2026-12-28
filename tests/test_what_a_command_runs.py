@@ -71,6 +71,7 @@ posix = pytest.mark.skipif(os.name == "nt", reason="needs a POSIX shell")
         ("a || false", ["a"], ["false"]),
         ("a || { echo no; exit 1; }", ["a"], ["echo no", "exit 1"]),
         ("a || exit 0", [], ["a", "exit 0"]),
+        ("true || exit 0; a", ["a"], ["true", "exit 0"]),
         ("a &", [], ["a"]),
         ("a & b", ["b"], ["a"]),
         ("! a", [], ["a"]),
@@ -286,6 +287,51 @@ def test_a_number_that_is_not_0_is_one_command_s_or_nobody_s(line: str, own: lis
     assert [" ".join(step.words) for step in steps(line) if step.own] == own
 
 
+#: A line, and the commands in it that cannot run.
+NEVER = [
+    ("true || a", ["a"]),
+    (": || a; b", ["a"]),
+    ("true ||\n a && b", ["a"]),
+    ("a || true || b", ["b"]),
+    ("true && true || a", ["a"]),
+    ("(true) || a", ["a"]),
+    ("{ true; } || a", ["a"]),
+    ("true || (a; b)", ["a", "b"]),
+    ("true || bash <<'E'\na\nE", ["bash", "a"]),
+    ("a && true || b", []),
+    ("true && a || b", []),
+    ("! true || a", []),
+    ("false || a", []),
+    ("true | b || a", []),
+    ("true > log || a", []),
+    ("if true; then a; fi || b", []),
+    # What runs `true` can fail itself, as `sudo -n true` does where it needs a password.
+    ("nice -n x true || a", []),
+    ("(nice -n x true) || a", []),
+    ("nice -n x bash -c true || a", []),
+    ("true && nice -n x true || a", []),
+]
+
+
+@pytest.mark.parametrize(("line", "never"), NEVER)
+def test_what_can_never_run_is_told(line: str, never: list[str]) -> None:
+    assert [" ".join(step.words) for step in steps(line) if step.never] == never
+
+
+@posix
+@pytest.mark.parametrize(("line", "never"), NEVER)
+def test_what_is_told_never_to_run_does_not_in_a_real_shell(
+    line: str, never: list[str], tmp_path: Path
+) -> None:
+    for status in ("0", "1"):
+        functions = "".join(f"{x}() {{ echo {x} >> ran; return {status}; }}; " for x in "ab")
+        subprocess.run(
+            ["bash", "-c", f"{functions}\n{line}"], cwd=tmp_path, capture_output=True, timeout=30
+        )
+    ran = (tmp_path / "ran").read_text().split() if (tmp_path / "ran").exists() else []
+    assert not set(never) & set(ran)
+
+
 def test_a_group_reads_what_nobody_in_it_reads() -> None:
     found = steps("{ cat <<A; sort; } <<B\nfor cat\nA\nfor the group\nB")
     assert [step.reads for step in found] == ["for cat\n", "for the group\n"]
@@ -458,6 +504,13 @@ RUNS = [
     "timeout -v 60 ./a.sh",
     "timeout --signal KILL 60 ./a.sh",
     "python3 -m doctest a.py",
+    "python3 -ma",
+    "python3 -Bm a",
+    "python3 -c'import a'",
+    "true || ./a.sh && python3 a.py",
+    "cd . || exit 1; python3 a.py",
+    "[ -f a.py ] || echo no; python3 a.py",
+    "nice -n x true || python3 a.py",  # `nice` wants a number, and fails
 ]
 #: Each of these ends with 0, with the script untouched.
 RUNS_NOTHING = [
@@ -477,6 +530,13 @@ RUNS_NOTHING = [
     "python3 gen.py < a.py",
     "< ./a.py wc -l",
     "python3 -m py_compile a.py",
+    "python3 -mpy_compile a.py",
+    "python3 -Bm py_compile a.py",
+    "python3 -c'print(1)' a.py",
+    "bash -o noexec a.sh",
+    "true || ./a.sh",
+    ": || python3 a.py",
+    "true ||\n./a.sh",
     "python3 -m tabnanny a.py",
     "python3 -c 'print(1)' a.py",
     "bash -n a.sh",
