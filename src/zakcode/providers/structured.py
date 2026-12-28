@@ -25,12 +25,13 @@ from __future__ import annotations
 import contextlib
 import json
 import re
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
 from zakcode.messages import Message
-from zakcode.providers.base import Provider, ProviderError
+from zakcode.providers.base import ContentFiltered, Provider, ProviderError
 from zakcode.usage import Usage
 
 # Optional: schema VALIDATION. Without ``jsonschema``, coerce_structured degrades to extraction.
@@ -196,6 +197,8 @@ async def complete_structured(
     system: str | None = None,
     schema: dict[str, Any] | None = None,
     max_repairs: int = 1,
+    on_usage: Callable[[Usage], None] | None = None,
+    reasoning_effort: str | None = None,
 ) -> StructuredResult:
     """Run a completion and, when a ``schema`` is given, return schema-valid JSON.
 
@@ -206,6 +209,13 @@ async def complete_structured(
     to ``max_repairs`` corrective retries. After the budget is exhausted it returns ``valid=False``
     with the last raw text — it NEVER raises for a validation failure; only a provider error
     propagates. Buffered (acomplete) only — never streams.
+
+    ``on_usage`` is called with the usage of each model call as it ends. A provider error leaves
+    no result to read the usage from, though a call before it, or the one a content filter
+    emptied, was billed.
+
+    ``reasoning_effort`` goes with every call of this completion, before the depth the provider is
+    configured with (ADR-0483).
 
     ``temperature=0`` is a REQUEST, not a guarantee. A provider may drop it for a model that
     rejects it: OpenAI's gpt-5 reasoning tier accepts only the default (1), so
@@ -241,6 +251,8 @@ async def complete_structured(
         effective_system = f"{system}\n\n{hint}" if system else hint
     while True:
         call_kwargs: dict[str, Any] = {}
+        if reasoning_effort is not None:
+            call_kwargs["reasoning_effort"] = reasoning_effort
         if schema is not None:
             call_kwargs["response_format"] = make_response_format(
                 None if json_object_only else schema
@@ -248,7 +260,14 @@ async def complete_structured(
             # Determinism REQUESTED, not guaranteed — a provider may drop this for a model
             # that rejects a non-default temperature (see the docstring above).
             call_kwargs["temperature"] = 0.0
-        result = await provider.acomplete(convo, system=effective_system, **call_kwargs)
+        try:
+            result = await provider.acomplete(convo, system=effective_system, **call_kwargs)
+        except ContentFiltered as exc:
+            if on_usage is not None and exc.usage is not None:
+                on_usage(exc.usage)
+            raise
+        if on_usage is not None:
+            on_usage(result.usage)
         usage = usage + result.usage
         last_text = result.text
         if schema is None:

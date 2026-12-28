@@ -73,9 +73,10 @@ from zakcode.messages import ToolResultBlock
 
 #: The output tail ``TaskOutput`` returns. It was the foreground bash tool's budget until ADR-0234.
 MAX_OUTPUT_CHARS = 64_000
-#: ``TaskOutput(block=true)`` waits this long by default, and at most this long (ms).
+#: ``TaskOutput(block=true)`` waits this long by default, and at most this long (ms): one hour,
+#: since each wait that ends costs a model call over the whole conversation (ADR-0482).
 DEFAULT_BLOCK_MS = 30_000
-MAX_BLOCK_MS = 600_000
+MAX_BLOCK_MS = 3_600_000
 #: The shortest blocking wait whose "still running" answer ``TaskOutput`` marks a WAIT, not a
 #: look (ADR-0410): one minute. A shorter wait is a check, and a run of checks stays an ordinary
 #: repeat for the exact-repeat guard and the stuck ladder.

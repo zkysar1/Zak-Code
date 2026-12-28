@@ -2417,10 +2417,13 @@ class LiteLLMProvider(Provider):
         # switch is rendered: "off" there (a category's thinking=false, the overflow retry's
         # per-call switch) wins over a depth, and a destination litellm does not flag
         # reasoning-capable — or a generic api_base — gets nothing rather than a 400.
+        # A depth given with this one call (ADR-0483) stands in for the configured one, so it
+        # meets the same rules, the refused-field filter below included. Left in ``kw`` it would
+        # pass them all, and come back on the call re-issued after a refusal.
         effort_kwargs = render_reasoning_effort(
             self.model,
             self.api_base,
-            self.reasoning_effort,
+            kw.pop("reasoning_effort", None) or self.reasoning_effort,
             merged_body,
             supports_reasoning=_litellm_supports_reasoning,
         )
