@@ -30814,3 +30814,61 @@ of the installed litellm that turns red when an update reads an address or a key
 each.
 
 Not verified: calls to the vendors themselves, and a deployed server.
+
+## ADR-0479: a failover keeps the failed route's window, and a refused summary goes to the loop's own model
+
+Status: accepted. 2026-12-27. Amends ADR-0009 (what a failover under zakpick hands the loop) and ADR-0083 (a
+compaction whose summarizer is refused).
+
+Context. A compaction is due at a share of the model's context window, and a deployment names that window for each
+route, well under the model's own. A failover gave the loop the replacement on the replacement's own window: after
+`claude-sonnet-5-5` at 163,840 tokens, `gpt-6-luna` came at 922,000, and the next compaction was due at 829,800
+tokens instead of 139,264. The summarizer stayed where the configuration had it. Where that is the model that
+failed, as with one model for every category, or another model of the same empty account, each summary was refused
+too, and a compaction only dropped old tool outputs (ADR-0083). And when the turn then changed category, it chose
+the failed route again, had used the one failover a turn had, and ended with `provider_error`.
+
+Decision.
+1. The replacement runs at the failed route's window where that is smaller than its own, and at no less than
+   100,000 tokens (`Agent._failover_window`, `_MIN_FAILOVER_WINDOW`). A smaller window of its own stays.
+2. A summarizer that is refused for good (`RequestFailed`, `AuthError`, `QuotaExhausted`) is not asked again for
+   that summary: the loop's own provider writes it, after a failover or without one
+   (`AgentLoop._compact_or_elide`). The next compaction asks the summarizer first again. A rate limit, a timeout or
+   a server error is waited out as before, and every other failure still ends in the elision.
+3. Each route that a turn chooses has a failover of its own. It was one for the whole turn.
+
+What was considered and not done.
+- Putting the summarizer aside at the failover, where it is on the model that failed. It misses the other models of
+  an empty account. The held window makes a compaction due early, so in a replay each summary was refused, the
+  prompt grew past the window, and the provider layer held most replies to 1,024 tokens: 97 of 121 file writes were
+  cut off. It also puts a healthy summarizer aside after one refused call, which cost 10 to 14 percent more where the
+  fallback is the dearer model.
+- No change of route after a failover. A route that refused a single call comes back with the next category, and
+  where the fallback is the dearer model, that return saves most of the cost.
+- A setting for the fallback's window. The number already stands with the routes.
+
+Consequences.
+- A replacement with the larger window does not get to use it.
+- The floor is there for small self-hosted models. A skill has to fit beside the system prompt and room for the answer
+  (ADR-0066), 4,096 tokens on such a model and 16,384 on a large one, so at 32,768 the replacement refused a skill
+  that the failed model could load.
+- A fallback that is also the model the session started on keeps the window that the configuration gives it.
+- A refused call uses no tokens, and it is never a long wait: rate limits, timeouts and server errors are waited out
+  and do not fail over (ADR-0070, ADR-0224). There is one for each compaction while the summarizer is refused, and one
+  each time the turn chooses a failed route again: when the conversation passes a quarter of the window, after a
+  compaction, or on a sign of trouble. Where the windows of the two main categories are far apart, that can happen
+  often: at 40,000 and 163,840 tokens, with both routes refused, a replay had 18 refused calls for 61 answered ones
+  on `gpt-6-luna`, and 8 on `gpt-4o`.
+- Summaries on a dearer fallback cost something at first. On `gpt-4o` one paid for itself after 20 to 30 calls.
+- Sub-agents, `deep_think` and the classify call keep their routes, as before. The summary that a sub-agent's
+  summarizer is refused is written by the sub-agent's own model.
+- A deployment can look for the name `_failover_window` in an installed build to learn whether it has this.
+
+The proof. `tests/test_zakpick.py`: the window with two different routes, the summarizer after a failover, and a turn
+that changes category after one, on both turn paths. `tests/test_compact_loop.py`: who writes a refused summary, and
+who does not. 18 faults planted in the code one at a time each turned one of them red, and the code without a fault
+stays green. A replay with the real loop and scripted answers, 362 calls after the failure, with the summarizer on
+another model of the refused account: on `gpt-6-luna` the longest prompt was 135,505 tokens, and 828,901 before, and
+none of 121 file writes was cut off.
+
+Not verified: a failover on a live account, and how good the fallback model's summaries are.

@@ -304,6 +304,11 @@ class SkillInvocation:
 _SKILL_SUGGEST_RATIO = 0.72
 _SKILL_AUTOCORRECT_RATIO = 0.8
 
+#: The smallest window a failover holds its replacement to (ADR-0479). Below it a window is a small
+#: model's limit rather than a choice about cost, and a skill that model could load would no longer
+#: fit beside the larger answer room of the replacement.
+_MIN_FAILOVER_WINDOW = 100_000
+
 
 def _skill_digest(body: str) -> str:
     """The reload dedup's fingerprint of a skill body (ADR-0063)."""
@@ -1338,7 +1343,7 @@ class Agent:
             compactor=self.compactor,
             summarizer_provider=summarizer_provider,
             summarizer_thinking=summarizer_thinking,
-            # Runtime model failover (PKG-AUTO): once per turn, on a non-rate-limit
+            # Runtime model failover (PKG-AUTO): once per chosen route, on a non-rate-limit
             # provider failure, the loop may swap to a new provider we build here.
             # None when the provider was injected (it can't be rebuilt from settings).
             model_failover=(None if self._provider_injected else self._model_failover),
@@ -1835,9 +1840,23 @@ class Agent:
         else:
             return None
         logger.warning("model failover: %s -> %s (%s) after: %s", failed, new_model, reason, exc)
-        provider = self._provider_for(new_model)
+        provider = self._provider_for(new_model, context_window=self._failover_window(new_model))
         self._active_model = new_model
         return provider, f"{failed} -> {new_model} ({reason})"
+
+    def _failover_window(self, new_model: str) -> int | None:
+        """The window of the route that failed, where it is smaller than ``new_model``'s own, and
+        no less than :data:`_MIN_FAILOVER_WINDOW` (ADR-0479).
+
+        The compactor goes by the window. On its own larger one a replacement would let the prompt
+        grow far past the point the configured route is held to.
+        """
+        failed = self.loop.provider.capabilities().context_window
+        own = self._provider_for(new_model).capabilities().context_window
+        if not failed or not own:
+            return None
+        held = max(failed, _MIN_FAILOVER_WINDOW)
+        return held if held < own else None
 
     def _provider_for(
         self,
