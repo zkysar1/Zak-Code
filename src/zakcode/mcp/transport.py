@@ -12,10 +12,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from zakcode._launch_env import child_environ
 from zakcode._subprocess import create_group_subprocess_exec, terminate_process_tree
 from zakcode.mcp.jsonrpc import MCPProtocolError
 
@@ -71,9 +71,9 @@ class StdioTransport:
     async def start(self) -> None:
         if self._proc is not None:
             return
-        # When a custom env is given, merge it onto the current environment so the
-        # child still inherits PATH etc. (callers pass only the keys they want to set).
-        full_env = {**os.environ, **self._env} if self._env is not None else None
+        # Merge a custom env onto the current environment so the child still inherits
+        # PATH etc. (callers pass only the keys they want to set).
+        full_env = {**child_environ(), **(self._env or {})}
         # Own process group/session: a launcher (npx/uvx) starts the real server as a
         # grandchild, so close() must be able to kill the whole tree. (audit4 #3)
         self._proc = await create_group_subprocess_exec(

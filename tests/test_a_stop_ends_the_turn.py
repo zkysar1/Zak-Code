@@ -316,6 +316,62 @@ async def test_a_chat_that_starts_leaves_the_stop_of_another_turn_alone(
         waits.cancel()
 
 
+async def test_a_chat_that_starts_leaves_the_answer_to_another_chats_question(
+    tmp_path: Path,
+) -> None:
+    """A chat's prompt looks for the file every 0.3 s. Another chat can start in between."""
+    first: list[str] = []
+    second: list[str] = []
+
+    class _LooksLater(_Works):
+        async def _turn(self) -> None:
+            self.prompter._poll = 0.3
+            await super()._turn()
+
+    def agent_for(session: Session, prompter: Any) -> _Works:
+        if not first:
+            return _LooksLater(session, prompter, first, asks=True)
+        return _Works(session, prompter, second, asks=False)
+
+    app, _ = _app(tmp_path, agent_for)
+
+    async with _running(app) as (client, _run):
+        asks = asyncio.create_task(client.post("/chat", json={"message": "work"}))
+        await _until(lambda: first == ["started"])
+        await asyncio.sleep(0.05)  # its prompt has looked once
+        await client.post("/interrupt")
+        works = asyncio.create_task(client.post("/chat", json={"message": "work"}))
+        await _until(lambda: second == ["started"])
+        assert first == ["started"], "premise: the prompt has not looked again yet"
+        await _until(lambda: first == ["started", "deny_once"])
+        asks.cancel()
+        works.cancel()
+
+
+async def test_an_interrupt_that_nobody_looks_for_answers_no_later_question(
+    tmp_path: Path,
+) -> None:
+    """A chat's turn never looks for the file. The next chat's first question is not its answer."""
+    logs: list[list[str]] = []
+
+    def agent_for(session: Session, prompter: Any) -> _Works:
+        logs.append([])
+        return _Works(session, prompter, logs[-1], asks=len(logs) == 2)
+
+    app, _ = _app(tmp_path, agent_for)
+
+    async with _running(app) as (client, _run):
+        works = asyncio.create_task(client.post("/chat", json={"message": "work"}))
+        await _until(lambda: logs == [["started"]])
+        request_interrupt(interrupt_path(tmp_path))
+        asks = asyncio.create_task(client.post("/chat", json={"message": "work"}))
+        await _until(lambda: logs == [["started"], ["started"]])
+        await asyncio.sleep(0.2)
+        assert logs == [["started"], ["started"]]  # the question is still open
+        works.cancel()
+        asks.cancel()
+
+
 async def test_an_interrupt_that_a_chats_prompt_takes_still_ends_the_say_turn(
     tmp_path: Path,
 ) -> None:
@@ -596,7 +652,7 @@ async def test_a_disk_that_takes_no_file_does_not_keep_the_run_from_ending(
 
 
 async def test_the_line_goes_in_once_the_disk_takes_files_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     tries: list[str] = []
 
@@ -620,6 +676,7 @@ async def test_the_line_goes_in_once_the_disk_takes_files_again(
     assert said == [LINE]
     assert tries == [LINE] * 3
     assert ends == ["stopped"]
+    assert "could not write" in caplog.text  # and not that a person's message was in the slot
 
 
 # ── a run that is told to end twice ────────────────────────────────────────────

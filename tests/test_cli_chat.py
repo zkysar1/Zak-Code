@@ -1,4 +1,4 @@
-"""Tests for the interactive ``zakcode chat`` REPL.
+"""Tests for the interactive ``zakcode cli`` REPL (its function is ``chat``).
 
 These are fully hermetic: the real :class:`~zakcode.Agent` is replaced with a
 fake whose ``astream_turn`` yields a canned sequence of
@@ -7,6 +7,11 @@ touched. The chat command drives that stream through the real
 :class:`~zakcode.cli.render.StreamRenderer`, so these exercise the live
 token-by-token rendering path end to end. The CLI is exercised through Typer's
 ``CliRunner`` with scripted stdin.
+
+Its parts, roughly in order: the REPL's turns and slash commands, and ``-p`` runs; the
+permission prompter and its answers; the session's event loop, the banner and the wait
+line; Ctrl-C; ``/resume``; ``zakcode update``; terminal hygiene and the say inbox; the
+input mux, and a line typed while a turn runs.
 """
 
 from __future__ import annotations

@@ -3,9 +3,8 @@
 Discovery surfaces an L0 catalog (name + description) in the system prompt; this tool is how
 the model acts on it: name a skill and its full L1 instructions come back as the tool RESULT,
 which the model then follows. It is the model-facing counterpart to the human CLI ``/<name>``
-path — the "future model-facing tool" :meth:`zakcode.Agent.invoke_skill` anticipates — and the
-basis for skill *chaining*: a skill body whose step says "now use the X skill" is carried out by
-the model calling ``use_skill`` again.
+path (:meth:`zakcode.Agent.compose_skill_turn`) and the basis for skill *chaining*: a skill body
+whose step says "now use the X skill" is carried out by the model calling ``use_skill`` again.
 
 Two deliberate properties:
 
@@ -17,7 +16,8 @@ Two deliberate properties:
   permission gates. So it is ``READ_ONLY`` tier and never prompts.
 
 The :class:`~zakcode.tools.base.SkillResolver` is supplied on the :class:`ToolContext`; it is
-``None`` when skills are disabled (or for a sub-agent), and the tool degrades to a clean error.
+``None`` when skills are disabled, and the tool degrades to a clean error. A sub-agent gets its
+parent's resolver.
 """
 
 from __future__ import annotations

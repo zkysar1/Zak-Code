@@ -35,6 +35,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from zakcode._launch_env import child_environ
 from zakcode.mcp.transport import StdioTransport, Transport
 
 #: ``${VAR}`` reference in an env value, expanded from the host environment.
@@ -66,18 +67,19 @@ def resolve_env(config: McpServerConfig) -> dict[str, str]:
     server without its credential). Literal values pass through unchanged.
     """
     resolved: dict[str, str] = {}
+    environment = child_environ()
     for key, value in config.env.items():
         match = _ENV_REF.match(value)
         if match is None:
             resolved[key] = value
             continue
         var = match.group(1)
-        if var not in os.environ:
+        if var not in environment:
             raise McpConfigError(
                 f"MCP server {config.name!r} needs env var {var!r} (referenced by "
                 f"{key}=${{{var}}}) but it is not set in the environment"
             )
-        resolved[key] = os.environ[var]
+        resolved[key] = environment[var]
     return resolved
 
 

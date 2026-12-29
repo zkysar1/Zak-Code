@@ -1,9 +1,10 @@
 """Small-model relevance classifier for the context gatherer (step 2).
 
 A ``RelevanceClassifier`` (the seam in :mod:`zakcode.context.gatherer`) backed by ONE cheap model
-call per turn: it scores every candidate's relevance to the task in a single batched request and
-ranks by the scores. One call -- not N-per-candidate -- because this runs on EVERY turn; the
-per-attempt fan-out bet is for generation quality, not for an always-on ranking.
+call per gather: it scores every candidate's relevance to the task in a single batched request and
+ranks by the scores. One call -- not N-per-candidate -- because a gather runs before every model
+call of a turn; the per-attempt fan-out bet is for generation quality, not for an always-on
+ranking.
 
 Fail-soft: any failure (provider error, unparseable output, no scores) falls back to the
 candidates' deterministic heuristic prior, so a model hiccup degrades to the step-1 behaviour --
@@ -98,11 +99,10 @@ async def score_relevance(
 
 
 class SmallModelClassifier:
-    """A ``RelevanceClassifier`` backed by one cheap model call per turn (see ``score_relevance``).
+    """A ``RelevanceClassifier`` backed by one cheap model call per gather (``score_relevance``).
 
-    Ranks candidates by the model's relevance scores; a candidate the model did not score (or every
-    candidate, on failure) keeps a downweighted heuristic prior -- so this is strictly a quality
-    *upgrade* over step 1 that can never do worse than the heuristic.
+    Ranks candidates by the model's relevance scores. A candidate the model did not score gets
+    half its heuristic prior as its score; when the call fails, the heuristic order stands.
 
     ``on_usage`` (optional) is called with each call's :class:`~zakcode.usage.Usage` so a caller can
     account the spend on its session / budget; omitted, the small cost is simply not tracked.
@@ -130,8 +130,8 @@ class SmallModelClassifier:
                 logger.debug("on_usage callback failed", exc_info=True)
         if not scores:
             return heuristic_classifier(task, candidates)
-        # Model score wins; an unscored candidate keeps a downweighted heuristic prior so it sorts
-        # below anything the model actually rated.
+        # Model score wins; an unscored candidate keeps a downweighted heuristic prior, so it does
+        # not outrank what the model rated high.
         return sorted(
             candidates, key=lambda c: scores.get(c.ref, c.cheap_score * 0.5), reverse=True
         )

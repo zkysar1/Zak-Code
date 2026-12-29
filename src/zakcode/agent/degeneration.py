@@ -10,7 +10,10 @@ same way.
 
 Design rules (mirroring :mod:`zakcode.agent.stuck`):
 
-* **Pure.** No provider, no I/O — one function over a string, shared by both turn paths.
+* **Pure.** No provider, no I/O, and shared by both turn paths. :func:`repeated_tail` judges
+  the tail of a completion, and the rules below describe it. Three more detectors follow it:
+  :func:`burst_repetition` for the arguments of a tool call, :func:`self_repetition` for a
+  reply that stopped at the output cap, and :class:`RestatedLines` for a summary as it streams.
 * **Bounded work.** Only a fixed-size tail is examined, so periodic streaming checks stay
   cheap no matter how long the completion grows.
 * **Three branches, each convicting only pathological shapes.**
@@ -33,8 +36,8 @@ Design rules (mirroring :mod:`zakcode.agent.stuck`):
   legitimately repetitive answer (a fixture of identical lines) comes back essentially the
   same ONCE more and only then ends the turn — labeled degraded, never crashed. The
   detector therefore tunes for catching real loops within seconds, not for courtroom
-  certainty; the thresholds still sit above any plausible legitimate run (12 identical
-  trailing lines / an exactly-periodic 400-char tail).
+  certainty; the thresholds still sit above any plausible legitimate run (12 of the last 15
+  lines identical / an exactly-periodic 400-char tail).
 
 A repeating unit longer than :data:`_MAX_UNIT_CHARS` is deliberately NOT convicted — a
 model restating a whole paragraph is a quality problem, not the runaway-stream failure this

@@ -8,7 +8,7 @@ the documented, intentional set — nothing accidentally added or dropped.
 
 THE DELIBERATE ASYMMETRY (not a bug to converge)
 ------------------------------------------------
-``zakcode serve`` (:func:`~zakcode.server.app._default_agent_factory`) builds a
+``zakcode webapp`` (:func:`~zakcode.server.app._default_agent_factory`) builds a
 FEATURE-REDUCED agent — **skills + rules + compaction** — because sub-agents /
 MCP / plugins are a separate posture decision, out of scope for the connection
 substrate (see ``app.py``); compaction joined the shared set in ADR-0043, because a
@@ -37,8 +37,8 @@ NOT COVERED (by design — distinct concerns)
 Whether the SHARED, settings-driven posture (permission mode, workspace root,
 model routing) matches: both interfaces read the same ``Settings``, so that is
 same-by-construction, not a per-interface hardcoded decision this test could
-meaningfully pin. And the permission PROMPTER differs on purpose (console vs WS
-bridge vs fail-closed headless) — a UI transport, not a capability.
+meaningfully pin. And the permission PROMPTER differs on purpose (console vs say
+inbox vs fail-closed headless) — a UI transport, not a capability.
 """
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ _FEATURE_FLAGS: tuple[str, ...] = (
 # silent posture change.
 _AGENT_SIG = inspect.signature(Agent.__init__)
 
-# The intended postures. `serve` is feature-reduced; the CLI is full.
+# The intended postures. The server is feature-reduced; the CLI is full.
 _SERVER_EXPECTED: dict[str, bool] = {
     "enable_skills": True,
     "enable_rules": True,
@@ -126,7 +126,7 @@ def _posture(kwargs: dict[str, Any]) -> dict[str, bool]:
 
 
 def _server_kwargs(tmp_path: Path) -> dict[str, Any]:
-    """The kwargs ``zakcode serve``'s default factory passes to build a turn's agent."""
+    """The kwargs ``zakcode webapp``'s default factory passes to build a turn's agent."""
     settings = Settings(default_model="scripted/parity", workspace_root=tmp_path)
     store = SessionStore(base_dir=tmp_path / "server-sessions")
     factory = _default_agent_factory(settings, store)
@@ -154,7 +154,7 @@ def _cli_kwargs(tmp_path: Path) -> dict[str, Any]:
 
 
 def test_server_agent_is_feature_reduced(tmp_path: Path) -> None:
-    """`zakcode serve` builds skills+rules only — the connection-substrate posture."""
+    """`zakcode webapp` builds skills+rules+compaction only — the connection-substrate posture."""
     assert _posture(_server_kwargs(tmp_path)) == _SERVER_EXPECTED
 
 
@@ -166,9 +166,10 @@ def test_cli_agent_is_full_featured(tmp_path: Path) -> None:
 def test_config_delta_is_the_documented_intentional_set(tmp_path: Path) -> None:
     """The posture DELTA is exactly the documented split — same base, intended extras.
 
-    This is the config-parity statement: the interfaces agree on ``skills``+``rules``
-    and differ ONLY by the four features the CLI adds. A flag drifting into the
-    server, or out of the CLI, breaks exactly this assertion.
+    This is the config-parity statement: the interfaces agree on skills, rules and
+    compaction and differ ONLY by the three features the CLI adds (sub-agents, MCP,
+    plugins). A flag drifting into the server, or out of the CLI, breaks exactly this
+    assertion.
     """
     server = _posture(_server_kwargs(tmp_path))
     cli = _posture(_cli_kwargs(tmp_path))

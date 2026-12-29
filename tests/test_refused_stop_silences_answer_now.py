@@ -160,11 +160,6 @@ def _requests(loop: AgentLoop) -> list[tuple[list[str], list[str]]]:
     return [(e.data["rails"], e.data["rails_silenced"]) for e in loop._trace.of_kind("usage")]
 
 
-def _main_calls(provider: _Scripted, script: list[LLMResult], side: set[int]) -> list[int]:
-    """Indices of the calls that were main requests: every call but the side calls named."""
-    return [i for i in range(provider.calls) if i not in side]
-
-
 def _silenced_notes(loop: AgentLoop) -> int:
     notes = loop._trace.of_kind("intervention")
     return sum(1 for e in notes if e.data.get("kind") == "veto_plan_silenced")

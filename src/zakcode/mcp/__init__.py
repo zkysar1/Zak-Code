@@ -6,12 +6,12 @@ already uses, under qualified names ``mcp__<server>__<tool>`` — so an MCP tool
 indistinguishable from a builtin to the loop.
 
 This is a clean-room implementation: a minimal JSON-RPC 2.0 client over a pluggable
-:class:`~zakcode.mcp.transport.Transport` (stdio today; streamable-HTTP can slot in
-later), with no dependency on the official ``mcp`` SDK. That keeps the core
-dependency-free and lets every test run against an in-memory fake transport.
+:class:`~zakcode.mcp.transport.Transport` (stdio is the one implemented), so every test can
+run against an in-memory fake transport. The official ``mcp`` SDK is installed because
+litellm needs it; nothing here uses it.
 
-Public surface is re-exported lazily so importing this package never spawns a
-subprocess or touches the network.
+Importing this package has no side effects: a server's process starts only when its client
+connects.
 """
 
 from __future__ import annotations

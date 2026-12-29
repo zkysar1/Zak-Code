@@ -827,12 +827,12 @@ def test_the_nudge_says_what_was_counted_and_what_to_do_instead() -> None:
     nudge = tracker.nudge_message()
     # The whole text, so that a change to any word is made on purpose (the ADR quotes it). It gives
     # two ways to wait without checking, each for its own case and in the tools' own words, the
-    # first with the longest wait the tool takes (it waits 30 seconds when its call names none).
+    # first with the ten minutes that Bash's own result names (30 seconds when a call names none).
     assert nudge == (
         "You have now run the same check 6 times in a row, and it answered the same each time "
         "apart from its numbers. Each run is a model call that learns nothing new. If you are "
         "waiting for a background task you started, wait for it by calling TaskOutput with "
-        f"timeout={MAX_BLOCK_MS}, not by checking: it returns when the task exits or the "
+        "timeout=600000, not by checking: it returns when the task exits or the "
         "timeout passes. If you are waiting for something outside this session, do not wait by "
         "checking: arm a wake-up for when it can change (ScheduleWakeup) and end your turn. "
         "Otherwise act on what the check showed."
@@ -989,7 +989,7 @@ def test_a_check_that_failed_each_time_is_still_given_the_one_decision_step(tmp_
         "you have run the same check again and again and it answered the same each time, so "
         "another run adds nothing. Done when you have either done the next piece of work its "
         "answer calls for, or waited without checking: called TaskOutput with "
-        f"timeout={MAX_BLOCK_MS} on a background task you started, or, for anything outside "
+        "timeout=600000 on a background task you started, or, for anything outside "
         "this session, armed a wake-up (ScheduleWakeup) for when it can change and ended your "
         "turn saying what you are waiting for"
     )

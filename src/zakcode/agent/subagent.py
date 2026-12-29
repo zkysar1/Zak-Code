@@ -47,8 +47,8 @@ from zakcode.usage import Usage
 class SubAgentDefinition(BaseModel):
     """A named sub-agent *type* the parent may delegate to.
 
-    ``allowed_tools=None`` inherits the parent's full toolset; a list restricts the
-    child to exactly those tools (canonical names or aliases). ``system_suffix`` is
+    ``allowed_tools=None`` gives the child every tool in the runner's registry; a list restricts
+    it to exactly those tools (canonical names or aliases). ``system_suffix`` is
     appended to the child's system prompt to specialize its behavior (e.g. a planner
     that is told to produce a plan rather than edit files). ``model`` optionally routes
     this sub-agent type to a DIFFERENT model than the parent's (e.g. a cheap/local model
@@ -97,15 +97,17 @@ _HANDOFF = (
     "intermediate steps, so do not refer to them."
 )
 
-#: The read-only built-in tools (those that never mutate the workspace). The planner
-#: (Plan Mode) is restricted to exactly these, so the write tools (write_file /
-#: edit_file / bash) are ABSENT from its tool schema entirely: the model is never
-#: offered them, rather than being offered them and refused at runtime. This is the
-#: structural, schema-level guarantee behind "a planner literally cannot edit" (see
+#: The read-only file tools. The planner (Plan Mode) gets these and ``update_plan`` only,
+#: so the write tools (Write / Edit / Bash) are ABSENT from its tool schema entirely: the
+#: model is never offered them, rather than being offered them and refused at runtime. This
+#: is the structural, schema-level guarantee behind "a planner literally cannot edit" (see
 #: docs/ROADMAP.md M4 exit criteria).
 READ_ONLY_TOOLS = ["Read", "LS", "Glob", "Grep"]
 
-#: A general-purpose sub-agent with the parent's full toolset (the default delegate).
+#: A general-purpose sub-agent (the default delegate): every tool in the runner's registry.
+#: The registry ``zakcode.Agent`` builds for it holds the built-in tools and the skill tool;
+#: ``task``, ``tool_search``, the rule and skill writers, MCP and plugin tools stay with the
+#: parent.
 GENERAL_PURPOSE = SubAgentDefinition(
     name="general-purpose",
     description="A capable agent with the full toolset for self-contained subtasks.",
