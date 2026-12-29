@@ -2749,6 +2749,10 @@ def create_app(
         first, until the mind reads it (:func:`carry_unread`, which knows no slice name). Every
         unmarked slice takes the newest value.
 
+        The producer also says whether a frame may wait (``mayWait``), and the word is staged for
+        the loop that delivers it (ADR-0489). A no holds until it is read, like the kind of a
+        change: a frame that lands on an unread one may wait only when both may.
+
         An ``urgent`` frame is the third case, and it does not use the slot at all. It carries
         ONE event the producer wants answered rather than merely seen (``urgentEvent``:
         ``urgentKind``, ``logId``, ``seq`` and an optional ``entry``), and an event that a
@@ -2919,6 +2923,10 @@ def create_app(
                         if isinstance(pending_observation, dict)
                         else None,
                     ),
+                    # A no holds until it is read (ADR-0489): what the unread frame could not let
+                    # wait may ride along in this one.
+                    "mayWait": request.mayWait
+                    and (pending is None or pending.get("mayWait") is True),
                     "changedSlices": changed_slices,
                     # The frame travels WITH the payload so whatever reads this file cannot
                     # present untrusted world text to the model unframed (P1).
