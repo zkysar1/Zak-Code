@@ -10453,6 +10453,9 @@ per-call overrides; a 5xx is not a refusal; the repair is spent once; the render
 alias), and tests/test_turn_end_loop.py (recovery after a veto, the cap and the 15/30/60/120/240/
 300 schedule, the consecutive reset, allow-ends-at-once, the sub-agent shape, both twins).
 
+**Amended by ADR-0490 (2026-12-29):** while the provider answers nobody, a refused stop adds nothing to a
+conversation that still holds the skill the hook names.
+
 ## ADR-0182: a reasoning DEPTH is one config knob, fleet-wide or per category, rendered per backend where the backend takes one
 
 **Status.** Accepted (2026-09-17).
@@ -10980,6 +10983,9 @@ including a turn cancelled while its tool runs and a stream closed before it doe
 the loop answers the calls of a turn that was cut off itself, with what is known about each. This
 answer stays for a history that holds none: one an older build cut off, or one saved in the old
 order.)
+
+**Amended by ADR-0490 (2026-12-29):** while the provider answers nobody, the skill is delivered only where the
+conversation no longer holds all of it, and the fence counts those laps by themselves.
 
 ## ADR-0188: function tools on the gpt-5.6 chat route ride with `reasoning_effort="none"`, a remedy the provider names is applied in place, and the sidecar signs the stop it raises
 
@@ -31476,3 +31482,87 @@ no, and two frames may wait as one only when both may, until they are read. All 
 change. Twenty-seven faults planted one at a time each turned a test red, and the code without a fault stays green.
 
 Not verified: a session whose producer sends the word. None does yet.
+
+**Amended by ADR-0490 (2026-12-29):** while the provider answers nobody, a picture that may wait is not taken at
+all, however long ago the last one was.
+
+## ADR-0490: while the provider is away, nothing is added to the conversation that it holds already or gets again
+
+2026-12-29. Status: accepted. Amends ADR-0181 (what a refused provider error adds), ADR-0187 (the delivery and the
+fence's count) and ADR-0489 (when a picture that may wait is taken).
+
+Context. A loop whose turn-end hook refuses every stop rides out an outage in one turn. A call is retried for 15
+minutes, the turn stops as `provider_error`, the hook refuses, the skill it names is delivered, and the next call is
+refused as well. Nobody reads what is added in the meantime. When the provider is back all of it is paid for on the
+first call, and it is read again on every later one until the conversation is summarised.
+
+Measured on four served sessions with an hourly spending limit, which answers every call with a 503 once it is used up.
+They went to rest eight times, for up to an hour:
+
+| | |
+| --- | --- |
+| added in one rest | 50,500 to 72,400 characters, 61,000 on average |
+| of that, the loop's skill | one whole copy (22,000) and what an elision leaves of two more |
+| of that, pictures of the world | 2 to 4, about 11,500 each |
+| of that, urgent events | 2,400 at most |
+| the prompt on waking, in the four rests that the session outlived | 24,700 to 30,500 tokens longer than before |
+
+In five of the eight the conversation held the whole skill when the rest began.
+
+Decision.
+1. The provider is away when a call ends, past its retries, on a refused rate or on a provider that cannot be reached or
+   fails on its own side. A timeout and an output the provider rejected share those retries and nothing else: they say
+   something about that one call, as every other error does. For all of them everything stays as it was, because a
+   request that is refused for what it holds is refused again unless something in it changes.
+2. While it is away, a refused stop whose reason names a skill that stands in the conversation adds nothing: no second
+   copy, no stub of the first, no fresh skill state, no new lap for a counter. The pause is the one it was (15 s, then
+   doubled), and the request that goes out after it is the one that was refused. The model finds its own last step at
+   the end of it and goes on from there.
+3. A skill stands when one message, a turn's or a tool result, holds the whole of its body as the file reads now. The
+   conversation itself is read, so a summary, an elision, a page of a longer skill or an edit of the file needs no word.
+   Where the skill does not stand it is delivered as before, once: then it does.
+4. The fence counts an outage by itself. The fourth refused stop in a row that nobody answered ends the turn as
+   `veto_stall`, as before, and the same wake-up is left behind. But its laps are no longer added to those in which the
+   model only talked, nor those to them, and the note says which of the two it was.
+5. While it is away a running turn takes no picture that may wait (`mayWait`, ADR-0489), however long ago it took the
+   last one. The newest stays in its slot, with the parts that its producer marked to be kept, and the first boundary
+   after an answer takes it. In the eight rests those parts come to 2,400 characters at most, and the one picture after
+   a rest to 9,400 of the 16,384 that a frame may have.
+6. Everything else is taken as before, because nothing that comes later says it again: a picture without that word, a
+   change, a farewell, an urgent event, a person's line and a suggestion. The hold ends with the turn. The next one
+   takes its first picture at once, though the provider may still be away, because a frame is often what woke it.
+
+What it saves. Reckoned on the same eight rests, whose pictures may all wait: 10,700 to 36,900 characters each, 21,600
+on average, 65 percent less. The three high ones are those in which the skill has to be delivered once.
+
+What it costs. The first answer after an outage is given on the picture from before it, and nothing says how much time
+has passed. The second one has the newest picture, which carries its time. In the eight rests the step that was due was
+reading its own log or bookkeeping seven times, and once an act in the world.
+
+What was considered and not done.
+- Adding nothing at all, whatever the hook asks for. It is asked again at the next stop, so a loop would lose nothing.
+  But a hook may speak once and then let the turn end, and what it said would never reach the model. For the same reason
+  a hook that names no skill is still heard at every lap.
+- Not asking the hook. It decides whether the loop goes on, and an operator's stop reaches the loop through it.
+- Holding every frame. A picture without the word can be the only place where something stands, and for two minutes only
+  (ADR-0489).
+- Sending the newest picture along with each try and keeping the one that is answered. The first answer would then see
+  the world as it is. But a picture that nobody answered would have to be taken back out of the conversation, in both
+  loop bodies, for one step after an outage.
+- Taking back out on recovery what an outage has added. The conversation only grows, and the provider's cache and its
+  check of earlier thinking rely on that.
+- A summary before the wake-up that follows an outage of more than an hour. It is still made: the stop reason on disk
+  is `veto_stall`, whatever the fence tripped on (ADR-0187). An outage leaves little behind now that would have to be
+  cleared away, so this could go as well. It needs a field in the stored session, and an hour's limit never gets there.
+
+The proof. `tests/test_outage_adds_nothing.py`, each case on both loop bodies. Every request of an outage is the first
+one again, with the pauses, the fence, its note and the wake-up as they were. The answered request is the refused one,
+and no counter of the lap has moved. A skill that is not in view is delivered once, an edited one anew. Every other
+error changes the next request and holds no picture. Of three pictures that may wait the answered call carries none and
+the one after it the newest alone; one that may not wait is taken in the outage. A new turn takes one at once. An urgent
+event and a person's line are there. The two counts of the fence. On the code before the change 31 of these cases fail,
+and those that pin what stays are green. Fifty-four faults planted one at a time each turned a test red, and the code
+without a fault stays green.
+
+Not verified: a model that comes back to its own last step and not to the first line of its skill. The saving is
+reckoned from the recorded rests. No session has rested with this change yet.
