@@ -16759,6 +16759,10 @@ bookkeeping.
 **Amended by ADR-0328 (2026-10-27):** a frame held under point 1 carries an unread farewell's
 report forward, as it carries its change list.
 
+**Amended by ADR-0488 (2026-12-29):** after a frame stamped `heartbeat`, the next one of that kind waits five
+minutes instead of the 30 s of point 1. What point 3 says of a long turn's view of the world holds for what
+moved; the whole picture can be five minutes and one call old.
+
 ## ADR-0272: an MCP config file that cannot be read is reported under /mcp, and the session starts without it
 
 Status: accepted. 2026-09-30.
@@ -31260,3 +31264,66 @@ command that writes one of the files still can. `.observation` is left as it is:
 The proof. `tests/test_protected_paths.py` takes the two paths from the modules that own them, in three modes. A line and
 a command typed at a terminal had no test as a round of their own; `tests/test_stuck_counts_by_lap.py` now has one for
 each, on both turn paths.
+
+## ADR-0488: a heartbeat reaches a running turn at most every five minutes
+
+2026-12-29. Status: accepted. Amends ADR-0271 for one kind of frame.
+
+Context. A running turn takes a frame at most every 30 s (ADR-0271). That bound treats all frames alike, and they are
+not alike. A `change` says what moved. A `heartbeat` is the whole picture again: the producer's clock sends it, it says
+nothing new (it wakes nobody for that reason, ADR-0270), and it is by far the largest. Each one a turn takes stays in
+the window and is read again on every later call, until the conversation is summarised.
+
+Measured on four served sessions of about two hours in one world, whose producer sent a heartbeat every 29 s:
+
+| | |
+| --- | --- |
+| one picture | about 4,600 tokens |
+| pictures the turns took | 85 |
+| their share of what a session cost, over their life in the window | 22 to 29 percent, 25 together |
+
+The model's own notes about the frames it read (47, the sessions before these four included) say ignored 38 times, used
+6 times and acted on 3 times.
+
+Decision.
+1. After a turn has taken a frame stamped `heartbeat`, the next one reaches it only once `_HEARTBEAT_INTERVAL_S`
+   (300 s) has passed. The rest of ADR-0271 holds for it unchanged: the 30 s after any frame, a turn's first is never
+   held, wall time and not a count, one function for both loop bodies, no knob.
+2. Every other frame waits for the 30 s alone: a `change`, a `farewell`, a kind this version does not know and a frame
+   that names none. A change is not held by the longer bound and does not start it over, so a turn that is told again
+   and again what moved still gets its next picture in time.
+3. The staged frame is looked at and not taken. It stays in its slot, the newest one replaces it, and what must outlive
+   a replaced frame (its change list, the parts marked `keepUntilRead`, an unread farewell's report) is carried forward
+   as before. The slot never forgets that it holds a change, so a change that lands on a held picture is delivered as
+   one, 30 s after the last frame.
+
+Reckoned on the same four sessions, the turns would have taken about 26 pictures instead of 85, and the sessions would
+have cost 15 to 19 percent less, 17 together.
+
+What a turn loses. The whole picture it has in view can now be five minutes and one call old, and news that comes only
+with a picture, such as a thing newly found nearby, can reach the turn that much later. None of it is dropped: the
+producer marks it, and the intake keeps it until it is read. Of 113 frames read in those sessions and in the ones before
+them, 18 already carried such parts from frames that had been replaced unread, 20 readings of a position, a speed or a
+posture and 7 things newly found, and none of them waited for an answer. What does is an urgent event. It has its own
+queue (ADR-0384) and waits for none of this. A model that needs the world as it is now can look with its own tools.
+
+What was considered and not done.
+- A slower producer. Its frames do more than show the world: the answer to each one tells a host that the session still
+  takes what it is sent. A slower clock would slow that down too, and only the reader knows what it has just read.
+- Two minutes instead of five: 36 pictures and 14 percent.
+- Writing the picture without line breaks and indentation. It makes one picture a quarter smaller, but with the longer
+  bound that is two more percent of the bill, and tools that read transcripts look for the present form.
+- Only what changed since the last picture. The runtime would have to say what counts as a change, and it writes no
+  summary of what the producer sent (ADR-0443). The producer has `change` frames for that.
+- Letting a picture through at 30 s when it carries something newly found. 42 of the 113 did, mostly the same thing two
+  or three pictures in a row, and 3 of the 47 notes name such a thing.
+- Letting a picture through when somebody speaks. What was said arrives by itself and at once.
+
+The proof. `tests/test_loop_observation.py` has four new cases, each on both loop bodies. A turn takes its first picture
+at once, holds the next past the 30 s and takes the newest when the five minutes are over. A change, a farewell and a
+frame without a kind come 30 s after a picture. A change between two pictures neither delays the second nor lets it skip
+the 30 s. A picture still held when a turn ends stays staged and opens the next turn. Fifteen faults planted one at a
+time each turned a test red, and the code without a fault stays green.
+
+Not verified: what a model does with fewer pictures. The saving is reckoned from the recorded sessions, at the price of
+each picture's first writing and of every later reading. No session has run with the longer bound yet.
