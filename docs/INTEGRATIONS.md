@@ -106,8 +106,9 @@ that skill** (ADR-0187): the loop composes it — command frame with the reason 
 page 1, plan steps — instead of relaying the instruction; after three such vetoes with no
 skill run and no lap of real work between them (ADR-0438: three successful calls, or one the
 turn had not made before) the next ends the turn `veto_stall` and arms the autonomous-loop
-sentinel wake-up when none is held. Any other reason is relayed as a `[harness] Hint:`
-line, unbounded.
+sentinel wake-up when none is held. While the provider answers nobody, such a veto adds nothing
+to a conversation that still holds the whole skill (ADR-0490). Any other reason is relayed as a
+`[harness] Hint:` line, unbounded.
 
 ### 2. Per-turn context injection (`PreLLMCall`)
 
