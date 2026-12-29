@@ -2992,6 +2992,11 @@ def _last_assistant_text(turn_assistant: list[Message]) -> str:
     return ""
 
 
+def _notes(thinking_blocks: list[dict[str, Any]]) -> list[str]:
+    """What a reply told its reader in progress updates, one note for each (ADR-0485)."""
+    return [note for block in thinking_blocks if (note := block.get("note"))]
+
+
 def _answered_then_called_a_tool(message: Message) -> bool:
     """Whether this completion ANSWERED and then only printed (ADR-0217, amended).
 
@@ -7371,6 +7376,10 @@ class AgentLoop:
         thinking), they are included so the next turn replays them faithfully. A thinking
         block never stands in for the placeholder (ADR-0329): an unsigned one is not
         replayed at all, so a message holding only that goes out with neither field.
+
+        A progress update among them (ADR-0485) is words to the reader, so its note is stored
+        as text too, after the reply's own text: what a page, a transcript and the next request
+        read. The block stays for the model that wrote it.
         """
         blocks: list[ContentBlock] = []
         # Thinking blocks go first (before text/tools) to match the provider's order.
@@ -7381,12 +7390,14 @@ class AgentLoop:
                     signature=tb.get("signature"),
                 )
             )
-        if result.text:
-            blocks.append(TextBlock(text=result.text))
+        words = [result.text] if result.text else []
+        words += _notes(result.thinking_blocks)
+        if not words and not result.tool_calls:
+            words.append(_EMPTY_COMPLETION_PLACEHOLDER)
+        for at, text in enumerate(words):  # a blank line between two, as the stream shows them
+            blocks.append(TextBlock(text=f"\n\n{text}" if at else text))
         for call in result.tool_calls:
             blocks.append(ToolUseBlock(id=call.id, name=call.name, input=call.arguments))
-        if not result.text and not result.tool_calls:
-            blocks.append(TextBlock(text=_EMPTY_COMPLETION_PLACEHOLDER))
         return Message(role="assistant", blocks=blocks)
 
     async def _execute_tool_call(
@@ -10885,7 +10896,7 @@ class AgentLoop:
             turn_assistant.append(assistant_msg)
             self._answer_already_given = _answered_then_called_a_tool(assistant_msg)  # ADR-0217
             self._mark_closing_line(bool(result.text or result.has_tool_calls))  # ADR-0193
-            turn_saw_text = turn_saw_text or bool(result.text)
+            turn_saw_text = turn_saw_text or bool(result.text or _notes(result.thinking_blocks))
             if result.text or result.has_tool_calls:
                 empty_retries = 0  # visible output: the silence, if any, is over
                 self.background_tasks.note_answered()
@@ -11266,7 +11277,9 @@ class AgentLoop:
                 # A reasoning overflow (ADR-0056) — the model thought and delivered nothing,
                 # or the cap cut it off mid-thought — is never a deliberate finish, so it is
                 # retried even after prior text, with thinking off for that one call.
-                overflow = result.finish_reason in _LENGTH_FINISH_REASONS or bool(result.thinking)
+                overflow = result.finish_reason in _LENGTH_FINISH_REASONS or bool(
+                    result.thinking or result.thinking_blocks
+                )
                 # An empty completion while the plan still has open steps is never a finish
                 # either (ADR-0115): a model that is waiting says so; silence mid-plan is a
                 # give-up, and it ends as one (bounded retries, then ``gave_up``), not as "done".
@@ -12570,7 +12583,10 @@ class AgentLoop:
                 )
                 while True:
                     text_parts: list[str] = []
-                    self._reply_parts = text_parts  # what a page opened mid-reply draws (ADR-0363)
+                    # The text and the notes (ADR-0485), as the client was sent them.
+                    shown_parts: list[str] = []
+                    gap = ""  # a blank line, when a note was shown last
+                    self._reply_parts = shown_parts  # what a page opened mid-reply draws (ADR-0363)
                     # Streamed thinking, split into blocks: a signature closes the block
                     # it rides on, so the closed blocks keep their own signatures and the
                     # open fragments are the block still being written.
@@ -12644,15 +12660,26 @@ class AgentLoop:
                                 # block (alone, on Anthropic's stream), so it closes the
                                 # block: a response with several blocks replays as
                                 # several, each with its own signature.
-                                if ev.signature:
+                                if ev.signature or ev.note:
                                     thinking_closed.append(
                                         {
                                             "thinking": "".join(thinking_open),
                                             "signature": ev.signature,
+                                            "note": ev.note,
                                         }
                                     )
                                     thinking_open.clear()
-                                if ev.text:
+                                if ev.note:
+                                    # A progress update (ADR-0485): the model wrote it to the
+                                    # reader, so it is shown as text and it counts as output.
+                                    # It stays out of ``text_parts``: it says what the call
+                                    # beside it does, and the gates below judge the reply.
+                                    received_any = True
+                                    shown_parts.append(f"\n\n{ev.note}" if shown_parts else ev.note)
+                                    gap = "\n\n"
+                                    _status_writer().on_text_delta(self.session.id, shown_parts[-1])
+                                    yield AgentTextDelta(text=shown_parts[-1])
+                                elif ev.text:
                                     _status_writer().on_thinking_delta(self.session.id, ev.text)
                                     yield AgentThinkingDelta(text=ev.text)
                                 continue
@@ -12660,8 +12687,10 @@ class AgentLoop:
                             if isinstance(ev, StreamTextDelta):
                                 text_parts.append(ev.text)
                                 stream_text_len += len(ev.text)
-                                _status_writer().on_text_delta(self.session.id, ev.text)
-                                yield AgentTextDelta(text=ev.text)
+                                shown_parts.append(gap + ev.text)
+                                gap = ""
+                                _status_writer().on_text_delta(self.session.id, shown_parts[-1])
+                                yield AgentTextDelta(text=shown_parts[-1])
                                 # Periodic degeneration probe (ADR-0018): cut a runaway
                                 # repetition loop within seconds instead of streaming it
                                 # to the output cap. Breaking here is the same exit the
@@ -12756,7 +12785,7 @@ class AgentLoop:
                         # pure 429s ride the backoff horizon; interrupt classes keep the
                         # small fixed bound.
                         retryable = True
-                        discarded = len("".join(text_parts)) if received_any else 0
+                        discarded = len("".join(shown_parts)) if received_any else 0
                         if isinstance(exc, ContentFiltered):
                             # Billed though it raised, and the attempt's own usage is dropped
                             # with the attempt: counted whether or not a resample follows.
@@ -12950,7 +12979,7 @@ class AgentLoop:
                     # unexecutable and would poison the tool_use/tool_result pairing.
                     stop_reason = "provider_error"
                     turn_error = provider_failure
-                    partial_text = "".join(text_parts)
+                    partial_text = "".join(shown_parts)
                     self._reply_parts = None  # saved here, or there was nothing (ADR-0363)
                     if partial_text:
                         self.session.add_message(self._stream_assistant_message(partial_text, []))
@@ -13126,7 +13155,7 @@ class AgentLoop:
                             "running it as a skill"
                         )
                     )
-                turn_saw_text = turn_saw_text or bool(assistant_text)
+                turn_saw_text = turn_saw_text or bool(shown_parts)
                 if assistant_text or tool_calls:
                     empty_retries = 0  # visible output: the silence, if any, is over
                     self.background_tasks.note_answered()
@@ -14502,10 +14531,9 @@ class AgentLoop:
     ) -> Message:
         """Build the assistant message from streamed text + accumulated tool calls.
 
-        Mirrors :meth:`_assistant_message` (the buffered builder): a leading
-        :class:`TextBlock` when any text streamed, then one :class:`ToolUseBlock`
-        per finalized call — including its empty-completion placeholder, so a
-        thinking-only streamed response cannot poison the stored history either.
+        It is :meth:`_assistant_message`, the buffered builder, over what streamed — its
+        empty-completion placeholder included, so a thinking-only streamed response cannot
+        poison the stored history either.
 
         When ``thinking_blocks`` are given (Anthropic adaptive thinking: text +
         signature pairs accumulated during streaming), they are included so the
@@ -14513,18 +14541,6 @@ class AgentLoop:
         (ADR-0329): a pod's reasoning arrives here as one unsigned block, which is
         kept for the transcript and never replayed.
         """
-        blocks: list[ContentBlock] = []
-        for tb in thinking_blocks or ():
-            blocks.append(
-                ThinkingBlock(
-                    text=tb.get("thinking", ""),
-                    signature=tb.get("signature"),
-                )
-            )
-        if text:
-            blocks.append(TextBlock(text=text))
-        for call in tool_calls:
-            blocks.append(ToolUseBlock(id=call.id, name=call.name, input=call.arguments))
-        if not text and not tool_calls:
-            blocks.append(TextBlock(text=_EMPTY_COMPLETION_PLACEHOLDER))
-        return Message(role="assistant", blocks=blocks)
+        return AgentLoop._assistant_message(
+            LLMResult(text=text, tool_calls=tool_calls, thinking_blocks=thinking_blocks or [])
+        )

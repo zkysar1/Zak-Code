@@ -124,43 +124,51 @@ def test_reasoning_effort_is_passed_to_litellm_for_sonnet_55() -> None:
 
 # -- preserved thinking: every request opts into drop_block -------------------
 
-_DROP_BLOCK_THINKING = {
-    "type": "adaptive",
-    "display": "summarized",
-    "block_binding": {"prefix_mismatch_behavior": "drop_block"},
-}
 _BINDING_BETA = "thinking-binding-controls-2026-08-01"
+#: Sonnet writes its words beside a tool call as progress updates and is asked for them under a
+#: beta of their own (ADR-0485). Haiku writes them as text.
+_BOTH_BETAS = f"{_BINDING_BETA},thinking-display-updates-2026-08-18"
 
 
-@pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5-5", "anthropic/claude-haiku-5-5"])
-def test_a_claude_5_request_opts_into_drop_block(model: str) -> None:
-    """The field and the beta header that permits it travel together; without the
-    header the field is a 400."""
+@pytest.mark.parametrize(
+    ("model", "display", "betas"),
+    [
+        ("anthropic/claude-sonnet-5-5", "updates", _BOTH_BETAS),
+        ("anthropic/claude-haiku-5-5", "summarized", _BINDING_BETA),
+    ],
+)
+def test_a_claude_5_request_opts_into_drop_block(model: str, display: str, betas: str) -> None:
+    """The fields and the beta headers that permit them travel together; without its
+    header each field is a 400."""
     kwargs = LiteLLMProvider(model=model, reasoning_effort="medium")._build_kwargs(MSGS, None)
-    assert kwargs["thinking"] == _DROP_BLOCK_THINKING
-    assert kwargs["extra_headers"]["anthropic-beta"] == _BINDING_BETA
+    assert kwargs["thinking"] == {
+        "type": "adaptive",
+        "display": display,
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
+    assert kwargs["extra_headers"]["anthropic-beta"] == betas
     assert kwargs["reasoning_effort"] == "medium"  # litellm maps it beside the explicit thinking
 
 
-def test_the_binding_beta_joins_a_configured_beta_once() -> None:
+def test_the_betas_join_a_configured_beta_once() -> None:
     provider = LiteLLMProvider(
         model="anthropic/claude-sonnet-5-5",
         extra_headers={"anthropic-beta": "context-management-2025-06-27", "x-trace": "t"},
     )
     first = provider._build_kwargs(MSGS, None)["extra_headers"]
     second = provider._build_kwargs(MSGS, None)["extra_headers"]
-    assert first["anthropic-beta"] == f"context-management-2025-06-27,{_BINDING_BETA}"
+    assert first["anthropic-beta"] == f"context-management-2025-06-27,{_BOTH_BETAS}"
     assert second == first  # no growth across calls
     assert first["x-trace"] == "t"
     # The configured headers themselves are not mutated.
     assert provider.extra_headers["anthropic-beta"] == "context-management-2025-06-27"
 
 
-def test_a_configured_binding_beta_is_not_repeated() -> None:
+def test_a_configured_beta_of_ours_is_not_repeated() -> None:
     provider = LiteLLMProvider(
-        model="anthropic/claude-sonnet-5-5", extra_headers={"anthropic-beta": _BINDING_BETA}
+        model="anthropic/claude-sonnet-5-5", extra_headers={"anthropic-beta": _BOTH_BETAS}
     )
-    assert provider._build_kwargs(MSGS, None)["extra_headers"]["anthropic-beta"] == _BINDING_BETA
+    assert provider._build_kwargs(MSGS, None)["extra_headers"]["anthropic-beta"] == _BOTH_BETAS
 
 
 def test_an_older_claude_gets_no_block_binding() -> None:
