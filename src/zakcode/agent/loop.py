@@ -2948,7 +2948,7 @@ def _hide_pointer_asks(messages: list[Message]) -> list[Message]:
 
 def _mark_history_end(history: list[Message]) -> list[Message]:
     """``history`` as a request carries it: a user message at its end says that the stored
-    conversation ends there (ADR-0486).
+    conversation ends there (ADR-0487).
 
     The per-call tail (ADR-0193) is user messages too, so a provider handed both cannot tell the
     message that stays from the ones the next request drops. An answer or a tool result at the
@@ -5330,7 +5330,7 @@ class AgentLoop:
         (prompt-cache safe) and the conversation on disk stays clean. With no
         context hooks this is exactly ``self.session.messages``, less each completion
         that only asked ``read_rule`` for rules the model holds (ADR-0400). A user message
-        that ends the history says so (ADR-0486), whether or not a tail follows it.
+        that ends the history says so (ADR-0487), whether or not a tail follows it.
         """
         self._call_has_tail = False
         self._call_rails, self._call_rails_rested = [], False  # ADR-0204: said per request

@@ -116,7 +116,7 @@ class Message(BaseModel):
     written_by: str | None = None
     #: The stored conversation ends on this message: what follows it in a request is said for that
     #: one call and is gone from the next (ADR-0193). The loop says it on the copy a request
-    #: carries and never on the stored message, so it is not written to disk (ADR-0486). A provider
+    #: carries and never on the stored message, so it is not written to disk (ADR-0487). A provider
     #: that has to name what to cache reads it; every other one ignores it.
     ends_history: bool = Field(default=False, exclude=True)
 

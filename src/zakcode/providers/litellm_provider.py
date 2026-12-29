@@ -1068,7 +1068,7 @@ _CONVERSATION_BREAKPOINT_ROLES = frozenset({"assistant", "tool"})
 
 def _history_end(messages: list[Message], wire_messages: list[dict[str, Any]]) -> int | None:
     """Where ``wire_messages`` holds the user message that ends the stored conversation, or
-    ``None`` when no message says so (:attr:`~zakcode.messages.Message.ends_history`, ADR-0486).
+    ``None`` when no message says so (:attr:`~zakcode.messages.Message.ends_history`, ADR-0487).
 
     Read from the end and only as far as the last answer or tool result. What follows the mark is
     the per-call tail, which is user messages, and a user message is one message on the wire, so
@@ -1089,7 +1089,7 @@ def _conversation_breakpoint(
     """Which message takes the conversation's cache breakpoint, or ``None`` (ADR-0385).
 
     The user message at ``history_end``, when the caller said that the stored conversation ends
-    there (ADR-0486): it comes again with every later request, so it is cached on the call that
+    there (ADR-0487): it comes again with every later request, so it is cached on the call that
     brings it. Otherwise the last assistant or tool message that has text. Every user message
     after either stays outside the cached prefix, because the loop's per-call tail (ADR-0193) is
     user messages appended after the persisted history and gone from the next request: a

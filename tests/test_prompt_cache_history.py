@@ -9,7 +9,7 @@ conversation the call before it wrote.
 Where it sits is the whole design. The loop appends a per-call tail of user messages after the
 persisted history (ADR-0193) and drops it before the next request, so a breakpoint behind the
 tail would write a prefix no later request can read. The breakpoint therefore sits on a user
-message only when the loop said that the stored conversation ends there (ADR-0486), and a side
+message only when the loop said that the stored conversation ends there (ADR-0487), and a side
 call, which says nothing of the kind, gets none.
 
 Hermetic. The request shape is read off the provider's pure builders, and what reaches the wire
@@ -178,7 +178,7 @@ def test_a_user_message_nobody_marked_is_not_cached() -> None:
 def test_a_user_message_that_ends_the_history_is_cached_on_the_call_that_brings_it(
     tail: int,
 ) -> None:
-    """ADR-0486: the loop says which user message stays, so it is not sent once at the full
+    """ADR-0487: the loop says which user message stays, so it is not sent once at the full
     price and written on the call after. The tail behind it stays outside."""
     history = [*_second_call(), Message.assistant_text("They differ on line 3.")]
     new = _ending("and the fourth file?")
@@ -589,7 +589,7 @@ async def test_on_the_wire_a_new_user_message_carries_the_marker_and_the_tail_fo
 async def test_what_a_new_user_messages_call_marks_is_a_prefix_of_the_next_call(
     wire: Wire,
 ) -> None:
-    """The same property for the call that brings a user message (ADR-0486): the next call,
+    """The same property for the call that brings a user message (ADR-0487): the next call,
     whose history has gone on past that message, holds everything up to its block unchanged."""
     provider = _provider()
     history = [*_second_call(), Message.assistant_text("They differ on line 3.")]

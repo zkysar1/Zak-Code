@@ -25064,7 +25064,7 @@ refused the conversation's marker (2 tests), and a by-name route that had also o
 The repository's checks are green with the change: `ruff check` and `ruff format --check` clean, `mypy` clean over
 171 source files, and 7,421 tests passed with 33 skipped.
 
-**Amended by ADR-0486 (2026-12-29):** the loop says which user message ends the stored conversation, and that message
+**Amended by ADR-0487 (2026-12-29):** the loop says which user message ends the stored conversation, and that message
 takes the breakpoint on the call that brings it. Points 2 and 3 no longer hold for a main call: a new user message does
 not wait one call, and a conversation's first call takes the second breakpoint, too. The flag on a message that the
 declined choices name is what was built. It changed no provider interface and no test double.
@@ -31185,7 +31185,7 @@ planted one at a time each turned a test red, and the code without a fault stays
 Not verified: what a model does with the steps gone. A replay shows where a rule would have fired on the same calls,
 and nothing else.
 
-## ADR-0486: the loop says where the stored conversation ends, so a new user message is cached on the call that brings it
+## ADR-0487: the loop says where the stored conversation ends, so a new user message is cached on the call that brings it
 
 Status: accepted. 2026-12-29. Amends ADR-0385: its points 2 and 3 for a main call, and one of its declined choices.
 
