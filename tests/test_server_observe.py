@@ -468,6 +468,39 @@ def test_a_large_frame_cannot_push_an_unread_farewell_off_the_disk(tmp_path: Pat
     assert staged["kind"] == "farewell"
 
 
+@pytest.mark.parametrize(
+    ("word", "staged"), [({}, False), ({"mayWait": False}, False), ({"mayWait": True}, True)]
+)
+def test_a_frame_may_wait_only_when_its_producer_says_so(
+    tmp_path: Path, word: dict[str, bool], staged: bool
+) -> None:
+    """The word reaches the loop that delivers the frame (ADR-0489), and silence is a no."""
+    _client(tmp_path).post("/observe", json=_envelope(kind="heartbeat", **word))
+    assert _staged(tmp_path)["mayWait"] is staged
+
+
+@pytest.mark.parametrize(
+    ("unread", "newer", "together"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_two_frames_may_wait_as_one_only_when_both_may(
+    tmp_path: Path, unread: bool, newer: bool, together: bool
+) -> None:
+    """What the unread frame could not let wait may ride along in the newer one, so its no holds
+    until it is read, however many frames land on it. After that the next frame speaks for itself.
+    """
+    client = _client(tmp_path)
+    client.post("/observe", json=_envelope(kind="heartbeat", mayWait=unread))
+    client.post("/observe", json=_envelope(kind="heartbeat", mayWait=newer))
+    assert _staged(tmp_path)["mayWait"] is together
+    client.post("/observe", json=_envelope(kind="heartbeat", mayWait=True))
+    assert _staged(tmp_path)["mayWait"] is together, "a later yes took the no back"
+
+    assert read_observation(tmp_path / ".observation") is not None
+    client.post("/observe", json=_envelope(kind="heartbeat", mayWait=True))
+    assert _staged(tmp_path)["mayWait"] is True, "a no outlived its reading"
+
+
 def test_a_frame_after_the_farewell_was_read_stages_as_an_ordinary_frame(tmp_path: Path) -> None:
     """Only an UNREAD farewell is carried: once the mind has taken it, the report is delivered."""
     client = _client(tmp_path)

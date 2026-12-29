@@ -16760,8 +16760,8 @@ bookkeeping.
 report forward, as it carries its change list.
 
 **Amended by ADR-0488 (2026-12-29):** after a frame stamped `heartbeat`, the next one of that kind waits five
-minutes instead of the 30 s of point 1. What point 3 says of a long turn's view of the world holds for what
-moved; the whole picture can be five minutes and one call old.
+minutes instead of the 30 s of point 1, if its producer says that it may (ADR-0489). What point 3 says of a long
+turn's view of the world then holds for what moved; the whole picture can be five minutes and one call old.
 
 ## ADR-0272: an MCP config file that cannot be read is reported under /mcp, and the session starts without it
 
@@ -31424,3 +31424,55 @@ time each turned a test red, and the code without a fault stays green.
 
 Not verified: what a model does with fewer pictures. The saving is reckoned from the recorded sessions, at the price of
 each picture's first writing and of every later reading. No session has run with the longer bound yet.
+
+**Amended by ADR-0489 (2026-12-29):** the five minutes hold only for a heartbeat whose producer says that it may wait.
+Two sentences above were true of the sessions that were measured and are not true of every producer: that a heartbeat
+says nothing new, and that what somebody says arrives by itself and at once.
+
+## ADR-0489: a heartbeat waits five minutes only when its producer says that it may
+
+2026-12-29. Status: accepted. Amends ADR-0488 on the day it was accepted.
+
+Context. ADR-0488 lets a running turn take a frame stamped `heartbeat` at most every five minutes, because such a frame
+says nothing new. That was true of the four sessions it was measured on. Their producer tells them what happens in two
+more ways: it pushes urgent events (ADR-0384), and it writes the rest into a log that the model can read. The same
+producer has another kind of session, to which it sends whole pictures and nothing else. There the picture is all the
+news there is. A line that somebody says near the body stands in its pictures for two minutes and is marked nowhere, so a
+turn that takes a picture every five minutes never reads most of them. On the wire the two kinds look alike.
+
+Decision.
+1. A producer can say on a frame that it may wait: `mayWait: true` in the body of `POST /observe`, beside `kind` and
+   `keepUntilRead`. It means that nothing in the frame is lost, and nothing in it waits for an answer, when it is read
+   some minutes late. Only the producer knows what else it tells a session, so the word is the producer's. It says it
+   picture by picture, because a single picture can carry a part that is told nowhere else, such as the board of a game.
+2. The five minutes of ADR-0488 hold for a `heartbeat` with that word and for no other frame. A heartbeat without it
+   comes after the 30 s of ADR-0271, as it did before ADR-0488. On a change, a farewell and a frame that names no kind the
+   word has no effect.
+3. Silence is a no. A producer that does not know the field loses nothing and saves nothing, and a runtime that does not
+   know it drops it. So neither side has to be updated first.
+4. A no holds until it is read. When a frame lands on an unread one, the staged frame may wait only when both may. What
+   the unread one could not let wait may ride along in it (`earlierUnread`), and a producer that decides picture by
+   picture would otherwise take its own no back with the next one.
+
+What it costs. The saving that ADR-0488 reckoned begins when a producer sends the word, and only in the sessions it
+sends it to. In every other session the pictures come as often as they did before.
+
+What was considered and not done.
+- Taking at 30 s every picture with a part that its producer marked to be kept. A heard line is not marked, so it would
+  still be missed. The four sessions of ADR-0488, which need none of this, would take 41 of their 85 pictures instead of
+  26, and save 13 percent instead of 17.
+- Taking at 30 s every picture with a new heard line as well: 52 pictures and 9 percent, and the runtime would have to
+  know the name of a slice.
+- One bound for all that is shorter than those two minutes. The number of one producer would then set it for everybody.
+- Marking heard lines `keepUntilRead` at the producer. None would be lost, but one could be five minutes old when it is
+  read, and somebody who has spoken does not wait that long.
+- A kind of its own for a picture that may wait. `kind` decides who is woken and what a later frame must not hide.
+
+The proof. Two new cases in `tests/test_loop_observation.py`, each on both loop bodies: a picture without the word comes
+30 s after the last one, and a line that stands in one picture and no longer in the next, both posted to the real route,
+is read by the running turn. The cases of ADR-0488 now say the word, the change, the farewell and the frame without a
+kind too, and those still do not wait. Two new cases in `tests/test_server_observe.py`: silence and a no are staged as a
+no, and two frames may wait as one only when both may, until they are read. All of them fail on the code before this
+change. Twenty-seven faults planted one at a time each turned a test red, and the code without a fault stays green.
+
+Not verified: a session whose producer sends the word. None does yet.

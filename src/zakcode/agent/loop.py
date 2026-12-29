@@ -2093,14 +2093,15 @@ _OBSERVATION_FRAME = (
 #: (a turn opened by a slash command holds it until the turn has done work: ADR-0273). No knob.
 _OBSERVATION_INTERVAL_S = 30.0
 
-#: A frame its producer stamped ``heartbeat`` has a longer bound of its own (ADR-0488): once a turn
-#: has taken one, the next reaches it only after this much time. A heartbeat is the whole picture
-#: again. The clock sends it, it says nothing new, and each one a turn takes stays in the window and
-#: is read again on every later call. Measured on four served sessions of two hours: a picture is
-#: about 4,600 tokens, one came every 30 s, and together they were a quarter of the bill. It is held
-#: like any other frame: it stays staged, so the one a turn takes is the newest, and what its
-#: producer marked to be kept rides along. A change, a farewell, a frame that names no kind and the
-#: urgent events below wait for none of this. No knob.
+#: A frame stamped ``heartbeat`` whose producer lets it wait (``mayWait``) has a longer bound of
+#: its own (ADR-0488, ADR-0489): once a turn has taken a heartbeat, such a one reaches it only after
+#: this much time. A heartbeat is the whole picture again. The clock sends it, and each one a turn
+#: takes stays in the window and is read again on every later call. Measured on four served sessions
+#: of two hours: a picture is about 4,600 tokens, one came every 30 s, and together they were a
+#: quarter of the bill. It is held like any other frame: it stays staged, so the one a turn takes is
+#: the newest, and what its producer marked to be kept rides along. Without the word a picture may
+#: be the only news there is, so it waits for none of this, and neither does a change, a farewell, a
+#: frame that names no kind or an urgent event below. No knob.
 _HEARTBEAT_INTERVAL_S = 300.0
 
 #: Urgent events (frames stamped ``urgent``, queued apart from the readings above) are exempt from
@@ -10114,7 +10115,8 @@ class AgentLoop:
         for a seam: a frame it holds is never read, so it stays staged and is superseded
         latest-wins, and the first boundary past the bound (or the next turn's first) delivers
         the newest one. A HEARTBEAT, the producer's whole picture sent by the clock, waits
-        ``_HEARTBEAT_INTERVAL_S`` after the last one the turn took, in the same way (ADR-0488).
+        ``_HEARTBEAT_INTERVAL_S`` after the last one the turn took, in the same way (ADR-0488),
+        when its producer says that it may (``mayWait``, ADR-0489).
 
         Held at a command turn's start (ADR-0273): a turn opened by a slash command takes no
         perception until it has made a tool call other than plan bookkeeping. A frame staged
@@ -10134,14 +10136,16 @@ class AgentLoop:
         ):
             return False
         path = observation_path(self.workspace_root)
-        # The whole picture has the longer bound (ADR-0488). Looked at, never taken, so a change
-        # that lands on it is delivered as a change and what it carries is not lost.
+        # A whole picture that may wait has the longer bound (ADR-0488, ADR-0489). Looked at, never
+        # taken, so a change that lands on it is delivered as a change and what it carries is not
+        # lost.
         if (
             self._heartbeat_delivered_at is not None
             and time.monotonic() - self._heartbeat_delivered_at < _HEARTBEAT_INTERVAL_S
-            and (peek_observation(path) or {}).get("kind") == KIND_HEARTBEAT
         ):
-            return False
+            staged = peek_observation(path) or {}
+            if staged.get("kind") == KIND_HEARTBEAT and staged.get("mayWait") is True:
+                return False
         # Consumption stays exactly-once — read_observation() deletes; the read and the
         # render are two steps only because a render cannot tell a reader what it dropped.
         envelope = read_observation(path)
