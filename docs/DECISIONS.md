@@ -31293,7 +31293,8 @@ own, often of thousands of tokens. Read on 2026-12-29 from the usage rows of one
 - The tail itself is small there: 108 tokens in the median session.
 
 These are estimates from rows, not a measurement of the change. The rows carry no time, so "in time" is what the next
-row shows, and what counts as the tail is each session's median plain input on the calls that brought nothing.
+row shows, and what counts as the tail is each session's median plain input on the calls that brought nothing. They were
+written before ADR-0488: with fewer heartbeats a session brings fewer such messages, so the two savings do not add up.
 
 Decision.
 1. A message can say that the stored conversation ends on it (`Message.ends_history`). What follows it in a request is
@@ -31313,12 +31314,14 @@ not know the field ignores it. And what it saves was not known then.
 
 What it costs. The last call before the cache runs out writes its message at 1.25 times the input price for nobody. A
 conversation of one call does the same with its only message: a question of 500 tokens costs $0.00025 more on Sonnet 5.5.
-And a server behind an API base that takes the first marker and refuses the second (ADR-0385, point 6) now fails at a
-conversation's first call and not at its second. None has been seen, and the switch is the same. One shape loses a read
-the old place had: a breakpoint looks back over 20 blocks at most, itself included (a run of tool calls or of results
-counts as one), so a call that brings 19 or more user messages behind one answer does not find what was written before
-them and writes the conversation again, once. The old place, on that answer, found it. No such call has been seen, and
-nothing is done about it.
+So does a turn that a `/skill` opens and one call answers: the skill's body is elided when the turn ends (ADR-0045), and
+the next call cannot read what was written with it. That is a cent for a body of 20,000 tokens. And a server behind an
+API base that takes the first marker and refuses the second (ADR-0385, point 6) now fails at a conversation's first call
+and not at its second. None has been seen, and the switch is the same. One shape loses a read the old place had: a
+breakpoint looks back over 20 blocks at most, itself included (a run of tool calls or of results counts as one), so a
+call that brings 19 or more user messages behind an answer of one block, 18 behind thinking and text, does not find what
+was written before them and writes the conversation again, once. The old place, on that answer, found it. No such call
+has been seen, and nothing is done about it.
 
 What it does not touch. A message that one request marks goes out unmarked on the next. The API drops a thinking block
 when what stood before it has changed (ADR-0485), and a cache mark does not count as a change
