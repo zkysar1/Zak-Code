@@ -19,12 +19,18 @@ from typing import Any
 import pytest
 
 import zakcode.providers.litellm_provider as provider_mod
+import zakcode.session.status_file as provider_status
 from zakcode.agent.loop import _EMPTY_COMPLETION_PLACEHOLDER, AgentLoop
 from zakcode.config import Settings
 from zakcode.events import AgentDone, AgentTextDelta, AgentThinkingDelta
 from zakcode.hooks.transcript import render_claude_code_transcript
 from zakcode.messages import Message, TextBlock, ThinkingBlock, ToolUseBlock
-from zakcode.providers.base import StreamDone, StreamTextDelta, StreamThinkingDelta
+from zakcode.providers.base import (
+    ContentFiltered,
+    StreamDone,
+    StreamTextDelta,
+    StreamThinkingDelta,
+)
 from zakcode.providers.litellm_provider import LiteLLMProvider, _writes_progress_updates
 from zakcode.session.store import Session
 from zakcode.tools.base import (
@@ -48,6 +54,11 @@ _UPDATE = f"{_NOTE}\n\n"
 
 def _thought(text: str, signature: str | None) -> tuple[str, Any]:
     return "thinking", (text, signature)
+
+
+def _reasoning(text: str) -> tuple[str, Any]:
+    """As a gateway streams it: on one channel, and no signature with it."""
+    return "reasoning", text
 
 
 def _text(text: str) -> tuple[str, Any]:
@@ -79,6 +90,9 @@ async def _stream(blocks: list[tuple[str, Any]], finish: str) -> AsyncIterator[d
             if signature:
                 closed = {"type": "thinking", "thinking": "", "signature": signature}
                 yield _chunk(reasoning_content="", thinking_blocks=[closed])
+        elif kind == "reasoning":
+            for piece in _pieces(block):
+                yield _chunk(reasoning_content=piece)
         elif kind == "text":
             for piece in _pieces(block):
                 yield _chunk(content=piece)
@@ -94,9 +108,10 @@ async def _stream(blocks: list[tuple[str, Any]], finish: str) -> AsyncIterator[d
 
 def _whole(blocks: list[tuple[str, Any]], finish: str) -> dict[str, Any]:
     thoughts = [block for kind, block in blocks if kind == "thinking"]
+    reasoning = [block for kind, block in blocks if kind == "reasoning"]
     message = {
         "content": "".join(block for kind, block in blocks if kind == "text") or None,
-        "reasoning_content": "".join(text for text, _ in thoughts),
+        "reasoning_content": "".join([text for text, _ in thoughts] + reasoning),
         "thinking_blocks": [
             {"type": "thinking", "thinking": text, "signature": signature}
             for text, signature in thoughts
@@ -150,20 +165,31 @@ def streamed(request: pytest.FixtureRequest) -> bool:
 
 
 async def _turn(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, api: _Api, *, streamed: bool, model: str
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    api: _Api,
+    *,
+    streamed: bool,
+    model: str,
+    api_base: str | None = None,
+    context: str = "",
 ) -> tuple[AgentLoop, list[Any]]:
-    """One turn over api: the loop after it, and what a client was sent where it is streamed."""
+    """One turn over api: the loop after it, and what a client was sent where it is streamed.
+    context: what a hook adds to the first request and to no later one."""
     monkeypatch.setattr(provider_mod.litellm, "acompletion", api)
     registry = ToolRegistry()
     registry.register(_Echo())
     loop = AgentLoop(
-        LiteLLMProvider(model=model),
+        LiteLLMProvider(model=model, api_base=api_base, context_window=200_000),
         registry,
         Session(cwd=str(tmp_path), model=model),
         settings=Settings(workspace_root=tmp_path, max_iterations=6),
         workspace_root=tmp_path,
     )
     loop.model_failover = lambda error: (LiteLLMProvider(model=_HAIKU), "another model")
+    if context:
+        added = [context]
+        loop.hook_manager.register_context(lambda payload: added.pop() if added else "")
     if streamed:
         return loop, [event async for event in loop.astream_turn("Which limit is right?")]
     await loop.arun_turn("Which limit is right?")
@@ -180,6 +206,25 @@ def _answers(loop: AgentLoop) -> list[Message]:
 
 def _wire(request: dict[str, Any]) -> list[dict[str, Any]]:
     return [message for message in request["messages"] if message["role"] == "assistant"]
+
+
+def _shown_to_the_model(api: _Api, at: int) -> tuple[str, int]:
+    """What request at says to the model in the assistant's turns, and how many of its blocks the
+    API dropped: it drops, without an error, each block whose request had other messages before it
+    than stand there now, and every block after that one."""
+    messages, words, dropped = api.requests[at]["messages"], [], 0
+    made = 0
+    for n, message in enumerate(messages):
+        if message["role"] != "assistant":
+            continue
+        blocks = message.get("thinking_blocks") or []
+        if dropped or messages[:n] != api.requests[made]["messages"]:
+            dropped += len(blocks)
+        else:
+            words += [block["thinking"] for block in blocks]
+        words.append(message["content"] or "")
+        made += 1
+    return "\n".join(words), dropped
 
 
 # -- which models, and what they are asked for --------------------------------------------------
@@ -254,11 +299,10 @@ async def test_words_beside_a_call_are_shown_and_kept(
 
 
 @pytest.mark.anyio
-async def test_the_model_gets_its_update_back_once_and_unchanged(
+async def test_the_model_gets_its_update_back_unchanged(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any, streamed: bool
 ) -> None:
-    """The block goes back as it came, and the text the reader was shown stays out: a text that
-    the model did not write would change the conversation its later blocks are bound to."""
+    """The block goes back as it came, and the words the reader was shown beside it."""
     api = _Api(
         [_thought("", "sig-reason"), _thought(_UPDATE, "sig-update"), _call("a")],
         [_text("Done.")],
@@ -266,11 +310,65 @@ async def test_the_model_gets_its_update_back_once_and_unchanged(
     await _turn(monkeypatch, tmp_path, api, streamed=streamed, model=_SONNET)
 
     (replayed,) = _wire(api.requests[1])
-    assert replayed["content"] is None
+    assert replayed["content"] == _NOTE
     assert replayed["thinking_blocks"] == [
         {"type": "thinking", "thinking": "", "signature": "sig-reason"},
         {"type": "thinking", "thinking": _UPDATE, "signature": "sig-update"},
     ]
+    assert _shown_to_the_model(api, 1)[1] == 0
+
+
+@pytest.mark.anyio
+async def test_the_model_knows_what_it_said_when_the_api_drops_its_block(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, streamed: bool
+) -> None:
+    """A hook's context stood in the request that brought the update, and it is never stored. So
+    the update's block is stale on the next request, and only the text tells the model."""
+    second = "The third file has a limit of its own. I'll ask the server which one it uses."
+    api = _Api(
+        [_thought(_UPDATE, "sig-1"), _call("a")],
+        [_thought(second, "sig-2"), _call("b")],
+        [_text("Done.")],
+    )
+    await _turn(
+        monkeypatch, tmp_path, api, streamed=streamed, model=_SONNET, context="It is Monday."
+    )
+
+    assert "It is Monday." in str(api.requests[0]["messages"][-1])
+    words, dropped = _shown_to_the_model(api, 2)
+    assert dropped == 2
+    assert words.count(_NOTE) == words.count(second) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("model", "api_base"),
+    [
+        ("openrouter/anthropic/claude-sonnet-5.5", None),
+        ("vercel_ai_gateway/anthropic/claude-sonnet-5.5", None),
+        ("litellm_proxy/claude-sonnet-5-5", None),
+        ("openai/claude-sonnet-5-5", None),
+        ("openai/claude-sonnet-5-5", "http://127.0.0.1:9/v1"),
+        ("claude-sonnet-5-5", "http://127.0.0.1:9/v1"),
+    ],
+)
+async def test_reasoning_from_another_route_is_never_shown_as_an_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    streamed: bool,
+    model: str,
+    api_base: str | None,
+) -> None:
+    api = _Api([_reasoning("They may be lying."), _call("a")], [_text("Done.")])
+    loop, events = await _turn(
+        monkeypatch, tmp_path, api, streamed=streamed, model=model, api_base=api_base
+    )
+
+    assert "updates" not in str(api.requests[0].get("thinking"))
+    assert "thinking-display-updates" not in str(api.requests[0].get("extra_headers"))
+    assert [message.text for message in _answers(loop)] == ["", "Done."]
+    if streamed:
+        assert _said(events) == "Done."
 
 
 def test_a_model_of_another_provider_gets_the_words_as_text() -> None:
@@ -282,16 +380,14 @@ def test_a_model_of_another_provider_gets_the_words_as_text() -> None:
             TextBlock(text=f"\n\n{_NOTE}"),
         ],
     )
-    (other,) = LiteLLMProvider._translate_messages([message], None)
-    (same,) = LiteLLMProvider._translate_messages([message], None, updates=True)
+    (wire,) = LiteLLMProvider._translate_messages([message], None)
 
-    assert other["content"] == f"A remark.\n\n{_NOTE}"
-    assert same["content"] == "A remark."
+    assert wire["content"] == f"A remark.\n\n{_NOTE}"
 
 
 def test_words_whose_block_cannot_go_back_go_as_text() -> None:
     message = Message(role="assistant", blocks=[ThinkingBlock(text=_UPDATE), TextBlock(text=_NOTE)])
-    (wire,) = LiteLLMProvider._translate_messages([message], None, updates=True)
+    (wire,) = LiteLLMProvider._translate_messages([message], None)
 
     assert wire["content"] == _NOTE
     assert "thinking_blocks" not in wire
@@ -403,6 +499,55 @@ async def test_words_that_no_signature_closed_still_reach_the_reader(
 
     assert events[:-1] == [StreamThinkingDelta(text=_UPDATE, note=_NOTE)]
     assert isinstance(events[-1], StreamDone)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("model", [_SONNET, "claude-sonnet-5-5"])
+async def test_an_update_that_ends_the_reply_is_stored_as_its_words_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, streamed: bool, model: str
+) -> None:
+    """As in a reply that was cut: no call and no text of its own stands beside it."""
+    api = _Api([_thought(_UPDATE, "sig")], [_text("Done.")])
+    loop, _ = await _turn(monkeypatch, tmp_path, api, streamed=streamed, model=model)
+
+    assert _answers(loop)[0].text == _NOTE
+
+
+@pytest.mark.anyio
+async def test_words_that_no_signature_closed_are_kept_and_go_to_the_status_page(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    pages: list[str] = []
+    writer = provider_status.get_writer()
+    monkeypatch.setattr(writer, "on_text_delta", lambda session, text: pages.append(text))
+    api = _Api([_thought(_UPDATE, None), _call("a")], [_text("Done.")])
+    loop, events = await _turn(monkeypatch, tmp_path, api, streamed=True, model=_SONNET)
+
+    assert _said(events) == f"{_NOTE}Done."
+    assert pages == [_NOTE, "Done."]
+    assert [message.text for message in _answers(loop)] == [_NOTE, "Done."]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reply", [[], [_thought(_UPDATE, "sig")]])
+async def test_a_reply_that_a_filter_cut_after_an_update_was_no_withheld_one(
+    monkeypatch: pytest.MonkeyPatch, streamed: bool, reply: list[tuple[str, Any]]
+) -> None:
+    api = _Api(reply, finish="content_filter")
+    monkeypatch.setattr(provider_mod.litellm, "acompletion", api)
+    provider = LiteLLMProvider(model=_SONNET)
+
+    async def ask() -> None:
+        if streamed:
+            _ = [event async for event in provider.astream([Message.user("hi")])]
+        else:
+            await provider.acomplete([Message.user("hi")])
+
+    if reply:
+        await ask()
+    else:
+        with pytest.raises(ContentFiltered):
+            await ask()
 
 
 @pytest.mark.anyio

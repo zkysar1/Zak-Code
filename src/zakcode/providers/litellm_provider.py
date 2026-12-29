@@ -697,8 +697,8 @@ def _writes_progress_updates(model: str) -> bool:
 
     Anthropic calls such a block a progress update. Claude Opus and Sonnet write one for a note
     longer than a sentence or two and keep a shorter remark as text. Any other model, every
-    Claude Haiku included, writes all such words as text. A self-hosted server behind an
-    api_base is exempted at the call site, as for the rule above.
+    Claude Haiku included, writes all such words as text. Where the request goes is the call
+    site's question.
     """
     match = _CLAUDE_VERSION.match(model.split("/")[-1].lower())
     first = _FIRST_WITH_UPDATES.get(match.group(1)) if match else None
@@ -1523,15 +1523,15 @@ class LiteLLMProvider(Provider):
     @property
     def _asks_for_updates(self) -> bool:
         """Whether this provider's requests ask for progress updates (ADR-0485), so that a
-        thinking block with text is words to the reader and no reasoning."""
-        return _writes_progress_updates(self.model) and not (
-            self.api_base is not None and _model_uses_generic_endpoint(self.model)
-        )
+        thinking block with text is words to the reader and no reasoning. Only on Anthropic's
+        own route: a gateway or a self-hosted server may send the reasoning of the same model
+        without having been asked for updates, and it must not be shown as an answer."""
+        route, _, name = self.model.lower().rpartition("/")
+        own = route == "anthropic" or (not route and self.api_base is None)
+        return own and _writes_progress_updates(name)
 
     @staticmethod
-    def _translate_messages(
-        messages: list[Message], system: str | None, *, updates: bool = False
-    ) -> list[dict[str, Any]]:
+    def _translate_messages(messages: list[Message], system: str | None) -> list[dict[str, Any]]:
         wire: list[dict[str, Any]] = []
         if system:
             wire.append({"role": "system", "content": system})
@@ -1565,19 +1565,12 @@ class LiteLLMProvider(Provider):
             text_parts: list[str] = []
             tool_calls: list[dict[str, Any]] = []
             thinking_blocks: list[dict[str, Any]] = []
-            # A progress update is stored twice, as its signed block and as the text its reader
-            # was shown (ADR-0485). ``updates``: this model wrote it as the block and gets the
-            # block alone. A text it did not write would change the conversation that every
-            # later block is bound to. Any other model gets the text.
-            replayed = {
-                block.text.strip()
-                for block in msg.blocks
-                if updates and isinstance(block, ThinkingBlock) and block.signature
-            }
             for block in msg.blocks:
                 if isinstance(block, TextBlock):
-                    if block.text.strip() not in replayed:
-                        text_parts.append(block.text)
+                    # A progress update is stored twice, as its signed block and as the text its
+                    # reader was shown (ADR-0485), and both go back: the API may drop the block
+                    # without an error, and then the text alone tells the model what it said.
+                    text_parts.append(block.text)
                 elif isinstance(block, ThinkingBlock):
                     # Anthropic adaptive-thinking models take their thinking blocks
                     # back, unmodified, so the next turn keeps the model's reasoning.
@@ -2929,9 +2922,7 @@ class LiteLLMProvider(Provider):
         prompt_cache_key: str | None = None,
         **kw: Any,
     ) -> LLMResult:
-        wire_messages = self._translate_messages(
-            _pair_tool_calls(messages), system, updates=self._asks_for_updates
-        )
+        wire_messages = self._translate_messages(_pair_tool_calls(messages), system)
         call_kwargs = self._build_kwargs(
             wire_messages,
             tools,
@@ -3033,7 +3024,11 @@ class LiteLLMProvider(Provider):
         )
         self._raise_if_filtered(
             result.finish_reason,
-            delivered=bool(result.text or result.tool_calls),
+            delivered=bool(
+                result.text
+                or result.tool_calls
+                or any(block.get("note") for block in result.thinking_blocks)
+            ),
             usage=result.usage,
         )
         return result
@@ -3345,9 +3340,7 @@ class LiteLLMProvider(Provider):
         sent when the block ends, with what it tells the reader in ``note``.
         """
         updates = self._asks_for_updates
-        wire_messages = self._translate_messages(
-            _pair_tool_calls(messages), system, updates=updates
-        )
+        wire_messages = self._translate_messages(_pair_tool_calls(messages), system)
         # The first chunk waits out the prefill, so its bound is sized to the prompt
         # (ADR-0248). The rough count is the same one the rate was learned against.
         prompt_estimate = max(self._rough_token_estimate(wire_messages), 1)
@@ -3520,9 +3513,7 @@ class LiteLLMProvider(Provider):
         yield StreamDone(finish_reason=finish_reason, clamped_output_cap=clamped)
 
     def count_tokens(self, messages: list[Message], *, system: str | None = None) -> int:
-        return self._wire_token_count(
-            self._translate_messages(messages, system, updates=self._asks_for_updates)
-        )
+        return self._wire_token_count(self._translate_messages(messages, system))
 
     def _wire_token_count(
         self, wire_messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None

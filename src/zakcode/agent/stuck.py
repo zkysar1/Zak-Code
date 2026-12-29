@@ -156,7 +156,8 @@ SIG_NO_PROGRESS = "no-progress"
 #: 8 of them stops; all 33 on a tool that looks at the world had a lap boundary between their
 #: repeats, and the other 14 were on the plan tool's own receipt. So:
 #:
-#: * the counts start over when the loop goes round (``lap``, which the loop counts: the
+#: * the counts start over when the loop goes round (``lap``, which the loop counts: a line from
+#:   outside that wants an answer (ADR-0484), or the
 #:   session's loop skill delivered again, by the harness at a refused stop or as the BODY
 #:   answering the model's own Skill call). THE BOUND: only if the lap that just ended showed
 #:   at least one outcome never seen before in this turn. A lap that showed nothing new was no
@@ -589,8 +590,9 @@ class StuckTracker:
         Iterations with no tool calls (a text/empty completion) are not stuck by definition
         and should not be passed here. Three readings of the loop's own counters, each taken
         AFTER the batch ran (see ``SIG_REPEATED_OUTCOME``): ``epoch`` is the turn's successful
-        file-edit count, ``lap`` how many times the session's loop skill has been delivered
-        again, ``work`` the successful work calls so far. Of ``lap`` and ``work`` only a CHANGE
+        file-edit count, ``lap`` how many rounds the loop has counted (its loop skill delivered
+        again, or something from outside that wants an answer), ``work`` the successful work
+        calls so far. Of ``lap`` and ``work`` only a CHANGE
         between two calls means anything, so the loop never resets either. A caller that passes
         none of them gets the plain whole-turn count.
         """

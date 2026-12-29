@@ -31124,6 +31124,62 @@ fault stays green.
 
 Not verified: what a lower level saves, and the cache rows of a real bill.
 
+## ADR-0484: a line from outside that wants an answer starts a new round for the stuck ladder
+
+Status: accepted. 2026-12-28. Amends ADR-0209 (what a lap is).
+
+Context. The ladder's repeated-outcome signal counts identical results since the counts last started over: at the
+turn's start, and at each lap (ADR-0209). A lap was the session's loop skill delivered again. Some served sessions
+never get there. A session that people talk to can wait inside a tool call, be woken by a line, answer it and wait
+again, for hours. That is one turn, and no loop skill comes round in it. So its third answer to a third person drew a
+nudge, the fourth a step with read-only tools, the fifth a step back and the sixth the end of the turn, because the
+short receipts of answering read the same each time.
+
+What was measured. The transcripts of 26 such sessions (test runs on `gpt-6-luna`, 3,180 iterations with tool calls,
+148 lines of people) went through this repository's own tracker again. The replay put all 67 steps of the ladder where
+the product had put them. Then the same calls went through it under other counting rules:
+
+| what starts the counts over | steps | nudge | read-only | step back | stop |
+| --- | --- | --- | --- | --- | --- |
+| the loop skill alone (until now) | 67 | 31 | 19 | 10 | 7 |
+| the same, and the workspace's own receipt of a note not counted | 36 | 16 | 10 | 6 | 4 |
+| also a line that wants an answer (this ADR) | 17 | 9 | 4 | 2 | 2 |
+| also every reading of the world | 3 | 3 | 0 | 0 | 0 |
+
+Of the 17 that stay, 15 stand in three sessions whose model did go round in circles. It asked for its next task, did
+not record it, and was given the same one again: 52 times in nine and a half minutes in the longest. The other two are
+single nudges. Under the last rule that longest circle would have drawn one nudge.
+
+Four sessions were recorded after the rule had been chosen (495 iterations, 26 lines). There the product took 19 steps,
+three of them the end of the turn, and the replay put all 19 in their places too. With the rule 7 stay: five nudges and
+two read-only steps.
+
+Seven of the 148 lines got no answer. At two of them a step of the ladder came right there, once the read-only step, in
+which the tool that speaks is refused.
+
+Decision.
+1. Three things that reach a running turn from outside start a lap: a person's message (ADR-0051), a viewer's
+   suggestion (ADR-0454) and an urgent event (ADR-0384). Each asks for something, so the model has a new reason to look
+   again.
+2. A reading of the world (ADR-0271) starts none. Readings come by the clock, whatever the model does, and a rule that
+   lets the clock start the counts over takes the ladder away from every session that has a world around it.
+3. The bound of ADR-0209 stays: a lap that showed nothing new does not start the counts over. So a model that only
+   repeats one probe while people write to it still climbs the whole ladder.
+
+What was considered and not done.
+- Leaving a workspace's own receipts out of the count by their words. The engine would have to know one workspace's
+  texts, and half of the steps would stay.
+- Counting by time, so that a look after a long wait is a new look. In the measured sessions each of the 99 repeats of a
+  task came back within three seconds, but so did 245 of the 388 other answers of the same tool.
+
+The proof. `tests/test_stuck_counts_by_lap.py` sends a message, a suggestion and an urgent event into a long turn
+through the real inboxes, on both turn paths, and no step falls. Its controls: with a reading in their place the ladder
+falls as before, and so it does when the model repeats one probe while somebody writes before every call. Eight faults
+planted one at a time each turned a test red, and the code without a fault stays green.
+
+Not verified: what a model does with the steps gone. A replay shows where a rule would have fired on the same calls,
+and nothing else.
+
 ## ADR-0485: words beside a tool call reach the reader on Claude 5.5 and newer
 
 Status: accepted. 2026-12-29. Amends ADR-0321, which asked every Claude 5 model for summarized thinking.
@@ -31141,7 +31197,8 @@ Decision.
 1. A request to one of these models asks for `display: "updates"`, with the beta `thinking-display-updates-2026-08-18` that
    permits it, joined to the binding beta and named in litellm's allowlist beside it (ADR-0341). Reasoning then comes
    without text, and each thinking block with text is an update. Other Claude 5 models, Haiku among them, write such
-   words as text and are asked as before. So is a self-hosted server behind an `api_base`.
+   words as text and are asked as before. So is every route that is not Anthropic's own: a gateway may send the same
+   model's reasoning without having been asked for updates, and it must not be shown as an answer.
 2. The provider marks what an update tells the reader: `note` on the block, and on the stream one `StreamThinkingDelta` for
    the whole block, sent when its signature comes. The line that the API puts in place of cut work is an update, too, and
    gets no note.
@@ -31149,8 +31206,10 @@ Decision.
    So a page, a transcript, a hook and a model of another provider read it like any other words. A note counts as output:
    the reply is not taken for an empty one, and a stream that breaks after it keeps it.
 4. A note stays out of the reply's text that the gates judge. It says what the call beside it does and closes nothing.
-5. The model that wrote an update gets its signed block back unchanged and not the text as well, which it never wrote.
-   The two are matched by their words, so the stored message needs no new field.
+5. The model that wrote an update gets its signed block back unchanged, and the text too. The API may drop the block
+   without an error: after an open plan or a hook's context that only one request carried, after a compaction, and when
+   another model or another account goes on. Without the text it would then not know what it has just told its reader.
+   The price is the note's words once more as input.
 
 What a reader of these models no longer gets: the summary of the reasoning. The API offers the one or the other.
 
@@ -31169,11 +31228,14 @@ What was considered and not done.
 
 The proof. `tests/test_progress_updates.py` runs the real provider and the real loop over canned litellm answers, streamed and
 whole, with Claude Haiku as the control. `tests/test_beta_headers.py` reads both betas at litellm's HTTP client.
-30 faults planted one at a time each turned a test red, and the code without a fault stays green.
+Faults planted one at a time each turned a test red: 30 as this was first written, 12 more for what a review changed
+(the route, the text beside its block, a filter's cut after a note).
 
 Tried on 29 December 2026 with the real API, through this runtime's provider and loop: Claude Opus 5.5 and 5.6 and
 Sonnet 5.5 and 5.6, in turns with two tool calls, streamed for all but Sonnet 5.6, and Sonnet 5.5 also whole and in
 Chinese. Each showed the words beside its calls, what a client was sent is what the session kept, and the next request
-with the update in it was accepted.
+with the update in it was accepted. In a second try a hook added a line to every request (Sonnet 5.5 streamed and whole,
+Opus 5.6): the API dropped the block of every update on the next request, with the reason `prefix_binding_mismatch` in
+`input_transformations`, and the text beside it stood. Without the hook nothing was dropped.
 
 Not verified: Fable and Mythos, and a served deployment.
