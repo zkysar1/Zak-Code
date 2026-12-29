@@ -632,6 +632,28 @@ async def test_what_wants_an_answer_from_outside_is_a_lap(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_no_pacing")
 @pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize("line", ["question {n}", "/report {n}"], ids=["words", "command"])
+async def test_a_line_typed_at_the_terminal_is_a_lap(
+    tmp_path: Path, streamed: bool, line: str
+) -> None:
+    """The same door from the keyboard, which never touches the file: words, and a command that
+    brings a skill's text into the turn."""
+    loops: list[AgentLoop] = []
+
+    def typed(_root: Path, n: int) -> None:
+        loops[0].inject_user_line(line.format(n=n))
+
+    outside = _WhileItRuns(_Work(), typed, tmp_path)
+    loops.append(_served(_Scripted(_rounds(6)), tmp_path, _Hook([]), outside=outside))
+    assert await _run(loops[0], "run the loop", streamed=streamed) == "completed"
+    assert loops[0].take_typed_lines() == [], "a line was never delivered, so nothing was shown"
+    assert loops[0]._loop_laps == 6
+    assert _stuck_notes(loops[0]) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_pacing")
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
 async def test_control_a_reading_of_the_world_is_no_lap(tmp_path: Path, streamed: bool) -> None:
     """The same six rounds with a reading in place of a message. A reading comes by the clock
     whatever the model does, so it says nothing about a new round, and the rungs stay."""

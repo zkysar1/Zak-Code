@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from pathlib import Path
 
 import pytest
 
@@ -29,6 +30,8 @@ from zakcode.permissions import (
     PermissionRequest,
     compile_protected_paths,
 )
+from zakcode.session.observation_inbox import urgent_path
+from zakcode.session.say_inbox import nudge_path
 from zakcode.tools.base import ConcurrencyClass, ToolSpec
 
 
@@ -95,6 +98,13 @@ def _matches(path: str) -> bool:
         "/abs/ws/.say",
         "dir/.say",
         r"C:\ws\.say",
+        # its two siblings: a viewer's suggestion and the urgent events (ADR-0486)
+        ".nudge",
+        "/abs/ws/.nudge",
+        r"C:\ws\.nudge",
+        ".observation-urgent",
+        "/abs/ws/.observation-urgent",
+        r"C:\ws\.observation-urgent",
     ],
 )
 def test_protected_paths_match(path: str) -> None:
@@ -129,6 +139,11 @@ def test_protected_paths_match(path: str) -> None:
         ".sayx",
         "x.say",
         ".say.bak",
+        ".nudges",
+        "x.nudge",
+        ".nudge.bak",
+        ".observation-urgently",
+        "docs/observation-urgent.md",
     ],
 )
 def test_lookalike_paths_do_not_match(path: str) -> None:
@@ -173,6 +188,19 @@ def test_say_inbox_write_hard_denies_in_autonomous() -> None:
     decision, reason = policy.decide(WRITE, {"path": ".say"})
     assert decision is PermissionDecision.DENY
     assert "protected" in reason.lower()
+
+
+@pytest.mark.parametrize("path", [nudge_path("ws"), urgent_path("ws")], ids=["nudge", "urgent"])
+def test_the_other_inboxes_are_not_the_agents_to_write(path: Path) -> None:
+    # Named by the modules that own the files, so a renamed inbox does not lose its protection.
+    for mode, wanted in (
+        (PermissionMode.ALLOW, PermissionDecision.ASK),
+        (PermissionMode.ACCEPT_EDITS, PermissionDecision.ASK),
+        (PermissionMode.AUTONOMOUS, PermissionDecision.DENY),
+    ):
+        decision, reason = PermissionPolicy(mode).decide(WRITE, {"path": str(path)})
+        assert decision is wanted, mode
+        assert path.name in reason
 
 
 def test_say_inbox_session_grant_does_not_waive() -> None:
