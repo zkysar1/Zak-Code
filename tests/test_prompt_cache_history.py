@@ -28,6 +28,7 @@ import httpx
 import pytest
 
 import zakcode.providers.litellm_provider as lp
+from tests.test_pointer_ask_hidden import _ask
 from zakcode.agent.loop import AgentLoop
 from zakcode.agent.prompt import DYNAMIC_BOUNDARY
 from zakcode.config import Settings
@@ -174,7 +175,7 @@ def test_a_user_message_nobody_marked_is_not_cached() -> None:
     assert _marked(request) == [5]
 
 
-@pytest.mark.parametrize("tail", [0, 1, 2, 3])
+@pytest.mark.parametrize("tail", [0, 1, 2, 3, 4])
 def test_a_user_message_that_ends_the_history_is_cached_on_the_call_that_brings_it(
     tail: int,
 ) -> None:
@@ -745,23 +746,41 @@ async def test_the_loop_marks_a_new_user_message_on_the_call_that_brings_it_and_
     assert "ends_history" not in loop.session.model_dump_json()
 
 
-@pytest.mark.parametrize("resting", [False, True], ids=["tail", "no-tail"])
+@pytest.mark.parametrize("call", ["tail", "no tail", "tail rests", "sub-agent's report"])
 async def test_the_loop_marks_the_message_that_stays_and_never_the_tail(
-    tmp_path: Path, resting: bool
+    tmp_path: Path, call: str
 ) -> None:
     loop, _ = _scripted_loop(tmp_path)
     stored = [*_second_call(), Message.assistant_text("Done."), Message.user("and the fourth?")]
     loop.session.messages.extend(stored)
-    if not resting:
+    if call != "no tail":
         loop._turn_prompt_context = ["recalled for this turn"]
+    loop._cache_probe_rests_next = call == "tail rests"  # ADR-0193: sent without its tail
+    loop._context_full = call == "sub-agent's report"  # ADR-0412: and so is this one
 
     handed = await loop._messages_for_call("and the fourth?", 1)
 
     assert _ends(handed) == [len(stored) - 1]
     assert handed[len(stored) - 1].blocks == stored[-1].blocks
-    assert len(handed) == len(stored) + (0 if resting else 1)
+    assert len(handed) == len(stored) + (1 if call == "tail" else 0)
     assert all(sent is kept for sent, kept in zip(handed, stored[:-1], strict=False))
     assert _ends(stored) == [], "the mark rides a copy"
+
+
+async def test_the_line_that_stands_for_a_hidden_ask_is_marked_when_it_ends_the_request(
+    tmp_path: Path,
+) -> None:
+    """ADR-0400 sends one user line where the session holds an ask and its answer. The next
+    request carries the same line, so it is the end that stays."""
+    loop, _ = _scripted_loop(tmp_path)
+    loop.session.messages.extend([*_second_call(), *_ask(1, "a-rule")])
+    loop._turn_prompt_context = ["recalled for this turn"]
+
+    handed = await loop._messages_for_call("read the two files", 2)
+
+    assert loop.session.messages[-1].role == "tool"
+    assert _ends(handed) == [len(handed) - 2]
+    assert "a-rule" in handed[-2].text and "recalled for this turn" in handed[-1].text
 
 
 # ── the premise: where litellm puts a message's marker ──────────────────────────────────────

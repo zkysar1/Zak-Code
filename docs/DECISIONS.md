@@ -31250,7 +31250,10 @@ not know the field ignores it. And what it saves was not known then.
 What it costs. The last call before the cache runs out writes its message at 1.25 times the input price for nobody. A
 conversation of one call does the same with its only message: a question of 500 tokens costs $0.00025 more on Sonnet 5.5.
 And a server behind an API base that takes the first marker and refuses the second (ADR-0385, point 6) now fails at a
-conversation's first call and not at its second. None has been seen, and the switch is the same.
+conversation's first call and not at its second. None has been seen, and the switch is the same. One shape loses a read
+the old place had: a breakpoint looks back over 20 messages at most, itself included, so a call that brings 19 or more
+user messages behind one answer does not find what was written before them and writes the conversation again, once. The
+old place, on that answer, found it. No such call has been seen, and nothing is done about it.
 
 What was considered and not done.
 - Marking the tail instead of the end. A line of the tail that somebody forgets to mark would be written on every call
@@ -31273,12 +31276,14 @@ written. The plain input that is left is the tail. The three calls cost $0.0436 
 most, because every call brings a report. A served session's calls are mostly tool calls, hence the estimate above.
 
 The proof. `tests/test_prompt_cache_history.py`. Where the breakpoint sits: on a message that ends the history, with no
-line of tail behind it and with up to three; on a conversation's first message; not on one that nobody marked, not on a
+line of tail behind it and with up to four; on a conversation's first message; not on one that nobody marked, not on a
 blank one, not on a mark that stands before the last answer. The requests that must not change, compared byte for byte.
 On the wire: the marker on the message's own text block and none on the tail, and what one call marks as a prefix of the
 next. A call that is sent again, from another account or without a refused field, marks the same message. The loop: it
 marks the message on the call that brings it and on no other, never the tail, never the stored message, and nothing of
-it is written to disk. 19 faults planted one at a time each turned a test red, and the code without a fault stays green.
+it is written to disk. A call that leaves its tail out, a sub-agent's report and the line that stands for a hidden ask
+(ADR-0400) are marked too. 23 faults planted one at a time each turned a test red, and the code without a fault stays
+green. Four of them were found by the reader of this change, and no test had noticed them.
 `tests/test_server_complete.py` held the old rule in one line, and now holds this one.
 
 Not verified: what it saves in a served session over days. Its usage rows show it: the plain input of a call should stay
