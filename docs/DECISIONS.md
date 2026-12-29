@@ -31123,3 +31123,59 @@ taken out 9 of these tests turn red. 13 faults planted one at a time each turned
 fault stays green.
 
 Not verified: what a lower level saves, and the cache rows of a real bill.
+
+## ADR-0484: a line from outside that wants an answer starts a new round for the stuck ladder
+
+Status: accepted. 2026-12-28. Amends ADR-0209 (what a lap is).
+
+Context. The ladder's repeated-outcome signal counts identical results since the counts last started over: at the
+turn's start, and at each lap (ADR-0209). A lap was the session's loop skill delivered again. Some served sessions
+never get there. A session that people talk to can wait inside a tool call, be woken by a line, answer it and wait
+again, for hours. That is one turn, and no loop skill comes round in it. So its third answer to a third person drew a
+nudge, the fourth a step with read-only tools, the fifth a step back and the sixth the end of the turn, because the
+short receipts of answering read the same each time.
+
+What was measured. The transcripts of 26 such sessions (test runs on `gpt-6-luna`, 3,180 iterations with tool calls,
+148 lines of people) went through this repository's own tracker again. The replay put all 67 steps of the ladder where
+the product had put them. Then the same calls went through it under other counting rules:
+
+| what starts the counts over | steps | nudge | read-only | step back | stop |
+| --- | --- | --- | --- | --- | --- |
+| the loop skill alone (until now) | 67 | 31 | 19 | 10 | 7 |
+| the same, and the workspace's own receipt of a note not counted | 36 | 16 | 10 | 6 | 4 |
+| also a line that wants an answer (this ADR) | 17 | 9 | 4 | 2 | 2 |
+| also every reading of the world | 3 | 3 | 0 | 0 | 0 |
+
+Of the 17 that stay, 15 stand in three sessions whose model did go round in circles. It asked for its next task, did
+not record it, and was given the same one again: 52 times in nine and a half minutes in the longest. The other two are
+single nudges. Under the last rule that longest circle would have drawn one nudge.
+
+Four sessions were recorded after the rule had been chosen (495 iterations, 26 lines). There the product took 19 steps,
+three of them the end of the turn, and the replay put all 19 in their places too. With the rule 7 stay: five nudges and
+two read-only steps.
+
+Seven of the 148 lines got no answer. At two of them a step of the ladder came right there, once the read-only step, in
+which the tool that speaks is refused.
+
+Decision.
+1. Three things that reach a running turn from outside start a lap: a person's message (ADR-0051), a viewer's
+   suggestion (ADR-0454) and an urgent event (ADR-0384). Each asks for something, so the model has a new reason to look
+   again.
+2. A reading of the world (ADR-0271) starts none. Readings come by the clock, whatever the model does, and a rule that
+   lets the clock start the counts over takes the ladder away from every session that has a world around it.
+3. The bound of ADR-0209 stays: a lap that showed nothing new does not start the counts over. So a model that only
+   repeats one probe while people write to it still climbs the whole ladder.
+
+What was considered and not done.
+- Leaving a workspace's own receipts out of the count by their words. The engine would have to know one workspace's
+  texts, and half of the steps would stay.
+- Counting by time, so that a look after a long wait is a new look. In the measured sessions each of the 99 repeats of a
+  task came back within three seconds, but so did 245 of the 388 other answers of the same tool.
+
+The proof. `tests/test_stuck_counts_by_lap.py` sends a message, a suggestion and an urgent event into a long turn
+through the real inboxes, on both turn paths, and no step falls. Its controls: with a reading in their place the ladder
+falls as before, and so it does when the model repeats one probe while somebody writes before every call. Eight faults
+planted one at a time each turned a test red, and the code without a fault stays green.
+
+Not verified: what a model does with the steps gone. A replay shows where a rule would have fired on the same calls,
+and nothing else.
