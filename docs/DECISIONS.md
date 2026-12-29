@@ -31316,6 +31316,11 @@ counts as one), so a call that brings 19 or more user messages behind one answer
 them and writes the conversation again, once. The old place, on that answer, found it. No such call has been seen, and
 nothing is done about it.
 
+What it does not touch. A message that one request marks goes out unmarked on the next. The API drops a thinking block
+when what stood before it has changed (ADR-0485), and a cache mark does not count as a change
+(`docs/en/build-with-claude/preserved-thinking/prefix-checks`, "What doesn't count", read 2026-12-29). But for the mark
+the message is the same on the wire. The mark of ADR-0385 has moved from call to call in the same way since it was made.
+
 What was considered and not done.
 - Marking the tail instead of the end. A line of the tail that somebody forgets to mark would be written on every call
   and never read. An end that is not marked costs what it costs today.

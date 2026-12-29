@@ -208,17 +208,22 @@ def _wire(request: dict[str, Any]) -> list[dict[str, Any]]:
     return [message for message in request["messages"] if message["role"] == "assistant"]
 
 
+def _as_compared(request: dict[str, Any]) -> list[dict[str, Any]]:
+    """The messages as the API compares them: a cache mark is no part of what a model reads."""
+    return [{k: v for k, v in m.items() if k != "cache_control"} for m in request["messages"]]
+
+
 def _shown_to_the_model(api: _Api, at: int) -> tuple[str, int]:
     """What request at says to the model in the assistant's turns, and how many of its blocks the
     API dropped: it drops, without an error, each block whose request had other messages before it
     than stand there now, and every block after that one."""
-    messages, words, dropped = api.requests[at]["messages"], [], 0
+    messages, words, dropped = _as_compared(api.requests[at]), [], 0
     made = 0
     for n, message in enumerate(messages):
         if message["role"] != "assistant":
             continue
         blocks = message.get("thinking_blocks") or []
-        if dropped or messages[:n] != api.requests[made]["messages"]:
+        if dropped or messages[:n] != _as_compared(api.requests[made]):
             dropped += len(blocks)
         else:
             words += [block["thinking"] for block in blocks]
