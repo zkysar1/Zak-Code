@@ -254,9 +254,11 @@ from zakcode.providers.text_tools import defang_untrusted, speaks_tool_protocol
 from zakcode.quality import binary_judge, score_plan, score_rubric, weak_dimensions
 from zakcode.secrets import redact_credential_tokens
 from zakcode.session.observation_inbox import (
+    KIND_HEARTBEAT,
     envelope_id,
     observation_path,
     observation_pending,
+    peek_observation,
     read_observation,
     render_observation,
     urgent_event_ids,
@@ -2091,6 +2093,16 @@ _OBSERVATION_FRAME = (
 #: (a turn opened by a slash command holds it until the turn has done work: ADR-0273). No knob.
 _OBSERVATION_INTERVAL_S = 30.0
 
+#: A frame its producer stamped ``heartbeat`` has a longer bound of its own (ADR-0488): once a turn
+#: has taken one, the next reaches it only after this much time. A heartbeat is the whole picture
+#: again. The clock sends it, it says nothing new, and each one a turn takes stays in the window and
+#: is read again on every later call. Measured on four served sessions of two hours: a picture is
+#: about 4,600 tokens, one came every 30 s, and together they were a quarter of the bill. It is held
+#: like any other frame: it stays staged, so the one a turn takes is the newest, and what its
+#: producer marked to be kept rides along. A change, a farewell, a frame that names no kind and the
+#: urgent events below wait for none of this. No knob.
+_HEARTBEAT_INTERVAL_S = 300.0
+
 #: Urgent events (frames stamped ``urgent``, queued apart from the readings above) are exempt from
 #: that bound and have one of their own: a delivery of them reaches the conversation no sooner
 #: than this long after the previous one. It is a WAIT, not a skip. A delivery is what starts a
@@ -3479,6 +3491,8 @@ class AgentLoop:
         # Monotonic moment the last perception reached THIS turn (ADR-0271); the mid-turn bound
         # measures from it. Reset per turn, so a turn's first perception is never held.
         self._observation_delivered_at: float | None = None
+        # The same for the last frame stamped ``heartbeat``, whose bound is longer (ADR-0488).
+        self._heartbeat_delivered_at: float | None = None
         # Monotonic moment urgent events last reached the conversation. NOT reset per turn: the
         # bound measures the turns a delivery starts, and those are the ones that cross turns.
         self._urgent_delivered_at: float | None = None
@@ -10074,7 +10088,8 @@ class AgentLoop:
         turn only once ``_OBSERVATION_INTERVAL_S`` has passed. That is a rate bound, not a hold
         for a seam: a frame it holds is never read, so it stays staged and is superseded
         latest-wins, and the first boundary past the bound (or the next turn's first) delivers
-        the newest one.
+        the newest one. A HEARTBEAT, the producer's whole picture sent by the clock, waits
+        ``_HEARTBEAT_INTERVAL_S`` after the last one the turn took, in the same way (ADR-0488).
 
         Held at a command turn's start (ADR-0273): a turn opened by a slash command takes no
         perception until it has made a tool call other than plan bookkeeping. A frame staged
@@ -10093,11 +10108,20 @@ class AgentLoop:
             and time.monotonic() - self._observation_delivered_at < _OBSERVATION_INTERVAL_S
         ):
             return False
+        path = observation_path(self.workspace_root)
+        # The whole picture has the longer bound (ADR-0488). Looked at, never taken, so a change
+        # that lands on it is delivered as a change and what it carries is not lost.
+        if (
+            self._heartbeat_delivered_at is not None
+            and time.monotonic() - self._heartbeat_delivered_at < _HEARTBEAT_INTERVAL_S
+            and (peek_observation(path) or {}).get("kind") == KIND_HEARTBEAT
+        ):
+            return False
         # Consumption stays exactly-once — read_observation() deletes; the read and the
         # render are two steps only because a render cannot tell a reader what it dropped.
-        envelope = read_observation(observation_path(self.workspace_root))
+        envelope = read_observation(path)
         rendered = render_observation(envelope)
-        if rendered is None:
+        if envelope is None or rendered is None:
             return False
         eid = envelope_id(envelope)
         self.session.last_envelope = eid or ""
@@ -10107,6 +10131,8 @@ class AgentLoop:
             )
         )
         self._observation_delivered_at = time.monotonic()
+        if envelope.get("kind") == KIND_HEARTBEAT:
+            self._heartbeat_delivered_at = self._observation_delivered_at
         self._persist()
         self._note("intervention", f"perception {eid} delivered mid-turn", kind="observation")
         logger.info("observation inbox: delivered perception %s (%d chars)", eid, len(rendered))
@@ -10479,6 +10505,7 @@ class AgentLoop:
         self._say_waited = 0  # task-boundary say hold (ADR-0052): per-turn
         self._say_prev_finished = self.session.task_network.progress()[0]  # ADR-0052 seam baseline
         self._observation_delivered_at = None  # mid-turn perception bound (ADR-0271): per turn
+        self._heartbeat_delivered_at = None  # and the whole picture's own (ADR-0488): per turn
         self._turn_did_work = False  # command-turn perception hold (ADR-0273): per turn
         plan_first_nudges = 0  # plan-first gate withholds spent this turn (R5, bounded)
         cursor = RecipeCursor(
@@ -12353,6 +12380,7 @@ class AgentLoop:
             # ADR-0052 seam baseline
             self._say_prev_finished = self.session.task_network.progress()[0]
             self._observation_delivered_at = None  # mid-turn perception bound (ADR-0271): per turn
+            self._heartbeat_delivered_at = None  # and the whole picture's own (ADR-0488): per turn
             self._turn_did_work = False  # command-turn perception hold (ADR-0273): per turn
             plan_first_nudges = 0  # plan-first gate withholds spent this turn (R5, bounded)
             cursor = RecipeCursor(
