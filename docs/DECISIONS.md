@@ -31429,6 +31429,12 @@ each picture's first writing and of every later reading. No session has run with
 Two sentences above were true of the sessions that were measured and are not true of every producer: that a heartbeat
 says nothing new, and that what somebody says arrives by itself and at once.
 
+**Amended 2026-12-29 (a summary ends the hold).** A picture waits because the last one is still in view. A summary can take
+that one out of the conversation, and the turn then went on for up to five minutes with no picture of its world at all.
+After a summary the next one now comes as soon as the 30 s allow. If the last one is among the newest messages, which a
+summary keeps, the turn takes one picture more than it needs. Outputs that are shortened without a summary leave the
+picture where it was, and it is held as before.
+
 ## ADR-0489: a heartbeat waits five minutes only when its producer says that it may
 
 2026-12-29. Status: accepted. Amends ADR-0488 on the day it was accepted.
