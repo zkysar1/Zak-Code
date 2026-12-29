@@ -31251,9 +31251,10 @@ What it costs. The last call before the cache runs out writes its message at 1.2
 conversation of one call does the same with its only message: a question of 500 tokens costs $0.00025 more on Sonnet 5.5.
 And a server behind an API base that takes the first marker and refuses the second (ADR-0385, point 6) now fails at a
 conversation's first call and not at its second. None has been seen, and the switch is the same. One shape loses a read
-the old place had: a breakpoint looks back over 20 messages at most, itself included, so a call that brings 19 or more
-user messages behind one answer does not find what was written before them and writes the conversation again, once. The
-old place, on that answer, found it. No such call has been seen, and nothing is done about it.
+the old place had: a breakpoint looks back over 20 blocks at most, itself included (a run of tool calls or of results
+counts as one), so a call that brings 19 or more user messages behind one answer does not find what was written before
+them and writes the conversation again, once. The old place, on that answer, found it. No such call has been seen, and
+nothing is done about it.
 
 What was considered and not done.
 - Marking the tail instead of the end. A line of the tail that somebody forgets to mark would be written on every call
