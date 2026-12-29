@@ -6,7 +6,7 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-yellow.svg"></a>
   <img alt="Status" src="https://img.shields.io/badge/status-alpha-green.svg">
   <img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-blue.svg">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-2324%20passing-brightgreen.svg">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-9000%2B%20passing-brightgreen.svg">
 </p>
 
 ---
@@ -14,7 +14,7 @@
 > **Status: alpha — feature-complete against the roadmap (M0–M10) plus a
 > learning-substrate layer and an opt-in small-model quality engine, validated live on
 > OpenAI _and_ local models.** The core
-> engine, CLI, and HTTP API server are built and tested (2,324 passing tests; `ruff` +
+> engine, CLI, and HTTP API server are built and tested (more than 9,000 passing tests; `ruff` +
 > `mypy` clean). It's a young project — expect rough edges — but it really runs: it
 > reads/writes files, runs commands, searches code, and drives multi-step tasks to
 > completion against a real model.
@@ -35,7 +35,7 @@ The design goal is a single **core engine** that any interface can drive:
                 │  providers (litellm) · permissions · hooks   │
                 │  MCP · plugins · skills · sub-agents · evals │
                 └───────────────┬───────────────┬─────────────┘
-                                │  in-process    │  over HTTP/SSE/WS
+                                │  in-process    │  over HTTP/SSE
                 ┌───────────────▼──────┐  ┌──────▼─────────────────────┐
                 │   zakcode CLI        │  │   zakcode webapp  (FastAPI) │
                 │   (typer + rich)     │  └──────┬─────────────────────┘
@@ -112,7 +112,7 @@ directory is a workspace:
 
 ```bash
 uv tool install "zakcode[server] @ git+https://github.com/zkysar1/Zak-Code.git"
-mkdir -p ~/.zakcode && $EDITOR ~/.zakcode/.env   # GROQ_API_KEY=..., ZAKCODE_DEFAULT_MODEL=...
+mkdir -p ~/.zakcode && $EDITOR ~/.zakcode/.env   # OPENAI_API_KEY=..., ZAKCODE_DEFAULT_MODEL=...
 cd any/project/dir
 zakcode cli                                     # workspace = the current directory
 ```
@@ -123,7 +123,7 @@ Vertex AI (Gemini on Google Cloud) needs the optional `google` extra: install
 
 A workspace `.env` still overrides the user file per-project, and real environment
 variables override both — see [`docs/CONFIG.md`](docs/CONFIG.md) for the precedence
-table. Update with `uv tool upgrade zakcode`.
+table. Update with `zakcode update`, whichever way it was installed.
 
 ### Use it as a library (the API-first core)
 
@@ -155,44 +155,49 @@ history to read; **Make this chat active** makes your next message continue it.
 `zakcode webapp` starts on a new chat, and the earlier ones stay in the list;
 `zakcode webapp --no-new-session` reopens the last chat instead.
 
-REST + SSE + WebSocket all wrap the same core; the WebSocket carries the live event
-stream **and** the permission-approval prompts. The web client is a pure renderer with
-no agent logic.
+REST and SSE both wrap the same core; there is no WebSocket. SSE carries the live event
+stream, and a permission prompt appears on the full watch stream (`GET /watch/{session_id}?full=1`).
+The answer (`y`, `a` or `n`) goes in like any other message: from the page, with `POST /say`, or with
+`zakcode say`. The web client is a pure renderer with no agent logic.
 
 To keep it running on a box — a systemd unit with `Restart=always`, the container restart
 policy, the update path — see [`docs/DEPLOY.md`](docs/DEPLOY.md).
 
 ## Features (M0–M10)
 
-- **Agent loop** — ReAct-style tool-use loop with layered stop conditions (completion,
-  iteration cap, shared budget, a **doom-loop guard** that halts identical repeated calls,
+- **Agent loop** — ReAct-style tool-use loop with layered stop conditions (completion, a
+  shared cost or token budget and an iteration cap where one is set, a **doom-loop guard**
+  that halts identical repeated calls,
   and a broader **multi-signal stuck detector** that first tries to recover — nudge, then
   narrow to read-only tools — before stopping as `stuck`). Buffered and streaming paths.
-- **Quality engine (opt-in, off by default)** — small-model *fan-out for quality*:
+- **Quality engine** — small-model *fan-out for quality*:
   LLM-as-judge (binary / pairwise / N-judge vote), best-of-N generation, oracle-grounded
-  selection, rubric scoring + a ship/iterate cost-gate, and a bounded refine loop. Two
-  off-by-default seams wire it into the agent — a **quality gate** (scores the written diff)
-  and **best-of-N retry** (on a *stalled* turn, fan out N isolated attempts and adopt the
-  first that verifies — by diff, never overwriting). The bet: ~10 cheap calls + selection
+  selection, rubric scoring + a ship/iterate cost-gate, and a bounded refine loop. On by
+  default, a judge reads each new plan and an independent critic reviews a finished one. Two
+  seams are off by default — a **quality gate** (scores the written diff)
+  and **best-of-N retry** (on a *stalled* buffered turn, fan out N isolated attempts and adopt
+  the first that verifies — by diff, never overwriting). The bet: ~10 cheap calls + selection
   beat one big call. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (`quality/`).
 - **Tools** — `Read`, `Write`, `Edit`, `LS`, `Glob`, `Grep`, `Bash` (Claude Code's names, since
   ADR-0190 — the snake_case `read_file`/`bash`/… spellings remain silent aliases), and **`powershell`** (Windows-first; uses `pwsh`/`powershell.exe`) — all scoped to the
   workspace, with path-escape protection — plus **`WebSearch`** and **`WebFetch`**: a
-  vendor-agnostic search backend (DuckDuckGo by default — free, no key; Tavily/SearXNG opt-in
+  vendor-agnostic search backend (`ddgs` by default — free, no key; Tavily/SearXNG opt-in
   via `ZAKCODE_SEARCH_BACKEND`) and an SSRF-guarded page fetcher (install with `[web]` extra).
 - **Vendor-agnostic providers** — litellm; Ollama + OpenAI are first-class and live-tested.
 - **Streaming + rich TUI** — token-by-token output, tool calls, and usage in the terminal.
 - **Local-model tool-calling** — a composable text-protocol fallback so models without
   native function-calling (small local GGUFs) still call tools; `tool_calling_mode` =
   `auto` (default) / `native` / `text`.
-- **Permissions** — deny-first gate enforced **in the core** (4 modes × 3 tiers) plus a
+- **Permissions** — deny-first gate enforced **in the core** (6 modes × 3 tiers) plus a
   catastrophic-command blocklist; the gate is unreachable by the model. Operator deny
   regexes (`denied_commands`) append to the baseline (tighten-only).
 - **Hooks** — `PreToolUse` / `PostToolUse` (exit-code protocol + in-process callbacks),
-  a cache-safe **`PreLLMCall`** context-injection seam, and **session-lifecycle** hooks
+  a cache-safe **`PreLLMCall`** context-injection seam, **`UserPromptSubmit`**, a **`Stop`** hook
+  that can send a finished turn on, and **session-lifecycle** hooks
   (`SessionStart` / `PreCompact` / `SessionEnd`).
-- **Read-only concurrency** — a wholly read-only tool batch runs in parallel
-  (order-preserving), guarded so only side-effect-free, prompt-free tools qualify.
+- **Read-only concurrency** — in a buffered turn a wholly read-only tool batch runs in parallel
+  (order-preserving), guarded so only side-effect-free, prompt-free tools qualify. A streaming
+  turn runs its calls one at a time.
 - **Rules** — always-on `.md` guidance (`.zakcode/rules` + `.claude/rules`) in the
   cacheable prompt tier; sub-agents inherit them.
 - **Bring-your-own memory** — cross-session memory is claude-mind's job, not the harness's
@@ -201,7 +206,7 @@ policy, the update path — see [`docs/DEPLOY.md`](docs/DEPLOY.md).
   store to; it ships no memory store or `remember`/`recall` tools.
 - **Learning substrate** — runtime skill authoring (`save_skill`) + the seams a
   self-learning framework folds into; see [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md).
-- **HTTP server** — FastAPI: REST, SSE, WebSocket; one `AgentEvent` stream across all clients.
+- **HTTP server** — FastAPI: REST and SSE; one `AgentEvent` stream across all clients.
 - **Sub-agents + Plan Mode** — isolated child agents via a `task` tool; a read-only planner
   whose registry has no write tools (schema-enforced).
 - **MCP** — a clean-room (no-SDK) Model Context Protocol client; external tools register
@@ -211,12 +216,14 @@ policy, the update path — see [`docs/DEPLOY.md`](docs/DEPLOY.md).
 - **Skills** — `SKILL.md` with progressive disclosure (cheap catalog → body on demand);
   invokable by a human (`/<name>`) **or by the model** (the `Skill` tool), so skills **chain**
   (and branch). Available to sub-agents too; a per-turn `skill_invocation_budget` bounds runaway chains.
-- **Claude Code compatible host (opt-in)** — speaks the generic Claude Code extension contract so a
+- **Claude Code compatible host** — speaks the generic Claude Code extension contract so a
   plug-in built for Claude Code (skills, `settings.json` hooks, `permissions.{allow,deny}`, statusLine,
-  output-styles) runs unmodified; every surface is off by default and guarded by a conformance suite.
+  output-styles) runs unmodified, guarded by a conformance suite. The hooks, permissions and status line
+  a workspace declares always apply; an output style is opt-in, and so are skills in the library.
   See [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) and [`docs/CLAUDE-CODE-HOST-ROADMAP.md`](docs/CLAUDE-CODE-HOST-ROADMAP.md).
-- **Context compaction** — real-token-count threshold (not char heuristics); summarizes
-  older turns, keeps recent ones, tool-pair-safe and idempotent. `/compact`.
+- **Context compaction** — starts at a share of the model's context window, by a token count that the
+  last call's real usage corrects; summarizes older turns, keeps recent ones, tool-pair-safe and
+  idempotent. `/compact`.
 - **Evals** — a behavioral probe suite + `zakcode eval`, runnable as a CI gate.
 - **Web client** — a dependency-free single-page UI served by the server.
 
@@ -224,10 +231,15 @@ policy, the update path — see [`docs/DEPLOY.md`](docs/DEPLOY.md).
 
 | Command | What it does |
 | --- | --- |
-| `zakcode cli` | interactive agent session (slash commands: `/help`, `/model`, `/permissions`, `/plan`, `/agents`, `/mcp`, `/plugins`, `/skills`, `/compact`, `/cost`, `/clear`) |
+| `zakcode cli` | interactive agent session (slash commands: `/help`, `/model`, `/cost`, `/compact`, `/clear`, `/resume`, `/permissions`, `/hooks`, `/agents`, `/plan`, `/todo`, `/mcp`, `/plugins`, `/skills`, `/exit`) |
 | `zakcode webapp` | run the FastAPI server (+ bundled web client) |
+| `zakcode say` | send one message to a running agent |
+| `zakcode interrupt` | stop the running turn of a workspace |
+| `zakcode status` | show what the running sessions are doing |
+| `zakcode throughput` | show where the turn time went: latency, tokens per second, cache hits |
 | `zakcode eval` | run the behavioral eval suite (offline; exits non-zero on failure) |
 | `zakcode info` | show resolved config + detected providers (never prints secrets) |
+| `zakcode update` | update Zak Code in place |
 | `zakcode version` | print the version |
 
 Key `cli` flags: `--provider` / `--model` (override the model), `--server <url>` (drive a
@@ -289,7 +301,7 @@ return a clean "install the web extra" message rather than failing.
 
 | Backend | Free? | Setup |
 | --- | --- | --- |
-| `ddgs` *(default)* | yes, no key | nothing — DuckDuckGo via the `ddgs` library |
+| `ddgs` *(default)* | yes, no key | nothing — the `ddgs` library, asking only DuckDuckGo, Google, Startpage, Brave, Yahoo, Mojeek and Wikipedia |
 | `tavily` | 1,000 searches/mo free | `export TAVILY_API_KEY=...` (cleaner, LLM-optimized results) |
 | `searxng` | yes (self-hosted) | `ZAKCODE_SEARXNG_URL=http://localhost:8080` (enable the JSON format) |
 
@@ -305,8 +317,9 @@ for confirmation before each fetch. Unset (the default), any public host is allo
 Pure-Python; runs anywhere `uv` + Python 3.11+ run — **Windows, macOS, Linux.** One
 caveat to know:
 
-> The `Bash` tool runs commands through the **platform shell** (`subprocess(shell=True)`):
-> `/bin/sh` on macOS/Linux, **`cmd.exe` on Windows**. For PowerShell cmdlets and syntax,
+> The `Bash` tool runs commands under **bash** wherever it finds one (Git Bash on Windows).
+> Without one it falls back to the platform shell: `/bin/sh` on macOS/Linux, **`cmd.exe` on
+> Windows**. For PowerShell cmdlets and syntax,
 > use the dedicated **`powershell`** tool (prefers `pwsh`, falls back to `powershell.exe`;
 > returns a clean error on a host with neither). The agent is told the host OS and picks
 > the right shell tool. Both shells go through the same deny-first permission gate and
@@ -333,6 +346,8 @@ documented seams ([`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md)); the autonomou
 | --- | --- |
 | [`docs/CHARTER.md`](docs/CHARTER.md) | Vision, goals, non-goals, principles |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System design & module map |
+| [`docs/CONFIG.md`](docs/CONFIG.md) | Every setting, its variable and its default |
+| [`docs/TESTING.md`](docs/TESTING.md) | The fast offline tests and the real-model checks |
 | [`docs/ROADMAP.md`](docs/ROADMAP.md) | Milestones, exit criteria, deferred work |
 | [`docs/PARITY.md`](docs/PARITY.md) | Feature parity matrix vs. Claude Code |
 | [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Seams for folding in a self-learning framework |
@@ -361,7 +376,7 @@ Zak-Code/
 │  ├─ server/           # FastAPI app + bundled web client (optional extra)
 │  └─ cli/              # the terminal client
 ├─ docs/                # living project documentation
-└─ tests/               # 2,330-test suite (incl. gated live-provider smoke tests)
+└─ tests/               # the test suite (incl. gated live-provider smoke tests)
 ```
 
 ## Acknowledgements & clean-room note

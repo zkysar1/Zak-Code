@@ -242,9 +242,9 @@ def make_agent(
 def hermetic_env() -> Iterator[None]:
     """Best-effort isolation for an eval run.
 
-    Sets ``TZ=UTC`` and removes provider API keys from the environment for the duration,
-    so a misconfigured probe can never silently reach a real provider (probes use only
-    :class:`ScriptedProvider`). The previous environment is restored on exit.
+    Sets ``TZ=UTC`` and removes the OpenAI and Anthropic API keys from the environment for
+    the duration, so a misconfigured probe cannot quietly reach either of them (probes use
+    only :class:`ScriptedProvider`). The previous environment is restored on exit.
     """
     keys = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "TZ")
     saved = {k: os.environ.get(k) for k in keys}

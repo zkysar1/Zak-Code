@@ -38,8 +38,8 @@ SCRIPT: list[AgentEvent] = [
 
 
 async def test_auth_token_sets_bearer_header() -> None:
-    # SRV-17: chat --server against a token-protected server must send Authorization: Bearer
-    # (the remote-driver path 401'd before -- ServerClient had no auth surface).
+    # SRV-17: `zakcode cli --server` against a token-protected server must send
+    # Authorization: Bearer (it 401'd before -- ServerClient had no auth surface).
     client = ServerClient("http://srv.example", auth_token="s3cret")
     assert client._http().headers.get("authorization") == "Bearer s3cret"
     await client.aclose()
@@ -155,8 +155,8 @@ async def test_server_client_raises_on_bad_status(tmp_path: Path) -> None:
 
 async def test_publish_watch_marker_posts_expected_body() -> None:
     # The client's contract: POST /watch/{sid}/marker with the session_rotated body. A
-    # MockTransport captures the wire form without needing a live bus (the driver's caller
-    # supplies the sid; the server no-ops when no watcher is present).
+    # MockTransport captures the wire form without needing a live bus (the caller supplies the
+    # sid; the server no-ops when no watcher is present).
     seen: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -178,8 +178,7 @@ async def test_publish_watch_marker_posts_expected_body() -> None:
 
 
 async def test_publish_watch_marker_raises_on_error_status() -> None:
-    # Like every other client call, a non-2xx raises — the driver decides whether to swallow it
-    # (a rotation marker must never break the serve loop, so the driver wraps this call).
+    # Like every other client call, a non-2xx raises — the caller decides whether to swallow it.
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={"detail": "boom"})
 

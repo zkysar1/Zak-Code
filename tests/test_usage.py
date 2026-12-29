@@ -1,4 +1,7 @@
-"""Tests for token/cost accounting value objects."""
+"""Tests for token/cost accounting value objects (``zakcode.usage``).
+
+How counts and costs add up, and that a record saved before a field existed still loads.
+"""
 
 from __future__ import annotations
 

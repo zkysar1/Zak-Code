@@ -1,4 +1,7 @@
-"""The framed input prompt (read_prompt) — visible border, label, interrupt-safe close."""
+"""The framed input prompt (read_prompt) — visible border, label, interrupt-safe close.
+
+``ZAKCODE_INPUT_FRAME=off`` drops the frame, for a host that draws an input box of its own.
+"""
 
 from __future__ import annotations
 

@@ -2,7 +2,7 @@
 
 A weak local model hallucinates that a write succeeded or did what it intended ("I
 added the Zak logic" when it did not, and it cannot see the real file). After each
-successful ``write_file`` / ``edit_file``, the harness reads the file back from disk and
+successful ``Write`` / ``Edit``, the harness reads the file back from disk and
 injects the REAL content plus a deterministic syntax check as a user observation, so the
 model's next decision is grounded in ground truth it cannot invent.
 
@@ -132,7 +132,7 @@ def build_write_grounding(
 ) -> Message | None:
     """Build one grounding user-message echoing back files written this iteration.
 
-    Correlates each successful ``write_file``/``edit_file`` call with its result by id,
+    Correlates each successful ``Write``/``Edit`` call with its result by id,
     reads the file from disk, and renders the real content + a syntax note. Returns
     ``None`` when no write happened or nothing could be read back.
     """

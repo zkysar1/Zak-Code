@@ -1,8 +1,9 @@
-"""Built-in tools shipped with Zak Code (filesystem, shell, search).
+"""Built-in tools shipped with Zak Code: files, search, shell, documents, images, web, planning.
 
 Each tool is a small :class:`~zakcode.tools.base.Tool` subclass; :func:`default_registry`
-assembles them into a ready-to-use :class:`~zakcode.tools.base.ToolRegistry`.
-See ``docs/ARCHITECTURE.md``.
+assembles them into a ready-to-use :class:`~zakcode.tools.base.ToolRegistry`. The tools that
+need the session's own state (skills, rules, ``task``, ``tool_search``) are registered by
+:class:`zakcode.Agent`. See ``docs/ARCHITECTURE.md``.
 """
 
 from zakcode.tools.builtins.bash import BashTool

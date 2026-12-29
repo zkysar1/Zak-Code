@@ -1,4 +1,9 @@
-"""Tests for MCP tool adaptation, qualified-name routing, and discovery (M5-2)."""
+"""Tests for MCP tool adaptation, qualified-name routing, and discovery (M5-2).
+
+``zakcode.mcp.manager`` registers each tool of an MCP server as ``mcp__<server>__<tool>``, and the
+loop runs it like a built-in. ``_FakeClient`` stands in for a server; one test drives the real
+``MCPClient`` over an in-memory transport.
+"""
 
 from __future__ import annotations
 
@@ -58,9 +63,8 @@ class _FakeClient:
 class _InlineTransport:
     """A minimal in-memory MCP server transport (no cross-test-module import).
 
-    Self-contained so the real :class:`MCPClient` can be driven through discovery
-    without importing another test module (which pytest would dual-import, causing
-    order-dependent failures).
+    Self-contained, so the real :class:`MCPClient` can be driven through discovery
+    without importing another test module.
     """
 
     def __init__(self, tools: list[dict[str, Any]]) -> None:

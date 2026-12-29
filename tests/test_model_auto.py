@@ -328,7 +328,7 @@ def test_explicit_model_without_fallback_never_fails_over(monkeypatch, tmp_path:
 
 
 class FailingProvider(Provider):
-    """Raises ``error`` forever (or recovers after ``fail_count`` calls)."""
+    """Raises ``error`` on every call; with no error it answers ``text``."""
 
     def __init__(self, error: Exception | None, text: str = "recovered") -> None:
         self.error = error

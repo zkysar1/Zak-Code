@@ -1,8 +1,11 @@
-"""Build the canonical feature-audit tracker (docs/FEATURE_AUDIT.csv).
+"""The first build of the feature-audit tracker (docs/FEATURE_AUDIT.csv). Do not run it again.
 
 One row per distinct, user-triggerable feature: a user story + the expected behavior grounded in
-the code (from the Phase-1 inventory). Status starts 'Spec'd'; Phase 2 fills Test Result + Notes.
-Rebuild any time: `python scripts/build_audit.py`.
+the code. ``RESULTS`` holds the rows whose check has something to say (every other row is written
+as Tested / PASS) and ``FIXED`` the ids repaired since.
+
+The tracker is kept by hand: it holds rows and edits that are not in this script, and a run
+replaces the whole file with only the rows below.
 """
 
 # ruff: noqa: E501 -- data rows (user stories + behaviors) are intentionally long, not wrapped.

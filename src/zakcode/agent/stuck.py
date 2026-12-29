@@ -23,10 +23,12 @@ signals** and, when enough of them fire for enough iterations in a row, drives a
 * **stop** — end the turn cleanly with ``stop_reason="stuck"`` rather than burning the
   whole iteration budget flailing.
 
-The ladder fires only on *sustained* trouble (a streak of ≥2-signal iterations), so a
-capable model that hits a single transient error never triggers it — and the doom guard
-still owns the pure exact-repeat case (it fires *before* execution, so exact repeats end as
-``doom_loop`` exactly as before). This is always-on and self-pacing — not a feature flag.
+The ladder fires only on *sustained* trouble (a streak of ≥2-signal iterations, or one strong
+signal: the same outcome seen again and again, the same check polled, or completions that
+only plan, print or look a rule up), so a capable model that hits a single transient error
+never triggers it — and the doom guard still owns the pure exact-repeat case (it fires
+*before* execution, so exact repeats end as ``doom_loop``). This is always-on and self-pacing
+— not a feature flag.
 
 Pure per-turn state, mirroring :class:`~zakcode.agent.recipe.RecipeCursor`: the loop creates
 one tracker per turn, feeds it each tool-call iteration's ``(calls, results, assistant_text)``
@@ -154,7 +156,8 @@ SIG_NO_PROGRESS = "no-progress"
 #: 8 of them stops; all 33 on a tool that looks at the world had a lap boundary between their
 #: repeats, and the other 14 were on the plan tool's own receipt. So:
 #:
-#: * the counts start over when the loop goes round (``lap``, which the loop counts: the
+#: * the counts start over when the loop goes round (``lap``, which the loop counts: a line from
+#:   outside that wants an answer (ADR-0484), or the
 #:   session's loop skill delivered again, by the harness at a refused stop or as the BODY
 #:   answering the model's own Skill call). THE BOUND: only if the lap that just ended showed
 #:   at least one outcome never seen before in this turn. A lap that showed nothing new was no
@@ -344,9 +347,9 @@ class StuckTracker:
     The STEP_BACK rung is once per turn and *consumes the streak*: choosing it resets the
     counter (and the per-call failure counts) so the reassessment gets the same runway a
     fresh approach would. If the model climbs all the way back, the second arrival at
-    ``step_back_at`` is a STOP. ``stop_at`` (> ``step_back_at``) is a pure backstop for
-    custom threshold layouts where the streak can pass ``step_back_at`` without landing on
-    it; with the defaults the reset makes it unreachable.
+    ``step_back_at`` is a STOP. ``stop_at`` (> ``step_back_at``) catches a streak that passes
+    ``step_back_at``: a strong signal (a repeated outcome, a poll, a refused plan-, print- or
+    lookup-only completion) sets the streak from its own count, which the reset does not clear.
     """
 
     def __init__(
@@ -509,7 +512,7 @@ class StuckTracker:
 
     @property
     def took_action(self) -> bool:
-        """Whether any recovery step (nudge/narrow/stop) has fired this turn."""
+        """Whether any recovery step (nudge/narrow/step back/stop) has fired this turn."""
         return bool(self._actions)
 
     def evidence(self) -> dict[str, object]:
@@ -587,8 +590,9 @@ class StuckTracker:
         Iterations with no tool calls (a text/empty completion) are not stuck by definition
         and should not be passed here. Three readings of the loop's own counters, each taken
         AFTER the batch ran (see ``SIG_REPEATED_OUTCOME``): ``epoch`` is the turn's successful
-        file-edit count, ``lap`` how many times the session's loop skill has been delivered
-        again, ``work`` the successful work calls so far. Of ``lap`` and ``work`` only a CHANGE
+        file-edit count, ``lap`` how many rounds the loop has counted (its loop skill delivered
+        again, or something from outside that wants an answer), ``work`` the successful work
+        calls so far. Of ``lap`` and ``work`` only a CHANGE
         between two calls means anything, so the loop never resets either. A caller that passes
         none of them gets the plain whole-turn count.
         """

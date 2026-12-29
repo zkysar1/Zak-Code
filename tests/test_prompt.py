@@ -1,4 +1,9 @@
-"""Tests for the ordered system-prompt builder and project-context discovery."""
+"""Tests for the ordered system-prompt builder and project-context discovery.
+
+``zakcode.agent.prompt``: the order of the prompt's parts and the boundary after the cacheable
+ones; which guide files are read, and from how far up; and the fold, which decides what is kept
+when a guide is longer than its cap.
+"""
 
 from __future__ import annotations
 

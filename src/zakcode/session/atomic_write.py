@@ -16,6 +16,9 @@ at once.
 
 ``replace_retrying`` is that rename on its own, for a writer that makes its temp file itself:
 ``SessionStore.save`` syncs its temp to disk before the rename (ADR-0326).
+
+A reader meets the same refusal from the other side: Windows doesn't open a file in the moment it
+is being replaced. ``read_text_retrying`` waits that out, for ``SessionStore.load``.
 """
 
 from __future__ import annotations
@@ -25,11 +28,16 @@ import os
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
+
+_T = TypeVar("_T")
 
 _TMP_SUFFIX = ".tmp"
 
-#: Retry a refused rename. True only on Windows, where the refusal can be momentary (see above).
+#: Retry a refused rename or read. True only on Windows, where the refusal can be momentary (see
+#: above).
 _RETRY_RENAME_REFUSAL = sys.platform == "win32"
 #: The retry is bounded: 50 attempts, 10 ms apart, about half a second before the refusal is raised.
 _RENAME_ATTEMPTS = 50
@@ -60,11 +68,19 @@ def replace_retrying(tmp: Path, path: Path) -> None:
     clears or the bound is spent, then the refusal is raised; elsewhere it is raised at once.
     ``tmp`` stays the caller's: if this raises, removing it is the caller's job.
     """
-    for attempt in range(_RENAME_ATTEMPTS):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if not _RETRY_RENAME_REFUSAL or attempt == _RENAME_ATTEMPTS - 1:
-                raise
-            time.sleep(_RENAME_PAUSE_S)
+    _while_refused(lambda: os.replace(tmp, path))
+
+
+def read_text_retrying(path: Path) -> str:
+    """The text of ``path``, which another thread may be replacing. A refused read is retried as
+    :func:`replace_retrying` retries a refused rename."""
+    return _while_refused(lambda: path.read_text(encoding="utf-8"))
+
+
+def _while_refused(step: Callable[[], _T]) -> _T:
+    """What ``step`` returns, tried again for as long as Windows refuses it, up to the bound."""
+    for _ in range(_RENAME_ATTEMPTS - 1 if _RETRY_RENAME_REFUSAL else 0):
+        with contextlib.suppress(PermissionError):
+            return step()
+        time.sleep(_RENAME_PAUSE_S)
+    return step()

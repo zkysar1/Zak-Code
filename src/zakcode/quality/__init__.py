@@ -1,7 +1,10 @@
 """The quality engine: small-model fan-out for quality (judges, selection, scoring, ship gate).
 
 The bet: a fixed small-model ceiling is beaten by STRUCTURE — decompose → fan out → judge/score →
-iterate — not by a bigger model. This package holds those primitives; the agent loop composes them.
+iterate — not by a bigger model. This package holds those primitives. A turn runs five of them:
+``binary_judge``, ``score_plan``, ``score_rubric`` and ``weak_dimensions`` in the agent loop and
+``best_attempt`` in the Agent's stall-retry; ``bench/run_bestof.py`` runs ``best_of`` and
+``select_best``.
 
 Increment 1: :mod:`~zakcode.quality.judge` — LLM-as-judge primitives (binary verdict, N-judge
 majority vote, pairwise comparison, pairwise tournament selection).

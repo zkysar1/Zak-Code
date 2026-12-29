@@ -1,4 +1,8 @@
-"""Tests for skills wiring into the Agent facade + CLI (M7-2)."""
+"""Tests for skills wiring into the Agent facade + CLI (M7-2).
+
+Skills are off unless ``enable_skills`` is set. Covers the ``/skills`` list, how a typed ``/name``
+becomes a turn, the ON_SKILL_SELECTED event, and extra skill folders.
+"""
 
 from __future__ import annotations
 

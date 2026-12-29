@@ -14,9 +14,10 @@ the loop builds one gate per turn, feeds it each iteration's ``(calls, results)`
 **no provider/transport knowledge** and never runs anything itself — the loop performs the run (so
 permission gating and the right shell are reused) and reports the outcome back here.
 
-Deliberately **domain-agnostic**: the engine never guesses the command. With no ``command`` the
-gate is wholly inert, so an ordinary turn (and the entire existing recipe-gate behavior) is
-unchanged.
+Deliberately **domain-agnostic**: the engine never guesses the command. It is the configured
+``verify_command`` or, where ``verify_auto`` is on, what the workspace itself declares
+(:func:`derive_verify_command`). With no ``command`` the gate is wholly inert, so an ordinary turn
+(and the entire existing recipe-gate behavior) is unchanged.
 
 What proves the check (ADR-0458): the whole command ran, by itself, to its end, and no code changed
 after it. Anything else leaves the gate open, and the harness then runs the check once more.
@@ -134,12 +135,12 @@ def _commands_match(ran: str, verify: str) -> bool:
 
 
 #: A shell command's words, redirects (a here-document is an operator) and operators. A line end is
-#: an operator too, unless the line is continued.
+#: an operator too, unless the line is continued. ``$((1 << 4))`` is part of a word.
 _SHELL_TOKEN = re.compile(
     r"""(?P<skip>[ \t\r]+|\\\n|(?<![^\s;&|()])\#[^\n]*)
     |(?P<op>\d*<<(?!<)-?|\|\||\|&?|&&|&(?!>)|;+|[()\n])
     |(?P<redirect>\d*(?:<<<|>>|>\||[<>]&?)|&>>?)
-    |(?P<word>(?:[^\s;&|()<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)""",
+    |(?P<word>(?:\$\(\((?:[^()]|\([^()]*\))*\)\)|[^\s;&|()<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+)""",
     re.VERBOSE | re.DOTALL,
 )
 #: What may stand before the check in its own command and still run it as it is.
@@ -161,7 +162,7 @@ _CLOSES = frozenset({"fi", "done", "esac", "}"})
 _BETWEEN = frozenset({"then", "elif", "else", "do", "!", "time"})
 #: Behind these a new statement begins.
 _NEW = (";", "\n", "&", "(")
-#: Ways to change folder that :func:`_is_back_in` does not follow.
+#: Ways to change folder that :func:`_folder_behind` does not follow.
 _OTHER_CD = re.compile(r"pushd|popd|chdir|sl|(?:set|push|pop)-location|eval", re.IGNORECASE)
 #: What can end the shell before it gets to the check, with an exit status that says all is well.
 _OTHER_END = re.compile(r"(?<![\w.-])(?:exec|exit(?!\s+[1-9]))(?![\w-])")
@@ -263,8 +264,21 @@ def _cd(folder: str, to: list[str]) -> str | None:
 
 def _is_back_in(root: str | os.PathLike[str], before: list[_Token]) -> bool:
     """Whether the shell, which starts in ``root``, is there for sure once it gets behind
-    ``before``."""
-    here: str | None = os.path.realpath(root)
+    ``before``.
+
+    ``cd ..`` goes by the name of the folder that the shell knows, not by where a link leads. It
+    takes the one in ``PWD`` if that is right, else the real one. Here both have to lead back.
+    """
+    real, known = os.path.realpath(root), os.environ.get("PWD", "")
+    names = {real, known} if os.path.realpath(known) == real else {real}
+    ends = [_folder_behind(before, name) for name in names]
+    return all(end is not None and os.path.realpath(end) == real for end in ends)
+
+
+def _folder_behind(before: list[_Token], start: str) -> str | None:
+    """Where the shell, which starts in ``start``, is once it gets behind ``before``, if that is
+    sure."""
+    here: str | None = start
     began = here  # where it was as the statement began
     outer: list[tuple[str | None, str | None]] = []  # both, at each `(` that is open
     blocks = 0  # the ifs, loops and groups that are open
@@ -299,7 +313,7 @@ def _is_back_in(root: str | os.PathLike[str], before: list[_Token]) -> bool:
             here = began  # the whole statement ran beside the shell
         if text in _NEW:
             began = here
-    return here is not None and os.path.realpath(here) == os.path.realpath(root)
+    return here
 
 
 def _behind_the_check(
