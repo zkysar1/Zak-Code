@@ -1062,23 +1062,45 @@ def _carries_cache_breakpoint(call_kwargs: dict[str, Any]) -> bool:
     return False
 
 
-#: The roles whose message can take the conversation's cache breakpoint (ADR-0385).
+#: The roles whose message can take the conversation's cache breakpoint by role alone (ADR-0385).
 _CONVERSATION_BREAKPOINT_ROLES = frozenset({"assistant", "tool"})
 
 
-def _conversation_breakpoint(wire_messages: list[dict[str, Any]]) -> int | None:
+def _history_end(messages: list[Message], wire_messages: list[dict[str, Any]]) -> int | None:
+    """Where ``wire_messages`` holds the user message that ends the stored conversation, or
+    ``None`` when no message says so (:attr:`~zakcode.messages.Message.ends_history`, ADR-0486).
+
+    Read from the end and only as far as the last answer or tool result. What follows the mark is
+    the per-call tail, which is user messages, and a user message is one message on the wire, so
+    the two lists are walked in step."""
+    wire_index = len(wire_messages)
+    for message in reversed(messages):
+        wire_index -= 1
+        if message.role != "user":
+            return None
+        if message.ends_history:
+            return wire_index
+    return None
+
+
+def _conversation_breakpoint(
+    wire_messages: list[dict[str, Any]], history_end: int | None = None
+) -> int | None:
     """Which message takes the conversation's cache breakpoint, or ``None`` (ADR-0385).
 
-    The last assistant or tool message that has text. Every user message after it stays outside
-    the cached prefix, because the loop's per-call tail (ADR-0193) is user messages appended
-    after the persisted history and gone from the next request: a breakpoint behind the tail
-    would write a prefix no later request can read. This layer cannot tell a tail from the
-    turn's own new user message, so that message waits one call too, and the next request,
-    whose breakpoint has moved past it, caches it. ``None`` on a conversation's first call and
-    on a side call, which send no assistant or tool message, so neither pays for a write that
-    nothing reads. A message with no text (an empty tool result, an assistant message that only
-    calls tools) is passed over: the marker needs a block to sit on.
+    The user message at ``history_end``, when the caller said that the stored conversation ends
+    there (ADR-0486): it comes again with every later request, so it is cached on the call that
+    brings it. Otherwise the last assistant or tool message that has text. Every user message
+    after either stays outside the cached prefix, because the loop's per-call tail (ADR-0193) is
+    user messages appended after the persisted history and gone from the next request: a
+    breakpoint behind the tail would write a prefix no later request can read. This layer cannot
+    tell a tail by itself, so a user message nobody marked is never cached. ``None`` on a side
+    call, which sends one unmarked user message, so it pays for no write that nothing reads. A
+    message with no text (an empty tool result, an assistant message that only calls tools) is
+    passed over: the marker needs a block to sit on.
     """
+    if history_end is not None and wire_messages[history_end]["content"].strip():
+        return history_end
     for index in range(len(wire_messages) - 1, 0, -1):
         message = wire_messages[index]
         if message.get("role") not in _CONVERSATION_BREAKPOINT_ROLES:
@@ -2320,12 +2342,14 @@ class LiteLLMProvider(Provider):
         *,
         response_format: dict[str, Any] | None = None,
         prompt_cache_key: str | None = None,
+        history_end: int | None = None,
         **kw: Any,
     ) -> dict[str, Any]:
         """Assemble the kwargs handed to ``litellm.acompletion``.
 
         Factored out of :meth:`acomplete` so the request shape (model, endpoint,
-        tool wiring) is unit-testable without a network call.
+        tool wiring) is unit-testable without a network call. ``history_end`` is where the
+        stored conversation ends in ``wire_messages`` (:func:`_history_end`).
         """
         # ── local_only: the APPLICATION gate (fail CLOSED) ────────────────────────────
         # Every completion path in the engine funnels through here, so this is the one
@@ -2364,7 +2388,7 @@ class LiteLLMProvider(Provider):
         # caching-capable Anthropic models, and on the conversation behind it (ADR-0385).
         # Mutates wire_messages in place; a no-op for every other backend and for a system
         # prompt with no DYNAMIC_BOUNDARY.
-        self._apply_prompt_cache(wire_messages)
+        self._apply_prompt_cache(wire_messages, history_end)
         call_kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": wire_messages,
@@ -2748,7 +2772,9 @@ class LiteLLMProvider(Provider):
                 raise QuotaExhausted(str(empty)) from empty
         return call_kwargs
 
-    def _apply_prompt_cache(self, wire_messages: list[dict[str, Any]]) -> None:
+    def _apply_prompt_cache(
+        self, wire_messages: list[dict[str, Any]], history_end: int | None = None
+    ) -> None:
         """Stamp the request's cache breakpoints: the stable system block, then the conversation.
 
         When the model supports cache_control (Anthropic) or the route opted in (ADR-0298), and
@@ -2788,7 +2814,7 @@ class LiteLLMProvider(Provider):
             return
         if not _carries_cache_breakpoint({"messages": wire_messages[:1]}):
             return
-        index = _conversation_breakpoint(wire_messages)
+        index = _conversation_breakpoint(wire_messages, history_end)
         if index is not None:
             wire_messages[index] = {**wire_messages[index], "cache_control": {"type": "ephemeral"}}
 
@@ -2860,12 +2886,15 @@ class LiteLLMProvider(Provider):
         prompt_cache_key: str | None = None,
         **kw: Any,
     ) -> LLMResult:
-        wire_messages = self._translate_messages(_pair_tool_calls(messages), system)
+        paired = _pair_tool_calls(messages)
+        wire_messages = self._translate_messages(paired, system)
+        history_end = _history_end(paired, wire_messages)
         call_kwargs = self._build_kwargs(
             wire_messages,
             tools,
             response_format=response_format,
             prompt_cache_key=prompt_cache_key,
+            history_end=history_end,
             **kw,
         )
         clamped = self._clamped_output_cap
@@ -2894,6 +2923,7 @@ class LiteLLMProvider(Provider):
                         tools,
                         response_format=response_format,
                         prompt_cache_key=prompt_cache_key,
+                        history_end=history_end,
                         **kw,
                     )
                     clamped = self._clamped_output_cap
@@ -2922,6 +2952,7 @@ class LiteLLMProvider(Provider):
                     tools,
                     response_format=response_format,
                     prompt_cache_key=prompt_cache_key,
+                    history_end=history_end,
                     **kw,
                 )
                 clamped = self._clamped_output_cap
@@ -3268,7 +3299,9 @@ class LiteLLMProvider(Provider):
         whether raised by the setup call or during async iteration — is mapped
         through the error taxonomy; a raw vendor exception never escapes.
         """
-        wire_messages = self._translate_messages(_pair_tool_calls(messages), system)
+        paired = _pair_tool_calls(messages)
+        wire_messages = self._translate_messages(paired, system)
+        history_end = _history_end(paired, wire_messages)
         # The first chunk waits out the prefill, so its bound is sized to the prompt
         # (ADR-0248). The rough count is the same one the rate was learned against.
         prompt_estimate = max(self._rough_token_estimate(wire_messages), 1)
@@ -3283,6 +3316,7 @@ class LiteLLMProvider(Provider):
                 tools,
                 response_format=response_format,
                 prompt_cache_key=prompt_cache_key,
+                history_end=history_end,
                 **kw,
             )
             clamped = self._clamped_output_cap

@@ -8,8 +8,9 @@ conversation the call before it wrote.
 
 Where it sits is the whole design. The loop appends a per-call tail of user messages after the
 persisted history (ADR-0193) and drops it before the next request, so a breakpoint behind the
-tail would write a prefix no later request can read. The breakpoint therefore never sits on a
-user message, and a side call, which sends one user message, gets none.
+tail would write a prefix no later request can read. The breakpoint therefore sits on a user
+message only when the loop said that the stored conversation ends there (ADR-0486), and a side
+call, which says nothing of the kind, gets none.
 
 Hermetic. The request shape is read off the provider's pure builders, and what reaches the wire
 is read with ``httpx.AsyncClient.send`` replaced by a canned answer, so it is what litellm's own
@@ -27,10 +28,19 @@ import httpx
 import pytest
 
 import zakcode.providers.litellm_provider as lp
+from zakcode.agent.loop import AgentLoop
 from zakcode.agent.prompt import DYNAMIC_BOUNDARY
 from zakcode.config import Settings
 from zakcode.messages import Message, TextBlock, ThinkingBlock, ToolResultBlock, ToolUseBlock
-from zakcode.providers.litellm_provider import LiteLLMProvider, _conversation_breakpoint
+from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
+from zakcode.providers.litellm_provider import (
+    LiteLLMProvider,
+    _conversation_breakpoint,
+    _history_end,
+)
+from zakcode.session.store import Session
+from zakcode.tools import default_registry
+from zakcode.usage import Usage
 
 ANTHROPIC = "anthropic/claude-sonnet-4-6"
 #: A bare name the locked litellm routes as Anthropic's by itself, prefix or no prefix.
@@ -92,6 +102,11 @@ def _third_call() -> list[Message]:
     return [*_second_call(), _calls("One more.", "t3"), _results(t3="contents of c")]
 
 
+def _ending(text: str) -> Message:
+    """A user message as the loop hands it over when the stored conversation ends on it."""
+    return Message.user(text).model_copy(update={"ends_history": True})
+
+
 def _provider(model: str = ANTHROPIC, **settings: Any) -> LiteLLMProvider:
     return LiteLLMProvider(
         Settings(
@@ -108,7 +123,8 @@ def _request(
     provider: LiteLLMProvider, messages: list[Message], system: str = SYSTEM
 ) -> list[dict[str, Any]]:
     wire = provider._translate_messages(messages, system)
-    built: list[dict[str, Any]] = provider._build_kwargs(wire, None)["messages"]
+    end = _history_end(messages, wire)
+    built: list[dict[str, Any]] = provider._build_kwargs(wire, None, history_end=end)["messages"]
     return built
 
 
@@ -148,14 +164,50 @@ def test_the_per_call_tail_is_never_inside_the_cached_prefix(tail: int) -> None:
     assert all("cache_control" not in message for message in with_tail[5:])
 
 
-def test_a_turns_new_user_message_waits_one_call() -> None:
-    """This layer cannot tell the turn's own user message from a tail, so the breakpoint stays
-    on the answer before it. The next request caches the message, as the test below shows."""
+def test_a_user_message_nobody_marked_is_not_cached() -> None:
+    """This layer cannot tell a user message that stays from a tail, so without the loop's word
+    the breakpoint stays on the answer before it."""
     history = [*_second_call(), Message.assistant_text("They differ on line 3.")]
     request = _request(_provider(), [*history, Message.user("and the fourth file?")])
 
     assert request[5]["role"] == "assistant" and request[6]["role"] == "user"
     assert _marked(request) == [5]
+
+
+@pytest.mark.parametrize("tail", [0, 1, 2, 3])
+def test_a_user_message_that_ends_the_history_is_cached_on_the_call_that_brings_it(
+    tail: int,
+) -> None:
+    """ADR-0486: the loop says which user message stays, so it is not sent once at the full
+    price and written on the call after. The tail behind it stays outside."""
+    history = [*_second_call(), Message.assistant_text("They differ on line 3.")]
+    new = _ending("and the fourth file?")
+    request = _request(_provider(), [*history, new, *[Message.user(TAIL)] * tail])
+
+    assert _marked(request) == [6]
+    assert request[6]["content"] == "and the fourth file?"
+    assert len(request) == 7 + tail
+    assert _system_marks(request) == 1
+
+
+def test_a_conversations_first_message_is_cached_when_the_loop_says_it_stays() -> None:
+    request = _request(_provider(), [_ending("read the two files"), Message.user(TAIL)])
+
+    assert _marked(request) == [1]
+    assert _system_marks(request) == 1
+
+
+def test_a_blank_message_at_the_end_leaves_the_marker_on_the_answer_before_it() -> None:
+    history = [*_second_call(), Message.assistant_text("They differ on line 3.")]
+
+    assert _marked(_request(_provider(), [*history, _ending("  \n"), Message.user(TAIL)])) == [5]
+
+
+def test_a_mark_before_the_last_answer_is_not_the_end() -> None:
+    """The mark is read off the end of the list. One further back is some earlier request's."""
+    stale = [_ending("read the two files"), Message.assistant_text("Done."), Message.user(TAIL)]
+
+    assert _marked(_request(_provider(), stale)) == [2]
 
 
 def test_the_breakpoint_moves_forward_with_the_conversation() -> None:
@@ -226,7 +278,13 @@ def test_a_thinking_block_does_not_take_the_marker() -> None:
 
 @pytest.mark.parametrize(
     "messages",
-    [_first_call(), _second_call(), _third_call(), [*_third_call(), Message.user(TAIL)]],
+    [
+        _first_call(),
+        _second_call(),
+        _third_call(),
+        [*_third_call(), Message.user(TAIL)],
+        [*_third_call(), _ending("and the fourth?"), Message.user(TAIL)],
+    ],
 )
 def test_a_request_uses_at_most_two_of_the_four_breakpoints(messages: list[Message]) -> None:
     request = _request(_provider(), messages)
@@ -252,6 +310,46 @@ def test_building_the_same_messages_again_marks_the_same_message() -> None:
     # the conversation's marker back.
     del wire[6]["cache_control"]
     assert _marked(provider._build_kwargs(wire, None)["messages"]) == [6]
+
+
+def test_building_again_marks_the_same_user_message() -> None:
+    """The same for a marked user message: the second build adds no second breakpoint."""
+    provider = _provider()
+    messages = [*_third_call(), _ending("and the fourth?"), Message.user(TAIL)]
+    wire = provider._translate_messages(messages, SYSTEM)
+    end = _history_end(messages, wire)
+
+    for _ in range(2):
+        assert _marked(provider._build_kwargs(wire, None, history_end=end)["messages"]) == [7]
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize("why", ["_pool_failover", "_refuse_rejected_field"])
+async def test_a_call_sent_again_marks_the_same_user_message(
+    monkeypatch: pytest.MonkeyPatch, why: str, streamed: bool
+) -> None:
+    """One call can be sent twice: from another account of the pool, or without a field the
+    route refused. The second request is built anew and has to say the same."""
+    seen: list[list[int]] = []
+
+    async def refuse(**kwargs: Any) -> Any:
+        seen.append(_marked(kwargs["messages"]))
+        raise RuntimeError("refused")
+
+    monkeypatch.setattr(lp.litellm, "acompletion", refuse)
+    provider = _provider()
+    once = iter([True])
+    monkeypatch.setattr(provider, why, lambda *_: next(once, False))
+    messages = [*_third_call(), _ending("and the fourth?"), Message.user(TAIL)]
+
+    with contextlib.suppress(Exception):
+        if streamed:
+            async for _ in provider.astream(messages, system=SYSTEM):
+                pass
+        else:
+            await provider.acomplete(messages, system=SYSTEM)
+
+    assert seen == [[7], [7]]
 
 
 def test_the_helper_names_no_message_when_there_is_none_to_name() -> None:
@@ -346,6 +444,21 @@ def test_the_switch_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("ZAKCODE_CACHE_CONVERSATION", "false")
 
     assert Settings(_env_file=None).cache_conversation is False
+
+
+def test_the_mark_adds_nothing_to_a_request_that_takes_no_conversation_breakpoint() -> None:
+    """The switch off, a route that opted in and a route that takes no marker: each is sent
+    the request it was sent before the loop said anything, byte for byte."""
+    plain = [*_third_call(), Message.user("and the fourth?"), Message.user(TAIL)]
+    marked = [*_third_call(), _ending("and the fourth?"), Message.user(TAIL)]
+    for provider in (
+        _provider(cache_conversation=False),
+        _provider("openai/Claude4.5", api_base=GATEWAY, prompt_caching=True),
+        _provider("openai/gpt-4o"),
+        _provider("ollama_chat/llama3.1"),
+    ):
+        assert json.dumps(_request(provider, marked)) == json.dumps(_request(provider, plain))
+        assert _marked(_request(provider, marked)) == []
 
 
 def test_with_the_switch_off_the_request_is_the_one_sent_before() -> None:
@@ -457,6 +570,70 @@ async def test_what_one_call_marks_is_a_prefix_of_the_next_call(wire: Wire) -> N
     assert earlier["tools"] == later["tools"] if "tools" in earlier else "tools" not in later
 
 
+async def test_on_the_wire_a_new_user_message_carries_the_marker_and_the_tail_follows_it(
+    wire: Wire,
+) -> None:
+    """litellm merges the message and the tail behind it into one Anthropic user message, each
+    its own text block, and the marker is on the first block alone."""
+    history = [*_second_call(), Message.assistant_text("They differ on line 3.")]
+    body = await _sent(
+        wire, _provider(), [*history, _ending("and the fourth file?"), Message.user(TAIL)]
+    )
+
+    new, tail = body["messages"][-1]["content"]
+    assert new == {"type": "text", "text": "and the fourth file?", "cache_control": MARKER}
+    assert tail == {"type": "text", "text": TAIL}
+    assert len(_breakpoints(body)) == 2
+
+
+async def test_what_a_new_user_messages_call_marks_is_a_prefix_of_the_next_call(
+    wire: Wire,
+) -> None:
+    """The same property for the call that brings a user message (ADR-0486): the next call,
+    whose history has gone on past that message, holds everything up to its block unchanged."""
+    provider = _provider()
+    history = [*_second_call(), Message.assistant_text("They differ on line 3.")]
+    asked = "and the fourth file?"
+    earlier = await _sent(
+        wire, provider, [*history, _ending(asked), Message.user("tail of this call")]
+    )
+    later = await _sent(
+        wire,
+        provider,
+        [
+            *history,
+            Message.user(asked),
+            _calls("Reading it.", "t4"),
+            _results(t4="contents of d"),
+            Message.user("tail of the next call"),
+        ],
+    )
+
+    written = _breakpoints(earlier)[-1]
+    read_back = _breakpoints(later)[-1]
+    assert _blocks(earlier)[written][1]["text"] == asked
+    assert read_back > written
+    assert _unmarked(_blocks(later))[: written + 1] == _unmarked(_blocks(earlier))[: written + 1]
+
+
+async def test_a_streamed_call_caches_the_new_user_message_too(wire: Wire) -> None:
+    wire.bodies.clear()
+    messages = [
+        *_second_call(),
+        Message.assistant_text("Done."),
+        _ending("next"),
+        Message.user(TAIL),
+    ]
+    with contextlib.suppress(Exception):
+        async for _ in _provider().astream(messages, system=SYSTEM):
+            pass
+
+    body = wire.bodies[0]
+    assert body["stream"] is True
+    assert body["messages"][-1]["content"][0]["cache_control"] == MARKER
+    assert "cache_control" not in body["messages"][-1]["content"][1]
+
+
 async def test_a_streamed_call_carries_the_conversations_breakpoint_too(wire: Wire) -> None:
     wire.bodies.clear()
     with contextlib.suppress(Exception):
@@ -506,6 +683,85 @@ async def test_on_the_wire_a_request_that_asks_for_thinking_carries_both_breakpo
     assert "thinking" in body
     assert body["messages"][-1]["content"][1]["cache_control"] == MARKER
     assert len(_breakpoints(body)) == 2
+
+
+# ── who says where the stored conversation ends: the loop ───────────────────────────────────
+
+
+class _Scripted(Provider):
+    """Canned completions in order (the last repeats), and every message list it was handed."""
+
+    def __init__(self, *results: LLMResult) -> None:
+        self._results = results
+        self.handed: list[list[Message]] = []
+
+    async def acomplete(self, messages: Any, *, system: Any = None, tools: Any = None, **kw: Any):  # type: ignore[override]
+        self.handed.append(list(messages))
+        return self._results[min(len(self.handed), len(self._results)) - 1]
+
+    def model_id(self) -> str:
+        return "fake/scripted"
+
+    def count_tokens(self, messages: Any, *, system: Any = None) -> int:
+        return 0
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities(supports_tools=True, context_window=8192)
+
+
+def _scripted_loop(tmp_path: Path, *results: LLMResult) -> tuple[AgentLoop, _Scripted]:
+    provider = _Scripted(*results)
+    session = Session(cwd=str(tmp_path), model="fake/scripted")
+    loop = AgentLoop(provider, default_registry(), session, workspace_root=tmp_path)
+    return loop, provider
+
+
+def _ends(messages: list[Message]) -> list[int]:
+    return [i for i, message in enumerate(messages) if message.ends_history]
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+async def test_the_loop_marks_a_new_user_message_on_the_call_that_brings_it_and_no_other(
+    tmp_path: Path, streamed: bool
+) -> None:
+    (tmp_path / "a.txt").write_text("contents of a", encoding="utf-8")
+    read = ToolCall(id="t1", name="read_file", arguments={"path": "a.txt"})
+    loop, provider = _scripted_loop(
+        tmp_path,
+        LLMResult(text="", tool_calls=[read], usage=Usage(total_tokens=1)),
+        LLMResult(text="It says: contents of a.", tool_calls=[], usage=Usage(total_tokens=1)),
+    )
+    if streamed:
+        async for _ in loop.astream_turn("read the file"):
+            pass
+    else:
+        await loop.arun_turn("read the file")
+
+    first, second = provider.handed[:2]
+    assert _ends(first) == [len(first) - 1] and first[-1].text == "read the file"
+    assert second[-1].role == "tool" and _ends(second) == []
+    # Nothing of it is kept: not on the session's own messages and not in what is written.
+    assert _ends(loop.session.messages) == []
+    assert "ends_history" not in loop.session.model_dump_json()
+
+
+@pytest.mark.parametrize("resting", [False, True], ids=["tail", "no-tail"])
+async def test_the_loop_marks_the_message_that_stays_and_never_the_tail(
+    tmp_path: Path, resting: bool
+) -> None:
+    loop, _ = _scripted_loop(tmp_path)
+    stored = [*_second_call(), Message.assistant_text("Done."), Message.user("and the fourth?")]
+    loop.session.messages.extend(stored)
+    if not resting:
+        loop._turn_prompt_context = ["recalled for this turn"]
+
+    handed = await loop._messages_for_call("and the fourth?", 1)
+
+    assert _ends(handed) == [len(stored) - 1]
+    assert handed[len(stored) - 1].blocks == stored[-1].blocks
+    assert len(handed) == len(stored) + (0 if resting else 1)
+    assert all(sent is kept for sent, kept in zip(handed, stored[:-1], strict=False))
+    assert _ends(stored) == [], "the mark rides a copy"
 
 
 # ── the premise: where litellm puts a message's marker ──────────────────────────────────────

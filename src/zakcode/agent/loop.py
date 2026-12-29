@@ -2946,6 +2946,19 @@ def _hide_pointer_asks(messages: list[Message]) -> list[Message]:
     return messages if out is None else out
 
 
+def _mark_history_end(history: list[Message]) -> list[Message]:
+    """``history`` as a request carries it: a user message at its end says that the stored
+    conversation ends there (ADR-0486).
+
+    The per-call tail (ADR-0193) is user messages too, so a provider handed both cannot tell the
+    message that stays from the ones the next request drops. An answer or a tool result at the
+    end needs no mark: its role tells it apart. The mark rides a copy, so the session's own
+    message is as it was."""
+    if not history or history[-1].role != "user":
+        return history
+    return [*history[:-1], history[-1].model_copy(update={"ends_history": True})]
+
+
 def _drop_pointer_asks(messages: list[Message]) -> list[Message]:
     """``messages`` as a compaction reads them (ADR-0423): without the pairs a request does not
     carry (ADR-0400), the completion that only asked ``read_rule`` for rules the model holds and
@@ -5313,12 +5326,13 @@ class AgentLoop:
         to the session — so the cached system+history prefix is untouched
         (prompt-cache safe) and the conversation on disk stays clean. With no
         context hooks this is exactly ``self.session.messages``, less each completion
-        that only asked ``read_rule`` for rules the model holds (ADR-0400).
+        that only asked ``read_rule`` for rules the model holds (ADR-0400). A user message
+        that ends the history says so (ADR-0486), whether or not a tail follows it.
         """
         self._call_has_tail = False
         self._call_rails, self._call_rails_rested = [], False  # ADR-0204: said per request
         self._call_rails_silenced = []
-        history = _hide_pointer_asks(self.session.messages)
+        history = _mark_history_end(_hide_pointer_asks(self.session.messages))
         if self._refused_plan is not None and not self.session.task_network.is_complete():
             # ADR-0205: the refused plan moved on (new steps, or the board was cleared). Whatever
             # finishes next is a NEW plan even if it reads the same, and its closing line is owed

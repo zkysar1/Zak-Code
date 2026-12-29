@@ -383,8 +383,8 @@ class Settings(BaseSettings):
     # The conversation's cache breakpoint (ADR-0385). A route that is Anthropic by name caches
     # only what a request marks, and until ADR-0385 the one mark was on the system prompt's
     # stable block: every call re-sent the whole conversation at the full input price. One more
-    # mark now rides the last assistant or tool message, so a call reads what the call before
-    # it wrote. On by default, because the uncached conversation was most of the cost of a
+    # mark now rides the last message of the stored conversation, so a call reads what the call
+    # before it wrote. On by default, because the uncached conversation was most of the cost of a
     # long session; this is the way back to the request as it was, with no build to wait for.
     cache_conversation: bool = Field(
         default=True,

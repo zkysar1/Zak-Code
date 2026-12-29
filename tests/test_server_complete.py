@@ -612,7 +612,7 @@ def test_an_exchange_is_cached_in_a_session_and_not_in_a_raw_completion(
     r = client.post("/chat", json={"message": "yes or no?"})
     r = client.post("/chat", json={"message": "why?", "session_id": r.json()["session_id"]})
     assert r.status_code == 200, r.text
-    assert _cached(wire.bodies[-1]) == ["system", "assistant"]
+    assert _cached(wire.bodies[-1]) == ["system", "user"], "the new question ends it (ADR-0486)"
 
 
 @pytest.mark.parametrize(
