@@ -2093,14 +2093,15 @@ _OBSERVATION_FRAME = (
 #: (a turn opened by a slash command holds it until the turn has done work: ADR-0273). No knob.
 _OBSERVATION_INTERVAL_S = 30.0
 
-#: A frame its producer stamped ``heartbeat`` has a longer bound of its own (ADR-0488): once a turn
-#: has taken one, the next reaches it only after this much time. A heartbeat is the whole picture
-#: again. The clock sends it, it says nothing new, and each one a turn takes stays in the window and
-#: is read again on every later call. Measured on four served sessions of two hours: a picture is
-#: about 4,600 tokens, one came every 30 s, and together they were a quarter of the bill. It is held
-#: like any other frame: it stays staged, so the one a turn takes is the newest, and what its
-#: producer marked to be kept rides along. A change, a farewell, a frame that names no kind and the
-#: urgent events below wait for none of this. No knob.
+#: A frame stamped ``heartbeat`` whose producer lets it wait (``mayWait``) has a longer bound of
+#: its own (ADR-0488, ADR-0489): once a turn has taken a heartbeat, such a one reaches it only after
+#: this much time. A heartbeat is the whole picture again. The clock sends it, and each one a turn
+#: takes stays in the window and is read again on every later call. Measured on four served sessions
+#: of two hours: a picture is about 4,600 tokens, one came every 30 s, and together they were a
+#: quarter of the bill. It is held like any other frame: it stays staged, so the one a turn takes is
+#: the newest, and what its producer marked to be kept rides along. Without the word a picture may
+#: be the only news there is, so it waits for none of this, and neither does a change, a farewell, a
+#: frame that names no kind or an urgent event below. No knob.
 _HEARTBEAT_INTERVAL_S = 300.0
 
 #: Urgent events (frames stamped ``urgent``, queued apart from the readings above) are exempt from
@@ -2958,6 +2959,19 @@ def _hide_pointer_asks(messages: list[Message]) -> list[Message]:
     return messages if out is None else out
 
 
+def _mark_history_end(history: list[Message]) -> list[Message]:
+    """``history`` as a request carries it: a user message at its end says that the stored
+    conversation ends there (ADR-0487).
+
+    The per-call tail (ADR-0193) is user messages too, so a provider handed both cannot tell the
+    message that stays from the ones the next request drops. An answer or a tool result at the
+    end needs no mark: its role tells it apart. The mark rides a copy, so the session's own
+    message is as it was."""
+    if not history or history[-1].role != "user":
+        return history
+    return [*history[:-1], history[-1].model_copy(update={"ends_history": True})]
+
+
 def _drop_pointer_asks(messages: list[Message]) -> list[Message]:
     """``messages`` as a compaction reads them (ADR-0423): without the pairs a request does not
     carry (ADR-0400), the completion that only asked ``read_rule`` for rules the model holds and
@@ -3168,7 +3182,7 @@ def _provider_error_veto_delay(veto: int) -> float:
 
 
 def _provider_is_away(exc: ProviderError) -> bool:
-    """Whether ``exc`` says that the provider answers nobody for now (ADR-0489): it refused the
+    """Whether ``exc`` says that the provider answers nobody for now (ADR-0490): it refused the
     rate, could not be reached or failed on its own side, for longer than the call's retries.
 
     A timeout and an output it rejected are :class:`RateLimited` only for the retry they share.
@@ -3508,8 +3522,8 @@ class AgentLoop:
         self._observation_delivered_at: float | None = None
         # The same for the last frame stamped ``heartbeat``, whose bound is longer (ADR-0488).
         self._heartbeat_delivered_at: float | None = None
-        # The last call ended with the provider away (ADR-0489): until one is answered, the turn
-        # takes no reading. Per turn.
+        # The last call ended with the provider away (ADR-0490): until one is answered, the turn
+        # takes no picture that may wait. Per turn.
         self._provider_away = False
         # Monotonic moment urgent events last reached the conversation. NOT reset per turn: the
         # bound measures the turns a delivery starts, and those are the ones that cross turns.
@@ -4777,9 +4791,6 @@ class AgentLoop:
         # first changed one to the conversation, and a change announced at a restart no longer
         # depends on a message the summary may have dropped.
         self.session.prompt_inputs.clear()
-        if summary is not None:
-            # ADR-0488: a picture is held because the last one is in view. It no longer is.
-            self._heartbeat_delivered_at = None
         forget = getattr(self._skill_resolver, "forget_loads", None)
         if callable(forget):
             forget()
@@ -5351,12 +5362,13 @@ class AgentLoop:
         to the session — so the cached system+history prefix is untouched
         (prompt-cache safe) and the conversation on disk stays clean. With no
         context hooks this is exactly ``self.session.messages``, less each completion
-        that only asked ``read_rule`` for rules the model holds (ADR-0400).
+        that only asked ``read_rule`` for rules the model holds (ADR-0400). A user message
+        that ends the history says so (ADR-0487), whether or not a tail follows it.
         """
         self._call_has_tail = False
         self._call_rails, self._call_rails_rested = [], False  # ADR-0204: said per request
         self._call_rails_silenced = []
-        history = _hide_pointer_asks(self.session.messages)
+        history = _mark_history_end(_hide_pointer_asks(self.session.messages))
         if self._refused_plan is not None and not self.session.task_network.is_complete():
             # ADR-0205: the refused plan moved on (new steps, or the board was cleared). Whatever
             # finishes next is a NEW plan even if it reads the same, and its closing line is owed
@@ -6250,7 +6262,7 @@ class AgentLoop:
 
     def _skill_stands(self, name: str) -> bool:
         """Whether the conversation holds the whole body of ``/<name>``, character for character
-        as it reads now, in a turn's or the harness's message or in a tool result (ADR-0489).
+        as it reads now, in a turn's or the harness's message or in a tool result (ADR-0490).
 
         It reads the conversation itself, so an elision (ADR-0045), a compaction or an edited skill
         needs no reset. A paged skill (ADR-0192) never stands: no message holds all of it."""
@@ -9471,7 +9483,7 @@ class AgentLoop:
         many such stops in a row were vetoed before this one. Nobody has read the conversation
         since the call that failed, so where the skill the reason names still stands in it, nothing
         is added, the reason is returned, and the turn goes on where it stood. The fence counts an
-        outage by itself (ADR-0489). Fail-open: a crashing hook run never blocks the stop.
+        outage by itself (ADR-0490). Fail-open: a crashing hook run never blocks the stop.
         """
         observe = self.hook_manager.has_turn_end_observers()
         vetoable = (
@@ -9557,7 +9569,7 @@ class AgentLoop:
                     )
                 self._vetoes_without_skill = 0
                 self._lap_resets += 1
-        # An outage is counted by itself (ADR-0489): its laps say nothing about the model.
+        # An outage is counted by itself (ADR-0490): its laps say nothing about the model.
         unanswered = self._vetoes_without_skill if outage is None else outage
         if reentry is not None and unanswered >= _VETO_STALL_THRESHOLD:
             # The fence (ADR-0187): the hook asks for a skill re-entry AGAIN after that many
@@ -9590,7 +9602,7 @@ class AgentLoop:
             self._arm_stall_net()
             return None
         if outage is not None and reentry is not None and self._skill_stands(reentry[0]):
-            # ADR-0489: the hook asks for a skill the conversation still holds, and the call that
+            # ADR-0490: the hook asks for a skill the conversation still holds, and the call that
             # would have carried it on was read by nobody. Another copy, and the stub of the one
             # before, would only be paid for when the provider is back. So nothing of the turn
             # moves: no message, no new lap, no fresh skill state. The sentinel still learns what
@@ -9688,7 +9700,7 @@ class AgentLoop:
         if stop_reason == "completed" and replied:
             self._loop_floor = True
         if reentry is not None:
-            if outage is None:  # an outage has its own count, taken by the call site (ADR-0489)
+            if outage is None:  # an outage has its own count, taken by the call site (ADR-0490)
                 self._vetoes_without_skill += 1
             delivered = await self._deliver_veto_skill(reentry[0], reentry[1], reason)
             if delivered is not None:
@@ -10157,7 +10169,8 @@ class AgentLoop:
         for a seam: a frame it holds is never read, so it stays staged and is superseded
         latest-wins, and the first boundary past the bound (or the next turn's first) delivers
         the newest one. A HEARTBEAT, the producer's whole picture sent by the clock, waits
-        ``_HEARTBEAT_INTERVAL_S`` after the last one the turn took, in the same way (ADR-0488).
+        ``_HEARTBEAT_INTERVAL_S`` after the last one the turn took, in the same way (ADR-0488),
+        when its producer says that it may (``mayWait``, ADR-0489).
 
         Held at a command turn's start (ADR-0273): a turn opened by a slash command takes no
         perception until it has made a tool call other than plan bookkeeping. A frame staged
@@ -10165,16 +10178,14 @@ class AgentLoop:
         model can answer the frame instead and never run the command. Like the bound, the hold
         is checked before the read, so the held frame stays staged.
 
-        Held while the provider is away, in the same way (ADR-0489): a frame taken for a call that
-        nobody answers is old when it is read, and the one after it would lie beside it. The first
-        boundary after an answer takes the newest.
+        A picture that may wait is held as well while the provider is away (ADR-0490): one taken for
+        a call that nobody answers is old when it is read, and the one after it would lie beside
+        it. The first boundary after an answer takes the newest.
         """
         if not self._consume_observation_inbox or self._world_input_held():
             return False
         # A command turn's start (ADR-0273), before the read like the bound below.
         if self._turn_skill is not None and not self._turn_did_work:
-            return False
-        if self._provider_away:  # ADR-0489, before the read as well
             return False
         # Checked BEFORE the read, so a held frame is not consumed (ADR-0271).
         if (
@@ -10183,14 +10194,16 @@ class AgentLoop:
         ):
             return False
         path = observation_path(self.workspace_root)
-        # The whole picture has the longer bound (ADR-0488). Looked at, never taken, so a change
-        # that lands on it is delivered as a change and what it carries is not lost.
-        if (
+        # A whole picture that may wait has the longer bound (ADR-0488, ADR-0489), and waits for an
+        # answer while the provider is away (ADR-0490). Looked at, never taken, so a change that
+        # lands on it is delivered as a change and what it carries is not lost.
+        if self._provider_away or (
             self._heartbeat_delivered_at is not None
             and time.monotonic() - self._heartbeat_delivered_at < _HEARTBEAT_INTERVAL_S
-            and (peek_observation(path) or {}).get("kind") == KIND_HEARTBEAT
         ):
-            return False
+            staged = peek_observation(path) or {}
+            if staged.get("kind") == KIND_HEARTBEAT and staged.get("mayWait") is True:
+                return False
         # Consumption stays exactly-once — read_observation() deletes; the read and the
         # render are two steps only because a render cannot tell a reader what it dropped.
         envelope = read_observation(path)
@@ -10580,7 +10593,7 @@ class AgentLoop:
         self._say_prev_finished = self.session.task_network.progress()[0]  # ADR-0052 seam baseline
         self._observation_delivered_at = None  # mid-turn perception bound (ADR-0271): per turn
         self._heartbeat_delivered_at = None  # and the whole picture's own (ADR-0488): per turn
-        self._provider_away = False  # nobody answered the last call (ADR-0489): per turn
+        self._provider_away = False  # nobody answered the last call (ADR-0490): per turn
         self._turn_did_work = False  # command-turn perception hold (ADR-0273): per turn
         plan_first_nudges = 0  # plan-first gate withholds spent this turn (R5, bounded)
         cursor = RecipeCursor(
@@ -10713,7 +10726,7 @@ class AgentLoop:
             context_recoveries = 0  # compact-then-retry attempts on THIS call (ADR-0074)
             refused_override: tuple[Provider, str] | None = None  # dropped last (ADR-0315)
             prose_unread = self._prose_unread()  # ADR-0421
-            self._provider_away = False  # until this call goes unanswered (ADR-0489)
+            self._provider_away = False  # until this call goes unanswered (ADR-0490)
             while result is None:
                 try:
                     result = await self._call_provider(
@@ -12461,7 +12474,7 @@ class AgentLoop:
             self._say_prev_finished = self.session.task_network.progress()[0]
             self._observation_delivered_at = None  # mid-turn perception bound (ADR-0271): per turn
             self._heartbeat_delivered_at = None  # and the whole picture's own (ADR-0488): per turn
-            self._provider_away = False  # nobody answered the last call (ADR-0489): per turn
+            self._provider_away = False  # nobody answered the last call (ADR-0490): per turn
             self._turn_did_work = False  # command-turn perception hold (ADR-0273): per turn
             plan_first_nudges = 0  # plan-first gate withholds spent this turn (R5, bounded)
             cursor = RecipeCursor(
@@ -12619,7 +12632,7 @@ class AgentLoop:
 
                 provider_failure: str | None = None
                 refusal_ends_turn = False  # a quota refusal this loop ends the turn on (ADR-0393)
-                self._provider_away = False  # until this call goes unanswered (ADR-0489)
+                self._provider_away = False  # until this call goes unanswered (ADR-0490)
                 retry_attempts = 0
                 interrupt_attempts = 0  # TimedOut / ModelOutputRejected (fixed bound)
                 filter_attempts = 0  # ContentFiltered resamples (its own, smaller bound)

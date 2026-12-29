@@ -766,12 +766,12 @@ async def test_urgent_events_are_exempt_from_the_reading_bound(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_a_held_picture_holds_no_urgent_event(tmp_path: Path, streaming: bool) -> None:
-    """A whole picture waits up to five minutes for the next one (ADR-0488). What wants an answer
-    does not wait behind it, and does not bring it along."""
+    """A whole picture that may wait does so for five minutes (ADR-0488). What wants an answer does
+    not wait behind it, and does not bring it along."""
     both = LLMResult(text="", tool_calls=[*_stage_call(2).tool_calls, *_urgent_call(1).tool_calls])
     provider = _Recording([_stage_call(1), both, _DONE])
     pictures = [{"nearby": ["picture-one"]}, {"nearby": ["picture-two"]}]
-    stage = _StageEach(tmp_path, pictures, KIND_HEARTBEAT, KIND_HEARTBEAT)
+    stage = _StageEach(tmp_path, pictures, KIND_HEARTBEAT, KIND_HEARTBEAT, may_wait=True)
     loop, session = _loop(provider, tmp_path, tools=[stage, _StageUrgent(tmp_path, [[_event(1)]])])
 
     await _run(loop, "begin", streaming=streaming)

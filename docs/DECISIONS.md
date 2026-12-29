@@ -16760,8 +16760,8 @@ bookkeeping.
 report forward, as it carries its change list.
 
 **Amended by ADR-0488 (2026-12-29):** after a frame stamped `heartbeat`, the next one of that kind waits five
-minutes instead of the 30 s of point 1. What point 3 says of a long turn's view of the world holds for what
-moved; the whole picture can be five minutes and one call old.
+minutes instead of the 30 s of point 1, if its producer says that it may (ADR-0489). What point 3 says of a long
+turn's view of the world then holds for what moved; the whole picture can be five minutes and one call old.
 
 ## ADR-0272: an MCP config file that cannot be read is reported under /mcp, and the session starts without it
 
@@ -25068,6 +25068,11 @@ refused the conversation's marker (2 tests), and a by-name route that had also o
 The repository's checks are green with the change: `ruff check` and `ruff format --check` clean, `mypy` clean over
 171 source files, and 7,421 tests passed with 33 skipped.
 
+**Amended by ADR-0487 (2026-12-29):** the loop says which user message ends the stored conversation, and that message
+takes the breakpoint on the call that brings it. Points 2 and 3 no longer hold for a main call: a new user message does
+not wait one call, and a conversation's first call takes the second breakpoint, too. The flag on a message that the
+declined choices name is what was built. It changed no provider interface and no test double.
+
 ## ADR-0386: a compaction carries the rule texts the session read, right after the summary
 
 **Context.** Under `lean_rules` the prompt carries a rules index and `read_rule` fetches a body; a
@@ -31265,6 +31270,98 @@ The proof. `tests/test_protected_paths.py` takes the two paths from the modules 
 a command typed at a terminal had no test as a round of their own; `tests/test_stuck_counts_by_lap.py` now has one for
 each, on both turn paths.
 
+## ADR-0487: the loop says where the stored conversation ends, so a new user message is cached on the call that brings it
+
+Status: accepted. 2026-12-29. Amends ADR-0385: its points 2 and 3 for a main call, and one of its declined choices.
+
+Context. An Anthropic model caches only what a request marks. ADR-0385 marks the conversation on the last answer or tool
+result and never on a user message, because the loop's per-call tail (ADR-0193) is user messages, too. The next request
+drops the tail, and the provider cannot tell it from a message that stays. The price was named there: a new user message
+goes out uncached on the call that brings it, and the call after it writes it to the cache. It is paid for twice, at 1
+and at 1.25 times the input price. ADR-0385 took that, because a turn brings one user message and then many calls.
+
+A served session is another case. The world reports to it between two calls, and every report is a user message of its
+own, often of thousands of tokens. Read on 2026-12-29 from the usage rows of one deployment: every served session on
+`claude-sonnet-5-5` that was written to since 2026-12-22, 70 workspaces, 13,788 main calls, $347.61 by the rows' own
+`cost_usd`.
+- 4,380 calls (32%) sent text at the plain input price that was not the tail. On 4,148 of them the next call read back
+  all that this one had read and written, so the cache was still there. On 216 it did not, and 16 had no next call.
+- A message marked on the call that brings it saves $1.90 per million tokens when the next call comes in time (written
+  once and read, where it was sent plain and then written), and costs $0.50 more when none does. Over all the calls that
+  is $30.99 less, 8.9% of the cost. In the 60 workspaces that spent more than a dollar the median is 7.9%, the highest
+  19.4%, and one would have paid 0.7% more.
+- The tail itself is small there: 108 tokens in the median session.
+
+These are estimates from rows, not a measurement of the change. The rows carry no time, so "in time" is what the next
+row shows, and what counts as the tail is each session's median plain input on the calls that brought nothing. They were
+written before ADR-0488: with fewer heartbeats a session brings fewer such messages, so the two savings do not add up.
+
+Decision.
+1. A message can say that the stored conversation ends on it (`Message.ends_history`). What follows it in a request is
+   said for that one call. The loop says so in `_messages_for_call`, on the last message of the history and only when
+   that is a user message. An answer and a tool result need no word: their role tells them apart, as before.
+2. It is said on a copy. The session's own message is as it was, and the field is never written to disk.
+3. The provider reads it from the end of the list, no further than the last answer or tool result. The message takes the
+   conversation's breakpoint, and the tail stays behind it. A request still uses two of the four breakpoints at most.
+4. A conversation's first call therefore takes the second breakpoint, on its first message. A message with no text is
+   passed over as before.
+5. Nobody else says it. A side call and a raw completion (ADR-0483) are sent as they were. So is every request on a route
+   that takes no breakpoint for the conversation (ADR-0385, point 6) or with `cache_conversation` off, byte for byte.
+
+Why now, when ADR-0385 declined it. It expected such a flag to change the loop, the interface, every provider and every
+test double. It is one line in the loop, one field and one provider. The interface is as it was, and a provider that does
+not know the field ignores it. And what it saves was not known then.
+
+What it costs. The last call before the cache runs out writes its message at 1.25 times the input price for nobody. A
+conversation of one call does the same with its only message: a question of 500 tokens costs $0.00025 more on Sonnet 5.5.
+So does a turn that a `/skill` opens and one call answers: the skill's body is elided when the turn ends (ADR-0045), and
+the next call cannot read what was written with it. That is a cent for a body of 20,000 tokens. And a server behind an
+API base that takes the first marker and refuses the second (ADR-0385, point 6) now fails at a conversation's first call
+and not at its second. None has been seen, and the switch is the same. One shape loses a read the old place had: a
+breakpoint looks back over 20 blocks at most, itself included (a run of tool calls or of results counts as one), so a
+call that brings 19 or more user messages behind an answer of one block, 18 behind thinking and text, does not find what
+was written before them and writes the conversation again, once. The old place, on that answer, found it. No such call
+has been seen, and nothing is done about it.
+
+What it does not touch. A message that one request marks goes out unmarked on the next. The API drops a thinking block
+when what stood before it has changed (ADR-0485), and a cache mark does not count as a change
+(`docs/en/build-with-claude/preserved-thinking/prefix-checks`, "What doesn't count", read 2026-12-29). But for the mark
+the message is the same on the wire. The mark of ADR-0385 has moved from call to call in the same way since it was made.
+
+What was considered and not done.
+- Marking the tail instead of the end. A line of the tail that somebody forgets to mark would be written on every call
+  and never read. An end that is not marked costs what it costs today.
+- Reading it from `written_by` (ADR-0432), which every stored user message carries and no line of the tail does. That
+  field says who wrote a message. A tail line that names its writer one day would break the cache without a sound.
+- A count handed over with the call. Every provider and every wrapper around one would have to pass it on.
+
+Tried on the real API on 2026-12-29, with this repository's own loop and provider: Claude Sonnet 5.5, four turns a side,
+each turn one report of about 4,600 tokens, and a line of context for that one call behind it.
+
+| call | with the change: plain, written, read | without it: plain, written, read |
+|---|---|---|
+| 2 | 162, 4,638, 21,531 | 4,781, 8,339, 13,156 |
+| 3 | 162, 4,622, 26,169 | 4,766, 4,623, 21,495 |
+| 4 | 162, 4,618, 30,791 | 4,788, 4,608, 26,118 |
+
+With it every report was written on its own call, and the next call read back all that the one before had read and
+written. The plain input that is left is the tail. The three calls cost $0.0436 and $0.0788. This is the case that gains
+most, because every call brings a report. A served session's calls are mostly tool calls, hence the estimate above.
+
+The proof. `tests/test_prompt_cache_history.py`. Where the breakpoint sits: on a message that ends the history, with no
+line of tail behind it and with up to four; on a conversation's first message; not on one that nobody marked, not on a
+blank one, not on a mark that stands before the last answer. The requests that must not change, compared byte for byte.
+On the wire: the marker on the message's own text block and none on the tail, and what one call marks as a prefix of the
+next. A call that is sent again, from another account or without a refused field, marks the same message. The loop: it
+marks the message on the call that brings it and on no other, never the tail, never the stored message, and nothing of
+it is written to disk. A call that leaves its tail out, a sub-agent's report and the line that stands for a hidden ask
+(ADR-0400) are marked too. 23 faults planted one at a time each turned a test red, and the code without a fault stays
+green. Four of them were found by the reader of this change, and no test had noticed them.
+`tests/test_server_complete.py` held the old rule in one line, and now holds this one.
+
+Not verified: what it saves in a served session over days. Its usage rows show it: the plain input of a call should stay
+near the size of the tail, on a call that brings a report, too.
+
 ## ADR-0488: a heartbeat reaches a running turn at most every five minutes
 
 2026-12-29. Status: accepted. Amends ADR-0271 for one kind of frame.
@@ -31327,3 +31424,55 @@ time each turned a test red, and the code without a fault stays green.
 
 Not verified: what a model does with fewer pictures. The saving is reckoned from the recorded sessions, at the price of
 each picture's first writing and of every later reading. No session has run with the longer bound yet.
+
+**Amended by ADR-0489 (2026-12-29):** the five minutes hold only for a heartbeat whose producer says that it may wait.
+Two sentences above were true of the sessions that were measured and are not true of every producer: that a heartbeat
+says nothing new, and that what somebody says arrives by itself and at once.
+
+## ADR-0489: a heartbeat waits five minutes only when its producer says that it may
+
+2026-12-29. Status: accepted. Amends ADR-0488 on the day it was accepted.
+
+Context. ADR-0488 lets a running turn take a frame stamped `heartbeat` at most every five minutes, because such a frame
+says nothing new. That was true of the four sessions it was measured on. Their producer tells them what happens in two
+more ways: it pushes urgent events (ADR-0384), and it writes the rest into a log that the model can read. The same
+producer has another kind of session, to which it sends whole pictures and nothing else. There the picture is all the
+news there is. A line that somebody says near the body stands in its pictures for two minutes and is marked nowhere, so a
+turn that takes a picture every five minutes never reads most of them. On the wire the two kinds look alike.
+
+Decision.
+1. A producer can say on a frame that it may wait: `mayWait: true` in the body of `POST /observe`, beside `kind` and
+   `keepUntilRead`. It means that nothing in the frame is lost, and nothing in it waits for an answer, when it is read
+   some minutes late. Only the producer knows what else it tells a session, so the word is the producer's. It says it
+   picture by picture, because a single picture can carry a part that is told nowhere else, such as the board of a game.
+2. The five minutes of ADR-0488 hold for a `heartbeat` with that word and for no other frame. A heartbeat without it
+   comes after the 30 s of ADR-0271, as it did before ADR-0488. On a change, a farewell and a frame that names no kind the
+   word has no effect.
+3. Silence is a no. A producer that does not know the field loses nothing and saves nothing, and a runtime that does not
+   know it drops it. So neither side has to be updated first.
+4. A no holds until it is read. When a frame lands on an unread one, the staged frame may wait only when both may. What
+   the unread one could not let wait may ride along in it (`earlierUnread`), and a producer that decides picture by
+   picture would otherwise take its own no back with the next one.
+
+What it costs. The saving that ADR-0488 reckoned begins when a producer sends the word, and only in the sessions it
+sends it to. In every other session the pictures come as often as they did before.
+
+What was considered and not done.
+- Taking at 30 s every picture with a part that its producer marked to be kept. A heard line is not marked, so it would
+  still be missed. The four sessions of ADR-0488, which need none of this, would take 41 of their 85 pictures instead of
+  26, and save 13 percent instead of 17.
+- Taking at 30 s every picture with a new heard line as well: 52 pictures and 9 percent, and the runtime would have to
+  know the name of a slice.
+- One bound for all that is shorter than those two minutes. The number of one producer would then set it for everybody.
+- Marking heard lines `keepUntilRead` at the producer. None would be lost, but one could be five minutes old when it is
+  read, and somebody who has spoken does not wait that long.
+- A kind of its own for a picture that may wait. `kind` decides who is woken and what a later frame must not hide.
+
+The proof. Two new cases in `tests/test_loop_observation.py`, each on both loop bodies: a picture without the word comes
+30 s after the last one, and a line that stands in one picture and no longer in the next, both posted to the real route,
+is read by the running turn. The cases of ADR-0488 now say the word, the change, the farewell and the frame without a
+kind too, and those still do not wait. Two new cases in `tests/test_server_observe.py`: silence and a no are staged as a
+no, and two frames may wait as one only when both may, until they are read. All of them fail on the code before this
+change. Twenty-seven faults planted one at a time each turned a test red, and the code without a fault stays green.
+
+Not verified: a session whose producer sends the word. None does yet.
