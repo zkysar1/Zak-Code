@@ -686,29 +686,65 @@ def _is_anthropic_adaptive_thinking_model(model: str) -> bool:
     return match is not None and int(match.group(1)) >= 5
 
 
+_CLAUDE_VERSION = re.compile(r"^claude-([a-z]+)-(\d+)(?:[.-](\d{1,2})(?!\d))?")
+#: The first version of each Claude family that writes progress updates (Anthropic's page
+#: ``docs/en/build-with-claude/thinking/progress-updates/reference``, read 2026-12-28).
+_FIRST_WITH_UPDATES = {"fable": (5, 0), "mythos": (5, 1), "opus": (5, 5), "sonnet": (5, 5)}
+
+
+def _writes_progress_updates(model: str) -> bool:
+    """Whether ``model`` writes its words beside a tool call as a thinking block (ADR-0485).
+
+    Anthropic calls such a block a progress update. Claude Opus and Sonnet write one for a note
+    longer than a sentence or two and keep a shorter remark as text. Any other model, every
+    Claude Haiku included, writes all such words as text. A self-hosted server behind an
+    api_base is exempted at the call site, as for the rule above.
+    """
+    match = _CLAUDE_VERSION.match(model.split("/")[-1].lower())
+    first = _FIRST_WITH_UPDATES.get(match.group(1)) if match else None
+    return bool(match and first and (int(match.group(2)), int(match.group(3) or 0)) >= first)
+
+
+#: What the API writes in place of the work that a cut response left unfinished. It comes as a
+#: progress update and is no word of the model's.
+_CUT_RESPONSE = "This part of the response was interrupted before it finished."
+
+
+def _note_in(update: str) -> str:
+    """What the progress update ``update`` tells the reader; "" when it tells nothing."""
+    note = update.strip()
+    return "" if note == _CUT_RESPONSE else note
+
+
 #: The beta that lets a request set ``thinking.block_binding`` (preserved thinking): without
 #: it the field is a 400, "block_binding: Extra inputs are not permitted".
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+#: The beta that lets a request ask for ``thinking.display: "updates"`` (ADR-0485): without it
+#: that value is a 400.
+_PROGRESS_UPDATES_BETA = "thinking-display-updates-2026-08-18"
 # litellm drops, without a word, an ``anthropic-beta`` value its allowlist does not name, and a
 # process that cannot fetch the remote allowlist reads the copy bundled in the installed release,
 # which predates this beta. The request would then carry ``thinking.block_binding`` and not the
 # beta that permits it, and Anthropic would answer 400 "thinking.adaptive.block_binding: Extra
 # inputs are not permitted" -- measured on a served deployment whose fetch of the list was
 # answered 403, where every session failed over to its fallback model on its first call
-# (ADR-0341). Name the beta in whatever list litellm loads, here and on a reload. A litellm
-# release with no such module has no list to name it in, and the import is skipped.
+# (ADR-0341). Name both betas in whatever list litellm loads, here and on a reload. A litellm
+# release with no such module has no list to name them in, and the import is skipped.
 try:
     from litellm import anthropic_beta_headers_manager
 except ImportError:
     pass
 else:
     if not allow_provider_betas(
-        anthropic_beta_headers_manager, "anthropic", [_THINKING_BINDING_BETA]
+        anthropic_beta_headers_manager,
+        "anthropic",
+        [_THINKING_BINDING_BETA, _PROGRESS_UPDATES_BETA],
     ):
         logger.warning(
-            "could not name %s in litellm's anthropic beta list: a process that cannot fetch "
-            "the list will drop it, and Claude 5 requests will be refused (ADR-0341)",
+            "could not name %s and %s in litellm's anthropic beta list: a process that cannot "
+            "fetch the list will drop them, and Claude 5 requests will be refused (ADR-0341)",
             _THINKING_BINDING_BETA,
+            _PROGRESS_UPDATES_BETA,
         )
 
 
@@ -1484,8 +1520,18 @@ class LiteLLMProvider(Provider):
     # ------------------------------------------------------------------
     # Translation: zakcode Message -> OpenAI-shaped dicts
     # ------------------------------------------------------------------
+    @property
+    def _asks_for_updates(self) -> bool:
+        """Whether this provider's requests ask for progress updates (ADR-0485), so that a
+        thinking block with text is words to the reader and no reasoning."""
+        return _writes_progress_updates(self.model) and not (
+            self.api_base is not None and _model_uses_generic_endpoint(self.model)
+        )
+
     @staticmethod
-    def _translate_messages(messages: list[Message], system: str | None) -> list[dict[str, Any]]:
+    def _translate_messages(
+        messages: list[Message], system: str | None, *, updates: bool = False
+    ) -> list[dict[str, Any]]:
         wire: list[dict[str, Any]] = []
         if system:
             wire.append({"role": "system", "content": system})
@@ -1519,9 +1565,19 @@ class LiteLLMProvider(Provider):
             text_parts: list[str] = []
             tool_calls: list[dict[str, Any]] = []
             thinking_blocks: list[dict[str, Any]] = []
+            # A progress update is stored twice, as its signed block and as the text its reader
+            # was shown (ADR-0485). ``updates``: this model wrote it as the block and gets the
+            # block alone. A text it did not write would change the conversation that every
+            # later block is bound to. Any other model gets the text.
+            replayed = {
+                block.text.strip()
+                for block in msg.blocks
+                if updates and isinstance(block, ThinkingBlock) and block.signature
+            }
             for block in msg.blocks:
                 if isinstance(block, TextBlock):
-                    text_parts.append(block.text)
+                    if block.text.strip() not in replayed:
+                        text_parts.append(block.text)
                 elif isinstance(block, ThinkingBlock):
                     # Anthropic adaptive-thinking models take their thinking blocks
                     # back, unmodified, so the next turn keeps the model's reasoning.
@@ -1850,7 +1906,9 @@ class LiteLLMProvider(Provider):
             return None
 
     @classmethod
-    def _normalize(cls, response: Any, *, carried_breakpoint: bool = False) -> LLMResult:
+    def _normalize(
+        cls, response: Any, *, carried_breakpoint: bool = False, updates: bool = False
+    ) -> LLMResult:
         choices = _get(response, "choices")
         message = None
         finish_reason: str | None = None
@@ -1886,6 +1944,12 @@ class LiteLLMProvider(Provider):
                         raw_thinking_blocks.append(block)
                     elif hasattr(block, "__getitem__"):
                         raw_thinking_blocks.append(dict(block))
+            if updates:  # every thinking block with text is words to the reader (ADR-0485)
+                thinking = ""
+                raw_thinking_blocks = [
+                    {**block, "note": _note_in(block.get("thinking") or "")}
+                    for block in raw_thinking_blocks
+                ]
             tool_calls = cls._parse_tool_calls(_get(message, "tool_calls"))
 
         served = _get(response, "model")
@@ -2619,16 +2683,21 @@ class LiteLLMProvider(Provider):
             # the reasoning text; the default is a signature-only block with no text, so the
             # thinking deltas would carry nothing to show. litellm keeps an explicit
             # ``thinking`` beside ``reasoning_effort`` and still maps the effort to
-            # ``output_config`` (measured, same day; ADR-0321).
+            # ``output_config`` (measured, same day; ADR-0321). A model that writes its words
+            # beside a tool call as thinking blocks is asked for ``updates`` instead, under a
+            # beta of its own: with ``summarized`` nothing tells those words from reasoning, and
+            # the reader never got them (ADR-0485).
+            updates = self._asks_for_updates
             call_kwargs["thinking"] = {
                 "type": "adaptive",
-                "display": "summarized",
+                "display": "updates" if updates else "summarized",
                 "block_binding": {"prefix_mismatch_behavior": "drop_block"},
             }
             headers = dict(call_kwargs.get("extra_headers") or {})
             betas = [b.strip() for b in headers.get("anthropic-beta", "").split(",") if b.strip()]
-            if _THINKING_BINDING_BETA not in betas:
-                betas.append(_THINKING_BINDING_BETA)
+            for beta in (_THINKING_BINDING_BETA, *((_PROGRESS_UPDATES_BETA,) if updates else ())):
+                if beta not in betas:
+                    betas.append(beta)
             headers["anthropic-beta"] = ",".join(betas)
             call_kwargs["extra_headers"] = headers
         # Function tools with the model's DEFAULT depth is a 400 on the gpt-5.6 tier's
@@ -2860,7 +2929,9 @@ class LiteLLMProvider(Provider):
         prompt_cache_key: str | None = None,
         **kw: Any,
     ) -> LLMResult:
-        wire_messages = self._translate_messages(_pair_tool_calls(messages), system)
+        wire_messages = self._translate_messages(
+            _pair_tool_calls(messages), system, updates=self._asks_for_updates
+        )
         call_kwargs = self._build_kwargs(
             wire_messages,
             tools,
@@ -2928,7 +2999,9 @@ class LiteLLMProvider(Provider):
                 used = self._built_member
 
         result = self._normalize(
-            response, carried_breakpoint=_carries_cache_breakpoint(call_kwargs)
+            response,
+            carried_breakpoint=_carries_cache_breakpoint(call_kwargs),
+            updates=self._asks_for_updates,
         )
         result.clamped_output_cap = clamped  # ADR-0310: what the request that answered carried
         # The spend gate: the answered call counts against this Mind's cap, before the filter check
@@ -3267,8 +3340,14 @@ class LiteLLMProvider(Provider):
         is always emitted last, even on an empty stream. Any litellm exception —
         whether raised by the setup call or during async iteration — is mapped
         through the error taxonomy; a raw vendor exception never escapes.
+
+        Where the request asks for progress updates (ADR-0485), a thinking block is ONE event,
+        sent when the block ends, with what it tells the reader in ``note``.
         """
-        wire_messages = self._translate_messages(_pair_tool_calls(messages), system)
+        updates = self._asks_for_updates
+        wire_messages = self._translate_messages(
+            _pair_tool_calls(messages), system, updates=updates
+        )
         # The first chunk waits out the prefill, so its bound is sized to the prompt
         # (ADR-0248). The rough count is the same one the rate was learned against.
         prompt_estimate = max(self._rough_token_estimate(wire_messages), 1)
@@ -3300,6 +3379,7 @@ class LiteLLMProvider(Provider):
         streamed_usage: Usage | None = None  # summed as the loop sums it, for a filtered end
         completed = False  # the chunk loop ran to its end, so the booking after it runs
         repairs = 0  # re-issues this call has spent, at most _MAX_REQUEST_REPAIRS (ADR-0303)
+        update = ""  # the thinking block being read, where such a block is a progress update
         chunk_stream: AsyncGenerator[Any, None] | None = None  # the response being read
         await self._pace()
         try:
@@ -3342,6 +3422,15 @@ class LiteLLMProvider(Provider):
                         if fr is not None:
                             finish_reason = fr
                         for event in events:
+                            if updates and isinstance(event, StreamThinkingDelta):
+                                update += event.text
+                                if event.signature is None:
+                                    continue  # the block goes on
+                                event = event.model_copy(
+                                    update={"text": update, "note": _note_in(update)}
+                                )
+                                update = ""
+                                delivered = delivered or bool(event.note)
                             if isinstance(event, StreamTextDelta | StreamToolCallDelta):
                                 delivered = True
                             elif isinstance(event, StreamUsage):
@@ -3351,6 +3440,8 @@ class LiteLLMProvider(Provider):
                                     else streamed_usage + event.usage
                                 )
                             yield event
+                    if update:  # cut before its signature: the words still reach the reader
+                        yield StreamThinkingDelta(text=update, note=_note_in(update))
                     completed = True
                     break
                 except ProviderError:
@@ -3429,7 +3520,9 @@ class LiteLLMProvider(Provider):
         yield StreamDone(finish_reason=finish_reason, clamped_output_cap=clamped)
 
     def count_tokens(self, messages: list[Message], *, system: str | None = None) -> int:
-        return self._wire_token_count(self._translate_messages(messages, system))
+        return self._wire_token_count(
+            self._translate_messages(messages, system, updates=self._asks_for_updates)
+        )
 
     def _wire_token_count(
         self, wire_messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None

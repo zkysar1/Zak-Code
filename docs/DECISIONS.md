@@ -31123,3 +31123,57 @@ taken out 9 of these tests turn red. 13 faults planted one at a time each turned
 fault stays green.
 
 Not verified: what a lower level saves, and the cache rows of a real bill.
+
+## ADR-0485: words beside a tool call reach the reader on Claude 5.5 and newer
+
+Status: accepted. 2026-12-29. Amends ADR-0321, which asked every Claude 5 model for summarized thinking.
+
+Context. A model often writes to its reader and calls a tool in the same reply. This runtime shows and keeps such words
+as text. Claude Opus and Sonnet from 5.5 on, Fable from 5 on and Mythos from 5.1 on send them as something else, a
+"progress update": a thinking block of its own, right before the call it introduces, with a signature of its own
+(`docs/en/build-with-claude/thinking/progress-updates/reference`, read 28 December 2026). Opus and Sonnet do it for a note
+longer than a sentence or two and keep a shorter remark as text. Under `display: "summarized"` nothing tells such a block
+from reasoning, so this runtime took it for reasoning. A person who wrote in the middle of a turn was answered beside the
+next call and read nothing. In stored sessions of a served deployment one message was answered twice that way, and
+neither answer was ever shown.
+
+Decision.
+1. A request to one of these models asks for `display: "updates"`, with the beta `thinking-display-updates-2026-08-18` that
+   permits it, joined to the binding beta and named in litellm's allowlist beside it (ADR-0341). Reasoning then comes
+   without text, and each thinking block with text is an update. Other Claude 5 models, Haiku among them, write such
+   words as text and are asked as before. So is a self-hosted server behind an `api_base`.
+2. The provider marks what an update tells the reader: `note` on the block, and on the stream one `StreamThinkingDelta` for
+   the whole block, sent when its signature comes. The line that the API puts in place of cut work is an update, too, and
+   gets no note.
+3. The loop shows a note as text, with a blank line around it, and stores it as a text block after the reply's own text.
+   So a page, a transcript, a hook and a model of another provider read it like any other words. A note counts as output:
+   the reply is not taken for an empty one, and a stream that breaks after it keeps it.
+4. A note stays out of the reply's text that the gates judge. It says what the call beside it does and closes nothing.
+5. The model that wrote an update gets its signed block back unchanged and not the text as well, which it never wrote.
+   The two are matched by their words, so the stored message needs no new field.
+
+What a reader of these models no longer gets: the summary of the reasoning. The API offers the one or the other.
+
+What stays as it was.
+- An update's text is a summary of what the model wrote, normally a sentence or two. A caller that needs exact words
+  must have them in a message without a tool call, or in the input of a tool.
+- litellm puts all thinking blocks of a reply first, then the text, then the calls. A reply with several calls goes back
+  in that order, as before.
+
+What was considered and not done.
+- Telling an update from reasoning by what stands in its signature. It works today and is documented nowhere.
+- Asking the model to answer in a message of its own. That is the caller's choice. It costs a model call, and a reader
+  would still lose every other note.
+- A field on the stored message for "this text is a note". It would be a new shape for each reader of sessions, and the
+  words tell the same.
+
+The proof. `tests/test_progress_updates.py` runs the real provider and the real loop over canned litellm answers, streamed and
+whole, with Claude Haiku as the control. `tests/test_beta_headers.py` reads both betas at litellm's HTTP client.
+30 faults planted one at a time each turned a test red, and the code without a fault stays green.
+
+Tried on 29 December 2026 with the real API, through this runtime's provider and loop: Claude Opus 5.5 and 5.6 and
+Sonnet 5.5 and 5.6, in turns with two tool calls, streamed for all but Sonnet 5.6, and Sonnet 5.5 also whole and in
+Chinese. Each showed the words beside its calls, what a client was sent is what the session kept, and the next request
+with the update in it was accepted.
+
+Not verified: Fable and Mythos, and a served deployment.
