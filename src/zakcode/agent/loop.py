@@ -3749,7 +3749,10 @@ class AgentLoop:
         # has been delivered AGAIN, by either door: the harness at a refused stop
         # (:meth:`_deliver_veto_skill`), or the BODY answering the model's own Skill call for
         # it (:meth:`_seed_loaded_skill_skeletons`; a pointer is no delivery, another skill's
-        # body is no lap). A served perpetual loop is ONE turn for the whole run, and the
+        # body is no lap). Or something from outside that wants an answer reached the turn
+        # (ADR-0484): a person's message, a viewer's suggestion, an urgent event. A reading of
+        # the world is none: readings come by the clock, whatever the model does.
+        # A served perpetual loop is ONE turn for the whole run, and the
         # stuck tracker starts its identical-outcome counts over when this moves, so a healthy
         # loop's once-a-lap housekeeping never climbs the ladder. It is told, like the epoch;
         # the bound on it (a lap with nothing new does not count) is the tracker's. Never
@@ -10014,6 +10017,7 @@ class AgentLoop:
         self._turn_checks.note_message_taken()
         self._loop_floor = False  # a person has spoken (ADR-0421)
         self._turn_stood_down = False  # and is owed an answer (ADR-0464)
+        self._loop_laps += 1  # answering is a new round (ADR-0484)
         if text.startswith("/") and self._compose_skill is not None:
             return await self._deliver_midturn_skill(text, source=source)
         self.session.add_message(
@@ -10056,6 +10060,7 @@ class AgentLoop:
             return None
         self._loop_floor = False  # a person has spoken (ADR-0421)
         self._turn_stood_down = False  # and is owed an answer (ADR-0464)
+        self._loop_laps += 1  # answering is a new round (ADR-0484)
         self.session.add_message(
             Message.user(_MIDTURN_NUDGE_FRAME.format(text=text), written_by="said")
         )
@@ -10165,6 +10170,7 @@ class AgentLoop:
             )
         )
         self._urgent_delivered_at = time.monotonic()
+        self._loop_laps += 1  # answering is a new round (ADR-0484)
         self._persist()
         self._note("intervention", f"urgent perception {eid} delivered mid-turn", kind="urgent")
         logger.info(
