@@ -1,4 +1,9 @@
-"""Tests for the loop's read-only batch parallelism and shared-budget refunds."""
+"""Tests for the loop's read-only batch parallelism and shared-budget refunds.
+
+The tool calls of one reply run at the same time only when every one of them is read-only. An
+iteration that did no work (an empty reply, a batch that was refused) goes back to the shared
+budget.
+"""
 
 from __future__ import annotations
 

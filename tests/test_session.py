@@ -1,4 +1,8 @@
-"""Tests for session state and on-disk persistence."""
+"""Tests for session state and on-disk persistence (``Session``, ``SessionStore``).
+
+A session adds up the usage of its calls; the store writes one JSON file per session, leaves no
+temporary file behind, and reads back an equal session.
+"""
 
 from __future__ import annotations
 

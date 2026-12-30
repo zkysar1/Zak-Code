@@ -1,10 +1,9 @@
-"""Tri-provider metadata: registry entries, key detection, response shapes, cost.
+"""Provider metadata: registry entries, key detection, response shapes, cost.
 
-Audit P0-1 (a-e). Test names match the audit's acceptance list verbatim
-(`test_anthropic_registry`, `test_groq_registry`, `test_provider_key_status`,
-`test_anthropic_cost`). Response-shape tests feed litellm-SHAPED plain dicts through
-the normalizers — `_get` reads dicts and attribute objects alike — so no network or
-key is ever needed.
+Audit P0-1 (a-e). The registry and key tests cover the live providers, Anthropic and
+OpenAI; the response-shape and cost tests also cover replies in Groq's shape.
+Response-shape tests feed litellm-SHAPED plain dicts through the normalizers — `_get`
+reads dicts and attribute objects alike — so no network or key is ever needed.
 """
 
 from __future__ import annotations

@@ -14,8 +14,9 @@ Each test runs a turn that ends only when something cancels it. A cap that does 
 leaves the request open until the test's own patience lapses, and that fails the test.
 
 A run configured with a digest ends in one more turn, on the current session. A chat turn the cap
-stopped on that session lets go of it after the digest turn has taken it, and the last test pins
-that the session stays the digest turn's.
+stopped on that session can let go of it after the digest turn has taken it, if it takes longer to
+stop than the digest waits (ADR-0465), and the last test pins that the session stays the digest
+turn's.
 """
 
 from __future__ import annotations
@@ -196,12 +197,13 @@ def test_a_chat_turn_the_cap_stopped_leaves_the_digest_turns_session_held(
 ) -> None:
     """The session stays the digest turn's after the chat turn the cap stopped on it lets go.
 
-    The digest turn runs on the current session at once, while the stopped chat turn is still
-    unwinding. A chat turn that let go of the session unconditionally took the digest turn's
+    Here the digest does not wait for it, as if the stopped chat turn took longer than that to
+    unwind. A chat turn that let go of the session unconditionally took the digest turn's
     reservation with it: a chat named on the session was then accepted, and ``POST /interrupt``
     found no turn to stop.
     """
     _set_periods(monkeypatch, NEVER, 0.05)  # so the loop alone ends the run
+    monkeypatch.setattr("zakcode.server.app._STOPPED_TURN_SECONDS", 0.0)
     turn_cap, digest_reserve = 0.3, 5.7  # turns end 0.3s in, and the digest turn has the rest
     log: list[str] = []
     store = SessionStore(base_dir=tmp_path / "sessions")

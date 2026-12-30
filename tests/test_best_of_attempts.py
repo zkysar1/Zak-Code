@@ -9,6 +9,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from tests.test_plan_review_operator_command import _Scripted
+from zakcode import Agent
 from zakcode.agent.best_of_attempts import (
     _unchanged_since_snapshot,
     apply_diff,
@@ -16,6 +20,8 @@ from zakcode.agent.best_of_attempts import (
     copy_source,
     run_best_of_attempts,
 )
+from zakcode.agent.loop import TurnResult
+from zakcode.config import load_settings
 
 
 def test_copy_source_skips_vcs_deps_caches(tmp_path: Path) -> None:
@@ -100,3 +106,27 @@ async def test_retry_is_noop_when_not_configured() -> None:
     assert await run_best_of_attempts(off, "task", "ORIGINAL") == "ORIGINAL"
     no_verifier = _Agent(best_of_attempts=3, verify_command=None)
     assert await run_best_of_attempts(no_verifier, "task", "ORIGINAL") == "ORIGINAL"
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_no_attempt_starts_after_an_operators_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped: bool
+) -> None:
+    """A turn whose finished stop left work open is no stalled turn to try again (ADR-0464)."""
+    tried: list[str] = []
+
+    async def attempts(agent: Any, user_text: str, original: Any) -> Any:
+        tried.append(user_text)
+        return original
+
+    async def turn(user_text: str, **_: Any) -> TurnResult:
+        agent.loop._turn_stood_down = stopped
+        return TurnResult(stop_reason="verification_failed")
+
+    settings = load_settings(workspace_root=tmp_path, best_of_attempts=2, verify_command="exit 1")
+    agent = Agent(settings=settings, provider=_Scripted([]))
+    monkeypatch.setattr("zakcode.agent.best_of_attempts.run_best_of_attempts", attempts)
+    monkeypatch.setattr(agent.loop, "arun_turn", turn)
+
+    assert (await agent.arun_turn("fix it")).stop_reason == "verification_failed"
+    assert tried == ([] if stopped else ["fix it"])

@@ -1,4 +1,9 @@
-"""Tests for the deny-first permission model (pure decisions + stateful authorize)."""
+"""Tests for the deny-first permission model (pure decisions + stateful authorize).
+
+``PermissionPolicy.decide`` judges one call from the mode, the tool's tier, the arguments and the
+configured lists. ``authorize`` adds the question to the user and remembers the answers for the
+session; a remembered answer never covers a dangerous command.
+"""
 
 from __future__ import annotations
 

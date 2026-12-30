@@ -1,4 +1,8 @@
-"""Tests for the secret-redaction guard (zakcode.secrets)."""
+"""Tests for the secret-redaction guard (zakcode.secrets).
+
+What must be masked: keys of known shapes, credentials in URLs, values assigned to a secret's name,
+PEM blocks. What must be left alone: ordinary prose, plain URLs and code.
+"""
 
 from __future__ import annotations
 

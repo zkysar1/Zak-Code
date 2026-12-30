@@ -6,9 +6,10 @@ turns verbatim, so the agent can continue without losing the plot.
 
 Design notes:
 
-* **Real token thresholds** — the trigger uses the provider's ``count_tokens`` (a
-  real tokenizer), not a character heuristic. If the provider doesn't declare a
-  context window, a conservative fallback is used.
+* **Real token thresholds** — the trigger compares a token count, not a message count,
+  with a share of the model's context window. The loop passes its own count: the
+  provider's estimate, floored by the last call's measured prompt plus what arrived
+  since. An unknown window raises; no stand-in number is used (ADR-0066).
 * **Tool-pair safety** — the boundary between "old" (summarized) and "recent" (kept)
   is never placed such that a ``tool`` result is separated from the assistant message
   that requested it. We walk the boundary backwards past any leading ``tool`` message.
@@ -31,7 +32,7 @@ from pydantic import BaseModel
 
 from zakcode.messages import Message, ToolResultBlock
 
-#: Prefix that marks a system message as a compaction summary (used to detect and
+#: Prefix that marks a message as a compaction summary (used to detect and
 #: fold a prior summary on re-compaction).
 SUMMARY_MARKER = "[Conversation summary]"
 
@@ -104,8 +105,16 @@ CARRIED_RULES_MARKER = "[rules carried across the compaction]"
 
 
 def is_summary(message: Message) -> bool:
-    """True if ``message`` is a compaction summary produced by this module."""
-    return message.role == "system" and message.text.startswith(SUMMARY_MARKER)
+    """True if ``message`` is a compaction summary produced by this module.
+
+    A summary is written in the user role and marked as the harness's own text, so text that a
+    hook, a tool or an outside report wrote does not come back after a compaction with the
+    system's authority. A session saved before that change holds it as a system message; both
+    are recognised, so such a session folds its old summary into the next one.
+    """
+    if not message.text.startswith(SUMMARY_MARKER):
+        return False
+    return message.role == "system" or (message.role == "user" and message.written_by == "harness")
 
 
 def is_carried_rules(message: Message) -> bool:
@@ -252,7 +261,9 @@ class Compactor:
             return CompactionResult(compacted=False, messages=list(messages))
 
         summary_text = await summarize(old)
-        summary_message = Message.system(f"{SUMMARY_MARKER}\n{summary_text}{CONTINUATION_NOTE}")
+        summary_message = Message.user(
+            f"{SUMMARY_MARKER}\n{summary_text}{CONTINUATION_NOTE}", written_by="harness"
+        )
         budget = self._tail_budget(context_window)
         tail_elided = 0
         if budget is not None and count_tokens is not None:

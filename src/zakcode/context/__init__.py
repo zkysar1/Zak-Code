@@ -7,6 +7,8 @@ small-model classifier to a fine-tuned model with no caller change::
 
     from zakcode.context import default_gatherer
     agent.hook_manager.register_context(default_gatherer())
+
+``Agent(enable_context_gathering=True)`` does this wiring; it is off by default.
 """
 
 from __future__ import annotations
