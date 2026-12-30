@@ -31128,7 +31128,8 @@ Not verified: what a lower level saves, and the cache rows of a real bill.
 
 ## ADR-0484: a line from outside that wants an answer starts a new round for the stuck ladder
 
-Status: accepted. 2026-12-28. Amends ADR-0209 (what a lap is).
+Status: accepted. 2026-12-28. Amends ADR-0209 (what a lap is). Taken out of the release of 31 December 2026 again: in this version a lap is
+what ADR-0209 says, the loop skill delivered again. What it can cost on a host that lets a stop stand is to be settled first.
 
 Context. The ladder's repeated-outcome signal counts identical results since the counts last started over: at the
 turn's start, and at each lap (ADR-0209). A lap was the session's loop skill delivered again. Some served sessions

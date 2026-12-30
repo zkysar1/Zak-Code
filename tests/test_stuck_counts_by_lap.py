@@ -15,22 +15,15 @@ lap that showed nothing new (the bound), a receipt with no work in between (plan
 this signal is the only net for), an unflagged result, a pointer, another skill's body. The
 loop-level cases go through the real doors: the turn-end hook and the harness's delivery, the
 Skill call answered with a body, and the real plan tool.
-
-ADR-0484 adds a door: something from outside that wants an answer (a person's message, a viewer's
-suggestion, an urgent event) starts a new lap. Its control is a reading of the world, which comes
-by the clock and starts none.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-import zakcode.agent.loop as loop_module
-from tests.test_loop_observation import _envelope
 from tests.test_refused_stop_silences_answer_now import (
     MODEL,
     PLAIN_REASON,
@@ -54,8 +47,6 @@ from zakcode.config import PermissionTier
 from zakcode.messages import ToolResultBlock
 from zakcode.permissions import PermissionMode, PermissionPolicy
 from zakcode.providers.base import LLMResult, ToolCall
-from zakcode.session.observation_inbox import observation_path, stage_urgent, urgent_path
-from zakcode.session.say_inbox import nudge_path, say_path, write_nudge, write_say
 from zakcode.session.store import Session
 from zakcode.tasks import TaskNetwork
 from zakcode.tools import default_registry
@@ -426,20 +417,12 @@ def _call(tool: str, n: int, **arguments: object) -> LLMResult:
 
 
 def _served(
-    provider: _Scripted,
-    tmp_path: Path,
-    hook: _Hook,
-    pointers: frozenset[str] = frozenset(),
-    outside: Tool | None = None,
+    provider: _Scripted, tmp_path: Path, hook: _Hook, pointers: frozenset[str] = frozenset()
 ) -> AgentLoop:
     """The ADR-0205 tests' loop (a vetoable turn, an in-process hook, a fake composer) with the
-    two tools of a lap and the real Skill tool in front of a scripted resolver. With ``outside``
-    it is open to the workspace's inboxes too, and that tool stands in for one of the two."""
+    two tools of a lap and the real Skill tool in front of a scripted resolver."""
     registry = default_registry()
-    tools: dict[str, Tool] = {"probe": _Probe(), "work": _Work()}
-    if outside is not None:
-        tools[outside.spec.name] = outside
-    for tool in tools.values():
+    for tool in (_Probe(), _Work()):
         registry.register(tool)
     registry.register(UseSkillTool(), aliases=["use_skill"])
     loop = AgentLoop(
@@ -452,8 +435,6 @@ def _served(
         compose_skill=_compose,
         skill_resolver=_Resolver(pointers),
         permission_policy=PermissionPolicy(PermissionMode.ALLOW),
-        consume_say_inbox=outside is not None,
-        consume_observation_inbox=outside is not None,
     )
     loop.hook_manager.register_turn_end(hook)
     return loop
@@ -567,121 +548,6 @@ async def test_a_model_that_stops_after_every_probe_is_still_caught(
     # One lap late (the first lap WAS new), and whole: nudge, read-only, step back, stop.
     assert _stuck_notes(loop) == [("probe", 3), ("probe", 4), ("probe", 5), ("probe", 6)]
     assert hook.consulted == 7  # six stops in words refused, then the ladder's own stop let go
-
-
-# ── the loop: what comes in from outside (ADR-0484) ──────────────────────────
-
-
-def _message(root: Path, n: int) -> None:
-    assert write_say(say_path(root), f"question {n}")
-
-
-def _suggestion(root: Path, n: int) -> None:
-    assert write_nudge(nudge_path(root), f"suggestion {n}")
-
-
-def _urgent_event(root: Path, n: int) -> None:
-    event = {"urgentKind": "spoken-to", "logId": "log-a", "seq": n, "entry": {"text": f"line {n}"}}
-    stage_urgent(urgent_path(root), "FRAMED-AS-DATA.\n\n", event, 100_000)
-
-
-def _reading(root: Path, n: int) -> None:
-    observation_path(root).write_text(_envelope({"nearby": [f"thing {n}"]}), encoding="utf-8")
-
-
-class _WhileItRuns(Tool):
-    """A tool of the lap during which the world outside puts something into the workspace, new
-    each time. The loop reads it at the next boundary, so the lap starts AFTER this call."""
-
-    def __init__(self, inner: Tool, stage: Callable[[Path, int], None], root: Path) -> None:
-        self.spec, self._inner, self._stage, self._root = inner.spec, inner, stage, root
-
-    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        self._stage(self._root, int(args["n"]))
-        return await self._inner.execute(args, ctx)
-
-
-@pytest.fixture
-def _no_pacing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The two delivery bounds are pinned elsewhere; here they would only hide a delivery."""
-    monkeypatch.setattr(loop_module, "_OBSERVATION_INTERVAL_S", 0.0)
-    monkeypatch.setattr(loop_module, "_URGENT_INTERVAL_S", 0.0)
-
-
-def _rounds(n: int) -> list[LLMResult]:
-    """One long turn that nothing sends round: housekeeping and work, again and again."""
-    return [r for k in range(n) for r in _lap_of_work(k)[:2]] + [_say("the run is over")]
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_pacing")
-@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
-@pytest.mark.parametrize("stage", [_message, _suggestion, _urgent_event])
-async def test_what_wants_an_answer_from_outside_is_a_lap(
-    tmp_path: Path, streamed: bool, stage: Callable[[Path, int], None]
-) -> None:
-    """Door three. Somebody writes to a long turn during every round. The model has a reason of
-    its own to look again each time, so the same housekeeping answer is no circle."""
-    provider = _Scripted(_rounds(6))
-    loop = _served(provider, tmp_path, _Hook([]), outside=_WhileItRuns(_Work(), stage, tmp_path))
-    assert await _run(loop, "run the loop", streamed=streamed) == "completed"
-    assert loop._loop_laps == 6
-    assert _stuck_notes(loop) == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_pacing")
-@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
-@pytest.mark.parametrize("line", ["question {n}", "/report {n}"], ids=["words", "command"])
-async def test_a_line_typed_at_the_terminal_is_a_lap(
-    tmp_path: Path, streamed: bool, line: str
-) -> None:
-    """The same door from the keyboard, which never touches the file: words, and a command that
-    brings a skill's text into the turn."""
-    loops: list[AgentLoop] = []
-
-    def typed(_root: Path, n: int) -> None:
-        loops[0].inject_user_line(line.format(n=n))
-
-    outside = _WhileItRuns(_Work(), typed, tmp_path)
-    loops.append(_served(_Scripted(_rounds(6)), tmp_path, _Hook([]), outside=outside))
-    assert await _run(loops[0], "run the loop", streamed=streamed) == "completed"
-    assert loops[0].take_typed_lines() == [], "a line was never delivered, so nothing was shown"
-    assert loops[0]._loop_laps == 6
-    assert _stuck_notes(loops[0]) == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_pacing")
-@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
-async def test_control_a_reading_of_the_world_is_no_lap(tmp_path: Path, streamed: bool) -> None:
-    """The same six rounds with a reading in place of a message. A reading comes by the clock
-    whatever the model does, so it says nothing about a new round, and the rungs stay."""
-    provider = _Scripted(_rounds(6))
-    outside = _WhileItRuns(_Work(), _reading, tmp_path)
-    loop = _served(provider, tmp_path, _Hook([]), outside=outside)
-    assert await _run(loop, "run the loop", streamed=streamed) == "stuck"
-    seen = [m.text for m in loop.session.messages if m.text.startswith("[perception")]
-    assert len(seen) == 5, "the readings never reached the turn, so nothing was controlled"
-    assert loop._loop_laps == 0
-    assert _stuck_notes(loop) == [("probe", 3), ("probe", 4), ("probe", 5), ("probe", 6)]
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("_no_pacing")
-@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
-@pytest.mark.parametrize("stage", [_message, _suggestion, _urgent_event])
-async def test_a_model_that_answers_nobody_and_probes_on_is_still_caught(
-    tmp_path: Path, streamed: bool, stage: Callable[[Path, int], None]
-) -> None:
-    """THE BOUND at this door: somebody writes before every probe, and the model only ever asks
-    the same question again. No lap after the first shows anything new, so the counts carry on."""
-    provider = _Scripted([_call("probe", n) for n in range(12)])
-    loop = _served(provider, tmp_path, _Hook([]), outside=_WhileItRuns(_Probe(), stage, tmp_path))
-    assert await _run(loop, "run the loop", streamed=streamed) == "stuck"
-    assert loop._loop_laps == 6
-    # One lap late (the first lap WAS new), and whole: nudge, read-only, step back, stop.
-    assert _stuck_notes(loop) == [("probe", 3), ("probe", 4), ("probe", 5), ("probe", 6)]
 
 
 # ── the loop: the real plan tool's receipt ───────────────────────────────────
