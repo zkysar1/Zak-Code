@@ -295,8 +295,9 @@ def test_the_model_reads_the_frame_then_the_queued_events_as_they_came(tmp_path:
 
     rendered = render_observation(envelope)
 
-    raw = json.dumps(envelope["observation"], ensure_ascii=False, indent=2, sort_keys=True)
-    assert rendered == f"{FRAME}{raw}"
+    assert rendered is not None
+    assert rendered.startswith(f'{FRAME}{{\n  "{URGENT_EVENTS_SLICE}": [')
+    assert json.loads(rendered.removeprefix(FRAME)) == envelope["observation"]
     assert hostile in rendered
 
 
@@ -682,7 +683,7 @@ async def test_an_urgent_event_reaches_the_next_provider_call_framed(tmp_path: P
     delivered = _all_text(provider.seen[-1])
     assert "body-down" in delivered and "hello 3" in delivered, "the event never reached the model"
     assert "FRAMED-AS-DATA" in delivered, "the queue's P1 frame was dropped"
-    assert '"logId": "log-a"' in delivered and '"seq": 3' in delivered, "its identity is missing"
+    assert '"logId":"log-a","seq":3' in delivered, "its identity is missing"
     [perception] = _perceived(session)
     assert perception.startswith(
         "[perception — from your vessel, not from a person]\nenvelope=env-"
