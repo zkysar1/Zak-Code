@@ -1399,8 +1399,11 @@ def _investigation_rail(diagnosis: str, steps: list[Task], *, fresh: bool) -> st
 
     ``fresh`` is the first climb — the steps were just spliced into the plan. A re-climb
     after the step-back reset points back at the same steps while any of them is open,
-    rather than adding a second batch on top of an ignored first one.
+    rather than adding a second batch on top of an ignored first one. Without steps (a rung that
+    seeds none, ADR-0493) the diagnosis is all there is to say.
     """
+    if not steps:
+        return diagnosis
     ids = ", ".join(step.id for step in steps)
     if fresh:
         return (
@@ -1413,6 +1416,15 @@ def _investigation_rail(diagnosis: str, steps: list[Task], *, fresh: bool) -> st
         f"{diagnosis} The investigative steps I added earlier ({ids}) are still open — do them "
         "before anything else, and mark each done with update_plan."
     )
+
+
+def _nudge_note(steps: list[Task], *, fresh: bool) -> str:
+    """What a NUDGE did, for the trace and the status line: the steps it put in the plan or
+    pointed back at, or, where there are none (ADR-0493), that it only said what it saw."""
+    if not steps:
+        return "no progress — said that the same question keeps getting the same answer"
+    verb = "added" if fresh else "re-pointed at"
+    return f"no progress — {verb} {len(steps)} investigative steps in the plan"
 
 
 def _id_span(steps: list[Task]) -> str:
@@ -3791,6 +3803,9 @@ class AgentLoop:
         # the bound on it (a lap with nothing new does not count) is the tracker's. Never
         # reset, like the work count: each turn's tracker reads only whether it has MOVED.
         self._loop_laps = 0
+        # Those of them that something from outside began: the rounds the bound of ADR-0493 counts,
+        # which no line lifts. Never reset either.
+        self._outside_laps = 0
         # Missing-conclusion gate (ADR-0040): content-search calls this turn. A completion
         # that concludes "could not find" with this at zero has not looked.
         self._turn_search_calls = 0
@@ -5821,7 +5836,12 @@ class AgentLoop:
         The failure steps come only from a rung that failing calls tripped (ADR-0404): the
         failure counts span the turn, and a long turn holds failures the model moved past
         long ago, which say nothing about a rung a re-measured result or a plan run tripped.
+
+        A row of rounds that lines from outside began gets no step (ADR-0493): what it needs is one
+        question less, and steps put in front of a person who waits would keep the answer from them.
         """
+        if stuck.last_was_line_rounds:
+            return []
         if stuck.last_was_poll:
             # ADR-0407: the same shell check, run again and again and answered the same each time.
             # A check that succeeded each time failed nowhere and left no result to read, so the
@@ -10104,7 +10124,7 @@ class AgentLoop:
         self._turn_checks.note_message_taken()
         self._loop_floor = False  # a person has spoken (ADR-0421)
         self._turn_stood_down = False  # and is owed an answer (ADR-0464)
-        self._loop_laps += 1  # answering is a new round (ADR-0484)
+        self._begin_outside_lap()
         if text.startswith("/") and self._compose_skill is not None:
             return await self._deliver_midturn_skill(text, source=source)
         self.session.add_message(
@@ -10114,6 +10134,12 @@ class AgentLoop:
         self._note("intervention", f"user message delivered mid-turn from {source}", kind="say")
         logger.info("%s: delivered a user message mid-turn (%d chars)", source, len(text))
         return text
+
+    def _begin_outside_lap(self) -> None:
+        """Something from outside wants an answer, and answering is a new round (ADR-0484), one the
+        stuck tracker counts apart (ADR-0493)."""
+        self._loop_laps += 1
+        self._outside_laps += 1
 
     async def _deliver_midturn_nudge(self) -> str | None:
         """Consume a queued viewer nudge into the conversation at an iteration boundary.
@@ -10147,7 +10173,7 @@ class AgentLoop:
             return None
         self._loop_floor = False  # a person has spoken (ADR-0421)
         self._turn_stood_down = False  # and is owed an answer (ADR-0464)
-        self._loop_laps += 1  # answering is a new round (ADR-0484)
+        self._begin_outside_lap()
         self.session.add_message(
             Message.user(_MIDTURN_NUDGE_FRAME.format(text=text), written_by="said")
         )
@@ -10276,7 +10302,7 @@ class AgentLoop:
             )
         )
         self._urgent_delivered_at = time.monotonic()
-        self._loop_laps += 1  # answering is a new round (ADR-0484)
+        self._begin_outside_lap()
         self._persist()
         self._note("intervention", f"urgent perception {eid} delivered mid-turn", kind="urgent")
         logger.info(
@@ -12095,6 +12121,7 @@ class AgentLoop:
                 epoch=self._turn_edit_calls,
                 lap=self._loop_laps,
                 work=self._work_calls,
+                line=self._outside_laps,
             )
             action = stuck.next_action()
             if action is StuckAction.STOP:
@@ -12138,8 +12165,7 @@ class AgentLoop:
                     investigation_steps.extend(open_steps)
                 self._note(
                     "intervention",
-                    f"no progress — {'added' if fresh else 're-pointed at'} "
-                    f"{len(open_steps)} investigative steps in the plan",
+                    _nudge_note(open_steps, fresh=fresh),
                     kind="stuck",
                     **stuck.evidence(),
                 )
@@ -14467,6 +14493,7 @@ class AgentLoop:
                     epoch=self._turn_edit_calls,
                     lap=self._loop_laps,
                     work=self._work_calls,
+                    line=self._outside_laps,
                 )
                 action = stuck.next_action()
                 if action is StuckAction.STOP:
@@ -14509,13 +14536,8 @@ class AgentLoop:
                     if fresh:
                         open_steps = self._seed_investigation_steps(stuck)
                         investigation_steps.extend(open_steps)
-                    verb = "added" if fresh else "re-pointed at"
-                    self._note(
-                        "intervention",
-                        f"no progress — {verb} {len(open_steps)} investigative steps in the plan",
-                        kind="stuck",
-                        **stuck.evidence(),
-                    )
+                    said = _nudge_note(open_steps, fresh=fresh)
+                    self._note("intervention", said, kind="stuck", **stuck.evidence())
                     rail = _investigation_rail(stuck.nudge_message(), open_steps, fresh=fresh)
                     self.session.add_message(_rail_message(rail))
                     self._persist()
@@ -14523,10 +14545,7 @@ class AgentLoop:
                     if task_event is not None and task_event.plan != last_plan_render:
                         last_plan_render = task_event.plan
                         yield task_event  # the client redraws the plan with the new steps
-                    yield AgentStatus(
-                        message=f"recovering: no progress — {verb} {len(open_steps)} "
-                        "investigative steps in the plan"
-                    )
+                    yield AgentStatus(message=f"recovering: {said}")
                 elif action is StuckAction.NARROW:
                     self._note(
                         "intervention",
