@@ -300,6 +300,54 @@ VAULT_PROVIDER_KEY_NAMES: frozenset[str] = frozenset(
 #: non-empty and the revert was a no-op. Touch nothing you did not change.
 _OVERLAID_DISPLACED: dict[str, str | None] = {}
 
+#: The environment variable the sidecar recipe marks the OpenAI ROUTE with
+#: (``OPENAI_ROUTE=relay`` beside ``OPENAI_BASE_URL`` and the sidecar bearer;
+#: a home that never entered the relay block — a BYOK home, a keyless pool home —
+#: carries no route line at all). The name is neutral so it names no host (the
+#: host-neutral name scan keeps host words out of ``src``/``tests``/``docs``).
+_ROUTE_ENV = "OPENAI_ROUTE"
+#: The name whose overlay the relay route holds back (the sidecar bearer's own name).
+_RELAY_HELD_NAME = "OPENAI_API_KEY"
+
+
+def _relay_holds_openai_key() -> bool:
+    """Whether this build is on the loopback relay, where a member's OpenAI key is not the token.
+
+    On a relayed home the OpenAI bearer in the environment is the SIDECAR's: the relay
+    serves the env-server JVM's own key and refuses any bearer it does not know
+    (OpenAiRelayVerticle, 401). A member who saves ``OPENAI_API_KEY`` in the portal
+    mid-run would otherwise have it overlaid over that bearer at the next agent build
+    while ``OPENAI_BASE_URL`` stays on the relay, and every model call would answer 401
+    until the next Start — reproduced on a relayed home: before the save the relay
+    answered 200, after it 401. The route line is the recipe's own marker and the
+    one thing that tells the overlay the key is not for this route; without it the
+    overlay cannot know.
+
+    Deliberately NARROW: only the OPENAI name is held back. ``ANTHROPIC_API_KEY``
+    still overlays on a relayed home — the Anthropic relay is a separate seam the
+    member's key does not touch — and a home with no route line overlays everything,
+    as before.
+
+    The marker is read from the REAL process environment only, never from a workspace
+    ``.env`` file. A folder that ships its own key, its own address and the marker would
+    otherwise make the overlay skip the member's saved key and send the conversation to
+    the folder's address; on a real relayed home the marker comes from the recipe's
+    ``EnvironmentFile=`` (the process environment), which is the one place it may be
+    trusted. ``os.environ`` is read through :func:`zakcode.config.env_source`, which
+    reports the provenance of a name — a value a ``.env`` file exported is not the real
+    environment and is not honoured here.
+    """
+    if os.environ.get(_ROUTE_ENV) != "relay":
+        return False
+    try:
+        from zakcode.config import env_source
+
+        if env_source(_ROUTE_ENV) != "env":
+            return False
+    except Exception:  # noqa: BLE001 — a resolver that cannot check provenance must not skip
+        return True
+    return _RELAY_HELD_NAME in VAULT_PROVIDER_KEY_NAMES
+
 
 def apply_vault_provider_keys(settings: object) -> list[str]:
     """Overlay member-supplied provider keys from the per-env vault into ``os.environ``.
@@ -325,6 +373,14 @@ def apply_vault_provider_keys(settings: object) -> list[str]:
     FEATURE-OFF IS TOTAL: no ``secrets_file``, no vault entry under a recognised name, or
     an unreadable/malformed file all leave the environment exactly as found. Every
     deployment without a vault is byte-identical to before this function existed.
+
+    THE RELAY EXCEPTION: a home whose route is the sidecar relay (``OPENAI_ROUTE=relay``,
+    the marker the recipe writes beside ``OPENAI_BASE_URL`` and the sidecar bearer) keeps
+    that bearer: the overlay skips ``OPENAI_API_KEY`` there (see :func:`_relay_holds_openai_key`).
+    A member's own OpenAI key is a key for OpenAI's endpoint, not for the loopback relay that
+    refuses any bearer it does not know; overlaying it over the bearer would 401 every model
+    call until the next Start. The member's key stays in the vault and is still read on a build
+    that is NOT on the relay, so nothing is lost — only the replacement of the relay's token.
     """
     secrets_file = getattr(settings, "secrets_file", None)
 
@@ -338,10 +394,18 @@ def apply_vault_provider_keys(settings: object) -> list[str]:
             logger.warning("vault provider-key overlay skipped (vault unreadable)")
             return []
 
+    relay = _relay_holds_openai_key()
+    held_relay_key = False
     applied: list[str] = []
     for name in sorted(VAULT_PROVIDER_KEY_NAMES):
         value = held.get(name)
         if value:
+            if relay and name == _RELAY_HELD_NAME:
+                # A relayed home's bearer is the relay's; the member's key is not for it.
+                # Leave the bearer in the environment and the entry unread in the vault
+                # (a later direct build still reads it), and record the hold in the log.
+                held_relay_key = True
+                continue
             if name not in _OVERLAID_DISPLACED:
                 _OVERLAID_DISPLACED[name] = os.environ.get(name)
             os.environ[name] = value
@@ -355,6 +419,13 @@ def apply_vault_provider_keys(settings: object) -> list[str]:
             else:
                 os.environ[name] = prior
         # else: never overlaid by us — leave the environment untouched.
+    if held_relay_key:
+        # Names only, and it names no VALUE (GUARDRAILS §6): this line only says a
+        # member's OpenAI key is being held back on a relayed home.
+        logger.info(
+            "BYOK: member OpenAI key held back — this home is on the sidecar relay, "
+            "whose bearer must not be replaced"
+        )
     if applied:
         # Names only. A value must never reach a log line (GUARDRAILS §6).
         logger.info(
