@@ -4548,8 +4548,10 @@ class AgentLoop:
                 ContextWindowExceeded,
                 ModelOutputRejected,
                 RequestFailed,
+                TimedOut,
             ) as exc:
-                # ADR-0495: what is wrong with this way of asking is not wrong with the other.
+                # ADR-0495: what is wrong with this way of asking is not wrong with the other. The
+                # transcript is the shorter prompt, so it may be answered in time as well.
                 self._judge_in_place(read_in_place, f"{type(exc).__name__}: {str(exc)[:160]}")
             else:
                 self._judge_in_place(read_in_place)

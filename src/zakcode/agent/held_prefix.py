@@ -60,9 +60,10 @@ def held_prefix(
     A call reads what the calls before it sent. So where a call ended at or before ``last``, the one
     after it says how much of these messages the provider holds. It has to have carried more than
     the one before it: the same request sent again reads itself, with the reminder at its end that
-    no other request has. A cache holds a request from its first character on, so all of them must
-    have carried the same system text and tools, and the earlier one the same messages: one change
-    ends what is held right there.
+    no other request has. A first try that was refused is not among ``calls``; there the read is
+    longer than all that the call before it sent, and that call is not what was read. A cache holds
+    a request from its first character on, so all of them must have carried the same system text
+    and tools, and the earlier one the same messages: one change ends what is held right there.
     """
     if not calls:
         return None
@@ -87,6 +88,8 @@ def held_prefix(
             return None
         if any(a is not b and a != b for a, b in zip(before.history, messages, strict=False)):
             return None
+        if after.read_tokens > before.prompt_tokens:
+            continue
         return HeldPrefix(
             messages=messages,
             system=newest.system,

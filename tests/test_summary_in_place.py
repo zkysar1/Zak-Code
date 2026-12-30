@@ -36,6 +36,7 @@ from zakcode.agent.loop import (
 )
 from zakcode.config import Settings
 from zakcode.events import AgentStatus
+from zakcode.hooks import HookManager
 from zakcode.messages import Message
 from zakcode.providers.base import (
     Capabilities,
@@ -50,6 +51,7 @@ from zakcode.providers.base import (
     StreamTextDelta,
     StreamToolCallDelta,
     StreamUsage,
+    TimedOut,
     ToolCall,
 )
 from zakcode.providers.litellm_provider import LiteLLMProvider, _history_end
@@ -101,6 +103,7 @@ class _Hosted(Provider):
         self.prices: tuple[float, float] | None = (FULL, READ)
         self.window = WINDOW
         self.switch = False  # whether the thinking switch reaches this model as written
+        self.whole = False  # whether it reads an earlier request only as a whole, its end included
         self.share: float | None = None  # what of a summary's prompt is read, whatever is held
 
     def _answer(
@@ -115,15 +118,15 @@ class _Hosted(Provider):
             answer: Any = self.main(len(self.kinds("main")))
         else:
             answer = self.summaries.pop(0) if len(self.summaries) > 1 else self.summaries[0]
-        if isinstance(answer, Exception):
-            raise answer
         ends = max(
             (i for i, m in enumerate(messages) if m.role != "user" or m.ends_history), default=-1
         )
         if self.caches:
             best = max((e for e in self.held if pieces[: len(e)] == e), key=len, default=[])
             request.read = _tokens(best) if best else 0
-            self.held.append(pieces[: ends + 2])
+            self.held.append(pieces if self.whole else pieces[: ends + 2])
+        if isinstance(answer, Exception):
+            raise answer  # the prompt was read all the same, and it is held
         if kind == "place" and self.share is not None:
             request.read = int(self.share * request.tokens)
         result = answer if isinstance(answer, LLMResult) else LLMResult(text=answer)
@@ -192,14 +195,16 @@ class _Page(Tool):
         return ToolResult.ok(output=f"page {args['n']}: {_words(int(args['n']), 4_000)}")
 
 
-def _reads(pages: int) -> Callable[[int], LLMResult]:
-    """A turn that reads ``pages`` pages, saying something about each, and then is done."""
+def _reads(pages: int, after: int = 0) -> Callable[[int], LLMResult]:
+    """A turn that reads the ``pages`` pages ``after`` that one, saying something about each, and
+    then is done."""
 
     def script(n: int) -> LLMResult:
         if n > pages:
             return LLMResult(text="The book is read.")
-        call = ToolCall(id=f"c{n}", name="page", arguments={"n": n})
-        return LLMResult(text=f"On page {n - 1}: {_words(n + 500, 300)}", tool_calls=[call])
+        page = after + n
+        call = ToolCall(id=f"c{page}", name="page", arguments={"n": page})
+        return LLMResult(text=f"On page {page - 1}: {_words(page + 500, 300)}", tool_calls=[call])
 
     return script
 
@@ -249,9 +254,10 @@ def _turn(loop: AgentLoop, stream: bool) -> None:
 
 
 def _again(loop: AgentLoop, provider: _Hosted, pages: int = 10) -> None:
-    """One more turn of the same kind, so that a compaction has something to do."""
+    """One more turn of the same kind, so that a compaction has something to do. It reads pages of
+    its own: the provider would still hold a turn that is the same as an earlier one."""
     before = len(provider.kinds("main"))
-    script = _reads(pages)
+    script = _reads(pages, after=before)
     provider.main = lambda n: script(n - before)
     loop.run_turn("read on")
 
@@ -456,6 +462,27 @@ def test_a_call_with_a_body_of_its_own_is_not_remembered(tmp_path: Path, stream:
     assert [call.prompt_tokens for call in loop._sent_calls] == kept
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_call_that_read_its_own_first_try_proves_nothing(tmp_path: Path, stream: bool) -> None:
+    # This provider reads an earlier request only as a whole, and each call ends in a reminder of
+    # its own, so it holds nothing of the conversation. But every call is refused once and sent
+    # again, and then it is read back whole: its first try is held.
+    pages = _reads(10)
+    provider = _Hosted(
+        lambda n: ModelOutputRejected("the call did not parse") if n % 2 else pages(n // 2)
+    )
+    provider.whole = True
+    loop = _loop(provider, tmp_path)
+    loop.hook_manager = HookManager(context=[lambda call: f"This is round {call.iteration}."])
+    _turn(loop, stream)
+    first, again = provider.kinds("main")[-2:]
+    assert (first.read, again.read) == (0, again.tokens)
+    assert [c.read_tokens for c in loop._sent_calls] == [c.prompt_tokens for c in loop._sent_calls]
+    rows = _trace(loop)
+    assert STATE.strip() in _compact(loop)
+    assert provider.asks == ["transcript"] and not _missed(rows)
+
+
 class _Clock:
     """The real clock, plus what the test says has gone by."""
 
@@ -493,7 +520,8 @@ HISTORY = [Message.user(f"message {i}") for i in range(12)]
 MODEL = object()
 
 
-def _call(n: int, started: float, read: int = 900, **kw: Any) -> SentCall:
+def _call(n: int, started: float, read: int | None = None, **kw: Any) -> SentCall:
+    """A call that carried ``n`` messages, and read what one with two less had sent of them."""
     fields: dict[str, Any] = {
         "provider": MODEL,
         "history": HISTORY[:n],
@@ -501,13 +529,13 @@ def _call(n: int, started: float, read: int = 900, **kw: Any) -> SentCall:
         "tools": [{"name": "page"}],
         "started": started,
         "prompt_tokens": 100 * n,
-        "read_tokens": read,
+        "read_tokens": max(0, 100 * n - 210) if read is None else read,
     }
     return SentCall(**{**fields, **kw})
 
 
 def test_the_call_after_says_what_is_held_of_the_one_before() -> None:
-    calls = [_call(4, 10.0), _call(6, 20.0, read=390), _call(8, 30.0, read=580), _call(10, 40.0)]
+    calls = [_call(4, 10.0), _call(6, 20.0), _call(8, 30.0, read=580), _call(10, 40.0)]
     place = held_prefix(calls, MODEL, HISTORY[6], 50.0)  # the kept tail begins at message 7
     assert place is not None
     # Message 6 is the last one asked about. The call that ended before it carried six messages,
@@ -517,7 +545,7 @@ def test_the_call_after_says_what_is_held_of_the_one_before() -> None:
     assert place.until == 30.0 + HELD_SECONDS
     # A call that ended exactly at the last message counts too.
     place = held_prefix(calls, MODEL, HISTORY[7], 50.0)
-    assert place is not None and (place.sent, place.read_tokens) == (8, 900)
+    assert place is not None and (place.sent, place.read_tokens) == (8, 790)
 
 
 def test_the_newest_calls_that_prove_it_are_the_ones_asked() -> None:
@@ -548,6 +576,20 @@ def test_nothing_is_counted_on_that_the_reports_do_not_show(
     assert held_prefix(calls, MODEL, HISTORY[last], 50.0) is None
 
 
+def test_a_read_longer_than_the_call_before_is_of_something_else() -> None:
+    # The call after was refused and sent again, and it read its own first try. The calls before
+    # that still say what is held of theirs, for as long as they do.
+    calls = [_call(4, 10.0), _call(6, 20.0), _call(8, 30.0, read=601)]
+    place = held_prefix(calls, MODEL, HISTORY[6], 50.0)
+    assert place is not None
+    assert (place.sent, place.read_tokens, place.until) == (4, 390, 20.0 + HELD_SECONDS)
+    assert held_prefix(calls[1:], MODEL, HISTORY[6], 50.0) is None
+    # All that the call before sent, to its last token, is still that call.
+    calls[2] = _call(8, 30.0, read=600)
+    place = held_prefix(calls, MODEL, HISTORY[6], 50.0)
+    assert place is not None and (place.sent, place.read_tokens) == (6, 600)
+
+
 def test_a_call_that_went_to_another_model_since_takes_nothing_away() -> None:
     # A failover of the newest call: the model before still holds what it was sent.
     calls = [_call(6, 20.0), _call(8, 30.0), _call(10, 40.0, provider=object())]
@@ -566,7 +608,7 @@ def test_a_message_is_the_same_when_it_says_the_same() -> None:
 def test_the_last_message_is_that_very_one() -> None:
     # What the conversation says twice is still cut where the compaction cut it.
     history = [*HISTORY[:9], HISTORY[6].model_copy()]
-    calls = [_call(6, 30.0), _call(10, 40.0, history=history)]
+    calls = [_call(6, 30.0), _call(10, 40.0, read=590, history=history)]
     place = held_prefix(calls, MODEL, HISTORY[6], 50.0)
     assert place is not None and place.messages == HISTORY[:7]
 
@@ -579,6 +621,10 @@ def test_a_newer_request_with_other_instructions_ends_what_is_held() -> None:
 def test_what_is_held_is_counted_on_for_four_minutes() -> None:
     assert HELD_SECONDS == 4 * 60  # a hosted cache keeps an entry for five at the least
     calls = [_call(6, 0.0), _call(8, 100.0)]
+    assert held_prefix(calls, MODEL, HISTORY[6], 100.0 + HELD_SECONDS) is not None
+    assert held_prefix(calls, MODEL, HISTORY[6], 100.1 + HELD_SECONDS) is None
+    # From the call that read it: one that went out since read more than this, or something else.
+    calls.append(_call(10, 300.0))
     assert held_prefix(calls, MODEL, HISTORY[6], 100.0 + HELD_SECONDS) is not None
     assert held_prefix(calls, MODEL, HISTORY[6], 100.1 + HELD_SECONDS) is None
 
@@ -637,6 +683,19 @@ def test_an_answer_the_provider_refuses_is_sampled_again_as_everywhere(
         assert provider.asks == ["place", "place"] and not _missed(rows)
     else:
         assert provider.asks == ["place"] * times + ["transcript"] and len(_missed(rows)) == 1
+
+
+def test_an_ask_that_is_never_answered_in_time_goes_on_with_the_transcript(tmp_path: Path) -> None:
+    # The conversation is the longer prompt, so its transcript may be answered in time. And it is
+    # counted: a way of asking that only costs time is not gone on with.
+    loop, provider = _after_a_turn(tmp_path)
+    tries = 1 + _MAX_INTERRUPT_RETRIES
+    provider.summaries = [*[TimedOut("no first token", retry_after=0.0)] * tries, SUMMARY]
+    rows = _trace(loop)
+    assert STATE.strip() in _compact(loop)
+    assert provider.asks == ["place"] * tries + ["transcript"]
+    (said,) = _missed(rows)
+    assert "TimedOut: no first token" in said
 
 
 def test_two_in_a_row_and_the_loop_asks_in_transcripts(tmp_path: Path) -> None:

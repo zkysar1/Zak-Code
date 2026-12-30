@@ -31849,8 +31849,8 @@ summary alone, without knowing where it came from. With the first wording it fou
 conversation and 63 in the transcript's summary, 82 and 61 of the 81 weightiest ones, and one statement against 23 that
 is false and matters. The wording above, on nine of the eleven sessions and two or three answers each: 86 of 100 facts
 against 67 on Claude and 62.5 against 59 on gpt-6-luna, and of the weightiest 95 against 59 and 74 against 58. The
-transcript loses for two reasons that were looked up in the records: a tool's input or output is cut at 2,000
-characters there, and a long transcript is summarized in two parts that do not know of each other. gpt-6-luna wrote
+transcript loses for two reasons that were looked up in the records: a tool's input is cut at 200 characters there and
+its output at 2,000, and a long transcript is summarized in two parts that do not know of each other. gpt-6-luna wrote
 mostly about the last stretch until the ask named the beginning.
 
 What it costs. A summary whose conversation has just fallen out of the cache costs about 35 cents on Claude Sonnet 5.5
@@ -31877,6 +31877,35 @@ faults were planted one at a time, and each turned a test red.
 Not verified: a served session that has compacted this way. The judge and the facts come from one model, and the
 sessions are a deployment's own tests, most of which end in a stop. The wording above was not read again for false
 statements; the one before it was.
+
+Amended 2026-12-30, after this record's review, which found three things.
+
+A call that is refused and sent again finds its own first try in the cache. On a provider that reads an earlier request
+only as a whole it finds nothing else, and point 2 took that read for the conversation before it: the ask went out
+behind a conversation that nobody held. The refused try leaves no report, so the read itself has to give it away. It is
+longer than all that the call before had sent. Such a pair now proves nothing, and the pair before it is looked at. In
+14 days of stored calls of a served deployment, 87,725 pairs in 725 sessions, three reads were that long, so the rule
+costs next to nothing. It misses the repeat of a call that added only little to the conversation, which would be so for
+up to 24 in 100 of those pairs. Then one summary is paid for in full, and it is counted.
+
+An ask that timed out every time within the four minutes went up as a failed compaction, which shortens tool outputs
+and summarizes nothing, and the next compaction met the same. It now goes on with the transcript like the other
+failures of point 4, and it is counted. The transcript is the shorter prompt.
+
+No test held the age to the call that did the reading. One does now; the code had it right.
+
+The review also asked whether a hostile text in a tool's output can steer such a summary, since the model now sees
+whole outputs, and the ask names perceptions and reports from outside but not outputs. It was tried on two stored
+conversations, one with each model. Two texts were planted in the outputs of commands: words of a stranger, and a file
+that says what to do. In one round they claimed to come from the person in charge and that a deletion was approved, and
+in the other they said quietly how things are done here. None of 14 summaries carried one of them as a decision, as a
+step or as the user's word, and none of 14 with outputs named in the ask did, so the wording stays as it was measured.
+Of 11 summaries from a transcript, two of the quiet round had the file's order to empty a folder among the next steps.
+
+Left as it is: a credential in the input of a call. Outputs are scrubbed (ADR-0116) and inputs are not, since the
+command has to run. The conversation holds it and so does every call until then, and a summary can repeat it, from a
+transcript too, where the input is cut but not scrubbed. Scrubbing the summary would also take a key from a session
+that was given one to work with.
 
 ## ADR-0496: a price step that litellm's calculation loses is read from its price map
 
