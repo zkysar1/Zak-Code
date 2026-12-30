@@ -275,6 +275,59 @@ def _stub_ddgs(monkeypatch: pytest.MonkeyPatch, raises: Exception) -> None:
     monkeypatch.setitem(sys.modules, "ddgs.exceptions", exceptions)
 
 
+class _Engine:
+    def __init__(self, page: str | None) -> None:
+        self._page = page
+
+    def request(self, *args: object, **kwargs: object) -> str | None:
+        return self._page
+
+
+def _stub_ddgs_services(monkeypatch: pytest.MonkeyPatch, pages: list[str | None]) -> None:
+    """A library whose services hand back ``pages`` (``None`` = refused) and hold no result."""
+    import sys
+
+    _stub_ddgs(monkeypatch, _DDGSException("No results found."))
+    engines = [_Engine(page) for page in pages]
+
+    def text(self: object, query: str, max_results: int = 5) -> list[dict]:
+        for engine in engines:
+            engine.request("GET", "https://example.invalid")
+        raise _DDGSException("No results found.")
+
+    ddgs_class = sys.modules["ddgs"].DDGS
+    monkeypatch.setattr(ddgs_class, "text", text)
+    monkeypatch.setattr(
+        ddgs_class, "_get_engines", lambda self, category, backend: engines, raising=False
+    )
+
+
+async def test_ddgs_backend_says_the_search_failed_when_every_service_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zakcode.search.ddgs_backend import DuckDuckGoBackend
+
+    _stub_ddgs_services(monkeypatch, [None, None])
+    with pytest.raises(SearchError) as ei:
+        await DuckDuckGoBackend().search("python")
+    assert "did not work" in str(ei.value)
+
+
+async def test_ddgs_backend_is_empty_when_a_service_answered_with_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zakcode.search.ddgs_backend import DuckDuckGoBackend
+
+    _stub_ddgs_services(monkeypatch, [None, "<html></html>"])
+    assert await DuckDuckGoBackend().search("python") == []
+
+
+def test_installed_ddgs_still_offers_what_the_refusal_check_reads() -> None:
+    ddgs = pytest.importorskip("ddgs")
+    engines = ddgs.DDGS()._get_engines("text", "auto")
+    assert engines and all(callable(engine.request) for engine in engines)
+
+
 class _DDGSException(Exception):
     pass
 
