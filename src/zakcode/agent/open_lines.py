@@ -27,7 +27,11 @@ MAX_AGE_S = 300.0
 #: Shorter text beside a tool call is no answer.
 MIN_ANSWER_CHARS = 20
 
-_HEAD = "[harness] Still open: said to you, no answer given yet. If you did answer, go on."
+_HEAD = (
+    "[harness] Still open: said to you, and not answered here yet. They read only the plain text "
+    "of your reply. A refused say, words printed in a shell and notes reach nobody. Answer now in "
+    "a sentence or two, then go on."
+)
 
 #: A script told to say something to somebody, in a shell command.
 _SPOKEN = re.compile(
@@ -45,9 +49,14 @@ _COMMON = frozenset(_COMMON_WORDS.split())
 #: A line made of these alone wants no answer.
 _COURTESY_WORDS = (
     "ok okay k yes no thanks thank you thx very much so bye goodbye cheers great good nice cool "
-    "fine alright all right perfect see later night lol haha danke merci gracias ciao"
+    "fine alright all right perfect see later night now then that's that was lol haha danke merci "
+    "gracias ciao"
 )
 _COURTESY = frozenset(_COURTESY_WORDS.split())
+#: Somebody who takes their leave. What else the line says still counts.
+_LEAVING = re.compile(
+    r"\b(?:i'm|im|i am) off(?: to bed)?\b|\b(?:i )?(?:have to|must|gotta|got to) go\b", re.I
+)
 _WORD = re.compile(r"[^\W\d_]+(?:'[^\W\d_]+)?")
 _SPEAKER = re.compile(r"\s*([^\W\d_]{2,})\s*:\s")
 
@@ -73,8 +82,9 @@ def _names(text: str) -> set[str]:
 
 
 def wants_no_answer(text: str) -> bool:
-    """Whether a line is a courtesy ("ok", "thank you", "bye") and nothing more."""
-    words = [word.casefold() for word in _WORD.findall(text)]
+    """Whether a line is a courtesy ("ok", "thank you", "good night, I'm off") and nothing more."""
+    rest = _LEAVING.sub(" bye ", text.replace("’", "'"))
+    words = [word.casefold() for word in _WORD.findall(rest)]
     return "?" not in text and bool(words) and all(word in _COURTESY for word in words)
 
 
