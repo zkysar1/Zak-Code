@@ -31500,6 +31500,11 @@ all, however long ago the last one was.
 2026-12-29. Status: accepted. Amends ADR-0181 (what a refused provider error adds), ADR-0187 (the delivery and the
 fence's count) and ADR-0489 (when a picture that may wait is taken).
 
+**Correction, 2026-12-29, from an independent reading.** The first version counted a row of failed calls by kind. Three
+stops of an outage and then three with a timeout got past the fence, and the seventh ended the turn as
+`provider_error` with no wake-up behind it. Points 3 and 4 now say what the code does. Every mix of the two in the first
+four calls is a case of the test, and so is each other error after three stops of an outage.
+
 Context. A loop whose turn-end hook refuses every stop rides out an outage in one turn. A call is retried for 15
 minutes, the turn stops as `provider_error`, the hook refuses, the skill it names is delivered, and the next call is
 refused as well. Nobody reads what is added in the meantime. When the provider is back all of it is paid for on the
@@ -31529,10 +31534,12 @@ Decision.
    the end of it and goes on from there.
 3. A skill stands when one message, a turn's or a tool result, holds the whole of its body as the file reads now. The
    conversation itself is read, so a summary, an elision, a page of a longer skill or an edit of the file needs no word.
-   Where the skill does not stand it is delivered as before, once: then it does.
+   Where the skill does not stand it is delivered as before, and then it does. A skill that is too long for the window
+   never stands: its first page is delivered at every such stop, as before.
 4. The fence counts an outage by itself. The fourth refused stop in a row that nobody answered ends the turn as
    `veto_stall`, as before, and the same wake-up is left behind. But its laps are no longer added to those in which the
-   model only talked, nor those to them, and the note says which of the two it was.
+   model only talked, nor those to them, and the note says which of the two it was. Calls that fail one after the other
+   are one row, whatever each of them failed with: a timeout after an outage is counted with it.
 5. While it is away a running turn takes no picture that may wait (`mayWait`, ADR-0489), however long ago it took the
    last one. The newest stays in its slot, with the parts that its producer marked to be kept, and the first boundary
    after an answer takes it. In the eight rests those parts come to 2,400 characters at most, and the one picture after
@@ -31546,7 +31553,8 @@ on average, 65 percent less. The three high ones are those in which the skill ha
 
 What it costs. The first answer after an outage is given on the picture from before it, and nothing says how much time
 has passed. The second one has the newest picture, which carries its time. In the eight rests the step that was due was
-reading its own log or bookkeeping seven times, and once an act in the world.
+reading its own log or bookkeeping seven times, and once an act in the world. When the hook names the same skill with
+other arguments during the outage, the model learns of them at the next refused stop after it.
 
 What was considered and not done.
 - Adding nothing at all, whatever the hook asks for. It is asked again at the next stop, so a loop would lose nothing.
