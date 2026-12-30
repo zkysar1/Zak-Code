@@ -301,11 +301,14 @@ VAULT_PROVIDER_KEY_NAMES: frozenset[str] = frozenset(
 _OVERLAID_DISPLACED: dict[str, str | None] = {}
 
 #: The environment variable the sidecar recipe marks the OpenAI ROUTE with
-#: (``OPENAI_ROUTE=relay`` beside ``OPENAI_BASE_URL`` and the sidecar bearer;
+#: (``ZAKCODE_OPENAI_ROUTE=relay`` beside ``OPENAI_BASE_URL`` and the sidecar bearer;
 #: a home that never entered the relay block — a BYOK home, a keyless pool home —
 #: carries no route line at all). The name is neutral so it names no host (the
-#: host-neutral name scan keeps host words out of ``src``/``tests``/``docs``).
-_ROUTE_ENV = "OPENAI_ROUTE"
+#: host-neutral name scan keeps host words out of ``src``/``tests``/``docs``), and
+#: carries the ``ZAKCODE_`` prefix so the folder rule never trusts it (it is in
+#: ``folder_addresses._NEVER``) and it cannot collide with another project's
+#: ``OPENAI_ROUTE``.
+_ROUTE_ENV = "ZAKCODE_OPENAI_ROUTE"
 #: The name whose overlay the relay route holds back (the sidecar bearer's own name).
 _RELAY_HELD_NAME = "OPENAI_API_KEY"
 
@@ -374,7 +377,7 @@ def apply_vault_provider_keys(settings: object) -> list[str]:
     an unreadable/malformed file all leave the environment exactly as found. Every
     deployment without a vault is byte-identical to before this function existed.
 
-    THE RELAY EXCEPTION: a home whose route is the sidecar relay (``OPENAI_ROUTE=relay``,
+    THE RELAY EXCEPTION: a home whose route is the sidecar relay (``ZAKCODE_OPENAI_ROUTE=relay``,
     the marker the recipe writes beside ``OPENAI_BASE_URL`` and the sidecar bearer) keeps
     that bearer: the overlay skips ``OPENAI_API_KEY`` there (see :func:`_relay_holds_openai_key`).
     A member's own OpenAI key is a key for OpenAI's endpoint, not for the loopback relay that

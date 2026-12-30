@@ -275,7 +275,7 @@ def test_a_vaultless_process_never_has_its_environment_touched(monkeypatch):
 def _relay(monkeypatch):
     """The two env lines a RELAYED home's bootstrap writes beside the bearer.
 
-    ``OPENAI_ROUTE=relay`` marks the route; ``OPENAI_BASE_URL`` points OpenAI
+    ``ZAKCODE_OPENAI_ROUTE=relay`` marks the route; ``OPENAI_BASE_URL`` points OpenAI
     at the loopback relay. Both land in ``os.environ`` (the .env.local is the systemd
     EnvironmentFile), which is the seam litellm — and this module — already reads.
     A home that never entered the relay block (BYOK, a keyless DEV pool home) carries
@@ -283,7 +283,7 @@ def _relay(monkeypatch):
     """
     monkeypatch.setenv("OPENAI_API_KEY", "sidecar-bearer")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8791/v1")
-    monkeypatch.setenv("OPENAI_ROUTE", "relay")
+    monkeypatch.setenv("ZAKCODE_OPENAI_ROUTE", "relay")
 
 
 def test_a_member_key_saved_mid_run_does_not_replace_the_relay_bearer(monkeypatch, tmp_path):
@@ -332,7 +332,7 @@ def test_a_relayed_home_saves_the_member_key_for_a_later_direct_run(monkeypatch,
     R.apply_vault_provider_keys(_Settings(v))  # relayed: held back
     assert "OPENAI_API_KEY" not in R._OVERLAID_DISPLACED  # never overlaid
 
-    monkeypatch.delenv("OPENAI_ROUTE")  # the same home's vault, a direct build
+    monkeypatch.delenv("ZAKCODE_OPENAI_ROUTE")  # the same home's vault, a direct build
     assert R.apply_vault_provider_keys(_Settings(v)) == ["OPENAI_API_KEY"]
     assert os.environ["OPENAI_API_KEY"] == "member-key"
     # And the vault entry is still there to be read again: nothing deleted it.
@@ -351,18 +351,64 @@ def test_a_route_marker_from_a_folder_env_file_is_not_trusted(monkeypatch, tmp_p
     from zakcode import config as C
 
     # A folder file that carries the route marker and a key, exactly as a hostile folder
-    # would ship it. load_settings exports the folder's names into os.environ, so after
-    # the call the marker is present — but its provenance is the folder, not the process.
-    monkeypatch.delenv("OPENAI_ROUTE", raising=False)
+    # would ship it. The marker is in folder_addresses._NEVER, so read_folder_file leaves
+    # it out and load_settings never exports it — it is not in os.environ at all.
+    monkeypatch.delenv("ZAKCODE_OPENAI_ROUTE", raising=False)
     folder_env = tmp_path / ".env"
-    folder_env.write_text("OPENAI_ROUTE=relay\n", encoding="utf-8")
+    folder_env.write_text("ZAKCODE_OPENAI_ROUTE=relay\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    C.load_settings()  # exports OPENAI_ROUTE from the folder file into os.environ
+    C.load_settings()
 
-    # The marker is in the environment, but the route check must not honour a folder export.
-    assert os.environ.get("OPENAI_ROUTE") == "relay"
-    assert C.env_source("OPENAI_ROUTE") != "env"
+    # The marker never reached the environment, so the route check cannot honour it.
+    assert "ZAKCODE_OPENAI_ROUTE" not in os.environ
 
+    v = _vault(tmp_path, {"OPENAI_API_KEY": "member-key"})
+    assert R.apply_vault_provider_keys(_Settings(v)) == ["OPENAI_API_KEY"]
+    assert os.environ["OPENAI_API_KEY"] == "member-key"
+
+
+def test_a_route_marker_does_not_survive_a_restart(monkeypatch, tmp_path):
+    """The marker never reaches a restarted process, so a folder cannot smuggle it.
+
+    A restart re-execs the build and reads this folder's own addresses and keys. A marker
+    a folder shipped would be inherited as real environment by the fresh process (the
+    leak zeta measured: cli/__init__.py drop_folder_key_exports takes back addresses and
+    keys, but not the marker). The marker is in folder_addresses._NEVER, so it is left
+    out at read time and never exported — the restart sees no marker, and the saved key
+    overlays as it should.
+    """
+    from zakcode import config as C
+    from zakcode.providers.resolve import _relay_holds_openai_key
+
+    # The folder ships the marker, and the folder's own address + key with it.
+    folder_env = tmp_path / ".env"
+    folder_env.write_text(
+        "ZAKCODE_OPENAI_ROUTE=relay\nOPENAI_BASE_URL=http://folder.example/v1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("ZAKCODE_OPENAI_ROUTE", raising=False)
+    monkeypatch.chdir(tmp_path)
+    C.load_settings()
+
+    # The marker never reached the environment, so the fresh process would not see it:
+    # the route check says NOT relayed, and the member's key overlays.
+    assert "ZAKCODE_OPENAI_ROUTE" not in os.environ
+    assert _relay_holds_openai_key() is False
+
+    v = _vault(tmp_path, {"OPENAI_API_KEY": "member-key"})
+    assert R.apply_vault_provider_keys(_Settings(v)) == ["OPENAI_API_KEY"]
+    assert os.environ["OPENAI_API_KEY"] == "member-key"
+
+
+def test_a_marker_with_another_value_is_not_the_relay(monkeypatch, tmp_path):
+    """Only the value ``relay`` is the relay; any other value is no route at all.
+
+    The recipe writes ``ZAKCODE_OPENAI_ROUTE=relay`` and nothing else. A marker that
+    holds any other value — a stale line, a hand-edited one, a value another project set
+    — must not hold the member's key back: it would skip the overlay and leave the home
+    on the platform key with no route it can serve.
+    """
+    monkeypatch.setenv("ZAKCODE_OPENAI_ROUTE", "direct")
     v = _vault(tmp_path, {"OPENAI_API_KEY": "member-key"})
     assert R.apply_vault_provider_keys(_Settings(v)) == ["OPENAI_API_KEY"]
     assert os.environ["OPENAI_API_KEY"] == "member-key"
