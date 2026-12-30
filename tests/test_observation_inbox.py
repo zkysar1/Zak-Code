@@ -253,6 +253,25 @@ def test_no_text_of_the_world_starts_a_line() -> None:
     assert json.loads("".join(lines)) == observation
 
 
+def test_a_slice_that_holds_nothing_still_has_its_line() -> None:
+    """An empty value is a reading too, so the layout never leaves one out."""
+    empty: dict[str, object] = {"chats": [], "menu": {}, "mood": None, "place": ""}
+
+    rendered = render_observation(_envelope(frame="F\n\n", observation=empty))
+
+    assert rendered == 'F\n\n{\n  "chats": [],\n  "menu": {},\n  "mood": null,\n  "place": ""\n}'
+
+
+def test_a_long_slice_is_told_whole() -> None:
+    """What may be sent is settled before the frame is staged; the layout cuts nothing."""
+    chats = [{"sender": f"person-{n}", "text": "come here " * 50} for n in range(20)]
+
+    rendered = render_observation(_envelope(frame="F\n\n", observation={"chats": chats}))
+
+    assert rendered is not None
+    assert json.loads(rendered.removeprefix("F\n\n")) == {"chats": chats}
+
+
 # ── the carry path ───────────────────────────────────────────────────────────
 
 
