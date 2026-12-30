@@ -76,3 +76,21 @@ def test_an_ending_is_told_while_its_last_turns_still_run(tmp_path: Path, door: 
     assert home.endings == [name]
     assert home.log.count("save") == SAVES
     assert told == [(True, None)] * (SAVES + 1), "at each of its last calls, before it is over"
+
+
+def test_a_stop_is_told_where_no_line_ends_the_run(tmp_path: Path) -> None:
+    """Without such a line nothing opens an ending, and the turn in flight goes on until it is done.
+    Its calls are the last ones of the run all the same."""
+    home = _Home(tmp_path / "one", run_stop_message="")
+
+    async def scenario() -> None:
+        task = home.run()
+        await _until(lambda: "work" in home.log)
+        await home.stop()
+        assert await _told(home) == (True, None)
+        home.brief = True  # the turn comes to its end
+        await asyncio.wait_for(task, timeout=20)
+        assert await _told(home) == (True, "stopped")
+
+    asyncio.run(scenario())
+    assert home.endings == ["stopped"]
