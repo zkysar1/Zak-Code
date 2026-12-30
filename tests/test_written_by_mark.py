@@ -875,6 +875,7 @@ _NEVER_STORED = {
     "_summarize_for_compaction": 1,  # the summarizer's own request
     "_verbatim_overflow": 1,  # a token count
     "_count_text": 1,  # a token count
+    "_place_for_summary": 2,  # token counts: the ask behind the conversation, and the transcript
 }
 
 

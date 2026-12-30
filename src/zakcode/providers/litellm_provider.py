@@ -1773,7 +1773,11 @@ class LiteLLMProvider(Provider):
             derived_write = max(0, prompt - cache_read)
             cache_creation = derived_write
 
-        if (cost == 0.0 and (prompt or completion)) or unsplit or derived_write:
+        # A cost litellm worked out for a whole response without the price step its prompt reached
+        # is a floor as well (ADR-0496).
+        stepped = cost > 0.0 and cls._step_litellm_drops(model, prompt) is not None
+
+        if (cost == 0.0 and (prompt or completion)) or unsplit or derived_write or stepped:
             # Streaming chunks carry NO response_cost: litellm nulls it on the chunk and computes
             # the cost later in an async callback the consumer never sees, so /cost and the
             # budget ceiling would under-report to $0 on the streaming path. Recompute from
@@ -1857,8 +1861,45 @@ class LiteLLMProvider(Provider):
             return 0
         return 0
 
-    @staticmethod
+    #: A price step in litellm's map. The plain names only: a rate that ends in ``_batches`` or
+    #: ``_priority`` is another service's.
+    _PRICE_STEP = re.compile(r"input_cost_per_token_above_(\d+)(k?)_tokens")
+
+    @classmethod
+    def _step_litellm_drops(cls, model: str, prompt_tokens: int) -> dict[str, float] | None:
+        """The rates of the price step a prompt reaches, where litellm's calculation loses it.
+
+        Past a step the whole call is billed at the step's rates, and the price map names them
+        (``input_cost_per_token_above_100k_tokens``). ``cost_per_token`` reads the map through
+        ``get_model_info``, which hands on a fixed list of them and drops the rest: under litellm
+        1.86.2 a ``claude-haiku-5-5`` prompt above 100,000 tokens was priced at a fifth of its
+        rate (ADR-0496). ``None`` where the prompt reaches no step, and where litellm kept all of
+        the one it reaches and prices the call itself. Never raises.
+        """
+        with contextlib.suppress(Exception):
+            import litellm
+
+            info = litellm.get_model_info(model)
+            entry = litellm.model_cost[info["key"]]
+            steps = {
+                int(found[1]) * (1000 if found[2] else 1): f"_above_{found[1]}{found[2]}_tokens"
+                for name in entry
+                if (found := cls._PRICE_STEP.fullmatch(name)) and entry[name] is not None
+            }
+            reached = steps[max(step for step in steps if prompt_tokens > step)]
+            names = (
+                "input_cost_per_token",
+                "output_cost_per_token",
+                "cache_read_input_token_cost",
+                "cache_creation_input_token_cost",
+            )
+            if any(info.get(name + reached) != entry.get(name + reached) for name in names):
+                return {name: entry.get(name + reached) or entry.get(name) or 0.0 for name in names}
+        return None
+
+    @classmethod
     def _litellm_token_cost(
+        cls,
         model: str,
         prompt_tokens: int,
         completion_tokens: int,
@@ -1893,6 +1934,9 @@ class LiteLLMProvider(Provider):
         at $0 otherwise (measured: 1,687 of its 3,096 priced chat models list no cache-read rate),
         and an unpriced token must cost the input rate, never nothing: the ceiling this feeds is
         better early than blind.
+
+        A prompt past a price step that litellm's calculation loses is priced here, at the step's
+        rates (:meth:`_step_litellm_drops`).
         """
         if not model:
             return None
@@ -1909,6 +1953,13 @@ class LiteLLMProvider(Provider):
                 read = min(max(0, cache_read_tokens), prompt_tokens)
             if rates.get("cache_creation_input_token_cost") is not None:
                 written = min(max(0, cache_creation_tokens), prompt_tokens - read)
+            if (step := cls._step_litellm_drops(model, prompt_tokens)) is not None:
+                return (
+                    (prompt_tokens - read - written) * step["input_cost_per_token"]
+                    + read * step["cache_read_input_token_cost"]
+                    + written * step["cache_creation_input_token_cost"]
+                    + max(0, completion_tokens) * step["output_cost_per_token"]
+                )
             prompt_cost, completion_cost = litellm.cost_per_token(
                 model=model,
                 prompt_tokens=prompt_tokens,
@@ -3592,6 +3643,12 @@ class LiteLLMProvider(Provider):
 
     def model_id(self) -> str:
         return self.model
+
+    def prompt_cost(self, tokens: int, *, cached: int = 0) -> float | None:
+        """By the price map, as :meth:`_extract_usage` prices a call: what is not read from the
+        cache is a cache write where the model bills it as one (ADR-0343)."""
+        written = tokens - cached if self._bills_uncached_as_write(self.model) else 0
+        return self._litellm_token_cost(self.model, tokens, 0, cached, written)
 
     def unreachable(self, timeout: float = _REACHABILITY_PROBE_TIMEOUT) -> str | None:
         """Why a call would not reach the configured ``api_base`` right now, or ``None``

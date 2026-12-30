@@ -31787,3 +31787,122 @@ What was considered and not done.
 The proof. `tests/test_observation_inbox.py` holds the exact text of a small picture, that a picture with each kind of slice
 parses to what was sent, and that no text and no name of the world can start a line. The scripts that read stored pictures
 gave the same result on both layouts. Ten faults planted one at a time each turned a test red.
+
+## ADR-0495: a compaction asks for its summary behind the conversation that the provider still holds
+
+2026-12-30. Status: accepted. Amends ADR-0082 (the summarizer never reads the raw messages) and ADR-0385 (a side call
+gets no second breakpoint). Both stay the rule wherever this record says "transcript".
+
+Context. A compaction writes the older part of the conversation out as one transcript and asks for a summary of it
+(ADR-0082). To the provider that is a text it has never seen, so all of it is paid for in full. The calls before it
+sent the same messages a moment ago, and a hosted provider still has them in its prompt cache, where a token costs a
+tenth or a twentieth. In 690 sessions of 14 days of a served deployment the summaries were 9.5 percent of what the
+sessions on Claude Sonnet 5.5 spent (11.4 cents each) and 4.7 percent on gpt-6-luna (0.45 cents each), and none read a
+token from the cache. ADR-0082 had a reason: handed the raw messages, a small model went on with the conversation. So
+the first question was whether today's hosted models write a summary there at all, and whether it is as good.
+
+Decision.
+1. Where the model that writes the summary is the one that holds the conversation, the summary is asked for as the next
+   message of that conversation: the stored messages up to the cut of the compaction, as the newest call sent them,
+   with its instructions, its tools and its cache key, and behind them one message of the harness. The message says
+   that the conversation is about to be replaced, that this is no step of the work, that a tool call would not run, and
+   that the summary goes over all of it from its beginning, inside `<summary>` tags, in the words that a transcript is
+   given.
+2. What the provider holds is read off its own reports and not concluded from its name
+   (`zakcode/agent/held_prefix.py`). Among the newest main calls there has to be one that ended at or before the cut,
+   and one after it that carried more. What that second call read from the cache is what is held of the first. Both
+   went to the model that is asked for the summary, with today's instructions and tools, the first one's messages are
+   the ones still stored, and the second started less than four minutes ago. Five minutes is the shortest life that
+   the hosted providers document.
+3. The conversation has to fit the window beside an answer of 8,192 tokens, with a twentieth of the window to spare,
+   and the ask has to come out cheaper than the transcript by the prices that the provider knows
+   (`Provider.prompt_cost`). A provider that knows none gets the transcript. That is every self-hosted server, and
+   there it is also the right one: by the timings of one such server a summary behind 115,000 cached tokens takes 6 to
+   19 percent longer than one of a cold transcript of 31,000, because each token of the answer is written against the
+   longer context.
+4. Only what stands inside the tags is a summary there. An answer without them, an empty one, a tool call, a request
+   the provider refuses and an overflow all go on with the transcript, in the same compaction. A refused rate and an
+   output that the provider rejects are tried again as in every other call (ADR-0083). But a wait that outlasts the
+   four minutes goes on with the transcript too: behind the conversation all of it would now be paid for in full.
+5. After two in a row that did not pay, this loop asks in transcripts, and says so once. Not to pay is to give no
+   summary, or to read less than half of the prompt from the cache. One that pays starts the count again. A summary
+   that came without the cache is used all the same, because it has been paid for.
+6. Thinking is not switched off for such an ask (ADR-0366 does it for a transcript, where the switch reaches the
+   model), and the tools stay in it. Either change makes another request of it, and nothing of it is read from the
+   cache.
+
+There is no setting. The row of a compaction in the trace has a new count, `summarizer_in_place`, and a miss has a row
+of its own, `summary_in_place_missed`.
+
+What it saves. Eleven stored sessions of a served deployment's own tests were cut where their compaction had cut them,
+their last main calls were sent again with the real loop, and both ways of asking ran on them:
+
+| | behind the conversation | transcript |
+| --- | --- | --- |
+| prompt read from the cache | 99.6 to 99.8 percent | none |
+| one summary, Claude Sonnet 5.5, medium effort (three sessions, this wording) | 4.2 cents, 21 s | 9.4 cents, 14 s |
+| one summary, gpt-6-luna, no reasoning (six sessions, this wording) | 0.18 cents, 10 s | 0.71 cents, 11 s |
+
+How good it is. All 59 asks behind a conversation, over three wordings, came back as a summary inside its tags. A judge
+wrote down 24 facts for each session from its whole record before it saw a summary, 264 in all, and then read each
+summary alone, without knowing where it came from. With the first wording it found 70 of 100 facts behind the
+conversation and 63 in the transcript's summary, 82 and 61 of the 81 weightiest ones, and one statement against 23 that
+is false and matters. The wording above, on nine of the eleven sessions and two or three answers each: 86 of 100 facts
+against 67 on Claude and 62.5 against 59 on gpt-6-luna, and of the weightiest 95 against 59 and 74 against 58. The
+transcript loses for two reasons that were looked up in the records: a tool's input or output is cut at 2,000
+characters there, and a long transcript is summarized in two parts that do not know of each other. gpt-6-luna wrote
+mostly about the last stretch until the ask named the beginning.
+
+What it costs. A summary whose conversation has just fallen out of the cache costs about 35 cents on Claude Sonnet 5.5
+instead of 11, so at most two of those are paid for in a row. On Claude the summary asked for behind the conversation
+is also longer, 1,030 words against 660 in the same three sessions, and every later call reads it.
+
+What was considered and not done.
+- A list of the providers that keep a cache. The reports say it for a route that nobody has listed, and they say it
+  when a cache that should be there is not.
+- Asking there whenever a call was sent within the last minutes, without the proof of point 2. gpt-6-luna reads an
+  earlier request only as a whole, with the reminder at its end that no other request has. After a single call nothing
+  would be read, and all of the conversation would be paid for.
+- Asking there once more when no summary came. In 59 asks it did not happen, and the transcript is a different
+  question.
+- Taking the tools out of the request, or forbidding their use in it. Both change its beginning.
+- Writing the transcript so that a cache can hold it. It is read once.
+- A longer transcript, with whole tool outputs. It mends the loss at twice the price.
+
+The proof. `tests/test_summary_in_place.py`, with a scripted provider that has a window, prices and a prompt cache of
+its own: both loop bodies, what goes out word for word, every reason to fall back, the count of the misses, the waits,
+the carried history of ADR-0370, the marks on the wire, and a real agent under both mixes of a served deployment. 95
+faults were planted one at a time, and each turned a test red.
+
+Not verified: a served session that has compacted this way. The judge and the facts come from one model, and the
+sessions are a deployment's own tests, most of which end in a stop. The wording above was not read again for false
+statements; the one before it was.
+
+## ADR-0496: a price step that litellm's calculation loses is read from its price map
+
+2026-12-30. Status: accepted. Completes ADR-0195 (a streamed call priced by its cached counts).
+
+Context. Some models bill a prompt at a higher rate, all of it, once it is longer than a certain length. litellm's
+price map names each such step (`input_cost_per_token_above_100k_tokens`). Its calculation, `cost_per_token`, reads the
+map through `get_model_info`, which hands on a fixed list of steps and drops every other. Under litellm 1.86.2 a call
+of `claude-haiku-5-5` with 130,000 prompt tokens was booked at 1.3 cents, and it is billed at 6.5. `gpt-6-luna` keeps
+the input and read rates of its step at 272,000 tokens and loses the write rate. The cost ceiling of a session and the
+usage that a host reads count these figures.
+
+It came up because ADR-0495 asks which of two prompts is cheaper. For `claude-haiku-5-5` a conversation of 130,000
+tokens costs more than a transcript of 45,000 even when all of it is read from the cache, and the calculation said the
+opposite.
+
+Decision. When the map has a rate at the step a prompt has passed and `get_model_info` does not hand it on, the call is
+priced here, at the step's rates: the unread prompt, what is read, what is written and the answer. Everywhere else
+litellm's calculation stands. A cost that litellm worked out for a whole response without its step is raised to it. A
+higher cost that a backend names is kept, as before.
+
+What it changes. In 970 sessions of 30 days of a served deployment there is no call that it touches: the longest prompt
+of `claude-haiku-5-5` had 3,264 tokens, and the longest of `gpt-6-luna` 140,546.
+
+Not done. Raising the pin of litellm: which steps it hands on is a list in its code, and the next price with a new
+length is lost again.
+
+The proof. `tests/test_price_step.py`. One case holds litellm's own figure without the step, so that it turns red when
+litellm reads it. 17 faults were planted one at a time, and each turned a test red.
