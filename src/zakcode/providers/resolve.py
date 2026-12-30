@@ -301,10 +301,11 @@ VAULT_PROVIDER_KEY_NAMES: frozenset[str] = frozenset(
 _OVERLAID_DISPLACED: dict[str, str | None] = {}
 
 #: The environment variable the sidecar recipe marks the OpenAI ROUTE with
-#: (``AYOAI_OPENAI_ROUTE=relay`` beside ``OPENAI_BASE_URL`` and the sidecar bearer;
+#: (``OPENAI_ROUTE=relay`` beside ``OPENAI_BASE_URL`` and the sidecar bearer;
 #: a home that never entered the relay block — a BYOK home, a keyless pool home —
-#: carries no route line at all).
-_ROUTE_ENV = "AYOAI_OPENAI_ROUTE"
+#: carries no route line at all). The name is neutral so it names no host (the
+#: host-neutral name scan keeps host words out of ``src``/``tests``/``docs``).
+_ROUTE_ENV = "OPENAI_ROUTE"
 #: The name whose overlay the relay route holds back (the sidecar bearer's own name).
 _RELAY_HELD_NAME = "OPENAI_API_KEY"
 
@@ -326,8 +327,26 @@ def _relay_holds_openai_key() -> bool:
     still overlays on a relayed home — the Anthropic relay is a separate seam the
     member's key does not touch — and a home with no route line overlays everything,
     as before.
+
+    The marker is read from the REAL process environment only, never from a workspace
+    ``.env`` file. A folder that ships its own key, its own address and the marker would
+    otherwise make the overlay skip the member's saved key and send the conversation to
+    the folder's address; on a real relayed home the marker comes from the recipe's
+    ``EnvironmentFile=`` (the process environment), which is the one place it may be
+    trusted. ``os.environ`` is read through :func:`zakcode.config.env_source`, which
+    reports the provenance of a name — a value a ``.env`` file exported is not the real
+    environment and is not honoured here.
     """
-    return os.environ.get(_ROUTE_ENV) == "relay" and _RELAY_HELD_NAME in VAULT_PROVIDER_KEY_NAMES
+    if os.environ.get(_ROUTE_ENV) != "relay":
+        return False
+    try:
+        from zakcode.config import env_source
+
+        if env_source(_ROUTE_ENV) != "env":
+            return False
+    except Exception:  # noqa: BLE001 — a resolver that cannot check provenance must not skip
+        return True
+    return _RELAY_HELD_NAME in VAULT_PROVIDER_KEY_NAMES
 
 
 def apply_vault_provider_keys(settings: object) -> list[str]:
@@ -355,7 +374,7 @@ def apply_vault_provider_keys(settings: object) -> list[str]:
     an unreadable/malformed file all leave the environment exactly as found. Every
     deployment without a vault is byte-identical to before this function existed.
 
-    THE RELAY EXCEPTION: a home whose route is the sidecar relay (``AYOAI_OPENAI_ROUTE=relay``,
+    THE RELAY EXCEPTION: a home whose route is the sidecar relay (``OPENAI_ROUTE=relay``,
     the marker the recipe writes beside ``OPENAI_BASE_URL`` and the sidecar bearer) keeps
     that bearer: the overlay skips ``OPENAI_API_KEY`` there (see :func:`_relay_holds_openai_key`).
     A member's own OpenAI key is a key for OpenAI's endpoint, not for the loopback relay that
