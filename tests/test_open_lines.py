@@ -241,21 +241,26 @@ _DRAFTS = {"draft/say.txt": "The sea is west", "/home/me/notes/a.txt": "of here"
 @pytest.mark.parametrize(
     ("command", "words"),
     [
-        ('bash voice.sh say "It is $5"', 'bash voice.sh say "It is $5"'),
+        ('bash voice.sh say "It is $5"', ' "It is $5"'),
         (
             'bash voice.sh say "$(cat draft/say.txt)" && rm x',
-            'bash voice.sh say "The sea is west" && rm x',
+            ' "The sea is west" && rm x',
         ),
-        ('bash voice.sh say "$(cat ./draft/say.txt)"', 'bash voice.sh say "The sea is west"'),
-        ('bash voice.sh say "$(< /home/me/draft/say.txt)"', 'bash voice.sh say "The sea is west"'),
-        ('bash voice.sh say "`cat notes/a.txt`"', 'bash voice.sh say "of here"'),
-        ("bash voice.sh say < draft/say.txt", "bash voice.sh say The sea is west"),
+        ('bash voice.sh say "$(cat ./draft/say.txt)"', ' "The sea is west"'),
+        ('bash voice.sh say "$(< /home/me/draft/say.txt)"', ' "The sea is west"'),
+        ('bash voice.sh say "`cat notes/a.txt`"', ' "of here"'),
+        ("bash voice.sh say < draft/say.txt", " The sea is west"),
+        (
+            'bash voice.sh walk "$(cat notes/a.txt)" --say "$(cat draft/say.txt)"',
+            ' "The sea is west"',
+        ),
+        ('bash voice.sh walk "$(cat other.txt)" --say "hello"', ' "hello"'),
         ('bash voice.sh say "$(cat other.txt)"', None),
         ('bash voice.sh say "$(cat ay.txt)"', None),
         ('bash voice.sh say "$(cat my-draft/say.txt.old)"', None),
         ('bash voice.sh say "$(date)"', None),
         ('bash voice.sh say "$WORDS"', None),
-        ("bash voice.sh say <<'END'\nThe sea\nEND", "bash voice.sh say <<'END'\nThe sea\nEND"),
+        ("bash voice.sh say <<'END'\nThe sea\nEND", " <<'END'\nThe sea\nEND"),
     ],
 )
 def test_a_command_is_read_with_the_words_of_the_file_it_says(

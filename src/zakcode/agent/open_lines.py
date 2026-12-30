@@ -100,8 +100,11 @@ def spoken_by_command(command: str, output: str) -> bool:
 
 
 def words_in(command: str, written: dict[str, str]) -> str | None:
-    """``command`` with the words it reads from a file in their place, or ``None`` when it says
-    words that nobody here has seen. ``written`` holds the files the model wrote, by path."""
+    """What ``command`` says, the words it reads from a file in their place, or ``None`` when it
+    says words that nobody here has seen. ``written`` holds the files the model wrote, by path."""
+    spoken = _SPOKEN.search(command)
+    if spoken:  # what stands before it, such as a goal or a plan, is said to nobody
+        command = command[spoken.end() :]
     unseen = False
 
     def put_in(match: re.Match[str]) -> str:
