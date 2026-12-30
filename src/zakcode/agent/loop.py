@@ -166,6 +166,7 @@ from zakcode.agent.degeneration import (
 )
 from zakcode.agent.grounding import build_write_grounding
 from zakcode.agent.held_prefix import HeldPrefix, SentCall, held_prefix
+from zakcode.agent.open_lines import MIN_ANSWER_CHARS, OpenLines, spoken_by_command
 from zakcode.agent.pinned_inputs import change_notice
 from zakcode.agent.prompt import SystemPromptBuilder
 from zakcode.agent.recipe import (
@@ -3623,6 +3624,8 @@ class AgentLoop:
         self._say_waited = 0
         self._say_prev_finished = 0
         self._say_held_since = 0.0
+        # The lines people sent into a running turn that nobody has answered yet (ADR-0497).
+        self._open_lines = OpenLines()
         # Completion-review gate (bounded): when a code-changing turn tries to finish, an
         # INDEPENDENT fresh-context critic (_completion_critic) judges whether the claimed result
         # covers the whole request; only a flagged gap sends the agent back, at most this many
@@ -4974,6 +4977,7 @@ class AgentLoop:
         if summary is not None:
             # ADR-0488: a picture waits because the last one is in view. A summary takes that one.
             self._heartbeat_delivered_at = None
+            self._open_lines.summarized()  # ADR-0497
         forget = getattr(self._skill_resolver, "forget_loads", None)
         if callable(forget):
             forget()
@@ -5603,6 +5607,11 @@ class AgentLoop:
         if self._answer_already_given:
             tail.append(Message.user(_control_rail(_ALREADY_ANSWERED)))
             self._call_rails.append("already_answered")
+        # ADR-0497: who still waits for an answer, on this call and not kept.
+        open_lines = self._open_lines.take_naming(time.monotonic())
+        if open_lines is not None:
+            tail.append(Message.user(open_lines, written_by="harness"))
+            self._call_rails.append("open_lines")
         plan_msg = self._plan_reminder()
         if plan_msg is not None:
             tail.append(plan_msg)
@@ -5619,6 +5628,25 @@ class AgentLoop:
             return history
         self._call_has_tail = True
         return [*history, *tail]
+
+    def _hear_reply(self, text: str, has_calls: bool) -> None:
+        """Let a kept completion's words answer the open lines (ADR-0497). A few words beside a
+        tool call are no answer; whatever ends the turn is one."""
+        self._open_lines.call_made()
+        words = text.strip()
+        if words and (not has_calls or len(words) >= MIN_ANSWER_CHARS):
+            self._open_lines.answered(words)
+
+    def _hear_commands(self, calls: list[ToolCall], blocks: list[ToolResultBlock]) -> None:
+        """Let what a shell command said to somebody answer the open lines too (ADR-0497)."""
+        outcome = {block.tool_use_id: block for block in blocks}
+        for call in calls:
+            block = outcome.get(call.id)
+            command = call.arguments.get("command")
+            if call.name not in _SHELL_TOOLS or block is None or block.is_error:
+                continue
+            if isinstance(command, str) and spoken_by_command(command, block.output):
+                self._open_lines.answered(command)
 
     def _plan_mark(self) -> int:
         """The plan log's last event number. A finished plan keeps it, and the plan going on (a
@@ -10251,6 +10279,8 @@ class AgentLoop:
         finished, _total = network.progress()
         step_seam = finished > self._say_prev_finished
         self._say_prev_finished = finished  # every boundary, so the delta is boundary-local
+        if step_seam:
+            self._open_lines.step_closed()  # ADR-0497
         path = say_path(self.workspace_root)
         # ADR-0320: while another process serves the workspace, a say in the slot was written
         # for the chat that server has open, so a turn here leaves it there.
@@ -10315,6 +10345,7 @@ class AgentLoop:
         self.session.add_message(
             Message.user(_MIDTURN_SAY_FRAME.format(text=text), written_by="said")
         )
+        self._open_lines.arrived(text, time.monotonic())
         self._persist()
         self._note("intervention", f"user message delivered mid-turn from {source}", kind="say")
         logger.info("%s: delivered a user message mid-turn (%d chars)", source, len(text))
@@ -11208,6 +11239,7 @@ class AgentLoop:
             turn_assistant.append(assistant_msg)
             self._answer_already_given = _answered_then_called_a_tool(assistant_msg)  # ADR-0217
             self._mark_closing_line(bool(result.text or result.has_tool_calls))  # ADR-0193
+            self._hear_reply(result.text, result.has_tool_calls)
             turn_saw_text = turn_saw_text or bool(result.text or _notes(result.thinking_blocks))
             if result.text or result.has_tool_calls:
                 empty_retries = 0  # visible output: the silence, if any, is over
@@ -12260,6 +12292,7 @@ class AgentLoop:
             # reads as a wait on that wake-up at the plan gate.
             last_armed = self._batch_armed_wakeup(result.tool_calls, result_blocks)
             self._note_stood_down(result.tool_calls, result_blocks)
+            self._hear_commands(result.tool_calls, result_blocks)
             self._harvest_skill_invocations(result.tool_calls, result_blocks, skills_invoked)
             # If the whole batch was denied/vetoed, no work happened — refund the unit.
             if self._batch_did_no_work(result_blocks):
@@ -13498,6 +13531,7 @@ class AgentLoop:
                 turn_assistant.append(assistant_msg)
                 self._answer_already_given = _answered_then_called_a_tool(assistant_msg)  # ADR-0217
                 self._mark_closing_line(bool(assistant_text or tool_calls))  # ADR-0193
+                self._hear_reply(assistant_text, bool(tool_calls))
                 self._persist()
 
                 # Cost/token budget stop (parity #4), streaming twin. Usage was folded into
@@ -14636,6 +14670,7 @@ class AgentLoop:
                 # ADR-0452: a batch that left a wake-up armed, for the finish after it.
                 last_armed = self._batch_armed_wakeup(tool_calls, result_blocks)
                 self._note_stood_down(tool_calls, result_blocks)
+                self._hear_commands(tool_calls, result_blocks)
 
                 self.session.add_message(Message.tool_results(result_blocks))
                 self._persist()

@@ -31935,3 +31935,39 @@ length is lost again.
 
 The proof. `tests/test_price_step.py`. One case holds litellm's own figure without the step, so that it turns red when
 litellm reads it. 17 faults were planted one at a time, and each turned a test red.
+
+## ADR-0497: a line that nobody has answered is named again on one call
+
+2026-12-30. Status: accepted. Builds on ADR-0051 (a message reaches a running turn) and ADR-0193 (the tail).
+
+Context. Messages reach a running turn one at a time, each as a message of its own. When a second one comes before the
+first was answered, the reply is usually about the second, and nothing says that the first is still open. Measured on
+13 test sessions with `gpt-6-luna`, 14 lines of a visitor in most of them, 174 in all: 24 were never answered, and 22
+of those had been overtaken by a newer line. Some had an answer in a note the model wrote for itself, which nobody saw.
+
+Decision. The loop keeps each line that reached a running turn, word for word, until something is said that answers it
+(`agent/open_lines.py`). No model is asked.
+
+- What was said closes the newest line. It closes an older one only when it holds two of that line's own words and at
+  least half of them. When it is about an older line and not the newest, or speaks to another person than the one the
+  newest line names, the newest stays open.
+- Said means the text of a reply (20 characters or more beside a tool call), or a script told to `say`, `whisper` or
+  `shout` in a shell command that did so. A note, a plan or a thought says nothing to anybody.
+- Open lines are named when a newer one arrives, when a step of the plan closes, and after a summary: the newest three,
+  160 characters each, in quotes. Each is named twice at most, summaries not counted, and not later than five minutes
+  after it came. A bare "ok", "thanks" or "bye" is never named.
+- The naming rides on one call, in the tail, and is not kept. On a call that rests its tail it waits for the next.
+
+When in doubt a line stays open: named once too often it costs a few tokens, closed too early it is a person who gets no
+answer.
+
+What it costs. The same sessions replayed through this code: 151 namings for 174 lines, 37 tokens a line. Kept in the
+conversation they would be read again on every later call, about twenty times that.
+
+Not done. The message that opens a turn is not tracked, because the turn's end answers it. Lines that arrive inside a
+picture of the world are not either: they belong to whoever sent the picture. The open lines are not stored, so a
+restart forgets them. Languages written without spaces share no words with an answer, so there an older line stays open
+until it has been named twice.
+
+The proof. `tests/test_open_lines.py`. In the replay each of the 24 lines was named before it was closed. A replay
+shows when a line is named, not what a model does with it.
