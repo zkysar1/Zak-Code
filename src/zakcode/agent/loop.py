@@ -1203,6 +1203,15 @@ async def _collect_stream_watching_tag(
     return _collected(text, thinking, usage, finish_reason, cut)
 
 
+async def _asked_once(answer: Awaitable[LLMResult]) -> LLMResult:
+    """The answer to an ask behind the conversation. After a time-out it is not sent again as other
+    calls are (ADR-0495): under the default limit that alone has outlasted the provider's cache."""
+    try:
+        return await answer
+    except TimedOut as exc:
+        raise SummaryNotWritten(f"it was not answered in time: {exc}") from exc
+
+
 #: Context-proportional ceiling on a SINGLE tool result's model-facing text. Tool-level
 #: caps exist where a tool knows its own shape (read_file's 100KB); this seam-level clamp
 #: is the backstop for the tools that cannot know (bash output, a skill body, a grep over a
@@ -4345,9 +4354,8 @@ class AgentLoop:
                 # ADR-0376: the tag watcher closes the stream early when visible text
                 # passes the grace without a <summary> opening, so a miss costs about a
                 # minute instead of ten.
-                if watch_tag:
-                    return _collect_stream_watching_tag(stream)
-                return _collect_stream(stream)
+                collect = _collect_stream_watching_tag if watch_tag else _collect_stream
+                return collect(stream) if place is None else _asked_once(collect(stream))
 
             def account_withheld(usage: Usage | None) -> None:
                 # A summarizer call a content filter withheld was billed too (ADR-0290), and
@@ -4548,7 +4556,6 @@ class AgentLoop:
                 ContextWindowExceeded,
                 ModelOutputRejected,
                 RequestFailed,
-                TimedOut,
             ) as exc:
                 # ADR-0495: what is wrong with this way of asking is not wrong with the other. The
                 # transcript is the shorter prompt, so it may be answered in time as well.

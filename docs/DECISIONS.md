@@ -31907,6 +31907,13 @@ command has to run. The conversation holds it and so does every call until then,
 transcript too, where the input is cut but not scrubbed. Scrubbing the summary would also take a key from a session
 that was given one to work with.
 
+Amended 2026-12-30, after the review of that amendment. An ask that timed out was sent again like every other call,
+which fits into the four minutes only under a short limit. Under the default one of 600 seconds the first time-out had
+already outlasted them. The transcript then went out by the way of point 4 that counts nothing, and every later
+compaction lost its ten minutes again. A time-out now ends the ask behind the conversation at once, whatever the limit,
+and it is counted. Under a short limit a second try would sometimes have been answered. Now the transcript is, and that
+one summary costs what a transcript costs. A transcript that times out is sent again as before.
+
 ## ADR-0496: a price step that litellm's calculation loses is read from its price map
 
 2026-12-30. Status: accepted. Completes ADR-0195 (a streamed call priced by its cached counts).
