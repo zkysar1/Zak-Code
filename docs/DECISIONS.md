@@ -31198,6 +31198,10 @@ planted one at a time each turned a test red, and the code without a fault stays
 Not verified: what a model does with the steps gone. A replay shows where a rule would have fired on the same calls,
 and nothing else.
 
+**Amended by ADR-0492 (2026-12-30):** the bound of the third point holds only for rounds that show nothing new, and one
+look that always changes lifts it. Rounds in which the model asks again what it was told are now counted in a row of
+their own, and no line starts that count over.
+
 ## ADR-0485: words beside a tool call reach the reader on Claude 5.5 and newer
 
 Status: accepted. 2026-12-29. Amends ADR-0321, which asked every Claude 5 model for summarized thinking.
@@ -31278,6 +31282,9 @@ command that writes one of the files still can. `.observation` is left as it is:
 The proof. `tests/test_protected_paths.py` takes the two paths from the modules that own them, in three modes. A line and
 a command typed at a terminal had no test as a round of their own; `tests/test_stuck_counts_by_lap.py` now has one for
 each, on both turn paths.
+
+**Amended by ADR-0492 (2026-12-30):** a turn that writes itself lines with a shell command is ended when it keeps asking
+what it was told. What a command may write is unchanged.
 
 ## ADR-0487: the loop says where the stored conversation ends, so a new user message is cached on the call that brings it
 
@@ -31637,3 +31644,71 @@ restart on the same boot hold the field too. Without the field eight of these ca
 time each turned a test red, and the code without a fault stays green.
 
 Not verified: a host that uses the field. None does yet.
+
+## ADR-0492: a circle that lines from outside keep alive is told so twice, and then ended
+
+2026-12-30. Status: accepted. Amends ADR-0484.
+
+Context. Three kinds of lines reach a running turn from outside: a person's message, a viewer's suggestion and an
+urgent event. Each starts the ladder's counts of repeated results over when the round before it showed something new
+(ADR-0484). One look that always changes, at a clock for example, is enough for that. So a model that asks the same
+question again in every round is never stopped while lines keep coming. They can keep coming from the turn itself.
+ADR-0486 keeps the file tools away from the files that lines arrive in, but a shell command still writes them, and an
+urgent event can be the world's answer to what the model has just done. Such a turn ends when its time or its money is
+gone.
+
+What was measured. Stored sessions of a served deployment, its own test runs only, went through the tracker again: 341
+turns that got at least one line, 1,795 lines in all, up to 39 in one turn. In each turn the longest row of rounds in
+which the model asked again what an earlier round of the turn had asked, got the same answer, and saw at most three
+results that were new to the turn:
+
+| rounds in the longest row | 0 | 1 | 2 | 3 | 4 |
+| --- | --- | --- | --- | --- | --- |
+| turns | 285 | 45 | 9 | 0 | 2 |
+
+With up to five new results allowed the longest row stays 4. With any number allowed it is 8, which would be a nudge.
+
+Decision.
+1. The rounds that lines begin are counted too. A round runs from one line to the next, and laps of a loop skill in it
+   belong to it. When a line ends a round, the round adds one to a row if the model asked again what an earlier round of
+   the turn had asked, got the same answer, and saw at most three results new to the turn. Any other round that a line
+   began ends the row.
+2. The eighth and the sixteenth round of a row draw a nudge. It says what was counted, names the tool, and says that the
+   answer is known. It puts no step in the plan: somebody may be waiting, and steps would come before the answer.
+3. From the twenty-fourth on, each round of the row is a stop. A turn-end hook may refuse one, and the next round is a
+   stop again, so the fence of ADR-0187 can end such a turn.
+4. The two rungs between are left out. The read-only step refuses the tool that speaks, and the step back says that
+   attempts have failed. In a visit neither would be true.
+5. The question has to be the same, not only the answer: the receipts of speaking to one person after another read
+   alike. A shell call's question is its command, read as the poll bound reads it (ADR-0407), without the words that a
+   model writes beside it. Numbers in a question are masked.
+
+Eight is twice the longest row that was measured, and twenty-four is six times it. There is no setting for either.
+
+What was considered and not done.
+- Telling the turn's own lines from those of a person. The file is written by any program that a command starts, and an
+  event does not say what caused it. Matching the text of a command would miss most ways and refuse some that only name
+  the file.
+- A limit on the lines of one turn. One turn got 39, and nothing says that a longer one is wrong.
+- Comparing with the round right before only. Two questions that take turns would never make a row.
+- Counting the answer alone. The longest row is then 5, and each visitor who is spoken to adds to it, since the receipt
+  of speaking reads the same.
+
+What this does not do.
+- A round with four or more new results, or without the question, ends the row. A model that varies its circle that much
+  is left to the other bounds of the turn.
+- As for the count of repeated results, an answer of fewer than 24 characters, a receipt of a change and a wait on a
+  running task prove nothing, and after an edit each look is a new look.
+- A chain of turns, each begun by a line of its own, is not seen. The count lives as long as the turn.
+- An act that is the same each time and answers the same, a wave at each of 24 visitors in a row with next to nothing
+  else between them, ends the turn too. The next message then begins a new one.
+
+The proof. `tests/test_no_line_lifts_the_bound.py`: a turn that writes itself a line with a real shell command in every
+round gets two nudges and is ended, on both turn paths and through two of the three inboxes, and so is one whose every
+look is answered by an urgent event. Forty people in one turn are served to the end, and nothing is said to the model.
+A row that a round without the question ends has to begin again. Twenty-five faults planted one at a time each turned a
+test red, and the code without a fault stays green. The stored sessions went through the tracker as it was and as it is
+now, 1,619 turns with 114,492 iterations: not one iteration got another step.
+
+Not verified: what a model does with the nudge. In none of the stored sessions did a model go in such a circle, so the
+case itself is known from the tests alone.
