@@ -212,7 +212,7 @@ def test_two_changes_of_one_entity_reach_the_mind_as_the_vessel_sent_them(
     assert staged["observation"]["earlierUnread"][0]["value"] == first
     rendered = render_observation(staged)
     assert rendered is not None
-    assert '"previousBytes": 812' in rendered and '"bytes": 900' in rendered, "both rows are read"
+    assert '"previousBytes":812' in rendered and '"bytes":900' in rendered, "both rows are read"
 
 
 def test_observe_sheds_a_held_part_rather_than_exceed_the_size_floor(tmp_path: Path) -> None:

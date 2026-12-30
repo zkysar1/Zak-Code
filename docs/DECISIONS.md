@@ -31661,3 +31661,40 @@ Yandex. A deployment that must know where its queries go sets `ZAKCODE_SEARCH_BA
 
 Not done. A search that every service refused is still told as one that found nothing. The library reports both
 in the same words.
+
+## ADR-0494: a picture of the world has one line for each of its parts
+
+Status: accepted. 2026-12-30. Amends ADR-0443 in how the observation is written down, and takes up a point that ADR-0488
+left.
+
+Context. A perception ends with what the vessel sent, as JSON with a line for each value, two spaces for each level and one
+after each colon (ADR-0443). Only the model reads that layout, and it pays for it on every later call until the conversation
+is summarised. The parts of a picture nest four and five levels deep, so line breaks and indentation are a third of it.
+
+ADR-0488 put a tighter layout aside for two reasons. It is two percent of a session's bill, which still holds. And tools
+that read transcripts look for the present form. They do not need all of it: they look for a brace on a line of its own and
+for a name that opens its line behind two spaces, and both can stay.
+
+Decision.
+1. `render_observation` writes a brace, one line for each slice, sorted by name, and a brace. A line is two spaces, the name,
+   a colon, a space and the slice as JSON without a space, its keys sorted.
+2. The values, their order, the frame and the line with `droppedSlices` stay as they were. What was valid JSON still is, and
+   it says the same.
+3. An observation that is not a map of slices is no perception, like an empty one.
+
+What it saves. In 8,043 pictures that served sessions of 14 days have stored, a call reads 31 to 32 percent fewer tokens of
+them.
+
+Does a model still find everything? 100 made-up pictures with ten questions each, asked of a small model (gpt-6-luna)
+without reasoning, once in each layout: 992 of 1,000 answers were right in both. Five times only the old layout was read
+right, and five times only the new one. All ten were a comparison or a count over 12 or 13 people.
+
+What it costs. A long part is a long line for a person who reads a transcript. A tool that shows one can indent it again.
+
+What was considered and not done.
+- A space after each comma and colon as well. It halves the saving, to 17 percent, and the answers above are as good without.
+- Leaving out zeros and empty values, or shorter names. That would read the payload on the receiver's behalf (ADR-0443).
+
+The proof. `tests/test_observation_inbox.py` holds the exact text of a small picture, that a picture with each kind of slice
+parses to what was sent, and that no text and no name of the world can start a line. The scripts that read stored pictures
+gave the same result on both layouts. Ten faults planted one at a time each turned a test red.
