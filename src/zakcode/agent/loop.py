@@ -9456,7 +9456,8 @@ class AgentLoop:
         allow_veto: bool = True,
         replied: bool = False,
         lookup: bool = False,
-        outage: int | None = None,
+        failed: int = 0,
+        outage: bool = False,
     ) -> str | None:
         """Run TURN_END hooks at a vetoable break site (the Stop-hook seam, T2/T3).
 
@@ -9479,11 +9480,13 @@ class AgentLoop:
         final (a quota refusal on a turn a client waits on, ADR-0393): the observers run, no
         veto-capable hook is asked. ``replied`` says the reply that ended the turn had visible
         text; an empty one is stored as a placeholder, so the turn's messages cannot tell
-        (ADR-0421). ``outage`` is given when the provider is away (:func:`_provider_is_away`): how
-        many such stops in a row were vetoed before this one. Nobody has read the conversation
-        since the call that failed, so where the skill the reason names still stands in it, nothing
-        is added, the reason is returned, and the turn goes on where it stood. The fence counts an
-        outage by itself (ADR-0490). Fail-open: a crashing hook run never blocks the stop.
+        (ADR-0421). ``failed`` says, at a provider error, how many of them in a row were vetoed
+        before this one; ``outage``, that the provider is away (:func:`_provider_is_away`). Nobody
+        has read the conversation since the call that failed, so where the skill the reason names
+        still stands in it, nothing is added, the reason is returned, and the turn goes on where it
+        stood. The fence counts an outage by itself, and calls that fail one after the other as one
+        row, whatever they failed with (ADR-0490). Fail-open: a crashing hook run never blocks the
+        stop.
         """
         observe = self.hook_manager.has_turn_end_observers()
         vetoable = (
@@ -9569,8 +9572,9 @@ class AgentLoop:
                     )
                 self._vetoes_without_skill = 0
                 self._lap_resets += 1
-        # An outage is counted by itself (ADR-0490): its laps say nothing about the model.
-        unanswered = self._vetoes_without_skill if outage is None else outage
+        # An outage is counted by itself (ADR-0490): its laps say nothing about the model. Any other
+        # failed call counts with those before it, an outage's among them: they are one row.
+        unanswered = failed if outage else max(failed, self._vetoes_without_skill)
         if reentry is not None and unanswered >= _VETO_STALL_THRESHOLD:
             # The fence (ADR-0187): the hook asks for a skill re-entry AGAIN after that many
             # were honoured and the model ran no skill at all. Re-prompting is the spin
@@ -9583,10 +9587,10 @@ class AgentLoop:
             # refused every call is a fact about the provider, not the loop (ADR-0250).
             self._veto_stall_cause = stop_reason
             between = (
-                f"no skill ran and no lap did real work between them (the last held "
+                "the provider answered no call between them"
+                if failed == unanswered
+                else f"no skill ran and no lap did real work between them (the last held "
                 f"{self._lap_work_calls} work calls, {self._lap_new_calls} new to the turn)"
-                if outage is None
-                else "the provider answered no call between them"
             )
             self._note(
                 "intervention",
@@ -9601,7 +9605,7 @@ class AgentLoop:
             )
             self._arm_stall_net()
             return None
-        if outage is not None and reentry is not None and self._skill_stands(reentry[0]):
+        if outage and reentry is not None and self._skill_stands(reentry[0]):
             # ADR-0490: the hook asks for a skill the conversation still holds, and the call that
             # would have carried it on was read by nobody. Another copy, and the stub of the one
             # before, would only be paid for when the provider is back. So nothing of the turn
@@ -9700,7 +9704,7 @@ class AgentLoop:
         if stop_reason == "completed" and replied:
             self._loop_floor = True
         if reentry is not None:
-            if outage is None:  # an outage has its own count, taken by the call site (ADR-0490)
+            if not outage:  # an outage has its own count, taken by the call site (ADR-0490)
                 self._vetoes_without_skill += 1
             delivered = await self._deliver_veto_skill(reentry[0], reentry[1], reason)
             if delivered is not None:
@@ -10846,7 +10850,8 @@ class AgentLoop:
                             turn_assistant=turn_assistant,
                             stuck_took_action=stuck.took_action,
                             allow_veto=not refusal_ends_turn,
-                            outage=provider_error_vetoes if self._provider_away else None,
+                            failed=provider_error_vetoes,
+                            outage=self._provider_away,
                         )
                     if prompt is not None:
                         # A TURN_END hook re-entered a turn the provider failed (ADR-0181):
@@ -13103,7 +13108,8 @@ class AgentLoop:
                             turn_assistant=turn_assistant,
                             stuck_took_action=stuck.took_action,
                             allow_veto=not refusal_ends_turn,
-                            outage=provider_error_vetoes if self._provider_away else None,
+                            failed=provider_error_vetoes,
+                            outage=self._provider_away,
                         )
                     if prompt is not None:
                         # Hook-vetoed provider-error re-entry (ADR-0181) — see _run_turn.

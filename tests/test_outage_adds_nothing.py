@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -413,6 +414,57 @@ async def test_an_outage_and_a_loop_that_only_talks_are_counted_apart(
     talked, failed = ["completed"] * 3, ["provider_error"] * 3
     assert hook.stops == [*(talked + failed if talk_first else failed + talked), "completed"]
     assert stop == "veto_stall" and loop._veto_stall_cause == "completed"
+    (fence,) = _notes(loop, "veto_stall")
+    assert fence.data["vetoes"] == 3 and "no skill ran" in fence.detail
+
+
+@pytest.mark.asyncio
+@both_twins
+@pytest.mark.parametrize(
+    "row",
+    [
+        *product([AWAY[1], TimedOut("no answer in time")], repeat=4),
+        *((AWAY[0], AWAY[0], AWAY[0], error) for error in ABOUT_THE_CALL),
+    ],
+    ids=lambda row: "-".join(type(error).__name__ for error in row),
+)
+async def test_calls_that_fail_one_after_the_other_are_one_row_whatever_they_failed_with(
+    tmp_path: Path, row: tuple[ProviderError, ...], streamed: bool
+) -> None:
+    """Counted by kind, three stops of an outage and three with a timeout got past the fence, and
+    the seventh ended the turn with no wake-up behind it."""
+    skill = _Skill()
+    provider = _Provider([*row, row[-1], row[-1], row[-1]])
+    hook = _Hook(provider, refuse=9)
+    loop = _loop(provider, hook, tmp_path, skill)
+
+    stop = await _turn(loop, skill.turn(), streamed=streamed)
+
+    assert stop == "veto_stall" and hook.stops == ["provider_error"] * 4
+    (fence,) = _notes(loop, "veto_stall")
+    assert fence.data["vetoes"] == 3 and "the provider answered no call" in fence.detail
+    held = loop.wakeup_slot.pending()
+    assert held is not None and held.prompt == LOOP_SENTINEL
+
+
+@pytest.mark.asyncio
+@both_twins
+@pytest.mark.parametrize("talk_first", [True, False], ids=["talk-first", "timeout-first"])
+async def test_a_call_that_failed_for_its_own_reason_counts_with_the_laps_of_talk(
+    tmp_path: Path, talk_first: bool, streamed: bool
+) -> None:
+    """Only an outage is counted by itself. Two laps of talk and two timeouts are four."""
+    talk, timeouts = [_words(0), _words(1)], [TimedOut("no answer in time")] * 2
+    skill = _Skill()
+    provider = _Provider([*(talk + timeouts if talk_first else timeouts + talk), _words(2)])
+    hook = _Hook(provider, refuse=99)
+    loop = _loop(provider, hook, tmp_path, skill)
+
+    stop = await _turn(loop, skill.turn(), streamed=streamed)
+
+    talked, failed = ["completed"] * 2, ["provider_error"] * 2
+    assert stop == "veto_stall"
+    assert hook.stops == (talked + failed if talk_first else failed + talked)
     (fence,) = _notes(loop, "veto_stall")
     assert fence.data["vetoes"] == 3 and "no skill ran" in fence.detail
 
