@@ -280,12 +280,17 @@ class _LongReply:
 
 
 def _mid_reply(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parts: list[str], door: str = "say"
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    parts: list[str],
+    door: str = "say",
+    ends_in: tuple[type, str] | None = None,
 ) -> tuple[dict[str, Any], list[tuple[int, Any]], dict[str, Any]]:
     """One turn whose reply is ``parts``, on a ring of four, started through ``door``: the say
     inbox (``say``) or POST /chat/stream (``stream``). Returns the transcript read while the turn
     waits after its sixth part, every event the bus was given with its cursor, and the transcript
-    once the turn has ended."""
+    once the turn has ended. With ``ends_in``, a class and its method, the last one is the
+    transcript in whose reading the turn ends: right after the route has called that method."""
     monkeypatch.setattr(
         server_app, "EventBusRegistry", lambda: event_bus.EventBusRegistry(maxlen=4)
     )
@@ -331,12 +336,27 @@ def _mid_reply(
                 held = body
             else:
                 time.sleep(0.02)
-        gate.set()
+        if ends_in is None:
+            gate.set()
+        else:
+            method = getattr(*ends_in)
+
+            def then_the_turn_ends(*args: Any) -> Any:
+                result = method(*args)
+                if not gate.is_set():
+                    gate.set()
+                    until = time.monotonic() + 15
+                    while httpx.get(base + path, timeout=10).json()["running"]:
+                        assert time.monotonic() < until, "the turn never ended"
+                        time.sleep(0.01)
+                return result
+
+            monkeypatch.setattr(*ends_in, then_the_turn_ends)
         if streamed is not None:
             streamed.join(30)
         ended = http.get(path).json()
         deadline = time.monotonic() + 15
-        while ended["running"] and time.monotonic() < deadline:
+        while ends_in is None and ended["running"] and time.monotonic() < deadline:
             time.sleep(0.05)
             ended = http.get(path).json()
     assert held, "the transcript never held the reply being written"
@@ -365,6 +385,25 @@ def test_a_running_turn_longer_than_the_bus_is_read_from_its_loop_and_drawn_once
         if cursor > held["bus_since"] and isinstance(event, AgentTextDelta)
     )
     assert held["partial"] + rest == "".join(parts)  # every part drawn, each once
+
+    assert ended["running"] is False
+    assert ended["partial"] is None
+    assert [m["text"] for m in ended["messages"]] == ["a long one", "".join(parts)]
+
+
+@pytest.mark.parametrize(
+    "ends_in",
+    [(SessionStore, "load"), (event_bus.SessionEventBus, "oldest_where")],
+    ids=["as-the-chat-is-read", "after-the-chat-was-read"],
+)
+def test_a_turn_that_ends_while_its_transcript_is_read_is_drawn_with_its_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ends_in: tuple[type, str]
+) -> None:
+    """A turn saves its chat and is over right after. A transcript that had read the chat before
+    that, and found the turn over behind it, told the page that nothing is running and gave it a
+    chat without the reply."""
+    parts = [f"part{i} " for i in range(8)]
+    _, _, ended = _mid_reply(tmp_path, monkeypatch, parts, ends_in=ends_in)
 
     assert ended["running"] is False
     assert ended["partial"] is None

@@ -1,4 +1,10 @@
-"""Tests for the built-in tools and the default registry factory."""
+"""Tests for the built-in tools and the default registry factory.
+
+First the file tools and what the default registry holds. Most of the file is about the ``Bash``
+tool: the hints it adds when a command fails (a file, script or module that is not there, a tool's
+name typed as a command, the wrong interpreter) and the check that refuses a missing script path
+before anything runs.
+"""
 
 from __future__ import annotations
 

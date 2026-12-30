@@ -2,7 +2,7 @@
 
 Regression for the review finding: ``allowed_models`` / ``denied_commands`` are ``list[str]``;
 without a NoDecode + splitting validator, pydantic-settings JSON-decodes the env value and a
-plain (or comma-separated) value crashes ``load_settings`` — which aborts ``zakcode serve`` at
+plain (or comma-separated) value crashes ``load_settings`` — which aborts ``zakcode webapp`` at
 startup. ``denied_commands`` holds regexes (which may contain commas/spaces), so it must split
 on NEWLINES only, never on commas/whitespace.
 """

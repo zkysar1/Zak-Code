@@ -1,4 +1,8 @@
-"""Tests for text-based tool-calling (render, parse, textify, wrapper)."""
+"""Tests for text-based tool-calling (render, parse, textify, wrapper).
+
+For a model without native tool calls, ``zakcode.providers.text_tools`` writes the tools into the
+prompt, reads ``<tool_call>`` blocks out of the reply, and turns earlier tool messages into text.
+"""
 
 from __future__ import annotations
 

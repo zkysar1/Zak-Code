@@ -1,7 +1,7 @@
 """Shared subprocess runner for the shell tools (bash / powershell).
 
-Spawns a child via :mod:`asyncio` so that BOTH a cancelled turn (a WebSocket interrupt or
-client disconnect that cancels ``astream_turn``) and a timeout tear down the **whole
+Spawns a child via :mod:`asyncio` so that BOTH a cancelled turn (an interrupt or a client
+disconnect that cancels ``astream_turn``) and a timeout tear down the **whole
 process tree** instead of orphaning grandchildren that hold ports / file locks. The
 previous ``subprocess.run``-via-``asyncio.to_thread`` approach kept no process handle: a
 ``to_thread`` worker can't be interrupted (so a cancel just abandons the thread while the
@@ -19,10 +19,10 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from zakcode._launch_env import pin_grant
+from zakcode._launch_env import child_environ, pin_grant
 from zakcode._subprocess import (
     CommandTimeout,
-    bash_argument,
+    bash_call,
     create_group_subprocess_exec,
     create_group_subprocess_shell,
     find_bash,
@@ -90,7 +90,7 @@ def child_environment(
     zakcode learning any domain layout; other shells ignore the variable.
     """
     child_env = {
-        **os.environ,
+        **child_environ(),
         **settings_env(cwd),
         "NO_COLOR": "1",
         "TERM": "dumb",
@@ -158,7 +158,7 @@ async def run_capturing(
         bash = find_bash()
         if bash is not None:
             proc = await create_group_subprocess_exec(
-                bash, "-c", bash_argument(shell_command), **spawn_kwargs
+                *bash_call(bash, shell_command), **spawn_kwargs
             )
         else:
             proc = await create_group_subprocess_shell(shell_command, **spawn_kwargs)

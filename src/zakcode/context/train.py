@@ -7,9 +7,9 @@ pure-Python SGD over a handful of features (bias, the heuristic prior, task<->re
 the harness stays lean and a heavier fine-tuner is a later swap-in behind the SAME seam.
 
 The point is the loop: enable gathering + ``context_signal_log`` -> collect labels ->
-``train_relevance`` -> ``TrainedClassifier`` ranks. Trained on YOUR traces, so it beats an
-off-the-shelf prior on YOUR workloads. Fail-soft: an empty or garbage log yields the default model,
-which just echoes the heuristic prior -- never raises.
+``train_relevance`` -> ``TrainedClassifier`` ranks, trained on your own traces. Fail-soft: an empty
+or unreadable log yields the default model, which just echoes the heuristic prior, and a line that
+is not JSON is skipped.
 """
 
 from __future__ import annotations
@@ -95,7 +95,8 @@ def _read_examples(log_path: str | Path) -> list[tuple[list[float], float]]:
 def train_relevance(log_path: str | Path, *, epochs: int = 300, lr: float = 0.2) -> RelevanceModel:
     """Fit a logistic-regression ranker on a step-3 signal log. Pure-Python SGD, no ML deps.
 
-    An empty or unlabelled log returns the default (prior-echoing) model -- never raises.
+    An empty or unreadable log returns the default (prior-echoing) model. An offered item with no
+    ``used`` label counts as not used.
     """
     rows = _read_examples(log_path)
     if not rows:

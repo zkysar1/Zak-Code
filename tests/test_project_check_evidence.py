@@ -8,6 +8,7 @@ real files, scripted provider, both turn paths.
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import time
 from collections.abc import Callable
@@ -16,9 +17,10 @@ from typing import Any
 
 import pytest
 
+from zakcode import background
 from zakcode.agent.loop import AgentLoop
 from zakcode.agent.verify import VerificationGate, _behind_the_check, code_snapshot
-from zakcode.background import BackgroundTasks
+from zakcode.background import BackgroundTask, BackgroundTasks
 from zakcode.config import PermissionTier, Settings
 from zakcode.events import AgentDone, AgentEvent, AgentToolCall
 from zakcode.hooks import (
@@ -346,6 +348,27 @@ def test_a_check_that_changes_code_itself_is_not_run_in_circles(
 
 
 @BOTH
+def test_a_check_that_ends_while_its_status_is_read_is_not_run_again(
+    tmp_path: Path, streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its exit code comes right after the look for it. Then its process is gone."""
+
+    def ends(task: BackgroundTask) -> bool:
+        code = Path(task.exit_file)
+        for _ in range(1000):
+            if code.exists() and code.read_text(encoding="utf-8").strip():
+                return False
+            time.sleep(0.01)
+        return True
+
+    monkeypatch.setattr(background, "task_is_live", ends)
+    _project(tmp_path)
+    provider = _Provider([_write(FINE)], [_bash(CHECK, run_in_background=True)], [_WAIT])
+    assert _turn(tmp_path, streaming, provider) == "completed"
+    assert (_checks(tmp_path), provider.calls) == (1, 4)
+
+
+@BOTH
 def test_code_the_harness_changed_by_running_a_script_is_checked(
     tmp_path: Path, streaming: bool
 ) -> None:
@@ -449,6 +472,7 @@ def test_a_run_that_hides_the_result_does_not_pass(
         "pytest -q >> log.txt",
         "pytest -q 2>| log.txt",
         'echo it\\\'s "a \\" b"; pytest -q',
+        "echo $((1<<4)) $(( (2 << 1) * 3 ))\npytest -q",
     ],
 )
 def test_a_run_that_speaks_for_the_check(tmp_path: Path, ran: str) -> None:
@@ -571,6 +595,57 @@ def test_a_check_in_the_workspace_by_its_full_path(tmp_path: Path) -> None:
     ran = f'cd "{tmp_path.as_posix()}" && pytest -q'
     assert _behind_the_check(ran, "pytest -q", tmp_path) is not None
     assert _behind_the_check(ran, "pytest -q", tmp_path / "app") is None
+
+
+def _link(link: Path, to: Path) -> None:
+    try:
+        link.symlink_to(to, target_is_directory=True)
+    except OSError:
+        pytest.skip("this user may make no links")
+
+
+def test_a_check_in_the_workspace_by_a_link_to_it(tmp_path: Path) -> None:
+    root, link = tmp_path / "app", tmp_path / "link"
+    root.mkdir()
+    _link(link, root)
+    for here, there in ((root, link), (link, root)):
+        ran = f'cd "{there.as_posix()}" && pytest -q'
+        assert _behind_the_check(ran, "pytest -q", here) is not None
+
+
+@pytest.mark.parametrize(
+    ("known_as", "speaks"),
+    [("link", False), ("real/app", True), ("real", True), ("", True), ("nowhere", True)],
+)
+def test_a_way_out_of_the_workspace_and_back_goes_by_the_name_the_shell_knows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, known_as: str, speaks: bool
+) -> None:
+    """Behind the link, ``../app`` is another folder."""
+    root, link = tmp_path / "real" / "app", tmp_path / "link"
+    (root / "src").mkdir(parents=True)
+    _link(link, root)
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("PWD", str(tmp_path / known_as) if known_as else "")
+    for here in (root, link):
+        out = _behind_the_check("cd ../app && pytest -q", "pytest -q", here)
+        assert (out is not None) is speaks
+        assert _behind_the_check("cd src/.. && pytest -q", "pytest -q", here) is not None
+        assert _behind_the_check("cd .. && pytest -q", "pytest -q", here) is None
+
+
+@BOTH
+def test_a_check_beside_a_link_to_the_workspace_is_none_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    root, beside, link = tmp_path / "real" / "app", tmp_path / "app", tmp_path / "link"
+    for folder in (root, beside):
+        folder.mkdir(parents=True)
+        _project(folder)
+    _link(link, root)
+    monkeypatch.setenv("PWD", str(link))
+    provider = _Provider([_write(BAD)], [_bash(f"cd ../app && {CHECK}")])
+    assert _turn(root, streaming, provider) == "verification_failed"
+    assert os.name == "nt" or _checks(beside) == 1  # Git Bash does not take that name
 
 
 @pytest.mark.parametrize("verify", ["a && b", "a; b", "a | tee log", "a || b", "echo 'x"])
@@ -717,7 +792,7 @@ def test_the_stream_shows_the_check_and_each_wait_for_it(
 ) -> None:
     """Every attempt waits once, and the attempts are bounded as they were."""
     monkeypatch.setattr(bash_tool, "_DEFAULT_TIMEOUT", 0.1)
-    monkeypatch.setattr("zakcode.agent.loop.MAX_BLOCK_MS", 50)
+    monkeypatch.setattr("zakcode.agent.loop.CHECK_WAIT_MS", 50)
     _project(tmp_path, seconds=60)
     events: list[AgentEvent] = []
     provider, session = _Provider([_write(FINE)]), Session(cwd=str(tmp_path), model="test")

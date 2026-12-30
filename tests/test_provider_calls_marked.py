@@ -13,9 +13,8 @@ the 11-minute "working" misread ADR-0276 was written for, and no other test fail
 * inside a ``side_call`` block, at the call itself or at every place the function making it is
   used, followed up through the callers (a nested function within the function around it, a
   method by attribute, a module function by name or attribute anywhere in ``src/``);
-* reached only from an entry point in :data:`LIBRARY_ONLY`, or made in a function in
-  :data:`NO_SESSION`, each listed with its reason, and each reason checked so an entry cannot
-  outlive it.
+* reached only from an entry point in :data:`LIBRARY_ONLY`, each listed with its reason, and
+  each reason checked so an entry cannot outlive it.
 
 A function counts as used wherever its name is read, called or not, so a helper handed over as
 a callback (the compaction's retried request) is followed to where it is handed over. Names are
@@ -85,20 +84,11 @@ _OPTIONS = frozenset(option for _, option in LIBRARY_ONLY.values() if option)
 #: The library facade, where ``Agent`` takes the options above.
 _FACADE = "zakcode/__init__.py"
 
-#: Functions that make their calls for no session. A status file is one session's, so a call made
-#: for none leaves nothing in it to misread. Each is listed with its reason, and must read no name
-#: that says ``session``, so an entry cannot start serving one and stay listed.
-NO_SESSION: dict[str, str] = {
-    "zakcode/server/app.py::create_app.complete": (
-        "the raw /complete endpoint, which never creates or touches a session"
-    ),
-}
-
 _HOW_TO_FIX = (
     "Mark each: wrap the call, or every use of the function making it, in "
     "`_status_writer().side_call(session_id, '<kind>')` (ADR-0276). If only the library API "
     "reaches it, add its entry point to LIBRARY_ONLY in tests/test_provider_calls_marked.py "
-    "with the reason; if it is made for no session, add the function making it to NO_SESSION."
+    "with the reason."
 )
 
 
@@ -179,10 +169,10 @@ class Scan:
 
     def unmarked(self, key: str, seen: frozenset[str] = frozenset()) -> list[str] | None:
         """``None`` when every way into function ``key`` is marked (or listed in
-        :data:`LIBRARY_ONLY` or :data:`NO_SESSION`). Else the unmarked uses from ``key`` up, each
+        :data:`LIBRARY_ONLY`). Else the unmarked uses from ``key`` up, each
         ``"<file:line> in <function>"``, and last why the trail ends: nothing uses the function,
         a use outside any function, or a cycle."""
-        if key in LIBRARY_ONLY or key in NO_SESSION:
+        if key in LIBRARY_ONLY:
             return None
         uses = self.uses_of(self.fns[key])
         if not uses:
@@ -357,18 +347,6 @@ def test_every_library_only_entry_still_holds() -> None:
             assert not named, f"{key} ({reason}): {option!r} is named in {sorted(named)}"
 
 
-def test_every_no_session_entry_still_holds() -> None:
-    scan = _scan()
-    for key, reason in NO_SESSION.items():
-        assert key in scan.fns, f"NO_SESSION names {key}, which no longer exists"
-        said = sorted(
-            name
-            for name, uses in [*scan.names.items(), *scan.attrs.items()]
-            if "session" in name.lower() and any(u.fn and _within(u.fn, key) for u in uses)
-        )
-        assert not said, f"{key} ({reason}) reads {said}: mark its calls instead"
-
-
 #: The positive controls: a real mark or listing taken away in memory, as ``(file, text, the text
 #: in its place, what a problem must name)``.
 _CONTROLS: dict[str, tuple[str, str, str, tuple[str, ...]]] = {
@@ -386,13 +364,13 @@ _CONTROLS: dict[str, tuple[str, str, str, tuple[str, ...]]] = {
         'side_call_off(\n                self.session.id, "summarizer"',
         ("AgentLoop._summarize_for_compaction",),
     ),
-    # A call made inside zakcode.providers, by its structured-output helper, for a caller no list
-    # names.
+    # A call made inside zakcode.providers, by its structured-output helper, for the endpoint that
+    # marks its use of the helper.
     "structured-output": (
         "zakcode/server/app.py",
-        "    async def complete(request: CompleteRequest)",
-        "    async def complete_unlisted(request: CompleteRequest)",
-        ("complete_structured", "create_app.complete_unlisted"),
+        '_status_writer().side_call(session_id or "", "complete", model=provider.model_id())',
+        "contextlib.nullcontext()",
+        ("complete_structured", "create_app.complete"),
     ),
 }
 

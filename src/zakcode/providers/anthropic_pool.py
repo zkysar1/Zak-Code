@@ -6,12 +6,15 @@ rank order. A session keeps the account it started on, because the prompt cache 
 blocks belong to the account, and it moves only when that account says it is spent or refuses the
 key.
 
-This module is the Python half of ONE policy. The policy text, the registry and the test vectors
-are authored with the other runtime's implementation, and the vectors are the contract:
-``tests/test_anthropic_pool_vectors.py`` runs every one of them against :class:`Pool`, so a rule is
-never changed in one place alone. ``anthropic_credit_registry.json`` beside this module is a
-verbatim copy of that registry, and ``tests/fixtures/anthropic_pool/SOURCE.json`` pins the git blob
-ids of both copied files.
+This module is the Python half of ONE policy. Cross-repo: the policy text, the registry and the
+test vectors belong to the env-server (``POLICY.md``, ``anthropic-credit.registry.json`` and
+``policy-vectors.json`` in its ``src/main/resources/llm-pool/``), whose ``AnthropicCreditPool``
+is the Java half. Change a rule there first, then here. The vectors are the contract:
+``tests/test_anthropic_pool_vectors.py`` runs the ones copied here against :class:`Pool`. They are
+a declared subset, because this pool has no accounts of other providers and no per-account
+refusal matchers. ``anthropic_credit_registry.json`` beside this module is a verbatim copy of that
+registry, and ``tests/fixtures/anthropic_pool/SOURCE.json`` pins the git blob ids of both copied
+files and says why the other vectors are left out.
 
 The policy, in the order a call meets it:
 

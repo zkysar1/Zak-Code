@@ -108,7 +108,9 @@ async def score_rubric(
     the aggregate [0,1]. Only the requested dimensions are scored — a missing one is 0 (and so
     vetoes). FAIL-SAFE, abstaining LOW: any error (provider failure, unparseable output) yields
     ``overall=0.0``, so a SHIP gate keeps iterating (bounded by the caller's budget) rather than
-    shipping an artifact whose quality couldn't be verified.
+    shipping an artifact whose quality couldn't be verified. Such a card has no ``scores``, which
+    the agent loop reads as "could not judge": its ``_quality_gate`` ships and its
+    ``_judged_plan_critique`` says nothing.
 
     ``prompt_cache_key`` is the calling session's affinity key, as for
     :func:`~zakcode.quality.judge.binary_judge` (ADR-0257): keyless, every session's scoring

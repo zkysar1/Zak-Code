@@ -8,11 +8,12 @@ A directory plugin lives at ``<plugins_dir>/<name>/`` with:
 Installed packages may also contribute via the ``zakcode.plugins`` entry-point
 group (each entry point resolves to a ``register`` callable).
 
-Discovery is **defensive**: a directory with bad JSON, a missing module, or no
-``register`` function is recorded in the returned errors map and skipped — it never
-raises, so one broken plugin can't stop the others (or startup). Discovery does
-**not** run plugin code beyond importing the module; ``register`` is invoked later,
-trust-gated, by :meth:`~zakcode.plugins.PluginManager.load_into`.
+Discovery is **defensive**: a directory with bad JSON or a missing module is recorded in
+the returned errors map and skipped — it never raises, so one broken plugin can't stop the
+others (or startup). Discovery runs **no** plugin code, not even the module's import: both
+the import and the call of ``register`` happen later, behind the trust gate, in
+:meth:`~zakcode.plugins.PluginManager.load_into`, which also reports a module that has no
+``register`` function.
 
 Trust: a plugin participates only if its manifest is ``trusted``. Rather than make
 operators edit each manifest, pass ``trusted_names`` (an allowlist) — a plugin named in
@@ -26,7 +27,7 @@ plugins (so the documented ``trusted_plugins`` / ``--trusted-plugin`` flow works
 because ``ZAKCODE_TRUSTED_PLUGINS`` is a *name* allowlist, trusting a name also trusts a
 same-named plugin in *any* opened repo — so every trusted WORKSPACE plugin is logged with a
 prominent security warning (its code will execute in-process). Scope trust per project and
-review opened-repo plugins; content-pinned trust is a tracked follow-on.
+review opened-repo plugins: the allowlist pins a name, not what the plugin's code says.
 """
 
 from __future__ import annotations
@@ -179,10 +180,10 @@ def discover_plugins(
     Returns ``(plugins, errors)``. The first plugin discovered for a given name wins; a
     duplicate is recorded in ``errors``. Resolution order is security-relevant (audit3 #4):
     the installed/user sources are resolved BEFORE the workspace ``.zakcode/plugins`` dir so
-    a workspace plugin cannot shadow a trusted installed one, and the workspace dir is
-    discovered WITHOUT the global ``trusted_names`` allowlist so opening an untrusted repo
-    can't auto-trust its plugins. A workspace plugin that shadows an already-seen name is
-    logged as a possible trust-hijack attempt.
+    a workspace plugin cannot shadow a trusted installed one. ``trusted_names`` applies to the
+    workspace dir too, so a trusted name also trusts a plugin of that name in the opened repo;
+    each one is logged as a security warning. A workspace plugin that shadows an already-seen
+    name is logged as a possible trust-hijack attempt.
     """
     all_plugins: list[Plugin] = []
     all_errors: dict[str, str] = {}

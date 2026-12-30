@@ -6,8 +6,8 @@ it never imports ``litellm`` or any vendor SDK. Concrete providers (see
 ``litellm_provider.py``) translate the canonical shape to a backend and normalize the
 response back. Swapping providers is therefore a configuration change, not a code change.
 
-M0 implements the non-streaming path (:meth:`Provider.acomplete`); streaming
-(:meth:`Provider.astream`) and its flat event model arrive in M1 (see ``docs/ROADMAP.md``).
+A completion is either buffered (:meth:`Provider.acomplete`) or streamed
+(:meth:`Provider.astream`, a flat sequence of :data:`ProviderStreamEvent`).
 """
 
 from __future__ import annotations
@@ -55,6 +55,8 @@ class LLMResult(BaseModel):
     #: sent back unmodified so the next turn keeps the model's reasoning.  The text is the
     #: same content as thinking (concatenated); this field preserves the per-block
     #: boundaries and signatures that thinking (a plain string) cannot carry.
+    #: A block with a ``note`` is a progress update and no reasoning (ADR-0485): ``note`` is
+    #: what the model told its reader beside a tool call, and ``thinking`` leaves it out.
     thinking_blocks: list[dict[str, Any]] = Field(default_factory=list)
     tool_calls: list[ToolCall] = Field(default_factory=list)
     finish_reason: str | None = None
@@ -165,10 +167,10 @@ class Capabilities(BaseModel):
 
 
 # ── Streaming events (yielded by Provider.astream) ───────────────────────────
-# Added in M1. These describe the *provider*-level token stream; the agent loop
-# consumes them and re-emits its own client-facing AgentEvent stream (see
-# zakcode.events). Discriminated on ``event`` so a heterogeneous stream is
-# trivially (de)serializable for the future HTTP/SSE transport.
+# These describe the *provider*-level token stream; the agent loop consumes them and
+# re-emits its own client-facing AgentEvent stream (see zakcode.events), the one the
+# HTTP/SSE server sends. Discriminated on ``event`` so a heterogeneous stream is
+# trivially (de)serializable.
 
 
 class StreamTextDelta(BaseModel):
@@ -203,6 +205,10 @@ class StreamThinkingDelta(BaseModel):
     #: not, which the provider handles with ``drop_block``.  The signature arrives on the
     #: LAST streaming chunk of a thinking block, alone; earlier chunks carry None.
     signature: str | None = None
+    #: What the block tells the reader, where it is a progress update (ADR-0485): some Claude
+    #: models write their words beside a tool call as a thinking block. The event is then the
+    #: whole block, ``text`` is kept for its replay, and the loop shows ``note`` as text.
+    note: str = ""
 
 
 class StreamToolCallDelta(BaseModel):

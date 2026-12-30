@@ -64,7 +64,7 @@ A milestone is **not done** until, from a clean checkout:
 ```bash
 uv run ruff check .
 uv run mypy
-uv run pytest
+uv run poe test
 ```
 
 all pass, **and** the milestone's exit criteria in [`ROADMAP.md`](ROADMAP.md) are

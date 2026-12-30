@@ -1,6 +1,7 @@
 """A live process status file: one JSON file per running session that an outside
 observer (a monitor script, a person over ssh) can read to learn what the process
-is doing right now, since when, and whether it is making progress.
+is doing right now, since when, and whether it is making progress.  The file is
+``<zakcode home>/status/<session id>.json``; ``zakcode status`` reads them.
 
 Privacy is a hard rule: no model text, thinking text, prompts, user input, tool
 arguments, tool output, or file contents ever appear in this file.  Only enums,
@@ -13,6 +14,10 @@ Liveness is judged by staleness alone — never by pid probes, which are unsafe 
 Windows (``os.kill(pid, 0)`` terminates the target).  A daemon thread refreshes
 ``updated_at`` every 30 seconds while the process lives; an observer treats a file
 not updated for 120 seconds as stale (the process is gone or wedged).
+
+Cross-repo: the framework's ``core/scripts/abandoned_sessions.py`` reads ``session``, ``state`` and
+``updated_at`` to tell whether a session is gone, and its ``worker-rotate.sh`` reads these files to
+tell whether a turn is running. Change the directory, those names or the time format together.
 """
 
 from __future__ import annotations

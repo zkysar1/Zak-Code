@@ -314,7 +314,7 @@ class WebFetchTool(Tool):
         hostname URL of the last hop. Raises :class:`BlockedUrlError` if any hop targets a
         disallowed host, or a transport error otherwise.
         """
-        headers = {
+        base_headers = {
             "User-Agent": _USER_AGENT,
             "Accept": "text/html,text/plain,*/*",
             "Accept-Encoding": "identity",  # no transparent compression -> no decompression bomb
@@ -322,7 +322,8 @@ class WebFetchTool(Tool):
         # Caller headers may override the defaults above, but never the pin headers merged
         # last per hop (Host carries the SSRF pin) — and execute() has already refused the
         # transport-controlled names outright.
-        headers = {**headers, **(extra_headers or {})}
+        caller_headers = {**(extra_headers or {})}
+        origin_host = urlsplit(url).hostname or ""
         current = url
         async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as client:
             for _hop in range(_MAX_REDIRECTS + 1):
@@ -330,6 +331,12 @@ class WebFetchTool(Tool):
                 # checked per hop so a redirect cannot walk off it. (Empty list = allow any
                 # public host — that is web_fetch's default; the SSRF guard always runs next.)
                 host = urlsplit(current).hostname or ""
+                # A hop to a different host must not carry the caller's headers across the
+                # boundary: they can hold resolved secret values, and a secret belongs to the
+                # host it was named for. The defaults and the per-hop pin headers stay.
+                if host != origin_host:
+                    caller_headers = {}
+                headers = {**base_headers, **caller_headers}
                 if self._allowed and not host_allowed(host, self._allowed):
                     raise BlockedUrlError(
                         f"host {host!r} is not in the configured WebFetch allowlist "
