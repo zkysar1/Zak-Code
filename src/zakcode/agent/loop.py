@@ -7530,6 +7530,13 @@ class AgentLoop:
             try:
                 return await complete(call_kw)
             except RateLimited as exc:
+                # The run is ending (a hard stop set `run_stopping`, or a graceful ending
+                # window opened): a stop is a stop, not a blip to wait out. Re-raise the
+                # ORIGINAL failure so no NEW provider call fires after the stop — the
+                # retry ladder used to keep calling the model through the whole hard-stop
+                # wait (fire-289: a model call ~3s after the run's stoppedAt).
+                if self._world_input_held():
+                    raise
                 if isinstance(exc, ContentFiltered):
                     # Billed though it raised: counted before any bound below can end the
                     # call, so the last withheld attempt is counted as well.
@@ -13103,7 +13110,12 @@ class AgentLoop:
                         # the attempt-loop comment above). Same budgets as _call_provider:
                         # pure 429s ride the backoff horizon; interrupt classes keep the
                         # small fixed bound.
-                        retryable = True
+                        # The run is ending (a hard stop set `run_stopping`, or a graceful
+                        # ending window opened): a stop is a stop, not a blip to wait out.
+                        # Fall through to the provider_error terminal instead of retrying,
+                        # so no NEW provider call fires after the stop (fire-289: a model
+                        # call ~3s after the run's stoppedAt).
+                        retryable = not self._world_input_held()
                         discarded = len("".join(shown_parts)) if received_any else 0
                         if isinstance(exc, ContentFiltered):
                             # Billed though it raised, and the attempt's own usage is dropped

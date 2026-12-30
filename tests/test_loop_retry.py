@@ -933,3 +933,62 @@ def test_streaming_timeout_notice_names_the_bound_that_fired(fast_sleep: list[fl
     assert [n.split(";")[0] for n in notices] == [
         "request timed out (ZAKCODE_STREAM_STALL_TIMEOUT)"
     ], notices
+
+
+# ── a hard stop cuts the retry, it does not wait it out (fire-289, g-374-18262) ──
+
+
+def test_hard_stop_cuts_the_buffered_retry_no_new_call_after_the_stop(
+    fast_sleep: list[float],
+) -> None:
+    """A run hard-stopped mid-flight must NOT see a new provider call from the retry
+    ladder. fire-289 measured a model call ~3s after the run's ``stoppedAt``: the stop
+    set ``run_stopping`` (so ``_run_is_ending()`` is True and the loop's ``_run_ending``
+    signal reads it), the provider call was cut, and the 429/provider-error retry ladder
+    re-issued the call instead of ending. The ladder now bails on the ending signal and
+    re-raises the original failure, so exactly ONE call is made."""
+    from zakcode.providers.base import ProviderUnavailable
+
+    provider = FlakyProvider([ProviderUnavailable("connection cut by the stop")])
+    loop = _make_loop(provider)
+    loop.hold_world_input_while(lambda: True)  # the run is ending
+    result = asyncio.run(loop.arun_turn("hi"))
+    assert result.stop_reason == "provider_error"
+    assert result.degraded
+    assert provider.calls == 1  # never retried after the stop
+    assert fast_sleep == []  # no backoff sleep, no retry
+
+
+def test_a_live_run_still_retries_the_same_failure(fast_sleep: list[float]) -> None:
+    """The counterpart: with NO ending signal the SAME failure is retried exactly as
+    before — the bail is scoped to a stop, not a blanket no-retry."""
+    from zakcode.providers.base import ProviderUnavailable
+
+    provider = FlakyProvider([ProviderUnavailable("connection cut by the stop")])
+    loop = _make_loop(provider)
+    loop.hold_world_input_while(lambda: False)  # the run is live
+    result = asyncio.run(loop.arun_turn("hi"))
+    assert result.stop_reason == "completed"
+    assert provider.calls == 2  # initial + one retry, then recovery
+
+
+def test_hard_stop_cuts_the_stream_retry_no_new_call_after_the_stop(
+    fast_sleep: list[float],
+) -> None:
+    """The streaming twin (the fire-289 shape): a stream cut mid-flight by a hard stop
+    falls through to the ``provider_error`` terminal instead of retrying, so no NEW
+    provider call fires after the stop. Measured 2026-12-25: a model call ~3s after the
+    run's stoppedAt, mid-stream 'provider unavailable' triggering a retry."""
+    from zakcode.providers.base import ProviderUnavailable
+
+    provider = FlakyStreamProvider([], fail_midstream=ProviderUnavailable("cut by the stop"))
+    loop = _make_loop(provider)
+    loop.hold_world_input_while(lambda: True)  # the run is ending
+    events = asyncio.run(_collect(loop, "hi"))
+    done = events[-1]
+    assert done.stop_reason == "provider_error"
+    assert done.degraded
+    assert provider.stream_calls == 1  # never retried after the stop
+    assert fast_sleep == []  # no backoff sleep, no retry
+    statuses = [ev.message for ev in events if type(ev).__name__ == "AgentStatus"]
+    assert not any("retrying" in s for s in statuses), statuses
