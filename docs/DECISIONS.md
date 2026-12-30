@@ -31955,7 +31955,7 @@ Decision. The loop keeps each line that reached a running turn, word for word, u
   `shout` in a shell command that did so. A note, a plan or a thought says nothing to anybody.
 - Open lines are named when a newer one arrives, when a step of the plan closes, and after a summary: the newest three,
   160 characters each, in quotes. Each is named twice at most, summaries not counted, and not later than five minutes
-  after it came. A bare "ok", "thanks" or "bye" is never named.
+  after it came. A bare "ok", "nice" or "good night, I'm off" is never named.
 - The naming rides on one call, in the tail, and is not kept. On a call that rests its tail it waits for the next.
 
 When in doubt a line stays open: named once too often it costs a few tokens, closed too early it is a person who gets no
@@ -31967,7 +31967,8 @@ conversation they would be read again on every later call, about twenty times th
 Not done. The message that opens a turn is not tracked, because the turn's end answers it. Lines that arrive inside a
 picture of the world are not either: they belong to whoever sent the picture. The open lines are not stored, so a
 restart forgets them. Languages written without spaces share no words with an answer, so there an older line stays open
-until it has been named twice.
+until it has been named twice. Which words want no answer is a short list, English for the most part. A line said to
+somebody else by name ("nice, Tom") is not told from one that wants an answer, so it can be named.
 
 The proof. `tests/test_open_lines.py`. In the replay each of the 24 lines was named before it was closed. A replay
 shows when a line is named, not what a model does with it.
