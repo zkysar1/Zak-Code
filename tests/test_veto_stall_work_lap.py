@@ -91,6 +91,17 @@ class _Fail(Tool):
         return ToolResult.error(f"connection refused: {args.get('host')}")
 
 
+class _Skill(Tool):
+    """The model's own loop-skill call. A body that loads: the fence counts a skill call as the
+    loop going round (ADR-0438: "the model's own skill call still starts the count over")."""
+
+    spec = ToolSpec(name="Skill", description="Load a skill by name.")
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        name = str(args.get("skill") or args.get("name") or "").strip()
+        return ToolResult.ok(output=f"[skill body of {name}]", data={"skill": name})
+
+
 class _Hook:
     def __init__(self, results: list[TurnEndResult | None]) -> None:
         self._results = list(results)
@@ -142,7 +153,7 @@ def _veto() -> TurnEndResult:
 
 def _loop(provider: Provider, tmp_path: Path) -> AgentLoop:
     registry = ToolRegistry()
-    for tool in (_Echo(), _Tick(), _Fail()):
+    for tool in (_Echo(), _Tick(), _Fail(), _Skill()):
         registry.register(tool)
     return AgentLoop(
         provider,
@@ -486,3 +497,49 @@ async def test_a_turn_starts_with_a_clean_lap_and_a_full_ceiling(
 
     assert second == "veto_stall"
     assert len(hook.payloads) - 3 == 1 + 2 + _VETO_STALL_THRESHOLD  # words, two resets, the fence
+
+
+@pytest.mark.asyncio
+async def test_a_loop_that_runs_its_own_skill_is_not_counted_as_stuck_after_the_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The healthy loop the ceiling was never meant to end. ADR-0438 bounds the work-lap reset so a
+    model that varies a trivial call every lap is still ended — but the Consequences are explicit
+    that the bound is for "a turn whose model runs none": "The model's own skill call still starts
+    the count over." A latched ceiling (``_lap_resets`` at ``_VETO_LAP_RESET_CEILING``) defeated that
+    promise: once latched, the model's own loop-skill call reset the count but left the ceiling
+    latched, so the very NEXT work-lap could not start the count over again, and a loop that did
+    real work AND went round was ended ``veto_stall``. Here the ceiling is two resets so it latches
+    early: two work laps reset and latch it, the model calls its OWN loop skill (the count starts
+    over AND the ceiling re-arms), two more work laps follow inside the re-armed ceiling, and the
+    hook stands down — the turn ends on the hook, not on the fence."""
+    import zakcode.agent.loop as _mod
+
+    monkeypatch.setattr(_mod, "_VETO_LAP_RESET_CEILING", 2)
+
+    # Two work laps: the work-lap reset fires twice and the ceiling latches at two.
+    script: list[LLMResult] = []
+    for i in range(2):
+        script += _lap(i, _call("echo", text=f"work {i}"))
+    # The model calls its OWN loop skill: the fence starts over and the ceiling re-arms.
+    script += _lap(2, _call("Skill", skill="orchestrate"))
+    # Two work laps after the model's own skill call: each must still start the count over,
+    # even though the ceiling had latched. Without the repair the count climbs to the
+    # threshold here and the turn ends veto_stall.
+    for i in range(3, 5):
+        script += _lap(i, _call("echo", text=f"work {i}"))
+    # A lap of words, then the hook stands down: the healthy loop is ended by the hook.
+    script += _lap(5)
+    script += _lap(6)  # a lap of words gives the loop room to reach the hook's stand-down
+    hook = _Hook([_veto()] * 6 + [None])
+    loop = _loop(_Scripted(script), tmp_path)
+    loop.hook_manager.register_turn_end(hook)
+    loop.session.loop_skill = "orchestrate loop"
+
+    result = await loop.arun_turn("start the loop")
+
+    assert result.stop_reason == "completed"
+    assert _notes(loop, "veto_stall") == []
+    assert loop.wakeup_slot.pending() is None  # no net was armed: the loop did not stall
+    # The model's own loop skill went round: the loop counted the lap.
+    assert loop._loop_laps >= 1

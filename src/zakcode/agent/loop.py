@@ -6268,6 +6268,14 @@ class AgentLoop:
             # itself: the loop went round. Until a hook has named one, no skill is known to be
             # the loop and nothing is a lap.
             self._loop_laps += 1
+            # ADR-0438's ceiling bounds a turn whose model runs no skill ("after the twelfth
+            # reset a lap of work no longer does ... a turn whose model runs none ends veto_stall
+            # three refusals later"). A model that runs its own loop skill IS that turn, so the
+            # ceiling starts over with it: a latched ceiling must not end a loop that keeps going
+            # round (the fault, measured: a healthy loop ended veto_stall once the ceiling latched,
+            # defeating the very "the model's own skill call still starts the count over" the
+            # ceiling was meant to bound).
+            self._lap_resets = 0
 
     # ── skill paging: one section at a time, turned by the plan (ADR-0067) ─────────────
 
