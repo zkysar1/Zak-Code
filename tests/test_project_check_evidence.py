@@ -46,6 +46,7 @@ from zakcode.tools import (
     default_registry,
 )
 from zakcode.tools.builtins import bash as bash_tool
+from zakcode.tools.builtins.task_output import TaskOutputTool
 
 BOTH = pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streamed"])
 
@@ -112,6 +113,11 @@ def _call(command: str) -> ToolCall:
 
 _LOOK = ToolCall(id="call", name="Read", arguments={"file_path": "src/a.c"})
 _WAIT = ToolCall(id="t", name="TaskOutput", arguments={})
+#: Writes bad code as soon as the wait for it runs. A fixed pause can be over before that on a busy
+#: machine, and what changes between two calls is not the turn's (ADR-0458).
+_WRITES_IN_THE_WAIT = (
+    "for i in $(seq 600); do [ -e .wait ] && break; sleep 0.05; done; echo 'int bad;' > src/a.c"
+)
 
 
 def _project(root: Path, *, seconds: float = 0, check: str = CHECK_SH) -> None:
@@ -217,13 +223,20 @@ def test_removed_code_is_checked(tmp_path: Path, streaming: bool) -> None:
     [
         [[_bash(CHECK), _bash("sed -i 's/int a/int bad/' src/a.c")]],
         [[_bash(f"{CHECK} && sed -i 's/int a/int bad/' src/a.c")]],
-        [[_bash("sleep 0.3; echo 'int bad;' > src/a.c", run_in_background=True)], [_WAIT]],
+        [[_bash(_WRITES_IN_THE_WAIT, run_in_background=True)], [_WAIT]],
     ],
     ids=["in one reply", "in one command", "in the background"],
 )
 def test_code_that_changes_behind_the_check_is_checked_again(
-    tmp_path: Path, moves: list[list[ToolCall]], streaming: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moves: list[list[ToolCall]], streaming: bool
 ) -> None:
+    wait = TaskOutputTool.execute
+
+    async def execute(self: TaskOutputTool, args: dict, ctx: ToolContext) -> ToolResult:
+        (tmp_path / ".wait").touch()
+        return await wait(self, args, ctx)
+
+    monkeypatch.setattr(TaskOutputTool, "execute", execute)
     _project(tmp_path)
     provider = _Provider([_write(FINE)], [_bash(CHECK)], *moves)
     assert _turn(tmp_path, streaming, provider) == "verification_failed"
