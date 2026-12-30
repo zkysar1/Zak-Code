@@ -31491,6 +31491,11 @@ all, however long ago the last one was.
 2026-12-29. Status: accepted. Amends ADR-0181 (what a refused provider error adds), ADR-0187 (the delivery and the
 fence's count) and ADR-0489 (when a picture that may wait is taken).
 
+**Correction, 2026-12-29, from an independent reading.** The first version counted a row of failed calls by kind. Three
+stops of an outage and then three with a timeout got past the fence, and the seventh ended the turn as
+`provider_error` with no wake-up behind it. Points 3 and 4 now say what the code does. Every mix of the two in the first
+four calls is a case of the test, and so is each other error after three stops of an outage.
+
 Context. A loop whose turn-end hook refuses every stop rides out an outage in one turn. A call is retried for 15
 minutes, the turn stops as `provider_error`, the hook refuses, the skill it names is delivered, and the next call is
 refused as well. Nobody reads what is added in the meantime. When the provider is back all of it is paid for on the
@@ -31569,8 +31574,3 @@ without a fault stays green.
 
 Not verified: a model that comes back to its own last step and not to the first line of its skill. The saving is
 reckoned from the recorded rests. No session has rested with this change yet.
-
-**Correction, 2026-12-29, from an independent reading.** The first version counted a row of failed calls by kind. Three
-stops of an outage and then three with a timeout got past the fence, and the seventh ended the turn as
-`provider_error` with no wake-up behind it. Points 3 and 4 now say what the code does. Every mix of the two in the first
-four calls is a case of the test, and so is each other error after three stops of an outage.
