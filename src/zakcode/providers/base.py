@@ -792,6 +792,15 @@ class Provider(ABC):
         """
         return ""
 
+    def prompt_cost(self, tokens: int, *, cached: int = 0) -> float | None:
+        """What a prompt of ``tokens`` costs in USD, ``cached`` of them read from the backend's
+        prompt cache, or ``None`` where the price is not known, which is not the same as free.
+
+        The default knows no price. A provider that does overrides it, so that a caller with two
+        ways to ask the same thing can take the cheaper one (ADR-0495).
+        """
+        return None
+
     async def astream(
         self,
         messages: list[Message],
