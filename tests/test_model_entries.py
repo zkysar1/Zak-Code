@@ -142,7 +142,13 @@ out = {
     "removed": sorted(set(before) - set(litellm.model_cost)),
     "changed": sorted(k for k in before if litellm.model_cost[k] != before[k]),
 }
-for model in ("openai/gpt-6-luna", "gpt-6-luna", "openai/gpt-5-mini", "openai/gpt-5-nano"):
+for model in (
+    "openai/gpt-6-luna",
+    "gpt-6-luna",
+    "openai/gpt-6.1-terra",
+    "openai/gpt-5-mini",
+    "openai/gpt-5-nano",
+):
     caps = get_capabilities(model)
     out[model] = {
         "cost": LiteLLMProvider._litellm_token_cost(model, 100000, 10000, 90000, 0),
@@ -184,6 +190,14 @@ class TestSealedProcess:
         assert record["supports_vision"] is True
         assert record["supports_caching"] is True
         assert record["answer_room"] == 16_384
+
+    def test_a_model_newer_than_the_bundled_map_can_be_asked(self, sealed: Any) -> None:
+        # Without its entry the provider refuses to be built (no known context window), so every
+        # raw completion that names the model ends in an error in a process without the fetched map.
+        record = sealed["openai/gpt-6.1-terra"]
+
+        assert record["cost"] == pytest.approx(0.0645)
+        assert (record["context_window"], record["max_output"]) == (922_000, 128_000)
 
     @pytest.mark.parametrize("model", ["openai/gpt-5-mini", "openai/gpt-5-nano"])
     def test_the_other_recipe_models_are_priced(self, sealed: Any, model: str) -> None:
