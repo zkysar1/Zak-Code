@@ -27,7 +27,11 @@ MAX_AGE_S = 300.0
 #: Shorter text beside a tool call is no answer.
 MIN_ANSWER_CHARS = 20
 
-_HEAD = "[harness] Still open: said to you, no answer given yet. If you did answer, go on."
+_HEAD = (
+    "[harness] Still open: said to you, and not answered here yet. They read only the plain text "
+    "of your reply. A refused say, words printed in a shell and notes reach nobody. Answer now in "
+    "a sentence or two, then go on."
+)
 
 #: A script told to say something to somebody, in a shell command.
 _SPOKEN = re.compile(

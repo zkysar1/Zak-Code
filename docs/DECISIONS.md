@@ -31957,11 +31957,14 @@ Decision. The loop keeps each line that reached a running turn, word for word, u
   160 characters each, in quotes. Each is named twice at most, summaries not counted, and not later than five minutes
   after it came. A bare "ok", "nice" or "good night, I'm off" is never named.
 - The naming rides on one call, in the tail, and is not kept. On a call that rests its tail it waits for the next.
+- The naming says where an answer is read: in the plain text of the reply. Its first form said "If you did answer, go
+  on". Tried in two test sessions it was not enough: 4 of 28 lines stayed without an answer. The model had often written
+  one where nobody reads it, in a command that was refused or printed in its own shell, and then took it for given.
 
 When in doubt a line stays open: named once too often it costs a few tokens, closed too early it is a person who gets no
 answer.
 
-What it costs. The same sessions replayed through this code: 151 namings for 174 lines, 37 tokens a line. Kept in the
+What it costs. The same sessions replayed through this code: 151 namings for 174 lines, 62 tokens a line. Kept in the
 conversation they would be read again on every later call, about twenty times that.
 
 Not done. The message that opens a turn is not tracked, because the turn's end answers it. Lines that arrive inside a
