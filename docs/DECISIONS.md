@@ -31539,7 +31539,9 @@ Decision.
 4. The fence counts an outage by itself. The fourth refused stop in a row that nobody answered ends the turn as
    `veto_stall`, as before, and the same wake-up is left behind. But its laps are no longer added to those in which the
    model only talked, nor those to them, and the note says which of the two it was. Calls that fail one after the other
-   are one row, whatever each of them failed with: a timeout after an outage is counted with it.
+   are one row, whatever each of them failed with: a timeout after an outage is counted with it. So is a stop that the
+   hook refused in plain words, once a later one names a skill: after three of those the first that names one is the
+   fourth and ends the turn, with its wake-up left behind, where before this record the skill was delivered.
 5. While it is away a running turn takes no picture that may wait (`mayWait`, ADR-0489), however long ago it took the
    last one. The newest stays in its slot, with the parts that its producer marked to be kept, and the first boundary
    after an answer takes it. In the eight rests those parts come to 2,400 characters at most, and the one picture after

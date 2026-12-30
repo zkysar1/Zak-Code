@@ -502,19 +502,15 @@ class _Compacts(Tool):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("summary", ["We looked around.", None], ids=["summary", "outputs-only"])
+@pytest.mark.parametrize("bound_first", [True, False], ids=["bound-first", "compacted-first"])
 async def test_a_summary_ends_the_hold_on_the_next_picture(
-    tmp_path: Path, summary: str | None, streaming: bool
+    tmp_path: Path, bound_first: bool, summary: str | None, streaming: bool
 ) -> None:
     """A picture waits because the last one is still in view. A summary takes that one away, so the
     next comes as soon as the shorter bound allows. Shortened outputs leave it where it was."""
+    steps = [_wait_call(_OBSERVATION_INTERVAL_S), _tool_call("compact")]
     provider = _Recording(
-        [
-            _stage_call(1),
-            _stage_call(2),
-            _wait_call(_OBSERVATION_INTERVAL_S),
-            _tool_call("compact"),
-            _DONE,
-        ]
+        [_stage_call(1), _stage_call(2), *(steps if bound_first else reversed(steps)), _DONE]
     )
     wait, compact = _BoundElapses(), _Compacts(summary)
     stage = _StageEach(tmp_path, _PICTURES[:2], *[KIND_HEARTBEAT] * 2, may_wait=True)
@@ -523,7 +519,7 @@ async def test_a_summary_ends_the_hold_on_the_next_picture(
 
     await _run(loop, "begin", streaming=streaming)
 
-    assert "picture-two" not in _all_text(provider.seen[3]), "control: the picture was not held"
+    assert "picture-two" not in _all_text(provider.seen[3]), "one of the two alone brings nothing"
     assert ("picture-two" in _all_text(provider.seen[4])) is (summary is not None)
 
 
