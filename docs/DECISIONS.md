@@ -30558,6 +30558,8 @@ HTTP client follows it, with the address it came from as `Referer`, and `ddgs` o
 for that. One of the seven is a word the names test keeps out (#730), so the files that list the
 services may spell it.
 
+**Taken back by ADR-0492 (2026-12-30):** searches name no service again; too many of them came back empty.
+
 ## ADR-0469: a skill typed as a script is answered with the Skill call
 
 Status: accepted. 2026-12-25.
@@ -31198,7 +31200,7 @@ planted one at a time each turned a test red, and the code without a fault stays
 Not verified: what a model does with the steps gone. A replay shows where a rule would have fired on the same calls,
 and nothing else.
 
-**Amended by ADR-0492 (2026-12-30):** the bound of the third point holds only for rounds that show nothing new, and one
+**Amended by ADR-0493 (2026-12-30):** the bound of the third point holds only for rounds that show nothing new, and one
 look that always changes lifts it. Rounds in which the model asks again what it was told are now counted in a row of
 their own, and no line starts that count over.
 
@@ -31283,7 +31285,7 @@ The proof. `tests/test_protected_paths.py` takes the two paths from the modules 
 a command typed at a terminal had no test as a round of their own; `tests/test_stuck_counts_by_lap.py` now has one for
 each, on both turn paths.
 
-**Amended by ADR-0492 (2026-12-30):** a turn that writes itself lines with a shell command is ended when it keeps asking
+**Amended by ADR-0493 (2026-12-30):** a turn that writes itself lines with a shell command is ended when it keeps asking
 what it was told. What a command may write is unchanged.
 
 ## ADR-0487: the loop says where the stored conversation ends, so a new user message is cached on the call that brings it
@@ -31645,7 +31647,29 @@ time each turned a test red, and the code without a fault stays green.
 
 Not verified: a host that uses the field. None does yet.
 
-## ADR-0492: a circle that lines from outside keep alive is told so twice, and then ended
+## ADR-0492: a web search names no service again
+
+Status: accepted. 2026-12-30. Takes back ADR-0468.
+
+Context. ADR-0468 limited the default `WebSearch` backend to seven named services. In saved sessions of a
+served deployment, 63 of 168 searches (37.5 percent) came back with no results on builds that hold it, and 17
+of 676 (2.5 percent) on builds that do not. In a trial of the nine services one at a time, with three
+questions each and from one address, two services answered all three, one answered once and six answered
+none. One of the two that answered is not among the seven. A model that is told "no results" takes it for a
+fact: it asks again in other words, and the guard against repeated results then ends its attempt.
+
+Decision. The backend calls `ddgs` without naming a service, as before ADR-0468, and the lowest release allowed
+is 9.0 again. The tests of the named services go, and so does `ddgs` in the development tools, which only they
+needed. The names test keeps its allowance for this page, because the entry of ADR-0468 stays.
+
+Consequences. A query can go to every service that the installed library ships: in 9.14.4 the seven, Grokipedia and
+Yandex. A deployment that must know where its queries go sets `ZAKCODE_SEARCH_BACKEND` to `tavily` or
+`searxng`. Naming the services is right only with enough of them that answer from where the program runs.
+
+Not done. A search that every service refused is still told as one that found nothing. The library reports both
+in the same words.
+
+## ADR-0493: a circle that lines from outside keep alive is told so twice, and then ended
 
 2026-12-30. Status: accepted. Amends ADR-0484.
 

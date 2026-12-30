@@ -1,4 +1,4 @@
-"""ADR-0492: no line from outside lifts the stuck ladder's last bound.
+"""ADR-0493: no line from outside lifts the stuck ladder's last bound.
 
 A line that reaches a running turn (a person's message, a viewer's suggestion, an urgent event)
 starts the ladder's counts over when the round before it showed something new (ADR-0484). One look

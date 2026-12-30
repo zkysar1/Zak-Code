@@ -106,17 +106,14 @@ TOKEN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 # a home: the test below fails once the file no longer needs its place.
 EXEMPT: set[str] = set()
 
-# Files that may spell one kept-out word, by its digest. The web search backend names the services
-# it may ask, one by one, and one of those names is a word kept out above. It is allowed only where
-# it stands alone, so the longer names built on it stay out. Every other word and pattern still
-# applies to these files, and like EXEMPT an entry is a ratchet: the test below fails once its file
-# no longer needs it.
+# Files that may spell one kept-out word, by its digest. The decisions page keeps an entry that
+# names search services one by one, and one of those names is a word kept out above. It is allowed
+# only where it stands alone, so the longer names built on it stay out. Every other word and
+# pattern still applies to these files, and like EXEMPT an entry is a ratchet: the test below
+# fails once its file no longer needs it.
 SEARCH_SERVICE_NAME = "a7a4ded2d5035adb"
 ALLOWED: dict[str, str] = {
-    "docs/CONFIG.md": SEARCH_SERVICE_NAME,
     "docs/DECISIONS.md": SEARCH_SERVICE_NAME,
-    "src/zakcode/search/ddgs_backend.py": SEARCH_SERVICE_NAME,
-    "tests/test_web_tools.py": SEARCH_SERVICE_NAME,
 }
 
 

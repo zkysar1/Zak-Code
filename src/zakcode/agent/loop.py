@@ -1400,7 +1400,7 @@ def _investigation_rail(diagnosis: str, steps: list[Task], *, fresh: bool) -> st
     ``fresh`` is the first climb — the steps were just spliced into the plan. A re-climb
     after the step-back reset points back at the same steps while any of them is open,
     rather than adding a second batch on top of an ignored first one. Without steps (a rung that
-    seeds none, ADR-0492) the diagnosis is all there is to say.
+    seeds none, ADR-0493) the diagnosis is all there is to say.
     """
     if not steps:
         return diagnosis
@@ -1420,7 +1420,7 @@ def _investigation_rail(diagnosis: str, steps: list[Task], *, fresh: bool) -> st
 
 def _nudge_note(steps: list[Task], *, fresh: bool) -> str:
     """What a NUDGE did, for the trace and the status line: the steps it put in the plan or
-    pointed back at, or, where there are none (ADR-0492), that it only said what it saw."""
+    pointed back at, or, where there are none (ADR-0493), that it only said what it saw."""
     if not steps:
         return "no progress — said that the same question keeps getting the same answer"
     verb = "added" if fresh else "re-pointed at"
@@ -3803,7 +3803,7 @@ class AgentLoop:
         # the bound on it (a lap with nothing new does not count) is the tracker's. Never
         # reset, like the work count: each turn's tracker reads only whether it has MOVED.
         self._loop_laps = 0
-        # Those of them that something from outside began: the rounds the bound of ADR-0492 counts,
+        # Those of them that something from outside began: the rounds the bound of ADR-0493 counts,
         # which no line lifts. Never reset either.
         self._outside_laps = 0
         # Missing-conclusion gate (ADR-0040): content-search calls this turn. A completion
@@ -5837,7 +5837,7 @@ class AgentLoop:
         failure counts span the turn, and a long turn holds failures the model moved past
         long ago, which say nothing about a rung a re-measured result or a plan run tripped.
 
-        A row of rounds that lines from outside began gets no step (ADR-0492): what it needs is one
+        A row of rounds that lines from outside began gets no step (ADR-0493): what it needs is one
         question less, and steps put in front of a person who waits would keep the answer from them.
         """
         if stuck.last_was_line_rounds:
@@ -10137,7 +10137,7 @@ class AgentLoop:
 
     def _begin_outside_lap(self) -> None:
         """Something from outside wants an answer, and answering is a new round (ADR-0484), one the
-        stuck tracker counts apart (ADR-0492)."""
+        stuck tracker counts apart (ADR-0493)."""
         self._loop_laps += 1
         self._outside_laps += 1
 
