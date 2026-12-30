@@ -262,16 +262,18 @@ SIG_POLL = "poll"
 #: Nothing here can tell where a line came from, so the rounds are counted: a round that a line
 #: began, in which the model asked again what an earlier round of the turn had asked and got the
 #: same answer, and which showed at most ``LINE_ROUND_NEW_MAX`` results new to the turn. Any other
-#: round that a line began ends the row. The same QUESTION, not only the same answer, because the
-#: short receipts of speaking to one person after another read alike. Every ``LINE_ROUNDS_AT``-th
-#: round of a row draws the first rung, and from ``LINE_ROUNDS_STOP`` on each round draws the last
-#: one. The two between are left out: the read-only step refuses the tool that speaks, and the
-#: step back says that attempts have failed. Measured on 341 turns that people and events had
-#: talked to (1,795 lines, up to 39 in one turn): the longest row was 4 (ADR-0493).
-LINE_ROUNDS_AT = 8
-LINE_ROUNDS_STOP = 24
+#: round that a line began ends the row. The same QUESTION, numbers and all, not only the same
+#: answer: the short receipts of serving one person after another read alike. A row says its length
+#: at each of ``LINE_ROUNDS_AT``, and from ``LINE_ROUNDS_STOP`` on each round of it is a stop. The
+#: rungs between are left out: the read-only step refuses the tool that speaks, and the step back
+#: says that attempts have failed. A visit in which one list is read for everybody reads as a row
+#: too, so the stop stands beyond any visit that was measured: the turn with the most lines got 39,
+#: and the longest row was 4 (ADR-0493).
+LINE_ROUNDS_AT = (8, 16, 32)
+LINE_ROUNDS_STOP = 64
 LINE_ROUND_NEW_MAX = 3
-#: A row of such rounds reached a rung. STRONG, like a repeated outcome.
+#: A row of such rounds reached one of these lengths. It is no vote and raises no streak: a call
+#: that fails right after the hint has nothing to do with it.
 SIG_LINE_ROUNDS = "line-rounds"
 
 #: Outputs shorter than this (normalized) never count as a repeated outcome: ``ok`` / ``done``
@@ -346,13 +348,13 @@ _SILENT_ANSWERS = frozenset({"", "[exit code: #]"})
 
 
 def question_of(call: ToolCall, shell_tools: Collection[str]) -> str:
-    """What a call asks, its numbers masked (ADR-0493). A shell call is its command alone, read as
-    the poll bound reads it: what a model writes beside a command to say what it is for is new
-    words each time."""
+    """What a call asks (ADR-0493). A shell call is its command alone, without the place its output
+    goes to: what a model writes beside a command to say what it is for is new words each time. Its
+    numbers stay, because another number is another order, page or place."""
     command = call.arguments.get("command")
     if call.name in shell_tools and isinstance(command, str):
-        return poll_command(command)
-    return _NUMBER_RE.sub("#", call_signature(call)[1])
+        return poll_command(command, numbers=False)
+    return call_signature(call)[1]
 
 
 class StuckAction(Enum):
@@ -397,7 +399,7 @@ class StuckTracker:
         plan_only_at: int = PLAN_ONLY_AT,
         shell_tools: frozenset[str] = frozenset(),
         poll_at: int = POLL_AT,
-        line_rounds_at: int = LINE_ROUNDS_AT,
+        line_rounds_at: tuple[int, ...] = LINE_ROUNDS_AT,
         line_rounds_stop: int = LINE_ROUNDS_STOP,
     ) -> None:
         self.vote_threshold = vote_threshold
@@ -416,8 +418,8 @@ class StuckTracker:
         #: The completions in a row that put the same question to a shell tool and got the same
         #: answer before ``SIG_POLL`` fires (ADR-0407). Without shell tools it counts nothing.
         self.poll_at = poll_at
-        #: Rounds in a row that a line began and that asked again what was known (ADR-0493): each
-        #: multiple of the first number draws a nudge, the second and all after it a stop.
+        #: Rounds in a row that a line began and that asked again what was known (ADR-0493): a row
+        #: of each of the first lengths draws a nudge, one of the second or longer a stop.
         self.line_rounds_at = line_rounds_at
         self.line_rounds_stop = line_rounds_stop
         self._plan_only_run = 0  # consecutive plan-only completions that did not move the plan
@@ -449,6 +451,7 @@ class StuckTracker:
         self._line = 0  # the loop's count of lines from outside as of the last observe
         self._line_row = 0  # rounds in a row that asked again and showed almost nothing new
         self._line_tool = ""  # the tool asked again in the last of them
+        self._line_step = StuckAction.CONTINUE  # what the row asks for since the last observe
         self._last_outcome_repeats = 0  # the worst repeat count seen on the most recent observe
         self._last_outcome_tool = ""  # the tool that worst count belongs to
         self._last_outcome_receipt = False  # ...and whether it was a receipt of change
@@ -657,6 +660,7 @@ class StuckTracker:
         """
         sig = batch_signature(calls)
         by_id = {r.tool_use_id: r for r in results}
+        self._line_step = StuckAction.CONTINUE
         if calls and all(
             (r := by_id.get(c.id)) is not None and (r.data or {}).get("plan_only_bound")
             for c in calls
@@ -710,10 +714,9 @@ class StuckTracker:
             self._lap_saw_new = False
         # A line from outside is such a boundary too, and has a bound of its own (ADR-0493): the
         # round it ended is judged whole, before this batch, the next round's first, is counted.
-        line_rung = 0
         if line != self._line:
             self._line = line
-            line_rung = self._end_line_round()
+            self._line_step = self._end_line_round()
 
         # Repeated outcome (ADR-0038): count identical (tool, epoch, output) observations
         # since the counts last started over — NOT consecutively — and read the worst count
@@ -766,14 +769,13 @@ class StuckTracker:
         polled = self._observe_poll(calls, by_id)
         if polled >= self.poll_at:
             signals.append(SIG_POLL)
-        if line_rung:
-            signals.append(SIG_LINE_ROUNDS)
-
-        self._last_signals = signals
         if len(signals) >= self.vote_threshold:
             self._streak += 1
         else:
             self._streak = 0
+        if self._line_step is not StuckAction.CONTINUE:
+            signals.append(SIG_LINE_ROUNDS)  # after the vote: the row has steps of its own
+        self._last_signals = signals
         if worst >= self.outcome_repeat_at:
             # A strong signal: the Nth identical observation of a lap lands on rung N of the ladder
             # (3 → nudge, 4 → narrow, 5 → step back, 6 → stop with the defaults) regardless
@@ -783,9 +785,6 @@ class StuckTracker:
         if polled >= self.poll_at:
             # A strong signal too (ADR-0407): the run is the evidence, whatever the vote says.
             self._streak = max(self._streak, self.nudge_at + (polled - self.poll_at))
-        if line_rung:
-            # And this one (ADR-0493): the row of rounds is the evidence.
-            self._streak = max(self._streak, line_rung)
         self._prev_sig = sig
         self._observe_plan_only(calls, by_id)
         self._print_only_run = self._print_only_run + 1 if self._is_print_only(calls) else 0
@@ -797,9 +796,9 @@ class StuckTracker:
         )
         self._lookup_only_run = self._lookup_only_run + 1 if pointed else 0
 
-    def _end_line_round(self) -> int:
+    def _end_line_round(self) -> StuckAction:
         """Judge the round that a line from outside has just ended, begin the next, and return the
-        streak that the row of such rounds asks for, 0 when it stands at no rung (ADR-0493).
+        step that the row of such rounds asks for (ADR-0493).
 
         The round before a turn's first line never counts: nothing was told before it. A stop that
         the turn-end hook refused leaves the row as it is, so the next round of it is a stop too."""
@@ -809,8 +808,8 @@ class StuckTracker:
         self._round_told.clear()
         self._round_new, self._round_again = 0, ""
         if self._line_row >= self.line_rounds_stop:
-            return self.stop_at
-        return self.nudge_at if again and self._line_row % self.line_rounds_at == 0 else 0
+            return StuckAction.STOP
+        return StuckAction.NUDGE if self._line_row in self.line_rounds_at else StuckAction.CONTINUE
 
     def _is_plan_only(self, calls: Sequence[ToolCall]) -> bool:
         return bool(calls and self.plan_tools) and all(c.name in self.plan_tools for c in calls)
@@ -891,13 +890,13 @@ class StuckTracker:
         ``stop_at`` is a ``>=`` backstop. ``CONTINUE`` otherwise. Records the chosen step
         for :attr:`actions` / :attr:`took_action`.
         """
-        if self._streak >= self.stop_at:
+        if self._streak >= self.stop_at or self._line_step is StuckAction.STOP:
             action = StuckAction.STOP
         elif self._streak == self.step_back_at:
             action = StuckAction.STOP if self._step_back_used else StuckAction.STEP_BACK
         elif self._streak == self.narrow_at:
             action = StuckAction.NARROW
-        elif self._streak == self.nudge_at:
+        elif self._streak == self.nudge_at or self._line_step is StuckAction.NUDGE:
             action = StuckAction.NUDGE
         else:
             action = StuckAction.CONTINUE
@@ -996,11 +995,12 @@ class StuckTracker:
             return (
                 f"For {self._line_row} rounds in a row now, each begun by a line from outside, you "
                 "asked again for something an earlier round of this turn had already told you (the "
-                f"last time with {self._line_tool}), got the same answer, and saw almost nothing "
-                "new. You have that answer: leave the call out until something can have changed "
-                "it. If people write to you, answer them from what you know. If the lines come "
-                "from your own commands, stop writing them and end your turn. After "
-                f"{self.line_rounds_stop} such rounds in a row the turn is ended."
+                f"last time with {self._line_tool}). The answer was the same, but for times and "
+                "long numbers, and little else that you saw was new. Leave that call out until "
+                "something can have changed its answer. If people write to you, go on answering "
+                "each of them, from what you know. If the lines come from your own commands, stop "
+                f"writing them and end your turn. After {self.line_rounds_stop} such rounds in a "
+                "row the turn is ended."
             )
         if self.last_was_plan_only:
             # True of what was counted (ADR-0198): the calls were refused, not failed.
