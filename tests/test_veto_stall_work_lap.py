@@ -506,8 +506,8 @@ async def test_a_loop_that_runs_its_own_skill_is_not_counted_as_stuck_after_the_
     """The healthy loop the ceiling was never meant to end. ADR-0438 bounds the work-lap reset so a
     model that varies a trivial call every lap is still ended — but the Consequences are explicit
     that the bound is for "a turn whose model runs none": "The model's own skill call still starts
-    the count over." A latched ceiling (``_lap_resets`` at ``_VETO_LAP_RESET_CEILING``) defeated that
-    promise: once latched, the model's own loop-skill call reset the count but left the ceiling
+    the count over." A latched ceiling (``_lap_resets`` at ``_VETO_LAP_RESET_CEILING``) defeated
+    that promise: once latched, the model's own loop-skill call reset the count but left the ceiling
     latched, so the very NEXT work-lap could not start the count over again, and a loop that did
     real work AND went round was ended ``veto_stall``. Here the ceiling is two resets so it latches
     early: two work laps reset and latch it, the model calls its OWN loop skill (the count starts
