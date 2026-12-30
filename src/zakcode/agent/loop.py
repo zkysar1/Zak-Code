@@ -3181,6 +3181,16 @@ def _provider_error_veto_delay(veto: int) -> float:
     )
 
 
+def _provider_is_away(exc: ProviderError) -> bool:
+    """Whether ``exc`` says that the provider answers nobody for now (ADR-0490): it refused the
+    rate, could not be reached or failed on its own side, for longer than the call's retries.
+
+    A timeout and an output it rejected are :class:`RateLimited` only for the retry they share.
+    They are facts about this one call, as every other error is: a request that is refused for
+    what it holds is refused again unless something in it changes."""
+    return isinstance(exc, RateLimited) and not isinstance(exc, ModelOutputRejected | TimedOut)
+
+
 #: Tool calls that may share a batch with a ``use_skill`` call without the batch ceasing to
 #: be a skill boundary for a build restart (ADR-0101). Plan bookkeeping mutates only the
 #: session's own plan state and costs no model call, so it runs before the restart and is
@@ -3512,6 +3522,9 @@ class AgentLoop:
         self._observation_delivered_at: float | None = None
         # The same for the last frame stamped ``heartbeat``, whose bound is longer (ADR-0488).
         self._heartbeat_delivered_at: float | None = None
+        # The last call ended with the provider away (ADR-0490): until one is answered, the turn
+        # takes no picture that may wait. Per turn.
+        self._provider_away = False
         # Monotonic moment urgent events last reached the conversation. NOT reset per turn: the
         # bound measures the turns a delivery starts, and those are the ones that cross turns.
         self._urgent_delivered_at: float | None = None
@@ -6249,6 +6262,18 @@ class AgentLoop:
         except Exception:  # noqa: BLE001 — a body the resolver cannot read is not ours to raise
             return None
         return body if isinstance(body, str) and body.strip() else None
+
+    def _skill_stands(self, name: str) -> bool:
+        """Whether the conversation holds the whole body of ``/<name>``, character for character
+        as it reads now, in a turn's or the harness's message or in a tool result (ADR-0490).
+
+        It reads the conversation itself, so an elision (ADR-0045), a compaction or an edited skill
+        needs no reset. A paged skill (ADR-0192) never stands: no message holds all of it."""
+        body = (self._skill_body(name) or "").strip()
+        return bool(body) and (
+            self._tool_result_holds(body)
+            or any(body in m.text for m in self.session.messages if m.role == "user")
+        )
 
     def _skill_fits_whole(self, name: str, body: str) -> bool:
         """Whether ``/<name>``'s whole body sits in this model's window beside the system
@@ -9434,6 +9459,7 @@ class AgentLoop:
         allow_veto: bool = True,
         replied: bool = False,
         lookup: bool = False,
+        outage: int | None = None,
     ) -> str | None:
         """Run TURN_END hooks at a vetoable break site (the Stop-hook seam, T2/T3).
 
@@ -9456,7 +9482,11 @@ class AgentLoop:
         final (a quota refusal on a turn a client waits on, ADR-0393): the observers run, no
         veto-capable hook is asked. ``replied`` says the reply that ended the turn had visible
         text; an empty one is stored as a placeholder, so the turn's messages cannot tell
-        (ADR-0421). Fail-open: a crashing hook run never blocks the stop.
+        (ADR-0421). ``outage`` is given when the provider is away (:func:`_provider_is_away`): how
+        many such stops in a row were vetoed before this one. Nobody has read the conversation
+        since the call that failed, so where the skill the reason names still stands in it, nothing
+        is added, the reason is returned, and the turn goes on where it stood. The fence counts an
+        outage by itself (ADR-0490). Fail-open: a crashing hook run never blocks the stop.
         """
         observe = self.hook_manager.has_turn_end_observers()
         vetoable = (
@@ -9542,7 +9572,9 @@ class AgentLoop:
                     )
                 self._vetoes_without_skill = 0
                 self._lap_resets += 1
-        if reentry is not None and self._vetoes_without_skill >= _VETO_STALL_THRESHOLD:
+        # An outage is counted by itself (ADR-0490): its laps say nothing about the model.
+        unanswered = self._vetoes_without_skill if outage is None else outage
+        if reentry is not None and unanswered >= _VETO_STALL_THRESHOLD:
             # The fence (ADR-0187): the hook asks for a skill re-entry AGAIN after that many
             # were honoured and the model ran no skill at all. Re-prompting is the spin
             # (measured 2026-09-17: hours of it); end the turn with a NAMED reason and a net
@@ -9553,21 +9585,42 @@ class AgentLoop:
             # skill call resets the count), so the one in hand names them all: a provider that
             # refused every call is a fact about the provider, not the loop (ADR-0250).
             self._veto_stall_cause = stop_reason
+            between = (
+                f"no skill ran and no lap did real work between them (the last held "
+                f"{self._lap_work_calls} work calls, {self._lap_new_calls} new to the turn)"
+                if outage is None
+                else "the provider answered no call between them"
+            )
             self._note(
                 "intervention",
-                f"turn-end hook vetoed {self._vetoes_without_skill} times running, asking for "
-                f"/{name} {args} each time, and no skill ran and no lap did real work between "
-                f"them (the last held {self._lap_work_calls} work calls, {self._lap_new_calls} "
-                "new to the turn) — ending the turn (veto_stall) instead of re-prompting",
+                f"turn-end hook vetoed {unanswered} times running, asking for /{name} {args} "
+                f"each time, and {between} — ending the turn (veto_stall) instead of re-prompting",
                 kind="veto_stall",
                 skill=name,
                 args=args,
-                vetoes=self._vetoes_without_skill,
+                vetoes=unanswered,
                 calls=self._lap_work_calls,
                 new=self._lap_new_calls,
             )
             self._arm_stall_net()
             return None
+        if outage is not None and reentry is not None and self._skill_stands(reentry[0]):
+            # ADR-0490: the hook asks for a skill the conversation still holds, and the call that
+            # would have carried it on was read by nobody. Another copy, and the stub of the one
+            # before, would only be paid for when the provider is back. So nothing of the turn
+            # moves: no message, no new lap, no fresh skill state. The sentinel still learns what
+            # "re-enter" means here, for the net the fence leaves behind.
+            name, args = reentry
+            self.session.loop_skill = f"{name} {args}".strip()
+            self._note(
+                "intervention",
+                f"the provider is away and /{name} still stands in the conversation — nothing "
+                "is added, the turn goes on where it stood",
+                kind="outage_veto",
+                skill=name,
+                args=args,
+            )
+            return reason
         if lookup:
             # The lookup-loop fence (ADR-0422): the stop came from a loop of rule lookups, and the
             # guards that stopped it start over at every veto. Such asks grow with the context
@@ -9650,7 +9703,8 @@ class AgentLoop:
         if stop_reason == "completed" and replied:
             self._loop_floor = True
         if reentry is not None:
-            self._vetoes_without_skill += 1
+            if outage is None:  # an outage has its own count, taken by the call site (ADR-0490)
+                self._vetoes_without_skill += 1
             delivered = await self._deliver_veto_skill(reentry[0], reentry[1], reason)
             if delivered is not None:
                 return delivered
@@ -10126,6 +10180,10 @@ class AgentLoop:
         when the turn begins would otherwise follow the command into the first call, where a
         model can answer the frame instead and never run the command. Like the bound, the hold
         is checked before the read, so the held frame stays staged.
+
+        A picture that may wait is held as well while the provider is away (ADR-0490): one taken for
+        a call that nobody answers is old when it is read, and the one after it would lie beside
+        it. The first boundary after an answer takes the newest.
         """
         if not self._consume_observation_inbox or self._world_input_held():
             return False
@@ -10139,10 +10197,10 @@ class AgentLoop:
         ):
             return False
         path = observation_path(self.workspace_root)
-        # A whole picture that may wait has the longer bound (ADR-0488, ADR-0489). Looked at, never
-        # taken, so a change that lands on it is delivered as a change and what it carries is not
-        # lost.
-        if (
+        # A whole picture that may wait has the longer bound (ADR-0488, ADR-0489), and waits for an
+        # answer while the provider is away (ADR-0490). Looked at, never taken, so a change that
+        # lands on it is delivered as a change and what it carries is not lost.
+        if self._provider_away or (
             self._heartbeat_delivered_at is not None
             and time.monotonic() - self._heartbeat_delivered_at < _HEARTBEAT_INTERVAL_S
         ):
@@ -10538,6 +10596,7 @@ class AgentLoop:
         self._say_prev_finished = self.session.task_network.progress()[0]  # ADR-0052 seam baseline
         self._observation_delivered_at = None  # mid-turn perception bound (ADR-0271): per turn
         self._heartbeat_delivered_at = None  # and the whole picture's own (ADR-0488): per turn
+        self._provider_away = False  # nobody answered the last call (ADR-0490): per turn
         self._turn_did_work = False  # command-turn perception hold (ADR-0273): per turn
         plan_first_nudges = 0  # plan-first gate withholds spent this turn (R5, bounded)
         cursor = RecipeCursor(
@@ -10670,6 +10729,7 @@ class AgentLoop:
             context_recoveries = 0  # compact-then-retry attempts on THIS call (ADR-0074)
             refused_override: tuple[Provider, str] | None = None  # dropped last (ADR-0315)
             prose_unread = self._prose_unread()  # ADR-0421
+            self._provider_away = False  # until this call goes unanswered (ADR-0490)
             while result is None:
                 try:
                     result = await self._call_provider(
@@ -10772,6 +10832,7 @@ class AgentLoop:
                     refusal_ends_turn = self._quota_refusal_ends_turn and isinstance(
                         exc, QuotaExhausted
                     )
+                    self._provider_away = _provider_is_away(exc)
                     logger.error("turn aborted by provider error: %s", turn_error)
                     self._refund_iteration()  # no model work happened this iteration
                     break
@@ -10788,6 +10849,7 @@ class AgentLoop:
                             turn_assistant=turn_assistant,
                             stuck_took_action=stuck.took_action,
                             allow_veto=not refusal_ends_turn,
+                            outage=provider_error_vetoes if self._provider_away else None,
                         )
                     if prompt is not None:
                         # A TURN_END hook re-entered a turn the provider failed (ADR-0181):
@@ -12415,6 +12477,7 @@ class AgentLoop:
             self._say_prev_finished = self.session.task_network.progress()[0]
             self._observation_delivered_at = None  # mid-turn perception bound (ADR-0271): per turn
             self._heartbeat_delivered_at = None  # and the whole picture's own (ADR-0488): per turn
+            self._provider_away = False  # nobody answered the last call (ADR-0490): per turn
             self._turn_did_work = False  # command-turn perception hold (ADR-0273): per turn
             plan_first_nudges = 0  # plan-first gate withholds spent this turn (R5, bounded)
             cursor = RecipeCursor(
@@ -12572,6 +12635,7 @@ class AgentLoop:
 
                 provider_failure: str | None = None
                 refusal_ends_turn = False  # a quota refusal this loop ends the turn on (ADR-0393)
+                self._provider_away = False  # until this call goes unanswered (ADR-0490)
                 retry_attempts = 0
                 interrupt_attempts = 0  # TimedOut / ModelOutputRejected (fixed bound)
                 filter_attempts = 0  # ContentFiltered resamples (its own, smaller bound)
@@ -12903,6 +12967,7 @@ class AgentLoop:
                             await asyncio.sleep(delay)
                             continue
                         provider_failure = str(exc)
+                        self._provider_away = _provider_is_away(exc)
                     except ContextWindowExceeded as exc:
                         # Compact-then-retry (parity #1b), streaming twin. A context
                         # overflow is detected at request time, before any delta streams,
@@ -13041,6 +13106,7 @@ class AgentLoop:
                             turn_assistant=turn_assistant,
                             stuck_took_action=stuck.took_action,
                             allow_veto=not refusal_ends_turn,
+                            outage=provider_error_vetoes if self._provider_away else None,
                         )
                     if prompt is not None:
                         # Hook-vetoed provider-error re-entry (ADR-0181) — see _run_turn.
