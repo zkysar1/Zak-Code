@@ -10,8 +10,8 @@ was thrown away. The split the data argues for:
 
 So :func:`select_best` keeps the candidates the oracle passes, then judge-ranks the survivors.
 Oracle for "works", judge for "good". The oracle is OPTIONAL and INJECTED (this module never runs a
-subprocess) — the caller supplies "does candidate i work" however it likes (the agent loop: run the
-recipe/verify gate; the bench: the held-out ``verify.py``).
+subprocess) — the caller supplies "does candidate i work" however it likes (the bench: the
+held-out ``verify.py``).
 """
 
 from __future__ import annotations

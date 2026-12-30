@@ -1,4 +1,8 @@
-"""Tests for the slash-command registry (M6-1)."""
+"""Tests for the slash-command registry (M6-1), ``zakcode.commands``.
+
+A name matches with or without its slash and in any case. An unknown name returns None, so the
+caller can go on with its own handling; a handler that raises becomes an error result.
+"""
 
 from __future__ import annotations
 

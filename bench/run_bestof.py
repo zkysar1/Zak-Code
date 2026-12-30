@@ -2,17 +2,17 @@
 """Bench experiment: does N-small fan-out beat one big call? (the quality engine's central bet)
 
 For ONE task this runs **N attempts with a SMALL model** (diverse via temperature) and **one attempt
-with a BIG model**, then uses the quality engine's pairwise tournament
-(:func:`zakcode.quality.judge.best_of`) to **judge-select the best small attempt** — reading the
-candidates' source, NOT running them (judges, not oracles). The held-out oracle (`verify.py`) then
-grades every attempt, so we can separate three things:
+with a BIG model**, and grades every attempt with the held-out oracle (`verify.py`). It then picks one
+small attempt twice: JUDGE-ONLY (:func:`zakcode.quality.best_of`, a pairwise tournament that reads the
+candidates' source and does not run them) and HYBRID (:func:`zakcode.quality.select_best`: only the
+attempts that pass the oracle, ranked by the judge). So we can separate three things:
 
 * **generation ceiling** — did *any* of the N small attempts pass? (best the fan-out could do)
-* **best-of-N result** — did the JUDGE-selected small attempt pass? (the real product outcome)
-* **judge quality** — when a passing attempt existed, did the judge pick one? (selection skill)
+* **best-of-N result** — did the HYBRID-selected small attempt pass? (the real product outcome)
+* **judge quality** — when a passing attempt existed, did the judge alone pick one? (selection skill)
 
 …and compare all of that, on pass-rate / $ / wall-clock, against the single big-model run. That is
-the falsifiable test: if the judge-selected small solution passes where (or as often as) the big one
+the falsifiable test: if the selected small solution passes where (or as often as) the big one
 does, at less cost, the bet holds; if not, we just saved ourselves from gearing the loop toward a
 loss.
 
@@ -22,6 +22,7 @@ Config (env, all optional):
     ZBENCH_JUDGE_MODEL   default = ZBENCH_SMALL_MODEL      the selector (default: all-small pipeline)
     ZBENCH_N             default 3                         attempts in the fan-out
     ZBENCH_SMALL_TEMP    default 0.7                       sampling temperature for diversity
+    ZBENCH_VOTES         default 1                         judge votes per pairwise comparison
 
 Usage (from the repo root, with the repo venv):
     ./.venv/Scripts/python.exe bench/run_bestof.py bench/tasks/04-todo-cli

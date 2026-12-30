@@ -13,7 +13,8 @@ The contract, matching Claude Code's: a single replace-slot per session (a new c
 the held wake-up; ``stop`` cancels it), a delay clamped to [60, 3600] seconds, and delivery
 at the next idle prompt on or after the due time — never mid-turn. Firing CONSUMES the slot.
 The slot is persisted on the session so it survives the ADR-0034 restart into a new build.
-Pure: no threads, no I/O — the REPL's idle wait asks :meth:`WakeupSlot.take_due`.
+No threads and no timer: whoever waits for the next turn, the REPL's idle prompt or the
+server's consumer, asks :meth:`WakeupSlot.take_due_prompt`.
 
 ONE MORE RULE, AND IT IS THE ONLY THING HERE THAT SAYS NO (ADR-0216). A fired sentinel hands
 the session a line that opens "re-arm a wake-up FIRST, then re-enter the loop" — deliberately,
@@ -70,6 +71,8 @@ DEFAULT_DELAY_SECONDS = 600
 #: last asked the loop to re-enter with (``Session.loop_skill``, ADR-0187), composed by the
 #: harness with :data:`LOOP_WAKE_NOTE` in the frame; when no such skill is known yet it hands
 #: over :data:`LOOP_LINE` instead.
+#: Cross-repo: the framework's ``core/scripts/stop-hook.sh`` arms a wake-up with this exact text,
+#: and its ``schedule-wakeup-gate.py`` knows the loop's own wake-up by it.
 LOOP_SENTINEL = "<<autonomous-loop-dynamic>>"
 LOOP_WAKE_NOTE = (
     "the wake-up armed as the autonomous-loop sentinel fired: the loop that armed it did not "
@@ -163,9 +166,9 @@ class Wakeup(BaseModel):
 
 
 class WakeupSlot:
-    """The tool's handle on the session's wake-up: arm, cancel, and — for the REPL — take it
-    once due. ``on_change`` (the loop's persist) runs after every mutation so the held
-    wake-up is on disk before the turn that armed it ends."""
+    """The tool's handle on the session's wake-up: arm, cancel, and — for the REPL and the
+    server's consumer — take it once due. ``on_change`` (the loop's persist) runs after every
+    mutation so the held wake-up is on disk before the turn that armed it ends."""
 
     def __init__(
         self,
@@ -202,7 +205,8 @@ class WakeupSlot:
 
     def take_due(self, now: float | None = None) -> str | None:
         """The line to deliver when the held wake-up is due — the slot is consumed — else
-        ``None``. Called from the REPL's idle wait; never mid-turn."""
+        ``None``. The REPL and the server call :meth:`take_due_prompt` instead and compose the
+        line themselves."""
         prompt = self.take_due_prompt(now)
         return None if prompt is None else fired_line(prompt)
 

@@ -5,7 +5,7 @@ before (the local ``max_iterations`` cap is the only limit); with a budget, each
 iteration draws one unit from the shared pool and the turn stops with
 ``stop_reason="max_iterations"`` when the pool empties. A single budget instance
 shared by two loops bounds their *combined* iteration count — the property
-sub-agent delegation will rely on.
+sub-agent delegation relies on.
 """
 
 from __future__ import annotations

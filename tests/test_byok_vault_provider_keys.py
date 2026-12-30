@@ -7,7 +7,8 @@ WHY THE OVERLAY GOES THROUGH ``os.environ`` AT ALL, since a reader will ask. For
 cloud model ``LiteLLMProvider`` deliberately OMITS ``api_key`` from the call so litellm
 reads the standard variable itself; an explicit key there once shadowed the real one and
 produced a spurious AuthError (audit3 #6). The environment is therefore the only seam
-that reaches real inference, and ``test_cloud_call_still_omits_api_key`` pins that the
+that reaches real inference, and
+``test_cloud_call_still_omits_api_key_so_litellm_reads_the_environment`` pins that the
 decision this feature depends on has not been quietly reversed underneath it.
 
 MUTATION TABLE -- RUN, and the interesting row is the one that SURVIVED.

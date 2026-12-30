@@ -489,8 +489,8 @@ def test_extract_cost_bool_rejected() -> None:
 
 
 def test_extract_cost_fallback_groq_when_litellm_unpriced() -> None:
-    # litellm leaves response_cost absent/0 for Groq's open lineup; we fall back to
-    # published rates (pricing.GROQ_RATES_PER_M) so /cost is not silently $0.
+    # litellm leaves response_cost absent/0 for Groq's open lineup; the cost is then worked out
+    # from litellm's own price map (_litellm_token_cost) so /cost is not silently $0.
     usage = LiteLLMProvider._extract_usage(
         _FakeResponse([], _FakeUsage(1000, 100, 1100), model="groq/openai/gpt-oss-20b")
     )
@@ -499,7 +499,7 @@ def test_extract_cost_fallback_groq_when_litellm_unpriced() -> None:
 
 
 def test_extract_cost_real_litellm_cost_beats_fallback() -> None:
-    # A genuine non-zero response_cost must win over the Groq fallback.
+    # A genuine non-zero response_cost must win over the price-map fallback.
     usage = LiteLLMProvider._extract_usage(
         _FakeResponse(
             [],
@@ -512,7 +512,7 @@ def test_extract_cost_real_litellm_cost_beats_fallback() -> None:
 
 
 def test_extract_cost_unknown_model_stays_zero() -> None:
-    # A model with NO price anywhere (Groq fallback misses AND litellm's price map misses) stays
+    # A model with NO price anywhere (no response_cost, and litellm's price map misses) stays
     # $0 — never guessed. (A *known* cloud model with a missing response_cost IS recovered via
     # litellm.cost_per_token; see test_provider.py::test_extract_usage_recovers_cloud_cost_*.)
     usage = LiteLLMProvider._extract_usage(

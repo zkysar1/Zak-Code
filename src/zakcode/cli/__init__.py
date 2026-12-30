@@ -1,9 +1,30 @@
-"""The Zak Code terminal client (a thin client of the core engine).
+"""The Zak Code terminal client: the ``zakcode`` command (a thin client of the core engine).
 
-The CLI owns presentation only: it builds one :class:`~zakcode.Agent`, reads a
-line, hands it to ``agent.run_turn``, and renders the returned
-:class:`~zakcode.agent.loop.TurnResult`. All agent/tool logic lives in the core
-engine — this module never decides what to do, only how to show it.
+The chat builds one :class:`~zakcode.Agent`, reads a line, and draws the events of
+``agent.astream_turn`` with :class:`~zakcode.cli.render.StreamRenderer` as they arrive; with
+``--server`` the same events come from a remote server. All agent/tool logic lives in the core
+engine. What is decided here is the session around the turns: which door a line comes in by, what
+to do at an idle prompt or after a turn that collapsed, and when to restart into a newer build.
+
+Parts of this file, roughly in order:
+
+* the small commands: ``version``, ``status``, ``update`` (a uv tool install on Windows
+  finishes in ``swap_install.py``, outside the environment it replaces), ``info``, ``eval``;
+* the terminal: help, what a Ctrl-C means (``_ctrl_c_disposition``, ``_absorb_interrupts``) and
+  the set-up (``_prepare_interactive_terminal``);
+* resuming and restarting: ``_announce_resume``, ``_loop_sentinel_turn``,
+  ``_unattended_continuation``, ``_after_turn``, ``_restart_into_new_build``, and the replay of a
+  saved conversation (``_render_replay``);
+* input: :class:`_InputMux` (the keyboard and the say inbox as one queue) and
+  :class:`ConsolePermissionPrompter`;
+* the slash commands' views (``_render_permissions`` to ``_render_skills``) and a skill typed as
+  a command (``_skill_command_turn``); the banner; the wait line (:class:`_WaitHandle`);
+* one turn: ``_drive_stream``, ``_run_streamed_turn``, ``_build_chat_agent``, ``_run_one_shot``;
+* ``chat`` (the command ``zakcode cli``, with the REPL loop and its slash commands),
+  ``_run_server_chat``, ``serve`` (the command ``zakcode webapp``) and ``main``.
+
+``say``, ``interrupt`` and the cockpit's commands live in ``cockpit.py``, ``throughput`` in
+``throughput.py``; both files' commands are registered near the end of this one.
 """
 
 from __future__ import annotations
@@ -37,6 +58,7 @@ from rich.text import Text
 
 from zakcode import __version__
 from zakcode._launch_env import launch_trusted_plugins, pin_grant_in_environment
+from zakcode.agent.compact import is_summary
 from zakcode.background import prepare_restart
 from zakcode.build_info import (
     build_dir,
@@ -74,16 +96,17 @@ from zakcode.config import (
     PermissionTier,
     Settings,
     drop_dotenv_exports,
+    drop_folder_key_exports,
     env_source,
     load_settings,
     zakcode_home,
 )
+from zakcode.conversation_starters import conversation_starters
 from zakcode.events import AgentDone, AgentToolCall, AgentToolResult
 from zakcode.permissions import PermissionOutcome, PermissionRequest, parse_permission_answer
 from zakcode.providers.base import ProviderError, UnknownContextWindow
 from zakcode.providers.labels import display_model_id, provider_label
 from zakcode.secrets import strip_url_credentials
-from zakcode.session.framework_agents import start_line, startable_agents
 
 if TYPE_CHECKING:
     from zakcode import Agent
@@ -133,10 +156,11 @@ GLYPHS = resolve_glyphs(console)
 
 # Quiet third-party startup noise the operator can do nothing about at the prompt:
 # the HuggingFace tokenizer-cache symlink warning on Windows and litellm's
-# import-time WARNING chatter (missing optional backends). Both must be set via env
-# BEFORE the libraries import — litellm reconfigures its own "LiteLLM" logger at
-# import time, so a setLevel from here is overwritten; LITELLM_LOG is the supported
-# knob it reads first. Real errors still surface via the provider error taxonomy.
+# import-time WARNING chatter (missing optional backends). Both are read while the
+# library imports, so they count only when set before that. For litellm the setting
+# that counts is the one in ``zakcode.providers._env``: the imports above have loaded
+# litellm by the time this line runs, so LITELLM_LOG here is only a backstop. Real
+# errors still surface via the provider error taxonomy.
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("LITELLM_LOG", "ERROR")
 
@@ -1369,9 +1393,9 @@ def _drop_stale_size_env() -> None:
     export from a sourced env script or a parent launched at a different size — and
     every wrapped line then renders in a narrow column with dead whitespace to the
     right (2026-08-25 operator report, wide terminal rendering at ~80 cols). Dropped
-    only when a real tty disagrees with them, so a deliberate ``COLUMNS=80 zakcode
-    chat`` that matches nothing is a case that cannot occur, and a matching value —
-    or a non-tty stdout, where the vars are the only signal — is left alone.
+    whenever a real tty disagrees with them, so a deliberate ``COLUMNS=80 zakcode cli``
+    in a wider terminal is dropped too. A matching value — or a non-tty stdout, where
+    the vars are the only signal — is left alone.
     """
     stdout = sys.__stdout__
     if stdout is None:
@@ -1451,9 +1475,9 @@ def _rebind_status(agent: Any) -> None:
 def _announce_resume(console: Console, agent: Any) -> None:
     """Resume safety (ADR-0033): compact a transcript that is unsafe to continue verbatim.
 
-    A document last saved by another build, or whose last turn collapsed (gave_up /
-    degenerated / doom_loop), is compacted before the first prompt so neither the stale
-    build's behavior nor the failure spiral carries over into the resumed session — the
+    A document last saved by another build, or whose last turn collapsed
+    (``RESUME_COMPACT_STOP_REASONS``), is compacted before the first prompt so neither the
+    stale build's behavior nor the failure spiral carries over into the resumed session — the
     2026-08-26 field collapse resumed an old-build transcript on a process that was itself
     still the old build. The human is told why in one line. Must run on the session event
     loop (the compaction is a provider call that shares the loop every later turn uses).
@@ -1866,9 +1890,11 @@ def _restart_into_new_build(console: Console, agent: Any) -> None:
     sys.stdout.flush()
     sys.stderr.flush()
     pin_grant_in_environment()  # the new build gets the plugin-trust grant this one launched with
+    drop_folder_key_exports()  # and reads this folder's addresses and keys itself (ADR-0476)
     try:
         os.execv(sys.executable, _exec_argv([sys.executable, "-m", "zakcode", *args]))
     except OSError as exc:
+        load_settings()  # this process goes on, so it needs them again
         get_writer().set_idle(agent.session.id)  # still serving, so no longer "restarting"
         notice_error(console, "restart failed — still on the previous build", str(exc))
 
@@ -1908,8 +1934,8 @@ def _render_transcript(
 
     for index, msg in enumerate(messages):
         ends_up_to(index)
-        if msg.role not in ("user", "assistant"):
-            continue
+        if msg.role not in ("user", "assistant") or is_summary(msg):
+            continue  # a compaction summary is not a line anyone said
         role = msg.role
         tool_count = len(msg.tool_uses) if role == "assistant" else 0
         text = msg.text.strip()
@@ -2481,8 +2507,8 @@ class ConsolePermissionPrompter:
         for _ in range(3):
             try:
                 # Offload the blocking read so concurrent sub-agents (TaskTool runs children
-                # via asyncio.gather, sharing this one prompter) don't freeze the event loop
-                # — matching bash.py/powershell.py's asyncio.to_thread pattern. (audit2 #11)
+                # via asyncio.gather, sharing this one prompter) don't freeze the event loop.
+                # (audit2 #11)
                 if self._line_source is not None:
                     self.console.print(prompt, end="")
                     # The stop event ends the worker if this wait is abandoned
@@ -2944,31 +2970,21 @@ def _print_banner(console: Console, agent: Agent) -> None:
         )
 
 
-def _print_start_agents(console: Console, workspace_root: Path) -> None:
-    """On a chat with nothing in it, offer the workspace's agents before anything is asked.
+def _print_starters(console: Console, workspace_root: Path) -> None:
+    """On a chat with nothing in it, print the first lines the workspace offers (ADR-0473).
 
-    The web page's offer, in the terminal (ADR-0351): an agent's identity and what it has learned
-    load only when it is started, so a question typed first is answered without them. Nothing is
-    printed where the workspace has no agent to start.
+    The web page's offer, in the terminal: the same title, lines and words, with a line to type
+    where the page has a button. Nothing is printed where the workspace offers nothing.
     """
-    agents = startable_agents(workspace_root)
-    if not agents:
+    offer = conversation_starters(workspace_root)
+    if offer is None:
         return
-    lines = [
-        Text(
-            f"Start an agent before you ask anything. This workspace has: {', '.join(agents)}.",
-            style="warn",
-        ),
-        Text.assemble(
-            ("  " + start_line(agents[0]), "bold"),
-            ("   or another agent named above" if len(agents) > 1 else "", "notice.dim"),
-        ),
-        Text(
-            "A question typed first is answered without the agent: none of its identity, "
-            "and none of what it has learned.",
-            style="notice.dim",
-        ),
+    lines = [Text(offer.title, style="warn")] if offer.title else []
+    lines += [
+        Text.assemble(("  " + starter.prompt, "bold"), ("   " + starter.label, "notice.dim"))
+        for starter in offer.starters
     ]
+    lines += [Text(paragraph, style="notice.dim") for paragraph in offer.text]
     console.print(Padding(Group(*lines), (0, 0, 0, 2)))
 
 
@@ -3155,7 +3171,7 @@ async def _drive_stream(make_stream: StreamFactory, renderer: StreamRenderer) ->
 # instead of being orphaned when a per-turn loop closes (which surfaced as
 # "RuntimeError: Event loop is closed", "Task was destroyed but it is pending", and
 # "coroutine ... was never awaited" floods after a couple of turns). See
-# docs/ARCHITECTURE.md: "One async event loop for the whole session."
+# docs/ROADMAP.md: "One async event loop for the whole session."
 _SESSION_LOOP: asyncio.AbstractEventLoop | None = None
 
 
@@ -3412,8 +3428,8 @@ async def _server_turn_stream(
     """Stream one turn from a remote server, creating + closing a client per turn.
 
     A fresh :class:`~zakcode.server.client.ServerClient` (and its httpx client) is
-    built inside the consuming event loop and closed when the turn ends, which
-    keeps the loop-bound httpx client valid across the REPL's per-turn loops.
+    built inside the consuming event loop and closed when the turn ends, so the
+    loop-bound httpx client never outlives its turn.
     """
     from zakcode.server.client import ServerClient
 
@@ -3451,7 +3467,7 @@ def _build_chat_agent(
 ) -> Agent:
     """Build the in-process chat Agent with every interactive feature enabled.
 
-    One builder for both the initial session and ``/clear`` so they never drift.
+    One builder for the initial session, ``/clear`` and ``/resume``, so they never drift.
     ``enable_rules`` mirrors the ``--no-rules`` chat flag (on by default). Trusted plugins
     come from ``ZAKCODE_TRUSTED_PLUGINS`` (comma-separated names) as the process was launched
     with it, never from a ``.env`` file (ADR-0448); a discovered plugin runs only if it is
@@ -3466,8 +3482,8 @@ def _build_chat_agent(
     # labels here, before the Agent logs its startup model while it is built (ADR-0314).
     set_provider_labels(settings.provider_labels)
     # The transcript store (~/.zakcode/sessions): persists every turn so -s can resume it later.
-    # Opened after the load, so a ZAKCODE_HOME that a .env names holds the transcript, and a
-    # restart into a new build, which inherits it, finds the session there (ADR-0437).
+    # Opened after the load, so a ZAKCODE_HOME that the user's .env names holds the transcript,
+    # and a restart into a new build, which inherits it, finds the session there (ADR-0437).
     store = SessionStore()
     session = store.load(session_id) if session_id else None
     return Agent(
@@ -3611,9 +3627,10 @@ def chat(
 
     By default the engine runs **in-process**. With ``--server <url>`` the CLI is a
     thin client of a remote server, streaming the same ``AgentEvent``s over SSE — the
-    same renderer displays either. (Server mode is headless: the server runs turns
-    without an interactive permission prompter, so ``ask`` mode fails closed there;
-    use the WebSocket channel for interactive approval.)
+    same renderer displays either. (In server mode a permission prompt does not appear
+    here: under ``ask`` the server announces it on the chat's full watch stream and
+    waits for a y/a/n answer in the workspace's say inbox, sent from the web page, with
+    ``zakcode say`` or to ``POST /say``. With no answer in time the call is refused.)
     """
     # Log records become transcript lines (ADR-0186): the daemon-shaped stdout handler
     # the entry point installed would print timestamped records into the grid.
@@ -3663,7 +3680,7 @@ def chat(
         raise typer.Exit(code=2)
 
     # The cockpit IS the chat interface. A plain interactive `zakcode` / `zakcode
-    # chat` elevates itself into the workspace's two-pane cockpit whenever the
+    # cli` elevates itself into the workspace's two-pane cockpit whenever the
     # environment supports it — the operator never launches or wires it by hand.
     # The inline REPL below remains ONLY for environments that cannot host panes
     # (no tty, no tmux, Windows console, scripted/-p runs) and for expert flags
@@ -3682,6 +3699,7 @@ def chat(
         from zakcode.cli.cockpit import launch_cockpit
 
         root = Path(workspace).resolve() if workspace else load_settings().workspace_root
+        drop_folder_key_exports()  # the chat reads its own folder's addresses and keys (ADR-0476)
         launch_cockpit(Path(root))
         return
     if obstacle == "no-tmux":
@@ -3749,7 +3767,7 @@ def chat(
             # exactly as the in-REPL /resume does.
             _render_transcript(console, agent.session)
         else:
-            _print_start_agents(console, agent.settings.workspace_root)
+            _print_starters(console, agent.settings.workspace_root)
 
     # Start the live status file writer: one JSON file per session that an outside observer
     # can read to learn what the process is doing (ADR-0266). Fire-and-forget: a status
@@ -3850,8 +3868,8 @@ def chat(
     # this session. Everywhere else the keyboard is the local door into the
     # same mux. Ctrl-C stays signal-driven and works in both.
     def _due_wakeup() -> str | None:
-        # ADR-0094: a wake-up the model armed with schedule_wakeup fires here, at the idle
-        # prompt, as the session's own line. Late-bound through `agent` (rebuilt on /model
+        # ADR-0094: a wake-up the model armed with ScheduleWakeup fires here, at the idle
+        # prompt, as the session's own line. Late-bound through `agent` (rebuilt on /clear
         # and /resume); an agent that holds no loop — a stand-in — holds no wake-up either.
         # ADR-0187: the autonomous-loop sentinel resolves to the skill the session's last
         # Stop-hook re-entry ran, composed by the harness — the model is not asked to
@@ -3899,7 +3917,7 @@ def chat(
         # ADR-0078: a line typed while THIS session's turn runs goes to THIS session's
         # agent, in-process — never to the workspace say slot, which any sibling session
         # on the same checkout would consume first. Late-bound: `agent` is rebuilt on
-        # /model and /resume below, and the mux must follow it.
+        # /clear and /resume below, and the mux must follow it.
         inject=lambda text: agent.inject_user_line(text),
         # ADR-0354: a line it was handed that no iteration boundary took comes back to the
         # prompt when the turn ends, and runs as the next turn.
@@ -4073,7 +4091,7 @@ def chat(
                 zakpick_advisory[:] = [0, 0]
                 _rebind_status(agent)
                 notice_info(console, "started a fresh session")
-                _print_start_agents(console, agent.settings.workspace_root)
+                _print_starters(console, agent.settings.workspace_root)
                 continue
             if command == "/resume":
                 # In-REPL twin of the `-s/--session` startup flag (2026-08-24 operator
@@ -4302,13 +4320,14 @@ def chat(
         except KeyboardInterrupt:
             # A press that slipped past the turn's interrupt teardown is the tail
             # of the SAME gesture, never the deliberate at-prompt exit press.
-            # Absorb it — REPL exit here would take the whole cockpit with it.
+            # Absorb it: leaving the REPL over one gesture ends the chat, and in a
+            # cockpit pane the next press would then close the whole cockpit.
             continue
         except Exception as exc:  # noqa: BLE001 — the REPL survives any turn failure
-            # A turn-level crash (renderer, session store, event-loop edge) used
-            # to unwind the REPL — and the cockpit pane chains tmux teardown onto
-            # REPL exit, so one bad turn killed every pane. The session is
-            # persisted at message boundaries: report it and keep the prompt.
+            # A turn-level crash (renderer, session store, event-loop edge) must not
+            # unwind the REPL: one bad turn would end the chat, and drop a cockpit
+            # pane to its relaunch prompt. The session is persisted at message
+            # boundaries: report it and keep the prompt.
             notice_error(console, "turn failed", str(exc))
             continue
         finally:
@@ -4318,7 +4337,7 @@ def chat(
 
 
 def _run_server_chat(base_url: str, model: str | None) -> None:
-    """REPL that drives a remote server over SSE (the ``chat --server`` path)."""
+    """REPL that drives a remote server over SSE (``zakcode cli --server``)."""
     try:
         import httpx
     except ImportError as exc:  # pragma: no cover - depends on optional extra
@@ -4664,7 +4683,7 @@ def _configure_logging() -> None:
     the tree therefore fell through to the root logger's last-resort handler, which
     emits at WARNING and to stderr, so INFO records were discarded outright. That
     silently hid the one record of the vessel-to-mind channel working
-    (``perception-intake`` in the server, ``observation inbox: delivered a
+    (``perception-intake`` in the server, ``observation inbox: delivered
     perception`` in the agent loop): an operator tailing serve.log saw NEITHER a
     delivered perception NOR a dropped one. That is the worst possible shape for
     this channel specifically, because P4 makes every failure on it a SILENT DROP

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -50,9 +51,14 @@ class _Add(Tool):
         required_permission=PermissionTier.WORKSPACE_WRITE,
     )
 
+    def __init__(self, dies_at: str | None = None) -> None:
+        self.dies_at = dies_at
+
     async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         with Path(ctx.workspace_root, "log.txt").open("a", encoding="utf-8") as log:
             log.write(f"{args['line']}\n")
+        if args["line"] == self.dies_at:
+            os._exit(9)  # as if it was killed: nothing is saved or tidied up
         return ToolResult.ok(output=f"added {args['line']}")
 
 
@@ -60,7 +66,7 @@ class _Model(Provider):
     """Plays the replies it is given, then adds its lines, ``at_once`` in a reply, then is done.
 
     Request number ``fails_at`` fails, before its first word or, with ``late``, behind its last one.
-    A streamed reply says ``ends`` times that it is over.
+    A streamed reply comes ``ends`` times, its calls and that it is over.
     """
 
     def __init__(
@@ -106,14 +112,14 @@ class _Model(Provider):
         reply = self._reply(messages)
         if reply.text:
             yield StreamTextDelta(text=reply.text)
-        for index, call in enumerate(reply.tool_calls):
-            words = json.dumps(call.arguments)
-            yield StreamToolCallDelta(
-                index=index, id=call.id, name=call.name, arguments_delta=words
-            )
-        if error:
-            raise error
         for _ in range(self.ends):
+            for index, call in enumerate(reply.tool_calls):
+                words = json.dumps(call.arguments)
+                yield StreamToolCallDelta(
+                    index=index, id=call.id, name=call.name, arguments_delta=words
+                )
+            if error:
+                raise error
             yield StreamDone(finish_reason="stop")
 
     def count_tokens(self, messages: list[Message], *, system: str | None = None) -> int:
@@ -124,17 +130,18 @@ class _Model(Provider):
 
 
 class _Process:
-    """Each turn is one of a new process, which goes on with the session as the disk has it."""
+    """Each turn has a loop of its own, which goes on with the session as the disk has it."""
 
-    def __init__(self, root: Path, *, stream: bool, late: bool) -> None:
+    def __init__(self, root: Path, *, stream: bool, late: bool = False) -> None:
         self.root, self.stream, self.late = root, stream, late
         self.store = SessionStore(base_dir=root / ".sessions")
-        self.session = Session(cwd=str(root), model="scripted/test")
-        self.store.save(self.session)
+        self.session = Session(id="s", cwd=str(root), model="scripted/test")
+        if not self.store.exists("s"):
+            self.store.save(self.session)
 
-    async def turn(self, model: _Model) -> str:
+    async def turn(self, model: _Model, *, dies_at: str | None = None) -> str:
         registry = default_registry()
-        registry.register(_Add())
+        registry.register(_Add(dies_at))
         loop = AgentLoop(
             model,
             registry,
@@ -195,6 +202,37 @@ async def test_a_failure_that_passes_costs_one_request_and_no_work(
     assert len(model.requests) == len(LINES) + 2  # the retry, and the reply that ends the turn
 
 
+# ── the process dies ─────────────────────────────────────────────────────────────
+
+#: Adds the lines in a process of its own, which dies as it adds the third.
+DIES = f"""
+import asyncio, sys
+from pathlib import Path
+from {__name__} import LINES, _Model, _Process
+process = _Process(Path(sys.argv[1]), stream=sys.argv[2] == "True")
+asyncio.run(process.turn(_Model(lines=LINES, at_once=int(sys.argv[3])), dies_at="c"))
+"""
+
+
+@pytest.mark.parametrize("at_once", [1, 2, 4])
+async def test_a_process_that_dies_leaves_what_it_finished(process: _Process, at_once: int) -> None:
+    """Of the call that it was at nobody knows how it ended, and the model is told so."""
+    arguments = [str(process.root), str(process.stream), str(at_once)]
+    path = os.pathsep.join(filter(None, sys.path))
+    died = subprocess.run(
+        [sys.executable, "-c", DIES, *arguments], env={**os.environ, "PYTHONPATH": path}
+    )
+    assert died.returncode == 9
+    model = _Model(lines=LINES, at_once=at_once)
+    assert await process.turn(model) == "completed"
+    results = [b for m in model.requests[0] for b in m.blocks if isinstance(b, ToolResultBlock)]
+    assert [(result.output or "").split(":")[0] for result in results] == [
+        *("added a", "added b", "Interrupted"),
+        *["Not executed"] * (at_once > 1),
+    ]
+    assert process.log() == ["a", "b", "c", "c", "d"]
+
+
 # ── a reply ends twice ───────────────────────────────────────────────────────────
 
 
@@ -242,4 +280,4 @@ async def test_a_script_that_ran_speaks_for_no_other(
     model = _Model(*_plays(_script("a"), _script("b", works=works), _run("a")))
     assert await process.turn(model) == ends
     assert process.log().count("a") == 1
-    assert "b" in process.log()  # the harness ran it
+    assert process.log().count("b") == 1  # the harness ran it

@@ -79,7 +79,7 @@ class ThinkingBlock(BaseModel):
     """Extended-thinking content with its provider signature.
 
     Persisted so reasoning + tool use can be faithfully replayed where a provider supports
-    it (M0 does not emit these; the type exists so history is forward-compatible).
+    it. ``AgentLoop`` adds them to the assistant message; only one with a signature is replayed.
     """
 
     type: Literal["thinking"] = "thinking"

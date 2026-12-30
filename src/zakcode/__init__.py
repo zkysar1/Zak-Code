@@ -3,12 +3,26 @@
 The public entry point is :class:`Agent`: a thin facade that wires settings, a
 provider, the built-in tool registry, a session, and the ReAct
 :class:`~zakcode.agent.loop.AgentLoop` together, then exposes ``run_turn`` /
-``arun_turn``.
+``arun_turn`` / ``astream_turn``.
 
 Vendor isolation is structural, not import-order based: ``litellm`` is imported
 only under :mod:`zakcode.providers` (the one place allowed to touch a vendor SDK).
 Nothing here triggers network activity at import time — only an actual
 ``run_turn`` call reaches the model.
+
+Where things are in this file:
+
+* module helpers: the directories a host framework's ``local-paths.conf`` names
+  (``_read_local_paths_conf``, ``_mind_virtual_roots``, ``_mind_external_roots``,
+  ``_infer_roots_from_skill_dir``), and ``_SkillToolResolver``, which answers ``use_skill``;
+* ``Agent.__init__``: settings and model, permissions, hooks, skills, rules, identity, prompt,
+  sub-agents, MCP, plugins, then the loop, in that order;
+* start-up checks: ``_assert_local_only``, ``_assert_hipaa_models``,
+  ``_assert_context_windows``, ``skill_fit_report``;
+* model choice: ``_build_provider``, ``_provider_for``, ``_model_failover``, and the zakpick
+  routing in ``_resolve_task_provider`` and ``_classify_difficulty``;
+* skills: ``_load_skill_body``, ``compose_skill_turn``, ``invoke_skill``;
+* turns and shutdown: ``arun_turn``, ``run_turn``, ``astream_turn``, ``connect_mcp``, ``aclose``.
 """
 
 from __future__ import annotations
@@ -28,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 from zakcode import _launch_env  # noqa: F401
 from zakcode.additional_directories import load_additional_directories
 from zakcode.agent.budget import IterationBudget
-from zakcode.agent.compact import Compactor
+from zakcode.agent.compact import Compactor, is_summary
 from zakcode.agent.loop import (
     _LENGTH_FINISH_REASONS,
     AgentLoop,
@@ -49,6 +63,7 @@ from zakcode.providers.routing import DifficultyVerdict
 from zakcode.session.status_file import get_writer as _status_writer
 from zakcode.session.store import Session, SessionStore
 from zakcode.skills.fit import SkillFit, measure_skill_fit
+from zakcode.skills.overrides import OFF, USER_ONLY
 from zakcode.tools.base import SampleCutOff, SkillLoad, SkillResolver
 from zakcode.tools.builtins.default_registry import (
     default_registry,
@@ -132,6 +147,9 @@ def _read_local_paths_conf(conf_path: Path) -> list[tuple[str, Path]]:
     ``META_PATH``, and
     ``AGENT_WRITE_PATH``, the product repositories the agent works on, several separated by
     ``;``. Only existing absolute directories are returned.
+
+    Cross-repo: the framework's ``core/scripts/_paths.sh`` and ``_paths.py`` read the same file. On
+    a served machine the env-server's ``ops/mind-sidecar/scripts/bootstrap.sh`` writes it.
     """
     paths: list[tuple[str, Path]] = []
     if not conf_path.is_file():
@@ -222,8 +240,8 @@ def _infer_roots_from_skill_dir(skill_dir: Path) -> list[Path]:
     """Infer extra workspace roots from a ``--skill-dir`` path.
 
     1. Find the skill directory's owning git repo root (if any) and add it.
-    2. Look for ``agents/*/local-paths.conf`` under that repo root and parse
-       ``WORLD_PATH`` / ``META_PATH`` from each conf file found.
+    2. Look for ``agents/*/local-paths.conf`` under that repo root and add the world,
+       meta and product directories each one names (:func:`_mind_external_roots`).
 
     Returns a deduplicated list of existing directories.
     """
@@ -285,6 +303,11 @@ class SkillInvocation:
 #: the REPL's own commands are suggestion-only, because a typo must not run ``/clear``.
 _SKILL_SUGGEST_RATIO = 0.72
 _SKILL_AUTOCORRECT_RATIO = 0.8
+
+#: The smallest window a failover holds its replacement to (ADR-0479). Below it a window is a small
+#: model's limit rather than a choice about cost, and a skill that model could load would no longer
+#: fit beside the larger answer room of the replacement.
+_MIN_FAILOVER_WINDOW = 100_000
 
 
 def _skill_digest(body: str) -> str:
@@ -443,9 +466,9 @@ class Agent:
     shared iteration budget (off by default). Pass ``enable_mcp=True`` to wire
     configured MCP servers; their tools register on ``await connect_mcp()``.
     Pass ``enable_context_gathering=True`` for a deterministic within-session
-    context gatherer that injects relevant workspace context every turn (off by
-    default; see :mod:`zakcode.context`). Set ``context_classifier="model"`` to
-    rank that context with one cheap model call per turn (fail-soft to the
+    context gatherer that injects relevant workspace context before every model call
+    (off by default; see :mod:`zakcode.context`). Set ``context_classifier="model"``
+    to rank that context with one cheap model call each time (fail-soft to the
     heuristic), and ``context_signal_log=<path>`` to append each turn's
     offered-vs-used relevance signal as JSONL (``context_signal_judge=True`` labels
     "used" with a cheap-model judge that also catches in-context use). Point
@@ -613,6 +636,8 @@ class Agent:
         # name so those detectors see a Zak Code session — from hooks and from the model's
         # own shell commands alike, both of which inherit the process environment — instead
         # of "unknown", which they answer with Claude Code's vocabulary.
+        # Cross-repo: the framework's ``core/scripts/_runtime.sh``, ``schedule-wakeup-gate.py`` and
+        # ``_runner_capabilities.py`` are among the readers of this name.
         os.environ["ZAKCODE_SESSION"] = self.session.id
         # A RESUMED/injected session carries its OWN persisted cwd; realign it to THIS run's
         # workspace so every cwd-sensitive surface (tools, rules, TURN_END/Stop hooks) agrees on one
@@ -792,8 +817,9 @@ class Agent:
         #: Per-turn reload dedup: skill name -> sha1 of the body already injected THIS turn.
         #: A same-turn use_skill of an unchanged skill returns a short pointer instead of the
         #: full body (measured 2026-08-25: one turn loaded the same ~1,200-line skill three
-        #: times). Compaction fires only at turn START, so the earlier body is still in
-        #: context for the whole turn; the dict resets with the invocation counter.
+        #: times). The dict resets with the invocation counter, and a compaction in the middle
+        #: of a turn clears both (:meth:`_SkillToolResolver.forget_loads`), because it may
+        #: have taken the body out of the conversation.
         self._skills_loaded_this_turn: dict[str, str] = {}
         #: The loop's work-call count when each of those bodies arrived (ADR-0196). A skill
         #: asked for again after the model ACTED is a re-entry — a perpetual loop closes every
@@ -983,9 +1009,11 @@ class Agent:
                 f"rule {r.name}": r.content for r in rules if r is not None
             }
         if self.skill_registry is not None:
+            # A skill listed by name only (ADR-0475) stands here with its description: a line
+            # that a settings file shortens is nothing the model has to be told.
+            described = dict(self.skill_registry.catalog())
             prompt_input_items["extra_instructions"] = {
-                f"skill {name}": description
-                for name, description in self.skill_registry.model_catalog()
+                f"skill {name}": described[name] for name, _ in self.skill_registry.model_catalog()
             }
         if identity is not None or enable_identity:
             prompt_input_items["identity"] = {"identity": self.identity} if self.identity else {}
@@ -1043,7 +1071,7 @@ class Agent:
         self._shared_budget = shared_budget
 
         # Compaction (M8), opt-in. When enabled, the loop auto-compacts the session
-        # before a turn once it exceeds the provider's context-window threshold. Built
+        # before a model call once it exceeds the provider's context-window threshold. Built
         # before the delegation block below because sub-agents compact too.
         self.compactor: Compactor | None = None
         if enable_compaction:
@@ -1315,7 +1343,7 @@ class Agent:
             compactor=self.compactor,
             summarizer_provider=summarizer_provider,
             summarizer_thinking=summarizer_thinking,
-            # Runtime model failover (PKG-AUTO): once per turn, on a non-rate-limit
+            # Runtime model failover (PKG-AUTO): once per chosen route, on a non-rate-limit
             # provider failure, the loop may swap to a new provider we build here.
             # None when the provider was injected (it can't be rebuilt from settings).
             model_failover=(None if self._provider_injected else self._model_failover),
@@ -1371,7 +1399,8 @@ class Agent:
             compose_skill=self.compose_skill_turn,
             # ADR-0079: the MAIN loop re-reads the settings-file hooks before every model call,
             # so a hook that lands mid-turn gates the next tool call of the same turn. Sub-agent
-            # loops never set this (they run with their own empty hook set).
+            # loops never set this: each runs with a copy of the tool hooks this session held
+            # when the sub-agent was started (SubAgentHookManager).
             refresh_hooks=self.refresh_settings_hooks,
         )
 
@@ -1488,8 +1517,8 @@ class Agent:
 
         It enumerates EFFECTIVE models, not configured ones — the distinction matters and is
         the whole reason this is not a two-line check. Under zakpick, a category the user
-        never overrode still routes: it falls through to ``DEFAULT_CATEGORY_MODELS``, which
-        is OpenAI. So an operator who sets ``local_only`` and points only ``deep_code``
+        never overrode still routes: it falls through to ``DEFAULT_CATEGORY_MODELS``, whose
+        models are all metered. So an operator who sets ``local_only`` and points only ``deep_code``
         at their pod has FIVE categories still aimed at metered APIs, and checking only
         ``zakpick_models`` would report a clean config for exactly the setup most likely to
         spend money by surprise.
@@ -1811,9 +1840,23 @@ class Agent:
         else:
             return None
         logger.warning("model failover: %s -> %s (%s) after: %s", failed, new_model, reason, exc)
-        provider = self._provider_for(new_model)
+        provider = self._provider_for(new_model, context_window=self._failover_window(new_model))
         self._active_model = new_model
         return provider, f"{failed} -> {new_model} ({reason})"
+
+    def _failover_window(self, new_model: str) -> int | None:
+        """The window of the route that failed, where it is smaller than ``new_model``'s own, and
+        no less than :data:`_MIN_FAILOVER_WINDOW` (ADR-0479).
+
+        The compactor goes by the window. On its own larger one a replacement would let the prompt
+        grow far past the point the configured route is held to.
+        """
+        failed = self.loop.provider.capabilities().context_window
+        own = self._provider_for(new_model).capabilities().context_window
+        if not failed or not own:
+            return None
+        held = max(failed, _MIN_FAILOVER_WINDOW)
+        return held if held < own else None
 
     def _provider_for(
         self,
@@ -1884,7 +1927,7 @@ class Agent:
 
         Returns the current provider/active model when zakpick is off or a provider was injected
         (an injected provider can't be rebuilt per model). Otherwise looks up the user's
-        assignment (or the built-in OpenAI default) for the category and reuses ``_provider_for``
+        assignment (or the built-in default) for the category and reuses ``_provider_for``
         so the provider cache and cross-backend endpoint guard apply unchanged. No availability
         probing — the user's model is used directly; if it fails at call time, ``fallback_model``
         handles it like any other provider error.
@@ -1974,12 +2017,12 @@ class Agent:
         user_only = list(commands()) if commands is not None else []
         listed = [*skills, *user_only]
         try:
-            # json_OBJECT mode (native JSON), NOT json_schema: litellm implements a json_schema
-            # response_format on Groq via FUNCTION CALLING, and Groq's open models (incl. the
-            # cheap llama-3.1-8b classifier) flakily emit a malformed tool call the provider
-            # rejects (tool_use_failed) — the very unreliability zakpick routes around. Plain JSON
-            # mode sidesteps the tool path; the trivial {"difficulty": ...} object is validated
-            # locally against DIFFICULTY_SCHEMA below.
+            # json_OBJECT mode (native JSON), NOT json_schema: on some backends litellm implements
+            # a json_schema response_format via FUNCTION CALLING, and a small model behind one can
+            # flakily emit a malformed tool call the provider rejects (tool_use_failed, measured on
+            # Groq's open models). Plain JSON mode sidesteps the tool path on every backend; the
+            # trivial {"difficulty": ...} object is validated locally against DIFFICULTY_SCHEMA
+            # below.
             with _status_writer().side_call(self.session.id, "difficulty_classifier", model=model):
                 result = await provider.acomplete(
                     [Message.user(user_text)],
@@ -2099,6 +2142,15 @@ class Agent:
         skill = registry.resolve(name) if registry is not None else None
         if skill is None:
             return SkillLoad(found=False, name=name)
+        if skill.state == OFF:
+            return SkillLoad(
+                found=True,
+                name=skill.name,
+                denied_reason=(
+                    f"/{skill.name} is turned off in this workspace's settings (skillOverrides), "
+                    "so nobody can run it here. Do not retry."
+                ),
+            )
         # Honor Claude Code's ``user-invocable: false``: such a skill is internal — reached by
         # another skill chaining to it (or the model's use_skill), never by a human typing
         # ``/<name>``. Refuse only the human COMMAND path; the model's tool path may still chain.
@@ -2128,11 +2180,12 @@ class Agent:
             if typed is not None:
                 logger.info("skill %r use_skill answered: the operator typed it", skill.name)
                 return SkillLoad(found=True, name=skill.name, body=typed, pointer=True)
+            said_by = "skillOverrides" if skill.state == USER_ONLY else "disable-model-invocation"
             return SkillLoad(
                 found=True,
                 name=skill.name,
                 denied_reason=(
-                    f"/{skill.name} is user-only (disable-model-invocation): the operator types "
+                    f"/{skill.name} is user-only ({said_by}): the operator types "
                     "it in their terminal; it cannot be run from here. Tell them — do not retry."
                 ),
             )
@@ -2377,7 +2430,7 @@ class Agent:
     def _recent_user_text(self) -> str:
         """The most recent user message text (the query that motivated a skill), or ''."""
         for message in reversed(self.session.messages):
-            if message.role == "user" and message.text:
+            if message.role == "user" and message.text and not is_summary(message):
                 return message.text
         return ""
 
@@ -2387,8 +2440,11 @@ class Agent:
         """Fire the observe-only ON_SKILL_SELECTED lifecycle hook (cheap + failure-isolated).
 
         ``source`` records HOW the skill was chosen (``"command"`` = the human ``/<name>`` path,
-        ``"tool"`` = the model's ``use_skill`` call) so a learning mind can weight model-driven
-        vs operator-driven selections.
+        ``"tool"`` = the model's ``use_skill`` call, ``"harness"`` = the loop re-entering a skill by
+        itself) so a learning mind can weight model-driven vs operator-driven selections.
+
+        Cross-repo: the framework's ``core/scripts/typed_stop_arm.py`` reads ``skill`` and
+        ``source`` to know a ``/stop`` that a person typed.
         """
         with contextlib.suppress(Exception):
             await self.hook_manager.fire(
@@ -2404,7 +2460,8 @@ class Agent:
         """Run one user turn asynchronously. ``written_by`` is who wrote ``user_text`` (ADR-0432).
 
         Seam B: when the turn STALLS and ``best_of_attempts > 1`` with a ``verify_command`` set, fan
-        out best-of-N isolated retries and adopt (diff-apply) the first that verifies.
+        out best-of-N isolated retries and adopt (diff-apply) the first that verifies. Not after an
+        operator's finished stop: what it left open stays open (ADR-0464).
         """
         self.refresh_settings_hooks()  # ADR-0079: a hook registered since last turn fires now
         self._begin_skill_turn()  # new top-level turn: refill the skills budget, forget loads
@@ -2416,6 +2473,7 @@ class Agent:
             self.settings.best_of_attempts > 1
             and self.settings.verify_command
             and result.stop_reason in _STALL_STOPS
+            and not self.loop._stop_is_done()
         ):
             from zakcode.agent.best_of_attempts import run_best_of_attempts
 
@@ -2503,8 +2561,9 @@ class Agent:
         """
         if self.extension_manager is None:
             return None
-        # ``tool_search`` is already active and counts toward the exposed budget, so
-        # MCP tools beyond the budget register hidden and are surfaced on demand.
+        # Every tool the model already sees counts toward the budget here, the built-ins
+        # included, so MCP tools beyond it register hidden and ``tool_search`` surfaces them
+        # on demand.
         self.mcp_report = await self.extension_manager.discover_into(
             self.registry, budget=self._mcp_tool_budget or None
         )
