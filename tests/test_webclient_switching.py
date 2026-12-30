@@ -48,7 +48,21 @@ _PLACEHOLDER = _SERVED_INPUT.group(1)
 #: The scripted server and the timed steps. Runs after the DOM and before the page's script.
 _SERVER = r"""
 const __SCN = JSON.parse(process.argv[2]);
-const __later = setTimeout;  // the real clock, for this script's own timing
+// This script's own time, for its steps and its slow answers, so what a step sees does not hang on
+// how fast the machine is. Nothing waits: once every promise has gone on as far as it can, the time
+// is that of whatever is due next. Of two due together the one set first goes first.
+let __now = 0;
+const __due = [];
+const __later = (fn, ms, ...args) => {
+  __due.push({ at: __now + Math.max(1, ms), go: () => fn(...args) });
+};
+setImmediate(function next() {
+  __due.sort((a, b) => a.at - b.at);
+  const first = __due.shift();
+  __now = first.at;
+  first.go();
+  setImmediate(next);
+});
 // The reconnect backoff is a wait, not behaviour under test: the page's timers fire at once. The
 // wait after a Stop is the one exception a scenario may keep (stopCheckMs), 5000 ms on the page.
 globalThis.setTimeout = (fn, ms, ...args) =>

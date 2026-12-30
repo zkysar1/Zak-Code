@@ -45,6 +45,8 @@ from tests.test_loop_observation import (
     _ObserveWhileRunning,
     _Recording,
     _run,
+    _stage_call,
+    _StageEach,
     _tool_call,
     _Work,
 )
@@ -53,6 +55,7 @@ from zakcode.messages import Message
 from zakcode.providers.base import LLMResult, ToolCall
 from zakcode.server.app import OBSERVATION_MAX_CHARS, create_app
 from zakcode.session.observation_inbox import (
+    KIND_HEARTBEAT,
     KIND_URGENT,
     RECEIVER_SLICES,
     URGENT_DROPPED_SLICE,
@@ -758,6 +761,25 @@ async def test_urgent_events_are_exempt_from_the_reading_bound(
     if streaming:
         assert sum("urgent perception delivered" in s for s in statuses) == 1
         assert sum(s == "perception delivered mid-turn" for s in statuses) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_a_held_picture_holds_no_urgent_event(tmp_path: Path, streaming: bool) -> None:
+    """A whole picture that may wait does so for five minutes (ADR-0488). What wants an answer does
+    not wait behind it, and does not bring it along."""
+    both = LLMResult(text="", tool_calls=[*_stage_call(2).tool_calls, *_urgent_call(1).tool_calls])
+    provider = _Recording([_stage_call(1), both, _DONE])
+    pictures = [{"nearby": ["picture-one"]}, {"nearby": ["picture-two"]}]
+    stage = _StageEach(tmp_path, pictures, KIND_HEARTBEAT, KIND_HEARTBEAT, may_wait=True)
+    loop, session = _loop(provider, tmp_path, tools=[stage, _StageUrgent(tmp_path, [[_event(1)]])])
+
+    await _run(loop, "begin", streaming=streaming)
+
+    picture, urgent = _perceived(session)
+    assert "picture-one" in picture and '"urgentEvents"' in urgent
+    assert "picture-two" not in _all_text(provider.seen[-1]), "control: the picture was not held"
+    assert observation_path(tmp_path).exists(), "the held picture was taken"
 
 
 @pytest.mark.asyncio

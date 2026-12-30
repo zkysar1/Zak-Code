@@ -166,6 +166,12 @@ class ObserveRequest(BaseModel):
     The mark is the vessel's, because only it knows what its slices mean. An urgent event needs
     none: it joins a queue of its own that no later frame replaces.
 
+    ``mayWait`` is the vessel's word that this frame can be read some minutes late: by then nothing
+    in it is lost, and nothing in it waits for an answer, because the mind is told of such things
+    in another way (an urgent event, a log it can read). It lets a running turn take whole pictures
+    less often (ADR-0489). The default is no: from a vessel that says nothing about it, the picture
+    may be the only news there is.
+
     ``observation`` is an opaque map of perception slices — the vessel's allow-rule is every
     ``privateSelf`` key whose name ends in ``Perception``, so the shape here is deliberately
     NOT enumerated: pinning today's slice names would silently reject tomorrow's. It is
@@ -185,6 +191,7 @@ class ObserveRequest(BaseModel):
     kind: str = ""
     changedSlices: list[str] = Field(default_factory=list)
     keepUntilRead: list[str] = Field(default_factory=list)
+    mayWait: bool = False
 
 
 class WatchMarkerRequest(BaseModel):
