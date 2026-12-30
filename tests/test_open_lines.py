@@ -22,8 +22,9 @@ from zakcode.agent.open_lines import (
     OpenLines,
     spoken_by_command,
     wants_no_answer,
+    words_in,
 )
-from zakcode.messages import Message
+from zakcode.messages import Message, ToolResultBlock
 from zakcode.providers.base import LLMResult, ToolCall
 from zakcode.session.say_inbox import say_path, write_say
 from zakcode.tools.base import Tool, ToolContext, ToolResult, ToolSpec
@@ -234,6 +235,65 @@ def test_a_command_that_says_something_is_told_from_one_that_does_not(
     assert spoken_by_command(command, output) is spoken
 
 
+_DRAFTS = {"draft/say.txt": "The sea is west", "/home/me/notes/a.txt": "of here"}
+
+
+@pytest.mark.parametrize(
+    ("command", "words"),
+    [
+        ('bash voice.sh say "It is $5"', 'bash voice.sh say "It is $5"'),
+        (
+            'bash voice.sh say "$(cat draft/say.txt)" && rm x',
+            'bash voice.sh say "The sea is west" && rm x',
+        ),
+        ('bash voice.sh say "$(cat ./draft/say.txt)"', 'bash voice.sh say "The sea is west"'),
+        ('bash voice.sh say "$(< /home/me/draft/say.txt)"', 'bash voice.sh say "The sea is west"'),
+        ('bash voice.sh say "`cat notes/a.txt`"', 'bash voice.sh say "of here"'),
+        ("bash voice.sh say < draft/say.txt", "bash voice.sh say The sea is west"),
+        ('bash voice.sh say "$(cat other.txt)"', None),
+        ('bash voice.sh say "$(cat ay.txt)"', None),
+        ('bash voice.sh say "$(cat my-draft/say.txt.old)"', None),
+        ('bash voice.sh say "$(date)"', None),
+        ('bash voice.sh say "$WORDS"', None),
+        ("bash voice.sh say <<'END'\nThe sea\nEND", "bash voice.sh say <<'END'\nThe sea\nEND"),
+    ],
+)
+def test_a_command_is_read_with_the_words_of_the_file_it_says(
+    command: str, words: str | None
+) -> None:
+    assert words_in(command, _DRAFTS) == words
+
+
+def test_words_nobody_has_seen_close_only_the_lines_just_named() -> None:
+    lines = _lines(SEA, BOOK)
+    lines.answered_unseen()
+    assert lines.open == [SEA, BOOK]
+    assert SEA in (lines.take_naming(1.0) or "")
+    lines.answered_unseen()
+    assert lines.open == [BOOK]
+    lines.answered_unseen()  # the naming is used up
+    assert lines.open == [BOOK]
+
+
+def test_a_naming_does_not_excuse_a_line_once_something_else_was_said_or_arrived() -> None:
+    lines = _lines(SEA, BOOK)
+    lines.take_naming(1.0)
+    lines.arrived("And who are you?", 2.0)
+    lines.answered_unseen()
+    assert SEA in lines.open
+    lines.take_naming(3.0)
+    lines.answered("I am the keeper of this house.")
+    lines.answered_unseen()
+    assert SEA in lines.open
+
+
+def test_two_shared_words_of_many_do_not_close_an_older_line() -> None:
+    long = "Where does the river behind the old mill meet the harbour road and the market square?"
+    lines = _lines(long, BOOK)
+    lines.answered("The river is old.")
+    assert long in lines.open
+
+
 # ----- in the loop, on both turn paths -----
 
 
@@ -266,9 +326,27 @@ def _run(command: str, text: str = "") -> LLMResult:
 _DONE = LLMResult(text="all done")
 
 
+class _Write(Tool):
+    """A file writer that writes nothing."""
+
+    spec = ToolSpec(name="Write", description="Write a file.", parameters={"type": "object"})
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        return ToolResult.ok(output="written")
+
+
+def _write(path: str, content: str) -> LLMResult:
+    args = {"path": path, "content": content}
+    return LLMResult(tool_calls=[ToolCall(id=content, name="Write", arguments=args)])
+
+
 async def _play(tmp_path: Path, script: list[LLMResult], streamed: bool) -> tuple[Any, Any, Any]:
     provider = _Recording(script)
-    loop, session = _loop(provider, tmp_path, tools=[_Shell(say_path(tmp_path), [SEA, BOOK])])
+    loop, session = _loop(
+        provider,
+        tmp_path,
+        tools=[_Shell(say_path(tmp_path), [SEA, BOOK, "And who are you?"]), _Write()],
+    )
     if streamed:
         [event async for event in loop.astream_turn("look around")]
     else:
@@ -310,6 +388,71 @@ async def test_only_words_to_somebody_answer_a_line(
     script = [_run("visitor 0"), answer, _run("visitor 1"), _run("ls"), _DONE]
     provider, _, _ = await _play(tmp_path, script, streamed)
     assert (SEA in _named(provider.seen[3])) is still_open
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("path", ["draft.txt", "elsewhere.txt"])
+async def test_an_answer_said_from_a_file_closes_the_line_it_answers(
+    tmp_path: Path, streamed: bool, path: str
+) -> None:
+    script = [
+        _run("visitor 0"),
+        _run("visitor 1"),
+        _write(path, "Not anything but the sea itself, west of here."),
+        _run('bash voice.sh say "$(cat draft.txt)"'),
+        _run("visitor 2"),
+        _run("ls"),
+        _DONE,
+    ]
+    provider, _, _ = await _play(tmp_path, script, streamed)
+    assert SEA in _named(provider.seen[2])
+    named = _named(provider.seen[5])
+    assert BOOK in named and SEA not in named
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_the_words_of_the_file_say_which_line_is_answered(
+    tmp_path: Path, streamed: bool
+) -> None:
+    script = [
+        _run("visitor 0"),
+        _run("visitor 1"),
+        _write("draft.txt", "For an hour? A thin book, one with maps."),
+        _run('bash voice.sh say "$(cat draft.txt)"'),
+        _run("visitor 2"),
+        _run("ls"),
+        _DONE,
+    ]
+    provider, _, _ = await _play(tmp_path, script, streamed)
+    named = _named(provider.seen[5])
+    assert SEA in named and BOOK not in named
+
+
+@pytest.mark.asyncio
+async def test_a_step_names_a_line_again_only_after_some_calls(tmp_path: Path) -> None:
+    _, loop, _ = await _play(tmp_path, [_DONE], False)
+    loop.inject_user_line(SEA)
+    await loop._deliver_midturn_say()
+    for calls, again in ((0, True), (STEP_GAP - 1, False), (1, True)):
+        for _ in range(calls):
+            loop._hear_reply("", True)
+        loop._say_prev_finished = -1  # as if a step had closed since the last boundary
+        await loop._deliver_midturn_say()
+        assert bool(_named(await loop._messages_for_call("", 1))) is again
+
+
+@pytest.mark.asyncio
+async def test_a_command_that_failed_answers_nobody(tmp_path: Path) -> None:
+    _, loop, _ = await _play(tmp_path, [_DONE], False)
+    loop.inject_user_line(SEA)
+    assert await loop._deliver_midturn_say() == SEA
+    call = ToolCall(id="a", name="bash", arguments={"command": f'bash voice.sh say "{SEA}"'})
+    for failed in (True, False):
+        block = ToolResultBlock(tool_use_id="a", output="done", is_error=failed)
+        loop._hear_commands([call], [block])
+        assert bool(loop._open_lines.open) is failed
 
 
 @pytest.mark.asyncio

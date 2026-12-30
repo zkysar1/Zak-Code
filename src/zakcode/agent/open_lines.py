@@ -40,6 +40,12 @@ _SPOKEN = re.compile(
 #: What such a script prints when it did not say it.
 _NOT_SPOKEN = re.compile(r"\bnot spoken\b|\bERROR\b|\busage:|\bHTTP [45]\d\d\b")
 
+#: Words such a command does not carry itself: what another command prints, or a file.
+_ELSEWHERE = re.compile(
+    r"\$\(\s*(?:cat\s+|<\s*)(?P<sub>[^()\s]+)\s*\)|`\s*cat\s+(?P<tick>[^`\s]+)\s*`"
+    r"|(?<!<)<\s*(?P<input>[^<>()&|;\s]+)|\$\([^()]*\)|`[^`]*`|(?<=\")\$\{?\w+\}?(?=\")"
+)
+
 _COMMON_WORDS = (
     "the and for you your with that this what have from about would could there here they them "
     "then than into some any can are was were will not but how who why when where which did does "
@@ -93,6 +99,25 @@ def spoken_by_command(command: str, output: str) -> bool:
     return bool(_SPOKEN.search(command)) and not _NOT_SPOKEN.search(output)
 
 
+def words_in(command: str, written: dict[str, str]) -> str | None:
+    """``command`` with the words it reads from a file in their place, or ``None`` when it says
+    words that nobody here has seen. ``written`` holds the files the model wrote, by path."""
+    unseen = False
+
+    def put_in(match: re.Match[str]) -> str:
+        nonlocal unseen
+        path = (match["sub"] or match["tick"] or match["input"] or "").strip("\"'")
+        path = path.removeprefix("./")
+        for name, words in reversed(written.items()):
+            if path and (name == path or name.endswith("/" + path) or path.endswith("/" + name)):
+                return words
+        unseen = True
+        return ""
+
+    filled = _ELSEWHERE.sub(put_in, command)
+    return None if unseen else filled
+
+
 @dataclass(eq=False)
 class _Line:
     text: str
@@ -114,6 +139,8 @@ class OpenLines:
         self._people: set[str] = set()
         self._after_summary = False
         self._calls_since_named = STEP_GAP
+        #: The lines of the last naming, until something is said or a line arrives.
+        self._just_named: list[_Line] = []
 
     @property
     def open(self) -> list[str]:
@@ -123,6 +150,7 @@ class OpenLines:
     def arrived(self, text: str, now: float) -> None:
         """A person's line was delivered. The ones still open before it are due to be named."""
         self._name_all()
+        self._just_named = []
         line = _Line(text, now, not wants_no_answer(text), _stems(text), _names(text))
         self._lines.append(line)
         self._people |= line.names
@@ -151,6 +179,7 @@ class OpenLines:
         "Plainly about" is two of the line's own words and at least half of them. Words that are
         about an older line, or speak to another person than the newest line's, leave the newest
         open."""
+        self._just_named = []
         if not self._lines:
             return
         said = _stems(words)
@@ -169,6 +198,12 @@ class OpenLines:
             about.add(id(newest))
         self._lines = [line for line in self._lines if id(line) not in about]
 
+    def answered_unseen(self) -> None:
+        """Something was said, and its words are not known. Only the lines just named are taken
+        for answered: which other line it was about, nobody can tell."""
+        self._lines = [line for line in self._lines if line not in self._just_named]
+        self._just_named = []
+
     def take_naming(self, now: float) -> str | None:
         """The text that names the lines due, for one model call, or ``None``."""
         self._lines = [line for line in self._lines if now - line.at <= MAX_AGE_S]
@@ -184,6 +219,7 @@ class OpenLines:
         if not due:
             return None
         self._calls_since_named = 0
+        self._just_named = due
         for line in due:
             line.named += counted
         return "\n".join([_HEAD, *(f"- {_quoted(line.text)}" for line in due)])

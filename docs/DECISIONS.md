@@ -31953,6 +31953,8 @@ Decision. The loop keeps each line that reached a running turn, word for word, u
   newest line names, the newest stays open.
 - Said means the text of a reply (20 characters or more beside a tool call), or a script told to `say`, `whisper` or
   `shout` in a shell command that did so. A note, a plan or a thought says nothing to anybody.
+- A command that says the words of a file (`say "$(cat draft.txt)"`) is read with the words the model wrote into that
+  file. When nobody here has seen the words, only the lines just named are taken for answered, and no other line closes.
 - Open lines are named when a newer one arrives, when a step of the plan closes, and after a summary: the newest three,
   160 characters each, in quotes. Each is named twice at most, summaries not counted, and not later than five minutes
   after it came. A bare "ok", "nice" or "good night, I'm off" is never named.
