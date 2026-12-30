@@ -4791,6 +4791,9 @@ class AgentLoop:
         # first changed one to the conversation, and a change announced at a restart no longer
         # depends on a message the summary may have dropped.
         self.session.prompt_inputs.clear()
+        if summary is not None:
+            # ADR-0488: a picture waits because the last one is in view. A summary takes that one.
+            self._heartbeat_delivered_at = None
         forget = getattr(self._skill_resolver, "forget_loads", None)
         if callable(forget):
             forget()
