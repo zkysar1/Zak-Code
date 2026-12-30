@@ -31249,20 +31249,21 @@ Not verified: Fable and Mythos, and a served deployment.
 
 Context. A running turn reads three files at its boundaries: `.say` (a person's message), `.nudge` (a viewer's
 suggestion) and `.observation-urgent` (urgent events). What stands there is taken for something that came from outside.
-Only `.say` was protected. Since ADR-0484 each of the three also starts a new round for the stuck ladder. In a test of
-twenty rounds, a model that wrote a fresh `.nudge` in every round and looked at one changing thing beside its repeated
-probe was never stopped.
+Only `.say` was protected. ADR-0484 lets each of the three also start a new round for the stuck ladder. In a test of
+twenty rounds with it, a model that wrote a fresh `.nudge` in every round and looked at one changing thing beside its
+repeated probe was never stopped. ADR-0484 is not in the release of 31 December 2026, so in this version a line from
+outside starts no new round. The protection stands without it: what the model writes there itself did not come from outside.
 
 Decision. `.nudge` and `.observation-urgent` get the protection `.say` has: a file tool that names one of them asks
 first, and is refused in `autonomous`, whatever mode or grant is in force. The routes and commands that own the files
 write them as before, since they do not go through the tools.
 
 What this does not do. A shell command is not matched against protected paths (see `PROTECTED_PATH_PATTERNS`), so a
-command that writes one of the files still can. `.observation` is left as it is: a reading starts no round.
+command that writes one of the files still can. `.observation` is left as it is: it holds a reading of the world, not a
+line that wants an answer.
 
-The proof. `tests/test_protected_paths.py` takes the two paths from the modules that own them, in three modes. A line and
-a command typed at a terminal had no test as a round of their own; `tests/test_stuck_counts_by_lap.py` now has one for
-each, on both turn paths.
+The proof. `tests/test_protected_paths.py` takes the two paths from the modules that own them, in three modes. The tests
+of a typed line as a round of its own belong to ADR-0484 and are not in this version.
 
 ## ADR-0492: a web search names no service again
 
