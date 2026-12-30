@@ -10453,6 +10453,9 @@ per-call overrides; a 5xx is not a refusal; the repair is spent once; the render
 alias), and tests/test_turn_end_loop.py (recovery after a veto, the cap and the 15/30/60/120/240/
 300 schedule, the consecutive reset, allow-ends-at-once, the sub-agent shape, both twins).
 
+**Amended by ADR-0490 (2026-12-29):** while the provider answers nobody, a refused stop adds nothing to a
+conversation that still holds the skill the hook names.
+
 ## ADR-0182: a reasoning DEPTH is one config knob, fleet-wide or per category, rendered per backend where the backend takes one
 
 **Status.** Accepted (2026-09-17).
@@ -10980,6 +10983,9 @@ including a turn cancelled while its tool runs and a stream closed before it doe
 the loop answers the calls of a turn that was cut off itself, with what is known about each. This
 answer stays for a history that holds none: one an older build cut off, or one saved in the old
 order.)
+
+**Amended by ADR-0490 (2026-12-29):** while the provider answers nobody, the skill is delivered only where the
+conversation no longer holds all of it, and the fence counts those laps by themselves.
 
 ## ADR-0188: function tools on the gpt-5.6 chat route ride with `reasoning_effort="none"`, a remedy the provider names is applied in place, and the sidecar signs the stop it raises
 
@@ -16758,6 +16764,10 @@ bookkeeping.
 
 **Amended by ADR-0328 (2026-10-27):** a frame held under point 1 carries an unread farewell's
 report forward, as it carries its change list.
+
+**Amended by ADR-0488 (2026-12-29):** after a frame stamped `heartbeat`, the next one of that kind waits five
+minutes instead of the 30 s of point 1, if its producer says that it may (ADR-0489). What point 3 says of a long
+turn's view of the world then holds for what moved; the whole picture can be five minutes and one call old.
 
 ## ADR-0272: an MCP config file that cannot be read is reported under /mcp, and the session starts without it
 
@@ -25064,6 +25074,11 @@ refused the conversation's marker (2 tests), and a by-name route that had also o
 The repository's checks are green with the change: `ruff check` and `ruff format --check` clean, `mypy` clean over
 171 source files, and 7,421 tests passed with 33 skipped.
 
+**Amended by ADR-0487 (2026-12-29):** the loop says which user message ends the stored conversation, and that message
+takes the breakpoint on the call that brings it. Points 2 and 3 no longer hold for a main call: a new user message does
+not wait one call, and a conversation's first call takes the second breakpoint, too. The flag on a message that the
+declined choices name is what was built. It changed no provider interface and no test double.
+
 ## ADR-0386: a compaction carries the rule texts the session read, right after the summary
 
 **Context.** Under `lean_rules` the prompt carries a rules index and `read_rule` fetches a body; a
@@ -30317,6 +30332,9 @@ answers whatever reaches it: input at every model call of the ending; input stag
 and the next run that reads it; input after the run's end; two servers of which one is stopped; the cap; a stop
 during the wait of an urgent delivery; the wake hook; and a wake-up that finishes a failed save.
 
+**Amended by ADR-0491 (2026-12-29):** a host can now read on `/sidecar/health` that a run is ending, also when this
+process began the ending. The hold stays here, for the other two reasons.
+
 ## ADR-0464: a reply that ends an operator's finished stop is not sent back to work
 
 Status: accepted. 2026-12-23. Goes on from ADR-0265 (no fresh-eyes review once an operator-only command arrives
@@ -31262,6 +31280,365 @@ command that writes one of the files still can. `.observation` is left as it is:
 The proof. `tests/test_protected_paths.py` takes the two paths from the modules that own them, in three modes. A line and
 a command typed at a terminal had no test as a round of their own; `tests/test_stuck_counts_by_lap.py` now has one for
 each, on both turn paths.
+
+## ADR-0487: the loop says where the stored conversation ends, so a new user message is cached on the call that brings it
+
+Status: accepted. 2026-12-29. Amends ADR-0385: its points 2 and 3 for a main call, and one of its declined choices.
+
+Context. An Anthropic model caches only what a request marks. ADR-0385 marks the conversation on the last answer or tool
+result and never on a user message, because the loop's per-call tail (ADR-0193) is user messages, too. The next request
+drops the tail, and the provider cannot tell it from a message that stays. The price was named there: a new user message
+goes out uncached on the call that brings it, and the call after it writes it to the cache. It is paid for twice, at 1
+and at 1.25 times the input price. ADR-0385 took that, because a turn brings one user message and then many calls.
+
+A served session is another case. The world reports to it between two calls, and every report is a user message of its
+own, often of thousands of tokens. Read on 2026-12-29 from the usage rows of one deployment: every served session on
+`claude-sonnet-5-5` that was written to since 2026-12-22, 70 workspaces, 13,788 main calls, $347.61 by the rows' own
+`cost_usd`.
+- 4,380 calls (32%) sent text at the plain input price that was not the tail. On 4,148 of them the next call read back
+  all that this one had read and written, so the cache was still there. On 216 it did not, and 16 had no next call.
+- A message marked on the call that brings it saves $1.90 per million tokens when the next call comes in time (written
+  once and read, where it was sent plain and then written), and costs $0.50 more when none does. Over all the calls that
+  is $30.99 less, 8.9% of the cost. In the 60 workspaces that spent more than a dollar the median is 7.9%, the highest
+  19.4%, and one would have paid 0.7% more.
+- The tail itself is small there: 108 tokens in the median session.
+
+These are estimates from rows, not a measurement of the change. The rows carry no time, so "in time" is what the next
+row shows, and what counts as the tail is each session's median plain input on the calls that brought nothing. They were
+written before ADR-0488: with fewer heartbeats a session brings fewer such messages, so the two savings do not add up.
+
+Decision.
+1. A message can say that the stored conversation ends on it (`Message.ends_history`). What follows it in a request is
+   said for that one call. The loop says so in `_messages_for_call`, on the last message of the history and only when
+   that is a user message. An answer and a tool result need no word: their role tells them apart, as before.
+2. It is said on a copy. The session's own message is as it was, and the field is never written to disk.
+3. The provider reads it from the end of the list, no further than the last answer or tool result. The message takes the
+   conversation's breakpoint, and the tail stays behind it. A request still uses two of the four breakpoints at most.
+4. A conversation's first call therefore takes the second breakpoint, on its first message. A message with no text is
+   passed over as before.
+5. Nobody else says it. A side call and a raw completion (ADR-0483) are sent as they were. So is every request on a route
+   that takes no breakpoint for the conversation (ADR-0385, point 6) or with `cache_conversation` off, byte for byte.
+
+Why now, when ADR-0385 declined it. It expected such a flag to change the loop, the interface, every provider and every
+test double. It is one line in the loop, one field and one provider. The interface is as it was, and a provider that does
+not know the field ignores it. And what it saves was not known then.
+
+What it costs. The last call before the cache runs out writes its message at 1.25 times the input price for nobody. A
+conversation of one call does the same with its only message: a question of 500 tokens costs $0.00025 more on Sonnet 5.5.
+So does a turn that a `/skill` opens and one call answers: the skill's body is elided when the turn ends (ADR-0045), and
+the next call cannot read what was written with it. That is a cent for a body of 20,000 tokens. And a server behind an
+API base that takes the first marker and refuses the second (ADR-0385, point 6) now fails at a conversation's first call
+and not at its second. None has been seen, and the switch is the same. One shape loses a read the old place had: a
+breakpoint looks back over 20 blocks at most, itself included (a run of tool calls or of results counts as one), so a
+call that brings 19 or more user messages behind an answer of one block, 18 behind thinking and text, does not find what
+was written before them and writes the conversation again, once. The old place, on that answer, found it. No such call
+has been seen, and nothing is done about it.
+
+What it does not touch. A message that one request marks goes out unmarked on the next. The API drops a thinking block
+when what stood before it has changed (ADR-0485), and a cache mark does not count as a change
+(`docs/en/build-with-claude/preserved-thinking/prefix-checks`, "What doesn't count", read 2026-12-29). But for the mark
+the message is the same on the wire. The mark of ADR-0385 has moved from call to call in the same way since it was made.
+
+What was considered and not done.
+- Marking the tail instead of the end. A line of the tail that somebody forgets to mark would be written on every call
+  and never read. An end that is not marked costs what it costs today.
+- Reading it from `written_by` (ADR-0432), which every stored user message carries and no line of the tail does. That
+  field says who wrote a message. A tail line that names its writer one day would break the cache without a sound.
+- A count handed over with the call. Every provider and every wrapper around one would have to pass it on.
+
+Tried on the real API on 2026-12-29, with this repository's own loop and provider: Claude Sonnet 5.5, four turns a side,
+each turn one report of about 4,600 tokens, and a line of context for that one call behind it.
+
+| call | with the change: plain, written, read | without it: plain, written, read |
+|---|---|---|
+| 2 | 162, 4,638, 21,531 | 4,781, 8,339, 13,156 |
+| 3 | 162, 4,622, 26,169 | 4,766, 4,623, 21,495 |
+| 4 | 162, 4,618, 30,791 | 4,788, 4,608, 26,118 |
+
+With it every report was written on its own call, and the next call read back all that the one before had read and
+written. The plain input that is left is the tail. The three calls cost $0.0436 and $0.0788. This is the case that gains
+most, because every call brings a report. A served session's calls are mostly tool calls, hence the estimate above.
+
+The proof. `tests/test_prompt_cache_history.py`. Where the breakpoint sits: on a message that ends the history, with no
+line of tail behind it and with up to four; on a conversation's first message; not on one that nobody marked, not on a
+blank one, not on a mark that stands before the last answer. The requests that must not change, compared byte for byte.
+On the wire: the marker on the message's own text block and none on the tail, and what one call marks as a prefix of the
+next. A call that is sent again, from another account or without a refused field, marks the same message. The loop: it
+marks the message on the call that brings it and on no other, never the tail, never the stored message, and nothing of
+it is written to disk. A call that leaves its tail out, a sub-agent's report and the line that stands for a hidden ask
+(ADR-0400) are marked too. 23 faults planted one at a time each turned a test red, and the code without a fault stays
+green. Four of them were found by the reader of this change, and no test had noticed them.
+`tests/test_server_complete.py` held the old rule in one line, and now holds this one.
+
+Not verified: what it saves in a served session over days. Its usage rows show it: the plain input of a call should stay
+near the size of the tail, on a call that brings a report, too.
+
+## ADR-0488: a heartbeat reaches a running turn at most every five minutes
+
+2026-12-29. Status: accepted. Amends ADR-0271 for one kind of frame.
+
+Context. A running turn takes a frame at most every 30 s (ADR-0271). That bound treats all frames alike, and they are
+not alike. A `change` says what moved. A `heartbeat` is the whole picture again: the producer's clock sends it, it says
+nothing new (it wakes nobody for that reason, ADR-0270), and it is by far the largest. Each one a turn takes stays in
+the window and is read again on every later call, until the conversation is summarised.
+
+Measured on four served sessions of about two hours in one world, whose producer sent a heartbeat every 29 s:
+
+| | |
+| --- | --- |
+| one picture | about 4,600 tokens |
+| pictures the turns took | 85 |
+| their share of what a session cost, over their life in the window | 22 to 29 percent, 25 together |
+
+The model's own notes about the frames it read (47, the sessions before these four included) say ignored 38 times, used
+6 times and acted on 3 times.
+
+Decision.
+1. After a turn has taken a frame stamped `heartbeat`, the next one reaches it only once `_HEARTBEAT_INTERVAL_S`
+   (300 s) has passed. The rest of ADR-0271 holds for it unchanged: the 30 s after any frame, a turn's first is never
+   held, wall time and not a count, one function for both loop bodies, no knob.
+2. Every other frame waits for the 30 s alone: a `change`, a `farewell`, a kind this version does not know and a frame
+   that names none. A change is not held by the longer bound and does not start it over, so a turn that is told again
+   and again what moved still gets its next picture in time.
+3. The staged frame is looked at and not taken. It stays in its slot, the newest one replaces it, and what must outlive
+   a replaced frame (its change list, the parts marked `keepUntilRead`, an unread farewell's report) is carried forward
+   as before. The slot never forgets that it holds a change, so a change that lands on a held picture is delivered as
+   one, 30 s after the last frame.
+
+Reckoned on the same four sessions, the turns would have taken about 26 pictures instead of 85, and the sessions would
+have cost 15 to 19 percent less, 17 together.
+
+What a turn loses. The whole picture it has in view can now be five minutes and one call old, and news that comes only
+with a picture, such as a thing newly found nearby, can reach the turn that much later. None of it is dropped: the
+producer marks it, and the intake keeps it until it is read. Of 113 frames read in those sessions and in the ones before
+them, 18 already carried such parts from frames that had been replaced unread, 20 readings of a position, a speed or a
+posture and 7 things newly found, and none of them waited for an answer. What does is an urgent event. It has its own
+queue (ADR-0384) and waits for none of this. A model that needs the world as it is now can look with its own tools.
+
+What was considered and not done.
+- A slower producer. Its frames do more than show the world: the answer to each one tells a host that the session still
+  takes what it is sent. A slower clock would slow that down too, and only the reader knows what it has just read.
+- Two minutes instead of five: 36 pictures and 14 percent.
+- Writing the picture without line breaks and indentation. It makes one picture a quarter smaller, but with the longer
+  bound that is two more percent of the bill, and tools that read transcripts look for the present form.
+- Only what changed since the last picture. The runtime would have to say what counts as a change, and it writes no
+  summary of what the producer sent (ADR-0443). The producer has `change` frames for that.
+- Letting a picture through at 30 s when it carries something newly found. 42 of the 113 did, mostly the same thing two
+  or three pictures in a row, and 3 of the 47 notes name such a thing.
+- Letting a picture through when somebody speaks. What was said arrives by itself and at once.
+
+The proof. `tests/test_loop_observation.py` has four new cases, each on both loop bodies. A turn takes its first picture
+at once, holds the next past the 30 s and takes the newest when the five minutes are over. A change, a farewell and a
+frame without a kind come 30 s after a picture. A change between two pictures neither delays the second nor lets it skip
+the 30 s. A picture still held when a turn ends stays staged and opens the next turn. Fifteen faults planted one at a
+time each turned a test red, and the code without a fault stays green.
+
+Not verified: what a model does with fewer pictures. The saving is reckoned from the recorded sessions, at the price of
+each picture's first writing and of every later reading. No session has run with the longer bound yet.
+
+**Amended by ADR-0489 (2026-12-29):** the five minutes hold only for a heartbeat whose producer says that it may wait.
+Two sentences above were true of the sessions that were measured and are not true of every producer: that a heartbeat
+says nothing new, and that what somebody says arrives by itself and at once.
+
+**Amended 2026-12-29 (a summary ends the hold).** A picture waits because the last one is still in view. A summary can take
+that one out of the conversation, and the turn then went on for up to five minutes with no picture of its world at all.
+After a summary the next one now comes as soon as the 30 s allow. If the last one is among the newest messages, which a
+summary keeps, the turn takes one picture more than it needs. Outputs that are shortened without a summary leave the
+picture where it was, and it is held as before.
+
+## ADR-0489: a heartbeat waits five minutes only when its producer says that it may
+
+2026-12-29. Status: accepted. Amends ADR-0488 on the day it was accepted.
+
+Context. ADR-0488 lets a running turn take a frame stamped `heartbeat` at most every five minutes, because such a frame
+says nothing new. That was true of the four sessions it was measured on. Their producer tells them what happens in two
+more ways: it pushes urgent events (ADR-0384), and it writes the rest into a log that the model can read. The same
+producer has another kind of session, to which it sends whole pictures and nothing else. There the picture is all the
+news there is. A line that somebody says near the body stands in its pictures for two minutes and is marked nowhere, so a
+turn that takes a picture every five minutes never reads most of them. On the wire the two kinds look alike.
+
+Decision.
+1. A producer can say on a frame that it may wait: `mayWait: true` in the body of `POST /observe`, beside `kind` and
+   `keepUntilRead`. It means that nothing in the frame is lost, and nothing in it waits for an answer, when it is read
+   some minutes late. Only the producer knows what else it tells a session, so the word is the producer's. It says it
+   picture by picture, because a single picture can carry a part that is told nowhere else, such as the board of a game.
+2. The five minutes of ADR-0488 hold for a `heartbeat` with that word and for no other frame. A heartbeat without it
+   comes after the 30 s of ADR-0271, as it did before ADR-0488. On a change, a farewell and a frame that names no kind the
+   word has no effect.
+3. Silence is a no. A producer that does not know the field loses nothing and saves nothing, and a runtime that does not
+   know it drops it. So neither side has to be updated first.
+4. A no holds until it is read. When a frame lands on an unread one, the staged frame may wait only when both may. What
+   the unread one could not let wait may ride along in it (`earlierUnread`), and a producer that decides picture by
+   picture would otherwise take its own no back with the next one.
+
+What it costs. The saving that ADR-0488 reckoned begins when a producer sends the word, and only in the sessions it
+sends it to. In every other session the pictures come as often as they did before.
+
+What was considered and not done.
+- Taking at 30 s every picture with a part that its producer marked to be kept. A heard line is not marked, so it would
+  still be missed. The four sessions of ADR-0488, which need none of this, would take 41 of their 85 pictures instead of
+  26, and save 13 percent instead of 17.
+- Taking at 30 s every picture with a new heard line as well: 52 pictures and 9 percent, and the runtime would have to
+  know the name of a slice.
+- One bound for all that is shorter than those two minutes. The number of one producer would then set it for everybody.
+- Marking heard lines `keepUntilRead` at the producer. None would be lost, but one could be five minutes old when it is
+  read, and somebody who has spoken does not wait that long.
+- A kind of its own for a picture that may wait. `kind` decides who is woken and what a later frame must not hide.
+
+The proof. Two new cases in `tests/test_loop_observation.py`, each on both loop bodies: a picture without the word comes
+30 s after the last one, and a line that stands in one picture and no longer in the next, both posted to the real route,
+is read by the running turn. The cases of ADR-0488 now say the word, the change, the farewell and the frame without a
+kind too, and those still do not wait. Two new cases in `tests/test_server_observe.py`: silence and a no are staged as a
+no, and two frames may wait as one only when both may, until they are read. All of them fail on the code before this
+change. Twenty-seven faults planted one at a time each turned a test red, and the code without a fault stays green.
+
+Not verified: a session whose producer sends the word. None does yet.
+
+**Amended by ADR-0490 (2026-12-29):** while the provider answers nobody, a picture that may wait is not taken at
+all, however long ago the last one was.
+
+## ADR-0490: while the provider is away, nothing is added to the conversation that it holds already or gets again
+
+2026-12-29. Status: accepted. Amends ADR-0181 (what a refused provider error adds), ADR-0187 (the delivery and the
+fence's count) and ADR-0489 (when a picture that may wait is taken).
+
+**Correction, 2026-12-29, from an independent reading.** The first version counted a row of failed calls by kind. Three
+stops of an outage and then three with a timeout got past the fence, and the seventh ended the turn as
+`provider_error` with no wake-up behind it. Points 3 and 4 now say what the code does. Every mix of the two in the first
+four calls is a case of the test, and so is each other error after three stops of an outage.
+
+Context. A loop whose turn-end hook refuses every stop rides out an outage in one turn. A call is retried for 15
+minutes, the turn stops as `provider_error`, the hook refuses, the skill it names is delivered, and the next call is
+refused as well. Nobody reads what is added in the meantime. When the provider is back all of it is paid for on the
+first call, and it is read again on every later one until the conversation is summarised.
+
+Measured on four served sessions with an hourly spending limit, which answers every call with a 503 once it is used up.
+They went to rest eight times, for up to an hour:
+
+| | |
+| --- | --- |
+| added in one rest | 50,500 to 72,400 characters, 61,000 on average |
+| of that, the loop's skill | one whole copy (22,000) and what an elision leaves of two more |
+| of that, pictures of the world | 2 to 4, about 11,500 each |
+| of that, urgent events | 2,400 at most |
+| the prompt on waking, in the four rests that the session outlived | 24,700 to 30,500 tokens longer than before |
+
+In five of the eight the conversation held the whole skill when the rest began.
+
+Decision.
+1. The provider is away when a call ends, past its retries, on a refused rate or on a provider that cannot be reached or
+   fails on its own side. A timeout and an output the provider rejected share those retries and nothing else: they say
+   something about that one call, as every other error does. For all of them everything stays as it was, because a
+   request that is refused for what it holds is refused again unless something in it changes.
+2. While it is away, a refused stop whose reason names a skill that stands in the conversation adds nothing: no second
+   copy, no stub of the first, no fresh skill state, no new lap for a counter. The pause is the one it was (15 s, then
+   doubled), and the request that goes out after it is the one that was refused. The model finds its own last step at
+   the end of it and goes on from there.
+3. A skill stands when one message, a turn's or a tool result, holds the whole of its body as the file reads now. The
+   conversation itself is read, so a summary, an elision, a page of a longer skill or an edit of the file needs no word.
+   Where the skill does not stand it is delivered as before, and then it does. A skill that is too long for the window
+   never stands: its first page is delivered at every such stop, as before.
+4. The fence counts an outage by itself. The fourth refused stop in a row that nobody answered ends the turn as
+   `veto_stall`, as before, and the same wake-up is left behind. But its laps are no longer added to those in which the
+   model only talked, nor those to them, and the note says which of the two it was. Calls that fail one after the other
+   are one row, whatever each of them failed with: a timeout after an outage is counted with it. So is a stop that the
+   hook refused in plain words, once a later one names a skill: after three of those the first that names one is the
+   fourth and ends the turn, with its wake-up left behind, where before this record the skill was delivered.
+5. While it is away a running turn takes no picture that may wait (`mayWait`, ADR-0489), however long ago it took the
+   last one. The newest stays in its slot, with the parts that its producer marked to be kept, and the first boundary
+   after an answer takes it. In the eight rests those parts come to 2,400 characters at most, and the one picture after
+   a rest to 9,400 of the 16,384 that a frame may have.
+6. Everything else is taken as before, because nothing that comes later says it again: a picture without that word, a
+   change, a farewell, an urgent event, a person's line and a suggestion. The hold ends with the turn. The next one
+   takes its first picture at once, though the provider may still be away, because a frame is often what woke it.
+
+What it saves. Reckoned on the same eight rests, whose pictures may all wait: 10,700 to 36,900 characters each, 21,600
+on average, 65 percent less. The three high ones are those in which the skill has to be delivered once.
+
+What it costs. The first answer after an outage is given on the picture from before it, and nothing says how much time
+has passed. The second one has the newest picture, which carries its time. In the eight rests the step that was due was
+reading its own log or bookkeeping seven times, and once an act in the world. When the hook names the same skill with
+other arguments during the outage, the model learns of them at the next refused stop after it.
+
+What was considered and not done.
+- Adding nothing at all, whatever the hook asks for. It is asked again at the next stop, so a loop would lose nothing.
+  But a hook may speak once and then let the turn end, and what it said would never reach the model. For the same reason
+  a hook that names no skill is still heard at every lap.
+- Not asking the hook. It decides whether the loop goes on, and an operator's stop reaches the loop through it.
+- Holding every frame. A picture without the word can be the only place where something stands, and for two minutes only
+  (ADR-0489).
+- Sending the newest picture along with each try and keeping the one that is answered. The first answer would then see
+  the world as it is. But a picture that nobody answered would have to be taken back out of the conversation, in both
+  loop bodies, for one step after an outage.
+- Taking back out on recovery what an outage has added. The conversation only grows, and the provider's cache and its
+  check of earlier thinking rely on that.
+- A summary before the wake-up that follows an outage of more than an hour. It is still made: the stop reason on disk
+  is `veto_stall`, whatever the fence tripped on (ADR-0187). An outage leaves little behind now that would have to be
+  cleared away, so this could go as well. It needs a field in the stored session, and an hour's limit never gets there.
+
+The proof. `tests/test_outage_adds_nothing.py`, each case on both loop bodies. Every request of an outage is the first
+one again, with the pauses, the fence, its note and the wake-up as they were. The answered request is the refused one,
+and no counter of the lap has moved. A skill that is not in view is delivered once, an edited one anew. Every other
+error changes the next request and holds no picture. Of three pictures that may wait the answered call carries none and
+the one after it the newest alone; one that may not wait is taken in the outage. A new turn takes one at once. An urgent
+event and a person's line are there. The two counts of the fence. On the code before the change 31 of these cases fail,
+and those that pin what stays are green. Fifty-four faults planted one at a time each turned a test red, and the code
+without a fault stays green.
+
+Not verified: a model that comes back to its own last step and not to the first line of its skill. The saving is
+reckoned from the recorded rests. No session has rested with this change yet.
+
+## ADR-0491: the health answer says that the run is ending, whoever began the ending
+
+2026-12-29. Status: accepted. Adds one field to `/sidecar/health`.
+
+Context. A served run ends by a line in the say inbox, and the turns that follow save what the run learned (ADR-0264).
+A host can begin that with `POST /run/stop`. This process also begins it by itself: when the run reaches its length,
+when nobody has spoken for the idle bound, and when its spend gate trips. Of those endings a host learns from
+`last_run_stop_reason`, which is written once the run is over.
+
+That is too late for a host that refuses an agent something and wants the last turns of a run to go through all the
+same. One host gives each agent an amount of money for an hour and answers its model calls with a 503 once it is
+spent. It lets the last turns of a run pass, but only of a run that it ended itself. Four sessions measured on 29
+December reached their length while they rested for that limit. The ending line was taken after 351 to 415 s, because
+the refused call in flight was tried again until its own 900 s were up. Every call after it was refused too, and the
+window of 600 s closed on each of them. The save at the end of those runs did not happen.
+
+Decision.
+1. `/sidecar/health` has a field `run_ending`. It is true from the moment any ending of the run begins and for the
+   rest of the process, and false before. It asks the question of ADR-0463, so what the loop holds back and what a
+   host is told cannot disagree.
+2. It says that these are the last turns, and not why. `last_run_stop_reason` keeps its meaning and its moment: a host
+   ends the environment on it, so it must not stand there while the run still saves.
+3. A process that comes back to a run that is over (ADR-0256) says true from its first answer on, and one that opens a
+   new run says false.
+
+Is it soon enough? Of 365 endings from 20 to 29 December 348 completed, half of them within 102 s, nine in ten within
+220 s, the longest in 591 s. The four above are the only ones that met the limit. A host that asks once a minute lets
+the calls through after at most a minute, and the refused call is tried again at most a minute later, so about 480 of
+the 600 s are left.
+
+What it costs. One field. A host that does not know it sees nothing new. A host that asks an older runtime finds no
+field and has to read that as not known.
+
+What was considered and not done.
+- A mark on each model call of an ending. The host could let such a call through at once, but whoever can send a call
+  could then lift its own limit.
+- Writing `last_run_stop_reason` when the ending begins. A host that ends the environment on it would take the machine
+  away from the turn that saves.
+- Ending the wait of the refused call when the ending begins. While the host refuses, the next call is refused as
+  well, and once it lets calls through the wait is a minute at most.
+- Telling the host without being asked. This process would need an address and a key for that, to win one minute of
+  ten.
+
+The proof. `tests/test_health_says_the_run_is_ending.py`, with the real loop and routes and a scripted model: one run
+for each way an ending begins, a stop, the spend gate, the run's length and the idle bound. The answer is false before
+the run and while it works, true at every model call of the ending while the reason is still empty, and true beside
+the reason once the run is over. In `tests/test_server_sidecar.py` the two tests of the whole answer and the one of a
+restart on the same boot hold the field too. Without the field eight of these cases fail. Nine faults planted one at a
+time each turned a test red, and the code without a fault stays green.
+
+Not verified: a host that uses the field. None does yet.
 
 ## ADR-0492: a web search names no service again
 

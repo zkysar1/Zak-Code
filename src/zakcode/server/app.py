@@ -2664,6 +2664,10 @@ def create_app(
             # None until this session's run ends; consumed by the env-server to end
             # the environment on a bounded-run completion.
             "last_run_stop_reason": _current_run_stop_reason(),
+            # True from the moment an ending of the run begins, whoever began it (ADR-0491). This
+            # process also ends a run by itself, on its own clocks and at its spend gate, and a host
+            # that refuses the agent something can tell by this that these are the last turns.
+            "run_ending": _run_is_ending(),
             # Perception intake by outcome, plus how stale the last frame was when it
             # landed. Beside last_run_stop_reason deliberately: this is the
             # surface the env-server already polls, so the bridge becomes observable
@@ -2748,6 +2752,10 @@ def create_app(
         an unread one, each part that frame marked rides forward in ``earlierUnread``, oldest
         first, until the mind reads it (:func:`carry_unread`, which knows no slice name). Every
         unmarked slice takes the newest value.
+
+        The producer also says whether a frame may wait (``mayWait``), and the word is staged for
+        the loop that delivers it (ADR-0489). A no holds until it is read, like the kind of a
+        change: a frame that lands on an unread one may wait only when both may.
 
         An ``urgent`` frame is the third case, and it does not use the slot at all. It carries
         ONE event the producer wants answered rather than merely seen (``urgentEvent``:
@@ -2919,6 +2927,10 @@ def create_app(
                         if isinstance(pending_observation, dict)
                         else None,
                     ),
+                    # A no holds until it is read (ADR-0489): what the unread frame could not let
+                    # wait may ride along in this one.
+                    "mayWait": request.mayWait
+                    and (pending is None or pending.get("mayWait") is True),
                     "changedSlices": changed_slices,
                     # The frame travels WITH the payload so whatever reads this file cannot
                     # present untrusted world text to the model unframed (P1).
