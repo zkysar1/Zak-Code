@@ -483,6 +483,50 @@ async def test_a_held_picture_opens_the_next_turn(tmp_path: Path, streaming: boo
     assert "picture-two" in _all_text(provider.seen[-1]), "the next turn's first call missed it"
 
 
+class _Compacts(Tool):
+    """The conversation shortened while the turn runs: with a ``summary`` in place of what it held,
+    or, without one, by the outputs alone."""
+
+    spec = ToolSpec(name="compact", description="Shorten the conversation.")
+
+    def __init__(self, summary: str | None) -> None:
+        self.loop: AgentLoop | None = None
+        self._summary = summary
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        assert self.loop is not None
+        self.loop._adopt_compacted(list(self.loop.session.messages), summary=self._summary)
+        return ToolResult.ok(output="compacted")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("summary", ["We looked around.", None], ids=["summary", "outputs-only"])
+async def test_a_summary_ends_the_hold_on_the_next_picture(
+    tmp_path: Path, summary: str | None, streaming: bool
+) -> None:
+    """A picture waits because the last one is still in view. A summary takes that one away, so the
+    next comes as soon as the shorter bound allows. Shortened outputs leave it where it was."""
+    provider = _Recording(
+        [
+            _stage_call(1),
+            _stage_call(2),
+            _wait_call(_OBSERVATION_INTERVAL_S),
+            _tool_call("compact"),
+            _DONE,
+        ]
+    )
+    wait, compact = _BoundElapses(), _Compacts(summary)
+    stage = _StageEach(tmp_path, _PICTURES[:2], *[KIND_HEARTBEAT] * 2, may_wait=True)
+    loop, _ = _loop(provider, tmp_path, tools=[stage, wait, compact])
+    wait.loop = compact.loop = loop
+
+    await _run(loop, "begin", streaming=streaming)
+
+    assert "picture-two" not in _all_text(provider.seen[3]), "control: the picture was not held"
+    assert ("picture-two" in _all_text(provider.seen[4])) is (summary is not None)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_a_picture_that_does_not_say_it_may_wait_keeps_the_shorter_bound(

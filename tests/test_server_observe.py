@@ -501,6 +501,18 @@ def test_two_frames_may_wait_as_one_only_when_both_may(
     assert _staged(tmp_path)["mayWait"] is True, "a no outlived its reading"
 
 
+def test_an_unread_frame_of_an_older_version_may_not_wait(tmp_path: Path) -> None:
+    """A version that does not know the word leaves a file without it, and an update finds that
+    file. Silence is a no there as well, so a newer frame that lands on it may not wait."""
+    client = _client(tmp_path)
+    client.post("/observe", json=_envelope(kind="heartbeat", mayWait=True))
+    older = _staged(tmp_path)
+    assert older.pop("mayWait") is True, "control: the word was not staged"
+    (tmp_path / ".observation").write_text(json.dumps(older), encoding="utf-8")
+    client.post("/observe", json=_envelope(kind="heartbeat", mayWait=True))
+    assert _staged(tmp_path)["mayWait"] is False
+
+
 def test_a_frame_after_the_farewell_was_read_stages_as_an_ordinary_frame(tmp_path: Path) -> None:
     """Only an UNREAD farewell is carried: once the mind has taken it, the report is delivered."""
     client = _client(tmp_path)

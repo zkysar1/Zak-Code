@@ -211,10 +211,14 @@ def test_sidecar_health_reports_active_session(tmp_path: Path) -> None:
     #
     # spend_gate joined: the vessel reads `armed` here to know whether this Mind's
     # budget still needs pushing. Unarmed, it is all zeros and refuses nothing.
+    #
+    # run_ending joined (ADR-0491): a host that refuses an agent something lets the last turns of a
+    # run through, and this process also ends a run by itself.
     assert body == {
         "status": "ok",
         "active_session_id": "sess-777",
         "last_run_stop_reason": None,
+        "run_ending": False,
         "observation_intake": {
             "accepted": 0,
             "superseded": 0,
@@ -236,6 +240,7 @@ def test_sidecar_health_active_session_none_before_first_turn(tmp_path: Path) ->
         "status": "ok",
         "active_session_id": None,
         "last_run_stop_reason": None,
+        "run_ending": False,
         # See the note on the sibling test above.
         "observation_intake": {
             "accepted": 0,
@@ -535,7 +540,8 @@ def test_a_restart_that_keeps_this_boots_cap_starts_ended_and_queues_no_second_e
     # Entering the TestClient runs the real lifespan, which is what the restart runs. The
     # stop is the env-server's own call: BudgetMeterVerticle sends the reason it acts on.
     with TestClient(restarted) as client:
-        before = client.get("/sidecar/health").json()["last_run_stop_reason"]
+        health = client.get("/sidecar/health").json()
+        before = health["last_run_stop_reason"]
         answer = client.post("/run/stop", json={"reason": "duration_cap"}).json()
         # The consumer takes the line on a beat, so wait for it where it is expected and for a
         # fixed look where it is not.
@@ -547,6 +553,7 @@ def test_a_restart_that_keeps_this_boots_cap_starts_ended_and_queues_no_second_e
 
     if opens_a_run:
         assert before is None, "the stopped ending was cleared at start"
+        assert health["run_ending"] is False, "a new run is not ending"
         assert answer == {"stopping": True, "reason": "duration_cap"}, answer
         assert queued, "a run the restart opened must still get the ending line"
         return
@@ -556,6 +563,7 @@ def test_a_restart_that_keeps_this_boots_cap_starts_ended_and_queues_no_second_e
     assert not hasattr(restarted.state, "deadline_watcher")
     assert endings == []
     # The env-server still reads the ending it came for, before and after its stop.
+    assert health["run_ending"] is True, "the run this process came back to is over"
     assert before == "duration_cap"
     assert reported == "duration_cap"
 

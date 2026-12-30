@@ -30332,6 +30332,9 @@ answers whatever reaches it: input at every model call of the ending; input stag
 and the next run that reads it; input after the run's end; two servers of which one is stopped; the cap; a stop
 during the wait of an urgent delivery; the wake hook; and a wake-up that finishes a failed save.
 
+**Amended by ADR-0491 (2026-12-29):** a host can now read on `/sidecar/health` that a run is ending, also when this
+process began the ending. The hold stays here, for the other two reasons.
+
 ## ADR-0464: a reply that ends an operator's finished stop is not sent back to work
 
 Status: accepted. 2026-12-23. Goes on from ADR-0265 (no fresh-eyes review once an operator-only command arrives
@@ -31435,6 +31438,12 @@ each picture's first writing and of every later reading. No session has run with
 Two sentences above were true of the sessions that were measured and are not true of every producer: that a heartbeat
 says nothing new, and that what somebody says arrives by itself and at once.
 
+**Amended 2026-12-29 (a summary ends the hold).** A picture waits because the last one is still in view. A summary can take
+that one out of the conversation, and the turn then went on for up to five minutes with no picture of its world at all.
+After a summary the next one now comes as soon as the 30 s allow. If the last one is among the newest messages, which a
+summary keeps, the turn takes one picture more than it needs. Outputs that are shortened without a summary leave the
+picture where it was, and it is held as before.
+
 ## ADR-0489: a heartbeat waits five minutes only when its producer says that it may
 
 2026-12-29. Status: accepted. Amends ADR-0488 on the day it was accepted.
@@ -31574,3 +31583,55 @@ without a fault stays green.
 
 Not verified: a model that comes back to its own last step and not to the first line of its skill. The saving is
 reckoned from the recorded rests. No session has rested with this change yet.
+
+## ADR-0491: the health answer says that the run is ending, whoever began the ending
+
+2026-12-29. Status: accepted. Adds one field to `/sidecar/health`.
+
+Context. A served run ends by a line in the say inbox, and the turns that follow save what the run learned (ADR-0264).
+A host can begin that with `POST /run/stop`. This process also begins it by itself: when the run reaches its length,
+when nobody has spoken for the idle bound, and when its spend gate trips. Of those endings a host learns from
+`last_run_stop_reason`, which is written once the run is over.
+
+That is too late for a host that refuses an agent something and wants the last turns of a run to go through all the
+same. One host gives each agent an amount of money for an hour and answers its model calls with a 503 once it is
+spent. It lets the last turns of a run pass, but only of a run that it ended itself. Four sessions measured on 29
+December reached their length while they rested for that limit. The ending line was taken after 351 to 415 s, because
+the refused call in flight was tried again until its own 900 s were up. Every call after it was refused too, and the
+window of 600 s closed on each of them. The save at the end of those runs did not happen.
+
+Decision.
+1. `/sidecar/health` has a field `run_ending`. It is true from the moment any ending of the run begins and for the
+   rest of the process, and false before. It asks the question of ADR-0463, so what the loop holds back and what a
+   host is told cannot disagree.
+2. It says that these are the last turns, and not why. `last_run_stop_reason` keeps its meaning and its moment: a host
+   ends the environment on it, so it must not stand there while the run still saves.
+3. A process that comes back to a run that is over (ADR-0256) says true from its first answer on, and one that opens a
+   new run says false.
+
+Is it soon enough? Of 365 endings from 20 to 29 December 348 completed, half of them within 102 s, nine in ten within
+220 s, the longest in 591 s. The four above are the only ones that met the limit. A host that asks once a minute lets
+the calls through after at most a minute, and the refused call is tried again at most a minute later, so about 480 of
+the 600 s are left.
+
+What it costs. One field. A host that does not know it sees nothing new. A host that asks an older runtime finds no
+field and has to read that as not known.
+
+What was considered and not done.
+- A mark on each model call of an ending. The host could let such a call through at once, but whoever can send a call
+  could then lift its own limit.
+- Writing `last_run_stop_reason` when the ending begins. A host that ends the environment on it would take the machine
+  away from the turn that saves.
+- Ending the wait of the refused call when the ending begins. While the host refuses, the next call is refused as
+  well, and once it lets calls through the wait is a minute at most.
+- Telling the host without being asked. This process would need an address and a key for that, to win one minute of
+  ten.
+
+The proof. `tests/test_health_says_the_run_is_ending.py`, with the real loop and routes and a scripted model: one run
+for each way an ending begins, a stop, the spend gate, the run's length and the idle bound. The answer is false before
+the run and while it works, true at every model call of the ending while the reason is still empty, and true beside
+the reason once the run is over. In `tests/test_server_sidecar.py` the two tests of the whole answer and the one of a
+restart on the same boot hold the field too. Without the field eight of these cases fail. Nine faults planted one at a
+time each turned a test red, and the code without a fault stays green.
+
+Not verified: a host that uses the field. None does yet.

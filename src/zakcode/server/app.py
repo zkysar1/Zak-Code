@@ -2664,6 +2664,10 @@ def create_app(
             # None until this session's run ends; consumed by the env-server to end
             # the environment on a bounded-run completion.
             "last_run_stop_reason": _current_run_stop_reason(),
+            # True from the moment an ending of the run begins, whoever began it (ADR-0491). This
+            # process also ends a run by itself, on its own clocks and at its spend gate, and a host
+            # that refuses the agent something can tell by this that these are the last turns.
+            "run_ending": _run_is_ending(),
             # Perception intake by outcome, plus how stale the last frame was when it
             # landed. Beside last_run_stop_reason deliberately: this is the
             # surface the env-server already polls, so the bridge becomes observable
