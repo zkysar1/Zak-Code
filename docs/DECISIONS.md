@@ -31943,7 +31943,7 @@ litellm reads it. 17 faults were planted one at a time, and each turned a test r
 Context. Messages reach a running turn one at a time, each as a message of its own. When a second one comes before the
 first was answered, the reply is usually about the second, and nothing says that the first is still open. Measured on
 13 test sessions with `gpt-6-luna`, 14 lines of a visitor in most of them, 174 in all: 37 were never answered, as
-read by two readers who did not know the program. A first count had found 24, 22 of them overtaken by a newer line. Some had an answer in a note the model wrote for itself, which nobody saw.
+read without knowing which program ran. A first count had found 24, 22 of them overtaken by a newer line. Some had an answer in a note the model wrote for itself, which nobody saw.
 
 Decision. The loop keeps each line that reached a running turn, word for word, until something is said that answers it
 (`agent/open_lines.py`). No model is asked.
