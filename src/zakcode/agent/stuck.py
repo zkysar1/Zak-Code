@@ -160,7 +160,7 @@ SIG_NO_PROGRESS = "no-progress"
 #:   outside that wants an answer (ADR-0484), or the
 #:   session's loop skill delivered again, by the harness at a refused stop or as the BODY
 #:   answering the model's own Skill call; before a hook has named that skill, any skill the
-#:   model asks for again after work, at most 13 times a turn (ADR-0503)). THE BOUND: only if the
+#:   model asks for again after work, a bounded number of times (ADR-0503)). THE BOUND: only if the
 #:   lap that just ended showed at least one outcome never seen before in this turn. A lap that
 #:   showed nothing new was no
 #:   lap of work, so a model that stops after every probe and is sent round again still climbs;

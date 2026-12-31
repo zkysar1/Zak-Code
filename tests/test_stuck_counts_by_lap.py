@@ -595,13 +595,15 @@ async def test_a_model_that_repeats_a_skill_and_shows_nothing_new_is_still_caugh
     assert [n for tool, n in _stuck_notes(loop) if tool == "probe"] == [3, 4, 5, 6]
 
 
-def _endless(shape: str, rounds: int = 200) -> list[LLMResult]:
+def _endless(shape: str, rounds: int = 200, probes: int = 1, files: int = 1) -> list[LLMResult]:
     """Rounds of a model that asks for a skill again, looks at the same thing and always finds
     something new beside it."""
     script: list[LLMResult] = []
     for n in range(rounds):
         skill = "report" if shape == "two skills" and n % 2 else "cycle"
-        steps = [_call("Skill", n, skill=skill), _call("probe", n), _call("work", n)]
+        steps = [_call("Skill", n, skill=skill)]
+        steps += [_call("probe", n * probes + k) for k in range(probes)]
+        steps += [_call("work", n * files + k) for k in range(files)]
         if shape == "one call":
             calls = [c for step in steps for c in step.tool_calls]
             steps = [LLMResult(text="", tool_calls=calls, usage=Usage(total_tokens=1))]
@@ -621,6 +623,20 @@ async def test_rounds_the_model_begins_itself_end_within_sixty_calls(
     loop.max_iterations = 600
     assert await _run(loop, "run the loop", streamed=streamed) == "stuck"
     assert provider.calls <= 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize(("probes", "files", "ended_at"), [(4, 4, 57), (1, 9, 101)])
+async def test_rounds_of_many_calls_end_soon_after_forty(
+    tmp_path: Path, probes: int, files: int, ended_at: int, streamed: bool
+) -> None:
+    """ADR-0503's bound in calls: thirteen rounds of nine or eleven calls would be far more."""
+    provider = _Scripted(_endless("one skill", probes=probes, files=files))
+    loop = _served(provider, tmp_path, _Hook([]), first_is_a_load=True)
+    loop.max_iterations = 600
+    assert await _run(loop, "run the loop", streamed=streamed) == "stuck"
+    assert provider.calls == ended_at
 
 
 @pytest.mark.asyncio

@@ -3316,6 +3316,10 @@ def _critic_nudge(issues: str) -> str:
 #: finishes.
 _UNNAMED_LAPS_PER_TURN = 13
 
+#: The same bound for long rounds: a round begun more than this many model calls after the first
+#: such round of the turn is not counted either. The twelve healthy rounds take 30.
+_UNNAMED_LAPS_CALLS = 40
+
 #: Fresh-eyes plan review (ADR-0117): once per turn, when the plan the model authored has
 #: completed, the same independent critic reads the request against the answer AND the plan
 #: record (steps with their outcomes). A flagged gap is not only nudged — it is SEEDED as a
@@ -3877,6 +3881,8 @@ class AgentLoop:
         # Rounds of this turn begun by a skill asked for again, before a hook named the loop
         # (ADR-0503).
         self._unnamed_laps = 0
+        self._unnamed_laps_from = 0  # the model call the first of them began at
+        self._turn_iterations = 0  # the turn's model calls so far
         # Repeated-outcome LAP (ADR-0209): how many times so far the session's loop skill
         # has been delivered AGAIN, by either door: the harness at a refused stop
         # (:meth:`_deliver_veto_skill`), or the BODY answering the model's own Skill call for
@@ -6481,8 +6487,11 @@ class AgentLoop:
         elif again and self._unnamed_laps < _UNNAMED_LAPS_PER_TURN:
             # A loop that never stops is never refused, so no hook names its skill: there the
             # second call for one, with work in between, says that it went round.
-            self._unnamed_laps += 1
-            self._loop_laps += 1
+            if not self._unnamed_laps:
+                self._unnamed_laps_from = self._turn_iterations
+            if self._turn_iterations - self._unnamed_laps_from <= _UNNAMED_LAPS_CALLS:
+                self._unnamed_laps += 1
+                self._loop_laps += 1
 
     # ── skill paging: one section at a time, turned by the plan (ADR-0067) ─────────────
 
@@ -10901,6 +10910,7 @@ class AgentLoop:
                 stop_reason = "max_iterations"
                 break
             iterations += 1
+            self._turn_iterations = iterations
             # Before every model call, not only at the turn's start (ADR-0079): a hook written
             # to the settings files while the previous batch ran gates this call's tools. No
             # hook is running at this boundary, so replacing the list cannot race a dispatch.
@@ -12783,6 +12793,7 @@ class AgentLoop:
                     stop_reason = "max_iterations"
                     break
                 iterations += 1
+                self._turn_iterations = iterations
                 # Settings hooks re-read before every model call (ADR-0079, see _run_turn).
                 if self._refresh_hooks is not None:
                     self._refresh_hooks()

@@ -32098,13 +32098,25 @@ not start the counts over. A second call for a skill with nothing run in between
 
 The bound of its own. Here the model sets the pace of the rounds, and one new result in each was enough to go on: a
 scripted model that asked for its skill, looked at the same thing and read another file was not stopped in 1,000 calls,
-where 17 had ended it before. So a turn counts at most 13 such rounds. After them the counts run on, and that model is
-stopped within 60 calls. The bound is one of rounds, so a model with longer rounds gets further: 130 calls with nine calls
-a round, 200 with eleven. A bound in calls would end healthy loops whose rounds are long. A healthy loop of twelve rounds still
-finishes, in 37. The count belongs to the turn. Once a hook has refused the stop and named the skill, the rule for a
-named loop holds.
+where 17 had ended it before. So a turn counts at most 13 such rounds, and none that begins more than 40 model calls
+after the first of them. After that the counts run on. A healthy loop of twelve rounds still finishes, in 37 calls. Both
+counts belong to the turn. Once a hook has refused the stop and named the skill, the rule for a named loop holds.
+
+Endless loops of that kind, in model calls until the ladder ended the turn, with a scripted model:
+
+| a round | no such round counted | 13 rounds, 40 calls |
+|---|---|---|
+| 3 calls | 17 | 56 |
+| 9 calls, 4 of them the same look | 12 | 57 |
+| 11 calls | 57 | 101 |
+| 22 calls | 112 | 156 |
+| 40 calls | 202 | 282 |
+| 62 calls, the longest tried | 312 | 374 |
+
+So such a turn grows by at most 40 calls and one round.
 
 Left open. A loop that a hook has named and that shows something new each round is not caught by these counts, as since
-ADR-0209. A healthy loop of more than about 14 rounds in one turn, with no hook to refuse its stop, is still ended.
+ADR-0209. A healthy loop of more than about 14 rounds in one turn, or of long rounds that go on for much more
+than 40 calls, with no hook to refuse its stop, is still ended.
 
 The proof. `tests/test_stuck_counts_by_lap.py`.
