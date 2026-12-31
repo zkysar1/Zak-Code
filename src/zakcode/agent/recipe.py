@@ -36,13 +36,14 @@ import shutil
 import sys
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator
-from functools import cache, partial
+from functools import cache, lru_cache, partial
 from typing import NamedTuple
 
 from zakcode.agent.shell import (
     SHELLS,
     Step,
     behind_the_front,
+    has_parentheses,
     in_substitutions,
     printed,
     runs_a_shell,
@@ -1688,6 +1689,98 @@ def _starts_for(command: str, path: str) -> str | None:
     return ""
 
 
+#: A ``sed`` script that only substitutes, deletes and puts in text of its own: no command of it
+#: reads or writes another file (``r``, ``R``, ``w``, ``W``, the flags ``w`` and ``e``) or runs a
+#: program (``e``). The text of ``a``, ``i`` and ``c`` goes to the end of its line.
+_SED_AT = r"(?:\d+|\$|/(?:\\.|[^/\\\n])*/I?)"
+_SED_EDITS = re.compile(
+    rf"(?:\s*(?:{_SED_AT}(?:\s*,\s*{_SED_AT})?\s*(?:!\s*)?)?"
+    r"(?:s([^\\\s\w])(?:\\.|(?!\1)[^\\\n])*\1(?:\\.|(?!\1)[^\\\n])*\1[gpiImM0-9]*|d"
+    r"|[aic](?:\\.|[^\\\n])*(?=\n|\Z))"
+    r"[ \t\r]*(?:;|\n|\Z))+\s*",
+    re.DOTALL,
+)
+#: What ``sed -i`` may put behind the name of a file for the copy that it keeps: no other script.
+_BACKUP = r"(?:~|\.(?:bak|backup|bk|old|orig|save|tmp))?"
+_SED_LONG = re.compile(
+    rf"--(?:in-place(?:={_BACKUP})?|regexp-extended|quiet|silent|posix|null-data|separate|unbuffered)"
+)
+
+
+def _sed_files(words: list[str]) -> list[str] | None:
+    """The files that ``sed`` is given with ``words`` behind it, or None unless its scripts are all
+    plain (:data:`_SED_EDITS`)."""
+    scripts: list[str] = []
+    positional: list[str] = []
+    rest = iter(words)
+    for word in rest:
+        if word.startswith("--") and len(word) > 2:
+            if option := re.fullmatch(r"--expression(?:=(.*))?", word, re.DOTALL):
+                scripts.append(next(rest, "") if option[1] is None else option[1])
+            elif not _SED_LONG.fullmatch(word):
+                return None
+        elif word.startswith("-") and word not in ("-", "--"):
+            option = re.fullmatch(rf"-[Ernsuz]*(?:i{_BACKUP}|e(.*))?", word, re.DOTALL)
+            if option is None:
+                return None
+            if option[1] is not None:
+                scripts.append(option[1] or next(rest, ""))
+        elif word != "--":
+            positional.append(word)
+    if not scripts:
+        scripts, positional = positional[:1], positional[1:]
+    if not scripts or not all(map(_SED_EDITS.fullmatch, scripts)):
+        return None
+    return positional
+
+
+def _edits_only(command: str) -> bool:
+    """Whether every ``sed`` of a command is plain (:data:`_SED_EDITS`)."""
+    stages = (stage for step in steps(command) for stage in [step.words, *map(list, step.into)])
+    return all(_program(s[0]) != "sed" or _sed_files(s[1:]) is not None for s in stages)
+
+
+#: A script that ``cat`` writes whole from a quoted here-document, which the shell takes as it is,
+#: and that only ``sed -i`` changes behind its text.
+_END = r"""(?:'\w+'|"\w+"|\\\w+)"""
+_ANEW = re.compile(
+    rf"[ \t\n]*cat[ \t]*(?:>[ \t]*(?P<first>[\w./-]+)[ \t]*<<-?[ \t]*{_END}"
+    rf"|<<-?[ \t]*{_END}[ \t]*>[ \t]*(?P<last>[\w./-]+))"
+    r"""(?:[ \t]*(?:&&|;|\n)[ \t\n]*sed(?:[ \t]+-[Ernsuz]*(?:i[Ernsuz]*)?)+"""
+    r"""[ \t]+(?:'[^']*'|"[^"$`\\]*")[ \t]+(?:(?P=first)|(?P=last)))*[ \t\n]*"""
+)
+
+
+def _writes_anew(command: str, path: str) -> bool:
+    """Whether a command writes ``path`` whole and then only edits it (:data:`_ANEW`): then ``cat``
+    fails only where the file cannot be written."""
+    found = _ANEW.fullmatch(without_texts(command))
+    if found is None or (found["first"] or found["last"]) != path:
+        return False
+    return all(_sed_files(step.words[1:]) is not None for step in steps(command)[1:])
+
+
+def _names_its_targets(command: str) -> bool:
+    """Whether the words of a command say which files it writes: none that the shell fills in."""
+    for step in steps(command):
+        words = [*step.writes, *_tees(step.words)]
+        if _program(step.words[0]) in ("cp", "install", "mv"):
+            words += step.words[1:]
+        elif _program(step.words[0]) == "sed":
+            words += _sed_files(step.words[1:]) or []
+        if any(set("$`*?[{") & set(word) or word.startswith("~") for word in words):
+            return False
+    return True
+
+
+def _reads_all_writes(command: str) -> bool:
+    """Whether every write that a command can make is one that the gate reads."""
+    allowed = _LEAVES_FILES | {"cp", "install", "mv"}
+    stages = (stage for step in steps(command) for stage in [step.words, *map(list, step.into)])
+    hidden = in_substitutions(command) or _HIDDEN_WRITE.search(without_texts(command))
+    return not hidden and all(_program(stage[0]) in allowed for stage in stages)
+
+
 def _origins(
     command: str, whose: Callable[[str], bool | None], foreign: Callable[[str], bool]
 ) -> Callable[[str], bool | None]:
@@ -1700,8 +1793,11 @@ def _origins(
     command changes a text that is ``foreign``: fetched, or in doubt itself.
     """
     line = [step._replace(words=_folder_last(step.words)) for step in steps(command)]
-    adds = re.search(r">>|\btee\b[^|;&]* -a", command)
     texts = _HANDS_ON_TEXT | _CHANGES_TEXT
+
+    def adds(path: str) -> bool:  # an append to this file, not to any file of the line
+        at = rf"(?:>>|\btee\b[^|;&\n]* -a)[^|;&\n]*{re.escape(path)}"
+        return bool(re.search(at, command))
 
     def changes(words: list[str]) -> bool:
         return _program(words[0]) in _CHANGES_TEXT and not _only_prints(words)
@@ -1712,7 +1808,7 @@ def _origins(
         wrote = {*step.writes, _destination(step.words), *itertools.chain(*map(_tees, stages))}
         if _program(step.words[0]) == "touch":
             wrote |= set(step.words[1:])
-        for path in wrote:
+        for path in wrote - {""}:  # ``_destination`` says "" where there is none
             writers.setdefault(path, []).append(at)
 
     @cache
@@ -1737,9 +1833,11 @@ def _origins(
             program = _program(words[0]) if words else ""
             fed = any(tuple(step.words) in other.into for other in line[:at])
             if program == "sed" and _edits_in_place(words):
-                found.add(None if foreign(path) else True)
+                # It changes what the file holds then: a whole text of the turn that the line has
+                # just written, say (:meth:`RecipeCursor._note_texts` asks if that write is sure).
+                found.add(True if found == {True} or not foreign(path) else None)
                 continue
-            given = [word for word in words[1:] if word[:1] != "-" and word != path]
+            given = [word for word in words[1:] if word and word[:1] != "-" and word != path]
             copies = program in texts | {"cp", "install", "mv"}
             sources = {made(word, at) for word in given} if copies else set()
             prints = program in ("echo", "printf")
@@ -1747,7 +1845,7 @@ def _origins(
             if prints or (text and program in texts):
                 literal = not prints and not _FILLS_IN_TEXTS.search(command)
                 hidden = not literal and _FILLED.search(command) and _FILLED_LINE.search(text)
-                found.add(None if hidden or (adds and foreign(path)) else True)
+                found.add(None if hidden or (foreign(path) and adds(path)) else True)
             elif sources - {False}:
                 found |= sources - {False}
             elif program in _FETCHES | texts and not changes(words):
@@ -1795,6 +1893,32 @@ def _made_from(command: str) -> dict[str, tuple[set[str], bool]]:
     return found
 
 
+#: The options of ``cp`` that copy a folder with all that is in it. ``mv`` moves one without any.
+_DEEP = re.compile(r"-[a-zA-Z]*[aRr][a-zA-Z]*|--archive|--recursive")
+
+
+def _copied_into(command: str) -> Iterator[tuple[str, list[str], bool, bool]]:
+    """The last word of each ``cp``, ``mv`` or ``install`` of a line, also of one in a substitution.
+    It may be a folder: yield it with what is put there, whether a folder goes with all that is in
+    it, and whether the folders of the source are made anew there (``cp --parents``)."""
+    for step in [*steps(command), *in_substitutions(command)]:
+        words = _folder_last(step.words)
+        given = [word for word in words[1:] if word and word[:1] != "-"]
+        if _program(words[0]) in ("cp", "install", "mv") and len(given) > 1:
+            deep = _program(words[0]) == "mv" or any(map(_DEEP.fullmatch, words[1:]))
+            yield given[-1], given[:-1], deep, "--parents" in words
+
+
+def _lands(folder: str | None, name: str, path: str) -> bool:
+    """Whether what was put into ``folder`` (None: it is not plain which) under ``name``, the name
+    or pattern of a file, may be the file ``path``. "" stands for any file anywhere in it."""
+    if not name:
+        return folder is None or path.startswith(folder + os.sep)
+    base = os.path.basename(path)  # ``[id].py`` is a name as well as a pattern
+    here = folder is None or os.path.dirname(path) == folder
+    return here and (base == name or fnmatch.fnmatchcase(base, name))
+
+
 class _Copy(NamedTuple):
     """A file that a command makes with the text of another one: ``cp a.py b.py``, and with ``mv``
     the other one is gone. ``touch a.py`` leaves ``a.py`` the text it has."""
@@ -1808,6 +1932,7 @@ class _Copy(NamedTuple):
     placed: bool
 
 
+@lru_cache(maxsize=16)
 def _starts_in(command: str) -> str | None:
     """The folder that the relative paths of a command start in, from the one that every command
     starts in: ``src`` for ``cd src && cp a.py b.py``. None where that is not plain to see."""
@@ -1819,7 +1944,10 @@ def _starts_in(command: str) -> str | None:
     plain = (
         moves == found[:1] and first.proven and not first.into and _program(first.words[0]) == "cd"
     )
-    if not plain or len(given) != 1 or given[0].startswith("-") or "(" in without_texts(command):
+    # What a program in a substitution writes the gate does not read: of the folder it can tell
+    # nothing then.
+    hidden = has_parentheses(command) or _inner_runs_more(command)
+    if not plain or len(given) != 1 or given[0].startswith("-") or hidden:
         return None
     return given[0] if set("$`~").isdisjoint(given[0]) else None
 
@@ -2108,6 +2236,15 @@ def _digest(path: str) -> str | None:
         return None
 
 
+def _refused(result: ToolResultBlock) -> bool:
+    """Whether a call was refused and ran nothing: an error without an exit code. A command stopped
+    at its timeout has none either, but it ran, and one that broke off while it was started, whose
+    result holds only the command, may have."""
+    data = result.data or {}
+    broke_off = data.get("timed_out") or set(data) == {"command"}
+    return result.is_error and data.get("exit_code") is None and not broke_off
+
+
 #: Programs that change no file but one that the command names.
 _LEAVES_FILES = frozenset(
     {
@@ -2116,6 +2253,36 @@ _LEAVES_FILES = frozenset(
         *("touch", "true", "wc"),
     }
 )
+
+
+#: Programs that only read, whatever their words.
+_ONLY_READS = frozenset(
+    {
+        *(":", "[", "basename", "cat", "cd", "cmp", "date", "diff", "dirname", "echo", "false"),
+        *("grep", "head", "ls", "printf", "pwd", "tail", "test", "true", "wc"),
+    }
+)
+
+
+#: A value with a substitution in it: what it is assigned to is read as a write of ``$name``.
+_FILLED_BY_ONE = re.compile(r'(\w+)=(?:"[^"]*?|[^\s;&|"]*?)(?:\$\(|`)')
+
+
+def _inner_redirects(command: str) -> bool:
+    """Whether a substitution of a command may write a file by a redirect."""
+    inner = in_substitutions(command)
+    filled = {f"${name}" for name in _FILLED_BY_ONE.findall(command)}  # ...which is no file
+    written = any(set(step.writes) - filled - {"/dev/null"} for step in inner)
+    return written or bool(inner and _HIDDEN_WRITE.search(without_texts(command)))
+
+
+def _inner_runs_more(command: str) -> bool:
+    """Whether a substitution of a command runs a program that does more than read, or may write
+    by a redirect."""
+    inner = in_substitutions(command)
+    return _inner_redirects(command) or any(
+        _program(step.words[0]) not in _ONLY_READS for step in inner
+    )
 
 
 def _gives_all_of(command: str, path: str) -> bool:
@@ -2135,6 +2302,10 @@ def _changes_first(command: str, path: str) -> bool:
         if path in [*step.writes, *tees, _destination(step.words)]:
             return _program(step.words[0]) == "sed"  # one without ``-i`` has no destination
     return False
+
+
+#: Redirects that write a file and that :func:`steps` does not give as a write: ``<> f``, ``>& f``.
+_HIDDEN_WRITE = re.compile(r"<>|>&(?![ \t]*(?:\d+-?|-)(?![^\s;&|<>()]))")
 
 
 def _writes_nothing_else(command: str, path: str) -> bool:
@@ -2262,6 +2433,7 @@ class RecipeCursor:
         self._ran_texts: dict[str, tuple[str, str] | None] = {}
         #: What the scripts held when the last call had ended, by their paths (:func:`_digest`).
         self._held: dict[str, str | None] = {}
+        self._closed: set[str] = set()  # scripts that could not be written when a call had ended
         self._launched: dict[str, dict[str, str | None]] = {}  # and before a background command
         self._late = False  # while a background command is judged, which ended some time ago
         #: The texts that this turn wrote itself (:func:`_digest`). Of scripts that share a name the
@@ -2302,6 +2474,12 @@ class RecipeCursor:
         self._owed: set[str] = set()
         #: For each file that a command wrote, the files of which it may hold a part, or more.
         self._parts: dict[str, set[str]] = {}
+        #: Folders that ``cp``, ``mv`` or ``install`` put a file from elsewhere into, each with
+        #: the name or pattern of that file, or "" (:meth:`_filled_by`, :func:`_lands`).
+        self._filled: set[tuple[str, str]] = set()
+        #: Relative paths that a command wrote in a folder that nobody can tell. Which file such a
+        #: path means, the harness cannot know, so it starts none by it.
+        self._lost: set[str] = set()
         self._began = time.time()  # what is younger was written in this turn
         #: Those that a command wrote of which nobody can tell whether they are the turn's work. The
         #: harness runs none of them (ADR-0470).
@@ -2369,6 +2547,14 @@ class RecipeCursor:
             if result.is_error:
                 command = call.arguments.get("command") if call.name in _RUN_TOOLS else None
                 if isinstance(command, str):
+                    if not _refused(result):
+                        # It may have written before it failed. The files tell what it changed,
+                        # and its words may only take from what is known. A command without an
+                        # exit code may not have got to any write: then only the files can tell.
+                        ran = (result.data or {}).get("exit_code") is not None
+                        targets = _shell_write_targets(command) if ran else []
+                        doubts = self._doubt_unseen(command, targets)
+                        self._note_texts(command, targets, doubts, failed=True)
                     self._note_changes(command, well=False)
                     self._note_runs(command, result)
                 # A failed run verifies nothing — EXCEPT a usage refusal: an
@@ -2406,6 +2592,7 @@ class RecipeCursor:
                     base = os.path.basename(path)
                     self._targets.add(base)
                     self._abs_targets.append(path)
+                    self._lost.discard(path)
                     self._places.add(self._place(path))
                     self._open[self._place(path)] = None
                     self._forget_runs(base)  # a fresh write must be re-verified
@@ -2425,11 +2612,12 @@ class RecipeCursor:
                 # runs in one line (`cat > f.py <<EOF … EOF && python f.py`) arms and then
                 # verifies, in that order.
                 targets = _shell_write_targets(command)
+                doubts = self._doubt_unseen(command, targets)
                 copies = _copies(command, targets)
                 copied: dict[str, _Copy] = {}
                 kept: set[str] = set()
                 doubted = set(self._doubtful)
-                origins = self._note_texts(command, targets)
+                origins = self._note_texts(command, targets, doubts)
                 self._note_own(command, origins)
                 for written, turns in origins.items():
                     if not _is_runnable_target(written):
@@ -2442,6 +2630,11 @@ class RecipeCursor:
                     # ADR-0140's own safe direction for a write it cannot follow.
                     # (:meth:`_note_texts` leaves such a target out.)
                     at = None if start is None else posixpath.join(start, written)
+                    if not os.path.isabs(written):
+                        if at == written or (at is None and self._holds_it(command, written)):
+                            self._lost.discard(written)
+                        elif at is None:
+                            self._lost.add(written)
                     copy = copies.get(written)
                     if at is not None and (place := self._same(self._place(at))) != self._place(at):
                         if self._held.get(place) == _digest(place):
@@ -2513,10 +2706,84 @@ class RecipeCursor:
                 for base, copy in copied.items():
                     self._take_over(base, copy, command)
         self._held = {path: _digest(path) for path in self._places}
+        self._closed = {path for path in self._places if not os.access(path, os.W_OK)}
 
-    def _note_texts(self, command: str, written: list[str]) -> dict[str, bool | None]:
+    def _doubt_unseen(self, command: str, written: list[str]) -> set[str]:
+        """Before the writes of a command are judged: a script of the turn whose text it changed,
+        with no write of it that can be read, holds a text that nobody can tell. One that the
+        command gives in full, or that the turn wrote before, is its own. What ``cp``, ``mv`` or
+        ``install`` put into a folder is no write that can be read. Return the paths in doubt, of
+        which the words of the command may say nothing else (:meth:`_note_texts`).
+        """
+        doubts: set[str] = set()
+        read = {
+            self._at(_starts_for(command, path), path)
+            for path in written
+            if set("$`").isdisjoint(path)
+        }
+        for step in steps(command):
+            if _program(step.words[0]) == "sed" and _edits_in_place(step.words):
+                edited = _sed_files(step.words[1:]) or []  # each of them, not only the last
+                read |= {self._at(_starts_for(command, path), path) for path in edited}
+        unplaced = {_basename_any(at) for at in read if at.startswith("?/")}
+        readable = _edits_only(command) and _reads_all_writes(command)
+        if not (readable and _names_its_targets(command)):
+            unplaced = set()  # a write that is not read may be what changed a script
+        filled = self._filled_by(command)
+        # Where a substitution's copy lands is not plain: it may change folder by itself.
+        inner = in_substitutions(command)
+        copied = _inner_redirects(command) or any(
+            _program(step.words[0]) in ("cp", "install", "mv") for step in inner
+        )
+        for path in self._places & self._held.keys():
+            now = _digest(path)
+            if now in (self._held[path], None) or now in self._own or _gives_all_of(command, path):
+                continue
+            name = os.path.basename(path)
+            put = any(_lands(folder, given, path) for folder, given, _ in filled)
+            if put or copied or not (path in read or name in unplaced):
+                doubts.add(path)
+                self._texts[path] = None
+                self._owed.add(name)  # a command whose doing nobody knows wrote over it
+        self._filled |= {
+            (folder, given)
+            for folder, given, source in filled
+            if folder is not None and self._whose(_starts_for(command, source), source) is not True
+        }
+        return doubts
+
+    def _filled_by(self, command: str) -> list[tuple[str | None, str, str]]:
+        """What ``cp``, ``mv`` and ``install`` of a command put into folders: the folder (None where
+        it is not plain which), the name or pattern of the file there ("" where that does not say,
+        as for a folder that is copied), and its source."""
+        found: list[tuple[str | None, str, str]] = []
+        for target, sources, deep, nested in _copied_into(command):
+            at = self._at(_starts_for(command, target), target)
+            folder = None if at.startswith("?/") else os.path.realpath(at)
+            one = len(sources) == 1 and not target.endswith(("/", "/."))
+            if one and folder is None and os.path.splitext(target)[1]:
+                continue  # the last word is a file, by its name
+            if one and folder is not None and not os.path.isdir(folder):
+                continue  # the last word is a file
+            for source in sources:
+                name = _basename_any(source)
+                whole = source.endswith(("/", ".")) or not set("{$`~").isdisjoint(source)
+                whole = whole or nested or (deep and not set("*?[").isdisjoint(source))
+                whole = whole or os.path.isdir(self._at(_starts_for(command, source), source))
+                if folder is not None and os.path.isdir(os.path.join(folder, name)):
+                    whole = True  # a folder that was moved there
+                found.append((folder, "" if whole else name, source))
+        return found
+
+    def _note_texts(
+        self, command: str, written: list[str], doubts: Collection[str], *, failed: bool = False
+    ) -> dict[str, bool | None]:
         """Note whose text a command left in each file that it wrote (:func:`_origins`), and in a
-        fetched one that it changed. A name that only the model's shell can tell is left out."""
+        fetched one that it changed. A name that only the model's shell can tell is left out. What
+        the files told (``doubts``, :meth:`_doubt_unseen`) stands. A command that ``failed`` may not
+        have written: its words can only take from what is known, and of a script that holds what
+        it held they say nothing.
+        """
         changed = [
             place.removeprefix("?/")
             for place, turns in self._texts.items()
@@ -2535,11 +2802,48 @@ class RecipeCursor:
         found |= dict.fromkeys(changed, None)
         for path, turns in found.items():
             at = self._at(_starts_for(command, path), path)
+            if at in doubts:
+                turns = found[path] = None
+            if (
+                turns is True
+                and self._foreign(_starts_for(command, path), path)
+                # Where another text may stand, the words of a command do not make a file the
+                # turn's: the shell may not have made the write that they name. What it holds does,
+                # and the one shape of line whose write cannot go unmade (:func:`_writes_anew`).
+                and not (
+                    _gives_all_of(command, at)
+                    or _digest(at) in self._own
+                    or (
+                        _writes_anew(command, path)
+                        and at not in self._closed
+                        and os.access(at, os.W_OK)
+                    )
+                )
+            ):
+                turns = found[path] = None
+            lifts = turns is False and self._whose(_starts_for(command, path), path) is None
+            if failed and (turns is True or lifts or self._is_unchanged(at)):
+                continue
             self._texts[at] = turns
             if turns is not True and at.startswith("?/"):  # it may be any file of that name
-                same = _basename_any(path)
-                self._texts |= {p: None for p in self._texts if _basename_any(p) == same}
+                same = [p for p in self._texts if _basename_any(p) == _basename_any(path)]
+                self._texts |= {p: None for p in same if not (failed and self._is_unchanged(p))}
         return found
+
+    def _holds_it(self, command: str, path: str) -> bool:
+        """Whether the file that ``path`` means from the folder that every command starts in holds a
+        text that the command gives, written in this turn."""
+        place = self._place(path)
+        try:
+            fresh = os.stat(place).st_mtime > self._began - 2  # a coarse clock may be behind
+        except OSError:
+            return False
+        return fresh and _gives_all_of(command, place)
+
+    def _is_unchanged(self, path: str) -> bool:
+        """Whether a script holds what it held when the last call had ended."""
+        held = self._held.get(path)
+        return held is not None and _digest(path) == held
 
     def _note_own(self, command: str, origins: dict[str, bool | None]) -> None:
         """Note the texts that a command of the turn wrote. A copy is none: it holds a text that is
@@ -2604,8 +2908,12 @@ class RecipeCursor:
         return place
 
     def _foreign(self, start: str | None, path: str) -> bool:
-        """Whether this turn has put a text into ``path`` that is not known to be its own."""
-        return self._texts.get(self._at(start, path), True) is not True
+        """Whether this turn has put a text into ``path`` that is not known to be its own, or may
+        have, with a ``cp``, ``mv`` or ``install`` into its folder (:meth:`_filled_by`)."""
+        at = self._at(start, path)
+        if at in self._texts:
+            return self._texts[at] is not True
+        return any(_lands(folder, given, at) for folder, given in self._filled)
 
     def _whose(self, start: str | None, path: str) -> bool | None:
         """Whether ``path`` holds a text of the turn, for a command whose paths start in ``start``.
@@ -2790,16 +3098,11 @@ class RecipeCursor:
         self._verified -= self._changed & self._as_a_copy
 
     def _note_runs(self, command: str, result: ToolResultBlock) -> set[str]:
-        """Mark the written scripts a command may have run, however it ended; return them.
-
-        A call that was refused ran nothing: it is an error without an exit code. A command
-        stopped at its timeout has none either, but it ran, and one that broke off while it was
-        started, whose result holds only the command, may have.
-        """
+        """Mark the written scripts a command may have run, however it ended; return them. A call
+        that was refused ran nothing (:func:`_refused`)."""
         data = result.data or {}
         code = data.get("exit_code")
-        broke_off = data.get("timed_out") or set(data) == {"command"}
-        if result.is_error and code is None and not broke_off:
+        if _refused(result):
             return set()
         output = result.output or ""
         if data.get("background"):
@@ -3135,7 +3438,7 @@ class RecipeCursor:
         """Whether nobody can tell that a script holds a text of the turn (ADR-0470). Of two that
         share a name, each is judged by its own path, and by the text that it holds now."""
         base, place = os.path.basename(path), self._place(path)
-        if self._texts.get(place, True) is not True:
+        if path in self._lost or self._texts.get(place, True) is not True:
             return True
         if place in self._apart(base) and _digest(place) not in self._own:
             return True
@@ -3144,6 +3447,7 @@ class RecipeCursor:
     def _may_go_unrun(self, path: str) -> bool:
         """Whether the model's word that a file needs no run settles it (ADR-0470)."""
         unrun = self._in_doubt(path) and not self.already_ran(path) and not self._is_settled(path)
+        unrun = unrun and path not in self._lost  # where it was written, nobody can tell
         return unrun and os.path.basename(path) not in self._owed and self.acceptance is None
 
     def take_answer(self, text: str) -> None:
@@ -3188,6 +3492,8 @@ class RecipeCursor:
         self._doubtful.clear()
         self._texts.clear()
         self._parts.clear()
+        self._filled.clear()
+        self._lost.clear()
         self._owed.clear()
         self._open.clear()
         self.nudges = 0

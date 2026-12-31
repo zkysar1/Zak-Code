@@ -30625,7 +30625,35 @@ What it costs. Of a copy of an older script, `cp old.py new.py`, the gate asks f
 changes the copy. A script that a generator of the turn writes is asked about and not run.
 So is a template that a command copies and then changes.
 
-Not seen, as before: a file that a program writes by itself, and what `cp a.py folder/` makes.
+Not seen, as before: a file that a program writes by itself.
+
+Amended 2026-12-31: what the files tell stands over what the words of a command say. The gate read the writes
+of a command from its words, so a text that came in by a way it did not read passed for the turn's own.
+- A script of the turn whose text a command changed, with no write of it that can be read, is in doubt, also
+  where the command failed (`_doubt_unseen`). A whole text that the command gives, or that the turn wrote
+  before, is its own. A doubt that the files raise is not lifted by another word of the same command.
+- A command that failed may not have written. Its words only take from what is known of a text.
+- What `cp`, `mv` or `install` put into a folder is no write that can be read, and a change in place there is
+  one of a file from somewhere else (`_filled_by`, `_lands`).
+- Where another text may stand, the words of a command do not make a file the turn's: the shell may not make
+  the write that they name, as where a here-document cannot be filled in or does not end where it seems to.
+  The file has to hold a text that the command gives in full, or one that the turn wrote before. One shape of
+  line counts besides (`_writes_anew`): `cat > file <<'END'`, or the two the other way round, and behind the
+  text only `sed -i` of that file. The shell takes a quoted here-document as it is, so that `cat` fails only
+  where the file cannot be written, and that is checked before the command and after it.
+- A relative path written in a folder that cannot be told is not run by the harness, unless the file that the
+  path means from the workspace holds a text that the command gives, written in this turn. The model's word
+  does not settle it. A parenthesis in quotes is no subshell and hides no folder. A substitution that runs
+  a program that does more than read, or redirects into a file, hides it, because what it writes is not read. Where a
+  substitution copies, it may do so from another folder, so a script that then holds a text nobody
+  gave is in doubt.
+- An empty word names no file.
+
+What it costs. A script that a formatter, a generator, a loop or another program of the turn rewrote may be
+asked about and not run. So may one that a copy of files or of a folder reaches, until a command gives its
+whole text again or a file tool writes it; one that another text stood in and that is written and changed in
+one line of another shape than the one above; and one written only in a folder that cannot be told. The gate
+reads commands: what a program does by itself it learns from the files alone.
 
 ## ADR-0471: the spend gate counts the calls answered before its first push
 

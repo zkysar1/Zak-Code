@@ -199,6 +199,15 @@ def without_texts(command: str) -> str:
     return command
 
 
+def has_parentheses(command: str) -> bool:
+    """Whether ``command`` has a parenthesis that is syntax, as of a subshell: one in quotes, in a
+    comment or in a here-document is none. True also where the command cannot be read."""
+    try:
+        return any(k == "operator" and command[i] == "(" for k, i, _ in _pieces(command))
+    except (IndexError, RecursionError):
+        return "(" in command
+
+
 def runs_a_shell(command: str) -> bool:
     """Whether a word of ``command`` is a shell, which may run what a here-document holds."""
     return any(_name(word) in SHELLS for step in steps(command) for word in step.words)
