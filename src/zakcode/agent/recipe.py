@@ -1713,8 +1713,7 @@ _SED_EDITS = _sed_script(_SED_COMMANDS)
 #: And one that may print as well: it still reads and writes no other file.
 _SED_SHOWS = _sed_script(_SED_COMMANDS + "|[p=]")
 #: What ``sed -i`` may put behind the name of a file for the copy that it keeps: no other script.
-_BACKUP_NAME = r"(?:~|\.(?:bak|backup|bk|old|orig|save|tmp))"
-_BACKUP = _BACKUP_NAME + "?"
+_BACKUP = r"(?:~|\.(?:bak|backup|bk|old|orig|save|tmp))?"
 _SED_LONG = re.compile(
     rf"--(?:in-place(?:={_BACKUP})?|regexp-extended|quiet|silent|posix|null-data|separate|unbuffered)"
 )
@@ -1747,44 +1746,25 @@ def _sed_files(words: list[str], plain: re.Pattern[str] = _SED_EDITS) -> list[st
     return positional
 
 
-def _keeps_a_copy(words: list[str]) -> bool:
-    """Whether a ``cp``, ``install`` or ``mv`` only puts one file under the name of a backup:
-    ``cp a.py a.py.bak``."""
-    given = [word for word in words[1:] if not re.fullmatch(r"-[afinpv]+", word)]
-    return (
-        len(given) == 2
-        and not given[0].startswith("-")
-        and bool(re.search(_BACKUP_NAME + "$", given[1]))
+#: A line that can write no file but by ``sed``: programs that only print, or change a folder or
+#: a mode, each word as the shell takes it (plain, or quoted with nothing to fill in), and no
+#: redirect, pipe or backslash outside quotes.
+_WORD = r"""(?:[\w./,+-]|'[^']*'|"[^"$`\\]*")+"""
+_PRINTER = rf"(?:cat|cd|chmod|echo|grep|head|ls|pwd|sed|tail|wc)(?:[ \t]+{_WORD})*"
+_PRINTS_OR_EDITS = re.compile(
+    rf"[ \t\n]*(?:\([ \t\n]*)?{_PRINTER}"
+    rf"(?:(?:[ \t]*\))?[ \t]*(?:&&|;|\n)(?:[ \t\n]*\()?[ \t\n]*{_PRINTER})*"
+    r"(?:[ \t]*\))?[ \t\n;]*"
+)
+
+
+def _writes_by_sed_alone(command: str) -> bool:
+    """Whether a line can write no file but one that ``sed`` is given by name
+    (:data:`_PRINTS_OR_EDITS`), and no ``sed`` of it reads or writes another one."""
+    return bool(_PRINTS_OR_EDITS.fullmatch(command)) and all(
+        _program(step.words[0]) != "sed" or _sed_files(step.words[1:], _SED_SHOWS) is not None
+        for step in steps(command)
     )
-
-
-def _reads_all_writes(command: str) -> bool:
-    """Whether the words of a command say all that it writes: only programs whose writes the gate
-    reads, no substitution, no redirect that :func:`steps` does not give, no name that the shell
-    fills in, no ``sed`` that reads or writes another file, and no ``cp``, ``install`` or ``mv``
-    but one that keeps a copy (:func:`_keeps_a_copy`)."""
-    if in_substitutions(command) or _HIDDEN_WRITE.search(without_texts(command)):
-        return False
-    for step in steps(command):
-        written = [*step.writes]
-        for stage in [step.words, *map(list, step.into)]:
-            program = _program(stage[0])
-            if program not in _LEAVES_FILES | {"cp", "install", "mv"}:
-                return False
-            if program == "sed":
-                files = _sed_files(stage[1:], _SED_SHOWS)
-                if files is None:
-                    return False
-                written += files
-            elif program in ("cp", "install", "mv"):
-                if not _keeps_a_copy(stage):
-                    return False
-                written += stage[1:]
-            else:
-                written += _tees(stage)
-        if any(set("$`*?[{") & set(word) or word.startswith("~") for word in written):
-            return False
-    return True
 
 
 #: A script that ``cat`` writes whole from a quoted here-document, which the shell takes as it is,
@@ -2792,24 +2772,17 @@ class RecipeCursor:
 
     def _edited_unplaced(self, command: str) -> set[str]:
         """The names of the files that ``sed -i`` edits in a folder that cannot be told, which may
-        be scripts of the turn by those names: an edit leaves a text its own. Only where the command
-        says all that it writes, and writes none of the names by other means."""
-        if not _reads_all_writes(command):
+        be scripts of the turn by those names: an edit leaves a text its own. Only on a line that
+        can write by nothing else (:func:`_writes_by_sed_alone`)."""
+        if not _writes_by_sed_alone(command):
             return set()
-        edited: set[str] = set()
-        other: set[str] = set()
-        for step in steps(command):
-            other |= set(step.writes)
-            for stage in [step.words, *map(list, step.into)]:
-                if _program(stage[0]) != "sed":
-                    other |= {_destination(stage), *_tees(stage)}
-                elif _edits_in_place(stage):
-                    edited |= {
-                        _basename_any(path)
-                        for path in _sed_files(stage[1:], _SED_SHOWS) or []
-                        if self._at(_starts_for(command, path), path).startswith("?/")
-                    }
-        return edited - {_basename_any(path) for path in other if path}
+        return {
+            _basename_any(path)
+            for step in steps(command)
+            if _program(step.words[0]) == "sed" and _edits_in_place(step.words)
+            for path in _sed_files(step.words[1:], _SED_SHOWS) or []
+            if self._at(_starts_for(command, path), path).startswith("?/")
+        }
 
     def _filled_by(self, command: str) -> list[tuple[str | None, str, str]]:
         """What ``cp``, ``mv`` and ``install`` of a command put into folders: the folder (None where
@@ -2820,16 +2793,6 @@ class RecipeCursor:
             at = self._at(_starts_for(command, target), target)
             folder = None if at.startswith("?/") else os.path.realpath(at)
             one = len(sources) == 1 and not target.endswith(("/", "/."))
-            # A folder may have a dot in its name: only that of a script or a backup says a file.
-            if (
-                one
-                and folder is None
-                and (
-                    _is_runnable_target(target)
-                    or re.search(rf"(?:{_BACKUP_NAME}|\.(?:txt|log))$", target)
-                )
-            ):
-                continue  # the last word is a file, by its name
             if one and folder is not None and not os.path.isdir(folder):
                 continue  # the last word is a file
             for source in sources:

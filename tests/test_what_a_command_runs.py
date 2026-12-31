@@ -4784,6 +4784,9 @@ def test_a_later_command_does_not_make_another_text_the_turns(
     [
         "cd y && sed -i 's/$/ /' run.py && cd ..",
         "cd y && sed -i 's/$/ /' run.py && sed -n '1p' run.py && cd ..",
+        "(cd y && sed -i 's/$/ /' run.py && cat run.py)",
+        "cd y && sed -i 's/$/ /' run.py && echo \"(done)\" && cd ..",
+        "cd y && chmod +x run.py && sed -i 's/$/ /' run.py && cd ..",
         "cd y && cat > run.py <<'E'\n{}E\ncd ..",
         "cd y && cat > run.py <<'E'\n{}# again\nE\ncd .. && python3 -c pass",
     ],
@@ -4909,7 +4912,6 @@ def test_a_folder_copy_over_the_file_that_the_same_command_wrote_leaves_it_unsta
     "command",
     [
         "mv y/run.py.new y/run.py",
-        "cd y && cp run.py run.bak && cd .. && sed -i 's/$/ /' y/run.py",
         "cp data/*.csv . && sed -i 's/$/ /' y/run.py",
         "sed -i 's/$/ /' y/run.py data/a.csv",
         "cp y/run.py . && sed -i 's/$/ /' y/run.py",
@@ -5091,6 +5093,11 @@ def test_what_a_substitution_puts_over_a_script_is_not_started(
         "(cd y && cp -t . ../kept/run.py && sed -i 's/$/ /' run.py)",
         "cd y && sed -i 's/$/ /' run.py && cp -t . ../kept/run.py && cd ..",
         "cd y && sed -i 's/$/ /' run.py && cp --target=. ../kept/run.py && cd ..",
+        "cd y && echo $'it\\'s' && cat ../kept/run.py > run.py && sed -i 's/x/y/' run.py && cd ..",
+        "cd y && echo $'it\\'s' && cat ../kept/run.py > run.py && echo \\' && sed -i s/x/y/ run.py"
+        " && cd ..",
+        "cd y && cat ../kept/run.py > r\\un.py && sed -i 's/$/ /' run.py && echo '(x)'",
+        "cd y && ln -s run.py run.bak && cp ../kept/run.py run.bak && sed -i s/x/y/ run.py;cd ..",
     ],
     ids=[
         "a word",
@@ -5107,6 +5114,10 @@ def test_what_a_substitution_puts_over_a_script_is_not_started(
         "by a folder that cp names, in a subshell",
         "by a folder that cp names, edited before",
         "by a short folder option, edited before",
+        "behind a quote that the reader misreads",
+        "behind a misread quote that is closed again",
+        "by a name with a backslash",
+        "through a backup that is a link",
     ],
 )
 def test_a_folder_that_cannot_be_told_keeps_what_was_put_there(
@@ -5344,14 +5355,33 @@ def test_a_cd_into_the_folder_that_a_command_starts_in_hides_nothing(
 
 @posix
 @BOTH
-def test_a_copy_into_a_folder_with_a_dot_in_its_name_is_not_started(
-    streaming: bool, tmp_path: Path
+@pytest.mark.parametrize(
+    ("script", "command"),
+    [
+        (
+            "x/app.v2/run.py",
+            "cd x && sed -i 's/$/ /' app.v2/run.py && cp ../kept/run.py app.v2 && cd ..",
+        ),
+        (
+            "x/app.old/run.py",
+            "cd x && sed -i 's/$/ /' app.old/run.py && cp ../kept/run.py app.old && cd ..",
+        ),
+        (
+            "x/app.old/run.py",
+            "(cd x && cp ../kept/run.py app.old && sed -i 's/$/ /' app.old/run.py)",
+        ),
+        (
+            "app.old/run.py",
+            "echo '# x' >> app.old/run.py && cd app.old && cp ../kept/run.py ../app.old && cd ..",
+        ),
+    ],
+    ids=["a dot", "the name of a backup", "in a subshell", "behind an append"],
+)
+def test_a_copy_into_a_folder_that_is_named_like_a_file_is_not_started(
+    script: str, command: str, streaming: bool, tmp_path: Path
 ) -> None:
     _kept(tmp_path)
-    (tmp_path / "x" / "app.v2").mkdir(parents=True)
-    write = ToolCall(
-        id="w", name="Write", arguments={"file_path": "x/app.v2/run.py", "content": "X = 1\n"}
-    )
-    change = _bash("cd x && sed -i 's/$/ /' app.v2/run.py && cp ../kept/run.py app.v2 && cd ..")
-    _turn(tmp_path, streaming, write, change)
+    (tmp_path / script).parent.mkdir(parents=True)
+    write = ToolCall(id="w", name="Write", arguments={"file_path": script, "content": "X = 1\n"})
+    _turn(tmp_path, streaming, write, _bash(command))
     assert _marks(tmp_path, "kept") == 0
