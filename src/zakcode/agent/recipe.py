@@ -1799,6 +1799,8 @@ def _origins(
         at = rf"(?:>>|\btee\b[^|;&\n]* -a)[^|;&\n]*{re.escape(path)}"
         return bool(re.search(at, command))
 
+    any_append = re.search(r">>|\btee\b[^|;&]* -a", command)
+
     def changes(words: list[str]) -> bool:
         return _program(words[0]) in _CHANGES_TEXT and not _only_prints(words)
 
@@ -1835,7 +1837,11 @@ def _origins(
             if program == "sed" and _edits_in_place(words):
                 # It changes what the file holds then: a whole text of the turn that the line has
                 # just written, say (:meth:`RecipeCursor._note_texts` asks if that write is sure).
-                found.add(True if found == {True} or not foreign(path) else None)
+                # Only the file that the line leaves may count by the words in front: that one
+                # :meth:`RecipeCursor._note_texts` checks. A file that a later command of the line
+                # copies is checked by nobody.
+                anew = upto == len(line) and found == {True}
+                found.add(True if anew or not foreign(path) else None)
                 continue
             given = [word for word in words[1:] if word and word[:1] != "-" and word != path]
             copies = program in texts | {"cp", "install", "mv"}
@@ -1845,7 +1851,8 @@ def _origins(
             if prints or (text and program in texts):
                 literal = not prints and not _FILLS_IN_TEXTS.search(command)
                 hidden = not literal and _FILLED.search(command) and _FILLED_LINE.search(text)
-                found.add(None if hidden or (foreign(path) and adds(path)) else True)
+                appends = adds(path) if upto == len(line) else any_append
+                found.add(None if hidden or (foreign(path) and appends) else True)
             elif sources - {False}:
                 found |= sources - {False}
             elif program in _FETCHES | texts and not changes(words):
@@ -1947,6 +1954,12 @@ def _starts_in(command: str) -> str | None:
     # What a program in a substitution writes the gate does not read: of the folder it can tell
     # nothing then.
     hidden = has_parentheses(command) or _inner_runs_more(command)
+    # A "(" in quotes or in a substitution that only reads is no subshell. Where another program
+    # runs, which may put another text where the line writes, be as careful as before.
+    stages = (stage for step in found for stage in [step.words, *map(list, step.into)])
+    seen = _LEAVES_FILES | {"cp", "install", "mv"}
+    others = any(_program(stage[0]) not in seen for stage in stages)
+    hidden = hidden or (others and "(" in without_texts(command))
     if not plain or len(given) != 1 or given[0].startswith("-") or hidden:
         return None
     return given[0] if set("$`~").isdisjoint(given[0]) else None
@@ -2271,7 +2284,9 @@ _FILLED_BY_ONE = re.compile(r'(\w+)=(?:"[^"]*?|[^\s;&|"]*?)(?:\$\(|`)')
 def _inner_redirects(command: str) -> bool:
     """Whether a substitution of a command may write a file by a redirect."""
     inner = in_substitutions(command)
-    filled = {f"${name}" for name in _FILLED_BY_ONE.findall(command)}  # ...which is no file
+    assigned = {f"${name}" for name in _FILLED_BY_ONE.findall(command)}
+    named = set(re.findall(r">[>|&]?[ \t]*[\"']?(\$\w+)", command))  # a file after all
+    filled = assigned - named  # what is assigned is read as a write of ``$name``, and is no file
     written = any(set(step.writes) - filled - {"/dev/null"} for step in inner)
     return written or bool(inner and _HIDDEN_WRITE.search(without_texts(command)))
 

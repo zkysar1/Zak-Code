@@ -30643,16 +30643,18 @@ of a command from its words, so a text that came in by a way it did not read pas
   where the file cannot be written, and that is checked before the command and after it.
 - A relative path written in a folder that cannot be told is not run by the harness, unless the file that the
   path means from the workspace holds a text that the command gives, written in this turn. The model's word
-  does not settle it. A parenthesis in quotes is no subshell and hides no folder. A substitution that runs
-  a program that does more than read, or redirects into a file, hides it, because what it writes is not read. Where a
-  substitution copies, it may do so from another folder, so a script that then holds a text nobody
-  gave is in doubt.
+  does not settle it. A substitution that runs a program that does more than read, or redirects into
+  a file, hides it, because what it writes is not read. A parenthesis in quotes, or in a substitution that only
+  reads, is no subshell and hides no folder, where every program of the line is one whose writes the gate reads.
+  Where a substitution copies, it may do so from another folder, so a script that then holds a text nobody gave
+  is in doubt.
 - An empty word names no file.
 
 What it costs. A script that a formatter, a generator, a loop or another program of the turn rewrote may be
 asked about and not run. So may one that a copy of files or of a folder reaches, until a command gives its
 whole text again or a file tool writes it; one that another text stood in and that is written and changed in
-one line of another shape than the one above; and one written only in a folder that cannot be told. The gate
+one line of another shape than the one above; and one written only in a folder that cannot be told, which after
+a `cd` also means a line with such a substitution, or with a parenthesis beside another program. The gate
 reads commands: what a program does by itself it learns from the files alone.
 
 ## ADR-0471: the spend gate counts the calls answered before its first push

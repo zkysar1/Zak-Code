@@ -33,6 +33,7 @@ from zakcode.agent.recipe import (
     _sed_files,
     _shell_write_targets,
     _shown_to_fail,
+    _starts_in,
     _suite_run_is_green,
     _suite_run_is_scoped,
     _uncaught,
@@ -5069,6 +5070,55 @@ def test_what_a_substitution_puts_over_a_script_is_not_started(
     change = _bash(command).model_copy(update={"id": "c"})
     assert _turn(tmp_path, streaming, y, change)[0] == "recipe_stalled"
     assert _marks(tmp_path, "kept") == 0
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd y && sed -i 's/$/ /' run.py && python3 ../put.py '(v2)'",
+        "cd y && echo 'print(1)' > run.py && python3 ../put.py",
+    ],
+    ids=["a word", "a text"],
+)
+def test_a_parenthesis_beside_another_program_hides_the_folder(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    (y,) = _namesakes(tmp_path, y="")
+    _kept(tmp_path)
+    put = "import shutil\nshutil.copy('../kept/run.py', 'run.py')\n"
+    (tmp_path / "put.py").write_text(put, encoding="utf-8")
+    change = _bash(command).model_copy(update={"id": "c"})
+    assert _turn(tmp_path, streaming, y, change)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "kept") == 0
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo '# x' | tee helper.py -a && cp helper.py y/run.py",
+        "set -C; echo 'print(1)' > helper.py; sed -i 's/$/ /' helper.py; cp helper.py y/run.py",
+        "false && echo x > helper.py; sed -i 's/$/ /' helper.py; cp helper.py y/run.py",
+        "echo '# x' >> \\\nhelper.py && cp helper.py y/run.py",
+    ],
+    ids=["appended by tee", "not overwritten", "skipped", "appended over two lines"],
+)
+def test_a_helper_with_another_text_is_not_believed_for_its_copy(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    (y,) = _namesakes(tmp_path, y="")
+    _kept(tmp_path)
+    calls = y, _bash("cp kept/run.py helper.py"), _bash(command).model_copy(update={"id": "c"})
+    assert _turn(tmp_path, streaming, *calls)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "kept") == 0
+
+
+def test_a_redirect_to_a_name_that_a_substitution_filled_hides_the_folder() -> None:
+    assert _starts_in("cd y && f=$(echo a) && v=$(cat b > $f)") is None
+    assert _starts_in("cd y && v=$(cat b 2>/dev/null)") == "y"
 
 
 @posix
