@@ -31991,8 +31991,9 @@ A turn that fails does not end the wait, because a later turn of its chat may st
 spend gate has reached its cap that later turn can't come. The gate refuses every model call, so the line's turn ends
 `provider_error` within a second, or `veto_stall` after a Stop hook sent it back a few times, and so would each turn
 behind it. The run then sat out its window with nothing in flight. In the logs of a served deployment, eight days
-held 17 such endings: in one the line was taken after 1.9 s, its turn was refused 0.7 s later, and the process went on
-for the rest of its 600 s window. Whoever waits for the process to end waited that long too.
+held 17 endings whose turn was refused for the cap. In one of them the line was taken after 1.9 s, its turn was over
+0.7 s later, and the next process started ten minutes after the stop, behind the whole 600 s window. Whoever waits for
+the process to end waited that long too.
 
 Decision. Once the turn that took the line has ended without completing it, nothing is in flight and the gate reads
 `tripped`, the wait is over. The log says `run ending: not completed` with how the turn ended, never `completed`. The
