@@ -933,3 +933,95 @@ def test_streaming_timeout_notice_names_the_bound_that_fired(fast_sleep: list[fl
     assert [n.split(";")[0] for n in notices] == [
         "request timed out (ZAKCODE_STREAM_STALL_TIMEOUT)"
     ], notices
+
+
+# ── no call starts once the turn's calls are over (ADR-0499) ─────────────────
+
+
+def _outage_provider(streaming: bool) -> FlakyStreamProvider:
+    from zakcode.providers.base import ProviderUnavailable
+
+    lost = ProviderUnavailable("connection lost", retry_after=0.05)
+    if streaming:
+        return FlakyStreamProvider([], fail_midstream=lost)
+    return FlakyStreamProvider([lost])
+
+
+async def _turn_stopped_when_asked(loop: AgentLoop, streaming: bool, over: list[bool]) -> str:
+    """Run one turn whose calls are over once ``over`` says so; the answer cancels it, as a
+    server's does. Returns how it ended."""
+    stop = asyncio.Event()
+
+    def calls_over() -> bool:
+        if over[0]:
+            stop.set()
+        return over[0]
+
+    async def turn() -> str:
+        if streaming:
+            return str((await _collect(loop, "hi"))[-1].stop_reason)
+        return (await loop.arun_turn("hi")).stop_reason
+
+    loop.start_no_call_once(calls_over)
+    running = asyncio.create_task(turn())
+    stopped = asyncio.create_task(stop.wait())
+    await asyncio.wait({running, stopped}, return_when=asyncio.FIRST_COMPLETED)
+    if running.done():
+        stopped.cancel()
+        return running.result()
+    running.cancel()
+    await asyncio.wait({running})
+    assert running.cancelled()
+    return loop.session.turn_ends[-1].stop_reason
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streamed"])
+@pytest.mark.parametrize("stopped", [False, True], ids=["live", "stopped"])
+def test_a_stop_ends_the_retry_and_a_live_run_keeps_it(streaming: bool, stopped: bool) -> None:
+    """The world is held in both cases: that a run is ending is no reason to give a call up."""
+    provider = _outage_provider(streaming)
+    loop = _make_loop(provider)
+    loop.hold_world_input_while(lambda: True)
+    over = [False]
+    calls = provider.astream if streaming else provider.acomplete
+
+    def called(*args: Any, **kwargs: Any) -> Any:
+        over[0] = stopped  # the stop lands while the call is in flight
+        return calls(*args, **kwargs)
+
+    setattr(provider, "astream" if streaming else "acomplete", called)
+    ended = asyncio.run(_turn_stopped_when_asked(loop, streaming, over))
+    made = provider.stream_calls if streaming else provider.calls
+    assert (ended, made) == (("interrupted", 1) if stopped else ("completed", 2))
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streamed"])
+def test_a_stop_during_the_backoff_starts_no_call(
+    streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = _outage_provider(streaming)
+    loop = _make_loop(provider)
+    over = [False]
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay: float) -> None:
+        over[0] = True
+        await real_sleep(delay)
+
+    monkeypatch.setattr(loop_module.asyncio, "sleep", sleep)
+    ended = asyncio.run(_turn_stopped_when_asked(loop, streaming, over))
+    assert ended == "interrupted"
+    assert (provider.stream_calls if streaming else provider.calls) == 1
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["buffered", "streamed"])
+def test_a_stop_that_never_cancels_leaves_no_turn_hanging(
+    streaming: bool, fast_sleep: list[float]
+) -> None:
+    provider = _outage_provider(streaming)
+    loop = _make_loop(provider)
+    loop.start_no_call_once(lambda: True)
+    events = asyncio.run(_collect(loop, "hi")) if streaming else [asyncio.run(loop.arun_turn("hi"))]
+    assert events[-1].stop_reason == "provider_error"
+    assert "stopped" in events[-1].error
+    assert provider.calls == provider.stream_calls == 0

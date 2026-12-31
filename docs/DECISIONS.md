@@ -31942,3 +31942,37 @@ length is lost again.
 
 The proof. `tests/test_price_step.py`. One case holds litellm's own figure without the step, so that it turns red when
 litellm reads it. 17 faults were planted one at a time, and each turned a test red.
+
+## ADR-0499: no model call starts after a hard stop
+
+2026-12-31. Status: accepted. Goes on from ADR-0322 (a stop of the process interrupts the turn in flight) and stays
+apart from ADR-0463 (a run that is ending takes nothing more from the world).
+
+Context. A stop of the process can cut the model call in flight. To the loop that is an outage, so it waited out the
+backoff and called again: on a served run a call went out 2.8 s after the stop. The interrupt that would have ended the
+turn was not written yet. It is written by the lifespan shutdown, and the web server begins that only once its open
+connections have closed. A `POST /chat` turn gets no interrupt from the shutdown at all.
+
+Decision.
+
+1. The server gives each turn's loop a second question, `start_no_call_once`: are this turn's calls over? The loop asks
+   it before every attempt of a call, buffered and streamed, so after a backoff too.
+2. They are over once the turn's own Stop is set, once the process is being stopped with no ending window open, and
+   once an ending's window has closed. `zakcode webapp` tells the app that the process was told to exit
+   (`create_app(exiting=...)`), which is true from the signal on. Without it the app knows from the shutdown.
+3. The answer sets the turn's Stop, so the turn ends `interrupted`, as every stopped turn does. A caller that never
+   cancels gets a failed call after 5 s.
+4. Told to exit, the say consumer starts no turn. A message that waits stays for the next run. A shutdown that finds
+   the turn cut already keeps the 45 s ceiling of ADR-0322.
+
+What keeps its retries. A turn in an open ending window, also when the process is told to exit meanwhile: it is the one
+that saves. The turn that a `/run/stop` with no ending configured lets finish. The digest, which begins after the run's
+end.
+
+Rejected: the question of ADR-0463. It is true during the whole ending, and one outage would cost the last turn.
+
+Left open. The side calls of the judges do not ask. After `zakcode interrupt` a retry can still start in the 0.3 s
+until the file is read. A notice "retrying in" can appear just before the turn is cut.
+
+The proof. `tests/test_a_hard_stop_starts_no_call.py`, with the real loop and the server's own signals, and
+`tests/test_loop_retry.py`. 14 faults were planted one at a time, and each turned a test red.
