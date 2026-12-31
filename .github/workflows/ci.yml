@@ -237,8 +237,10 @@ jobs:
   # never packaged never reaches a running sidecar (the merged!=deployed gap that
   # forced a manual refresh for PR #156; g-364-42). `needs: verify` gates on the
   # full test matrix; the push+main `if` keeps it off PRs. OIDC-keyless via the
-  # shared zds CI role, which carries a scoped s3:PutObject inline policy
-  # (zds-ci-zak-code-s3-publish) for exactly the two prefixes written below.
+  # Zak-Code publish role (ayoai-zds-ci-zak-code-publish-oidc), trusted only by this
+  # repository's main and dev refs, with s3:PutObject on the artifact paths only
+  # (inline policy zds-ci-zak-code-s3-publish). The failure-alert job keeps its own
+  # send-mail-only role.
   publish-sidecar:
     name: Publish sidecar artifact to S3
     needs: verify
@@ -255,7 +257,7 @@ jobs:
       - name: Configure AWS credentials (OIDC, keyless)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::891377285145:role/ayoai-zds-ci-alert-oidc
+          role-to-assume: arn:aws:iam::891377285145:role/ayoai-zds-ci-zak-code-publish-oidc
           aws-region: us-east-2
 
       - name: Build sidecar tarball (git archive — source runtime; the box builds the uv venv)
@@ -315,8 +317,8 @@ jobs:
   # sha-keyed copy, never latest/: a build pin (a consumer that deploys one named commit) is a read of
   # zak-code-deployments/<sha>/, and a test run is armed on the dev build it tests, so a dev
   # commit needs an immutable copy of its own. The dev/ object moves to dev's tip only (the tip read
-  # in the publish step), as latest/ moves to main's tip only. OIDC-keyless via the same shared role,
-  # whose trust policy must name the dev ref: a run that cannot assume the role fails at its
+  # in the publish step), as latest/ moves to main's tip only. OIDC-keyless via the same publish role,
+  # whose trust policy names the dev ref: a run that cannot assume the role fails at its
   # credentials step and writes nothing.
   publish-dev-sidecar:
     name: Publish dev sidecar artifact to S3
@@ -334,7 +336,7 @@ jobs:
       - name: Configure AWS credentials (OIDC, keyless)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::891377285145:role/ayoai-zds-ci-alert-oidc
+          role-to-assume: arn:aws:iam::891377285145:role/ayoai-zds-ci-zak-code-publish-oidc
           aws-region: us-east-2
 
       - name: Build dev sidecar tarball (git archive — source runtime; the box builds the uv venv)

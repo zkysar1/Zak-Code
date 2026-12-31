@@ -390,6 +390,16 @@ PROTECTED_PATH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"(?:^|[\\/\s\"'=>])\.say(?=$|[\\/\s\"'])", re.IGNORECASE),
         "the say inbox (.say)",
     ),
+    (
+        # The two sibling inboxes a running turn reads at its boundaries (ADR-0486): a viewer's
+        # suggestion and the queue of urgent events. The turn takes what it finds there for
+        # something that came from outside, so the agent's own file tools may not write it. Reads
+        # are bound too, as for ``.say``: both files are consumed, not read.
+        re.compile(
+            r"(?:^|[\\/\s\"'=>])\.(?:nudge|observation-urgent)(?=$|[\\/\s\"'])", re.IGNORECASE
+        ),
+        "an inbox for what comes from outside (.nudge, .observation-urgent)",
+    ),
     # ``.claude/`` is deliberately NOT a built-in protected class (ADR-0029). The agent's
     # config — skills, rules, CLAUDE.md, the settings files themselves — is agent-editable by
     # default; a framework that wants any of it protected declares ``deny Edit|Write(glob)``

@@ -33,6 +33,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from zakcode._launch_env import child_environ
 from zakcode._subprocess import create_group_subprocess_exec, terminate_process_tree
 from zakcode.tool_names import PRE_0190_TOOL_NAMES
 from zakcode.wakeup import clamp_delay
@@ -55,7 +56,7 @@ def _hook_env(drop: list[str], cwd: str) -> dict[str, str]:
     can neither hand a hook a provider key nor tell it the project lives somewhere else. A
     payload with no ``cwd`` names no workspace, so there is no block to read.
     """
-    env = dict(os.environ)
+    env = child_environ()
     if cwd:
         env.update(settings_env(cwd))
     for name in drop:

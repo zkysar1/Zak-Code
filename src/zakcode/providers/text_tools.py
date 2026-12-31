@@ -932,6 +932,10 @@ class TextToolCallingProvider(Provider):
         """
         return self.inner.capabilities()
 
+    def prompt_cost(self, tokens: int, *, cached: int = 0) -> float | None:
+        """The wrapped provider's price: it is the one that sends the prompt."""
+        return self.inner.prompt_cost(tokens, cached=cached)
+
     def model_id(self) -> str:
         """Forward the wrapped provider's model string (per-model cost attribution)."""
         return self.inner.model_id()

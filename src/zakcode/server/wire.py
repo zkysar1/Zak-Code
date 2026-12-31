@@ -166,6 +166,12 @@ class ObserveRequest(BaseModel):
     The mark is the vessel's, because only it knows what its slices mean. An urgent event needs
     none: it joins a queue of its own that no later frame replaces.
 
+    ``mayWait`` is the vessel's word that this frame can be read some minutes late: by then nothing
+    in it is lost, and nothing in it waits for an answer, because the mind is told of such things
+    in another way (an urgent event, a log it can read). It lets a running turn take whole pictures
+    less often (ADR-0489). The default is no: from a vessel that says nothing about it, the picture
+    may be the only news there is.
+
     ``observation`` is an opaque map of perception slices — the vessel's allow-rule is every
     ``privateSelf`` key whose name ends in ``Perception``, so the shape here is deliberately
     NOT enumerated: pinning today's slice names would silently reject tomorrow's. It is
@@ -185,6 +191,7 @@ class ObserveRequest(BaseModel):
     kind: str = ""
     changedSlices: list[str] = Field(default_factory=list)
     keepUntilRead: list[str] = Field(default_factory=list)
+    mayWait: bool = False
 
 
 class WatchMarkerRequest(BaseModel):
@@ -248,7 +255,10 @@ class CompleteRequest(BaseModel):
 
     Supply EITHER ``prompt`` (a single user turn) OR ``messages`` (a full exchange), not both
     and not neither. ``schema`` (a JSON Schema) requests schema-valid JSON; ``system`` is an
-    optional system prompt; ``model`` overrides the served model for this call.
+    optional system prompt; ``model`` overrides the served model for this call. ``session_id``
+    names the session the call is counted for, as a side call of it (ADR-0481).
+    ``reasoning_effort`` is the depth of this one completion, in the levels of the setting of that
+    name, and goes before every configured one (ADR-0483).
     """
 
     model_config = ConfigDict(populate_by_name=True)
@@ -260,6 +270,8 @@ class CompleteRequest(BaseModel):
     # via the alias while storing it as ``schema_``.
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
     model: str | None = None
+    session_id: str | None = None
+    reasoning_effort: str | None = None
 
     def to_messages(self) -> list[Message]:
         """Map the request to canonical :class:`~zakcode.messages.Message` objects.

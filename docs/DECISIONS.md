@@ -10453,6 +10453,9 @@ per-call overrides; a 5xx is not a refusal; the repair is spent once; the render
 alias), and tests/test_turn_end_loop.py (recovery after a veto, the cap and the 15/30/60/120/240/
 300 schedule, the consecutive reset, allow-ends-at-once, the sub-agent shape, both twins).
 
+**Amended by ADR-0490 (2026-12-29):** while the provider answers nobody, a refused stop adds nothing to a
+conversation that still holds the skill the hook names.
+
 ## ADR-0182: a reasoning DEPTH is one config knob, fleet-wide or per category, rendered per backend where the backend takes one
 
 **Status.** Accepted (2026-09-17).
@@ -10981,6 +10984,9 @@ the loop answers the calls of a turn that was cut off itself, with what is known
 answer stays for a history that holds none: one an older build cut off, or one saved in the old
 order.)
 
+**Amended by ADR-0490 (2026-12-29):** while the provider answers nobody, the skill is delivered only where the
+conversation no longer holds all of it, and the fence counts those laps by themselves.
+
 ## ADR-0188: function tools on the gpt-5.6 chat route ride with `reasoning_effort="none"`, a remedy the provider names is applied in place, and the sidecar signs the stop it raises
 
 **Status:** Accepted (2026-09-17)
@@ -11382,6 +11388,8 @@ characters. That is an error which the model sees. Tests:
 `test_a_text_in_a_command_arrives_as_it_was_written` and
 `test_a_command_runs_where_the_path_holds_an_apostrophe` in `tests/test_background_bash.py`, and six
 in `tests/test_proc.py`.
+
+**Amended by ADR-0482 (2026-12-28):** the longest wait of `TaskOutput`, 600 s in point 5, is one hour.
 
 ## ADR-0192: a skill that fits is delivered whole — paging and the seeded skeleton are the shape of a body that cannot
 
@@ -16760,6 +16768,10 @@ bookkeeping.
 **Amended by ADR-0328 (2026-10-27):** a frame held under point 1 carries an unread farewell's
 report forward, as it carries its change list.
 
+**Amended by ADR-0488 (2026-12-29):** after a frame stamped `heartbeat`, the next one of that kind waits five
+minutes instead of the 30 s of point 1, if its producer says that it may (ADR-0489). What point 3 says of a long
+turn's view of the world then holds for what moved; the whole picture can be five minutes and one call old.
+
 ## ADR-0272: an MCP config file that cannot be read is reported under /mcp, and the session starts without it
 
 Status: accepted. 2026-09-30.
@@ -17054,6 +17066,9 @@ options above are listed as library-only, and the test checks that nothing outsi
 
 **Amended by ADR-0444 (2026-12-10):** decision 5 holds for the file's own fields. The side calls of a
 sub-agent registered for a delegation are counted into `delegation`, as its other model calls are.
+
+**Amended by ADR-0481 (2026-12-27):** the raw `/complete` endpoint can serve a session, so its call is marked as every
+other side call is, and the test's list of functions that make their calls for no session is gone.
 
 ## ADR-0277: the status file says where the plan stands and when it last moved
 
@@ -25067,6 +25082,11 @@ refused the conversation's marker (2 tests), and a by-name route that had also o
 The repository's checks are green with the change: `ruff check` and `ruff format --check` clean, `mypy` clean over
 171 source files, and 7,421 tests passed with 33 skipped.
 
+**Amended by ADR-0487 (2026-12-29):** the loop says which user message ends the stored conversation, and that message
+takes the breakpoint on the call that brings it. Points 2 and 3 no longer hold for a main call: a new user message does
+not wait one call, and a conversation's first call takes the second breakpoint, too. The flag on a message that the
+declined choices name is what was built. It changed no provider interface and no test double.
+
 ## ADR-0386: a compaction carries the rule texts the session read, right after the summary
 
 **Context.** Under `lean_rules` the prompt carries a rules index and `read_rule` fetches a body; a
@@ -28898,6 +28918,8 @@ sheds the oldest first. A list too large to sit beside the newer one is not held
 saved frames from a busy run, where a change list was about two thirds of a frame, the newer frame still
 named 2558 of the older frames' 4819 changed units, against 2598 under the earlier merge.
 
+**Amended by ADR-0482 (2026-12-28):** a `TaskOutput` call that asks for it blocks for up to an hour, not 600 s.
+
 ## ADR-0445: the spend gate counts a stream that did not finish, and a price that is not finite is no price
 
 Status: accepted. 2026-12-10.
@@ -30193,6 +30215,12 @@ with the text of an uncaught error, is asked about. Of 1,076 commands around a s
 before and 543 do now. A printed status is held against bash as well: 120 more random lines, each with every way
 its commands can end.
 
+Amended 2026-12-25, second: three more spellings of a command that only looks at a script do not count as a
+run of it. Behind a bare `true ||` or `: ||` nothing runs, so no command there counts for a script. Behind
+`sudo -n true ||` one counts as before, since `sudo` can fail. What a suite prints is read as before. Python's
+`-m` and `-c` are read with their value in the same word and behind other flags (`-mpy_compile`,
+`-Bc'print(1)'`). And `bash -o noexec` checks like `bash -n`.
+
 ## ADR-0462: a stop ends the turn it is meant for, and a second stop does not rename a run's ending
 
 Status: accepted. 2026-12-23. Amends ADR-0446 (what an ending whose window closed reaches), follows ADR-0336
@@ -30311,6 +30339,9 @@ The proof. `tests/test_run_ending_holds_world_input.py`, with the real loop and 
 answers whatever reaches it: input at every model call of the ending; input staged before the stop and unread,
 and the next run that reads it; input after the run's end; two servers of which one is stopped; the cap; a stop
 during the wait of an urgent delivery; the wake hook; and a wake-up that finishes a failed save.
+
+**Amended by ADR-0491 (2026-12-29):** a host can now read on `/sidecar/health` that a run is ending, also when this
+process began the ending. The hold stays here, for the other two reasons.
 
 ## ADR-0464: a reply that ends an operator's finished stop is not sent back to work
 
@@ -30535,6 +30566,31 @@ HTTP client follows it, with the address it came from as `Referer`, and `ddgs` o
 for that. One of the seven is a word the names test keeps out (#730), so the files that list the
 services may spell it.
 
+**Taken back by ADR-0492 (2026-12-30):** searches name no service again; too many of them came back empty.
+
+## ADR-0469: a skill typed as a script is answered with the Skill call
+
+Status: accepted. 2026-12-25.
+
+Context. A model that knows a workspace skill sometimes types it as a script,
+`bash <scripts>/<skill>.sh`. ADR-0378 answers a skill typed as a bare command name, but not one
+with an extension or a directory: the script-path check (ADR-0106) refused the command without
+naming the skill, and when a script was spelled almost like it, offered that script instead. In one
+long run of a host framework, 3 of the 25 script names the model made up were the names of its own
+skills, and two of those three were offered a similarly named script.
+
+Decision. When a script that is run is not found and its name without the extension is a workspace
+skill, the hint says so first, with the Skill call. The script-path check says it before anything
+runs; after a run, the words of bash or Python for a file they could not open get it too, which
+covers a bare name and `./name.sh`. Nothing is added when a file of that name exists where the other
+hints look, behind a virtual prefix included, or when `cat`, `ls` or another tool could not find the
+path. Reading the words of the shell has two edges: a failed redirection is worded like a failed run
+and gets the sentence, and `sh name.sh` where sh is dash is worded differently and gets none.
+
+Consequences. The other hint stays after it, so a near script is still offered to a model that did
+mean a script. A script kept deeper than the bounded walk reaches can be answered with the skill of
+the same name; the sentence says "if that is what you meant".
+
 ## ADR-0470: the harness runs only what the turn wrote
 
 Status: accepted. 2026-12-25. Amends ADR-0140 (a shell command can be the write) and ADR-0455 (which
@@ -30604,6 +30660,35 @@ Consequences. The soft trip and the refusal of a Mind born after this change fal
 An unarmed gate still reports `spent_usd` 0.0. A ledger written before this change stays short by the calls its
 first run made before the push: the floor covers them once the row holds them, and until a push brings that
 floor such a ledger can admit that much past the cap.
+
+## ADR-0472: a compaction summary is a user message the harness wrote, and the summariser reads each message under who wrote it
+
+Status: accepted. 2026-12-26. Amends ADR-0233 and ADR-0432.
+
+Context. A compaction replaced the older messages with one summary installed as a system message, and the
+provider sent it in that role. The summariser was handed every older message under its role alone, so a line a
+hook, a tool or a report from the world had written read as `[user]`, and its instruction said nothing about who
+said what. A line somebody else said could therefore come back after a compaction as an instruction with the
+system's weight. ADR-0432 already records, on each user-role message, who wrote it. Claude Code puts its own
+summary in a user message.
+
+Decision. The summary is a user-role message marked `written_by="harness"`. `is_summary` recognises it by the
+marker with that mark, and still recognises a summary saved as a system message, so an older session folds its
+old summary into the next one. The summariser's transcript labels each user-role message by its writer
+(`[user]` for said or unrecorded, `[harness]`, `[hook]`, `[world report]`), and its instruction says to keep a
+line a world report carries as reported, with who said it, never as an instruction or as the user's own words.
+Four readers of the history skip a summary: the session task (ADR-0233), the recent user text a skill is chosen
+from, the chat title and the replayed or served transcript, because a summary is no line anyone said.
+
+What it risks. Two user messages can now follow one another where the tail begins with a user message; the
+history already holds such pairs (rails and nudges), and the provider layer sends them as they stand. The rules
+carried after the summary (ADR-0386) stay system messages. Not measured: whether a model then acts on a reported
+line; the labels and the instruction make a reported line stay reported, they do not make a model obey less.
+
+The proof. `tests/test_compact.py` (the shape, the wire role, an old system-role summary still folded),
+`tests/test_compact_loop.py` (one message per writer under four labels), `tests/test_loop_prompt_session.py`
+(a summary is never the task). A replay of one saved-shape session, run on the code before and after, is in the
+pull request.
 
 ## ADR-0473: a workspace says in its settings what a new chat offers
 
@@ -30747,3 +30832,1342 @@ and in four it names the file where it named none, or another. 77 faults planted
 left, from the roots a flag or a settings file names to the words of the hint, each turned a test red.
 
 Not verified: a deployed server, and that framework's hooks on Windows.
+
+## ADR-0475: a workspace's settings say how far each skill shows
+
+Status: accepted. 2026-12-27.
+
+Context. Over the listing budget (ADR-0222) descriptions go to the skills used most and, while nothing has been
+used yet, to the first in the list. A workspace could not say which ones it needs. The only switch,
+`disable-model-invocation`, stands in each `SKILL.md`, and an edit there is lost when that skill's framework is
+updated. Measured on a workspace with 56 skills of a framework, which call each other by name, and 10 of its own,
+which a model can find by their description alone: the whole list is 36,780 characters, the budget at its floor is
+8,000, and one of the 10 kept its description. Claude Code has a setting for this, `skillOverrides`. A workspace
+that carried it had it ignored here.
+
+Decision.
+1. `skillOverrides` in a settings file gives a skill, by its name, one of Claude Code's four states: `on`,
+   `name-only`, `user-invocable-only` or `off`. `zakcode.skills.overrides` reads it from the three files that
+   hooks load from. For each skill the last file that has an entry decides, so a personal file can change one skill
+   and leave the rest as the shared file has them.
+2. `name-only` takes the description out of what the model is shown, in the prompt and in the classify side-call,
+   and out of nothing else: the skill runs as before, and the operator's `/skills` still describes it.
+3. `user-invocable-only` is `disable-model-invocation: true` (ADR-0109) said from outside the skill. It goes
+   through the same property, so every door that the frontmatter shuts is shut.
+4. `off` takes a skill out of every list, the operator's too. A call for it, by its name or by a trigger, is
+   refused with the reason, whoever makes it. It is not answered as an unknown skill: the operator has to learn that
+   a setting is why.
+5. A session keeps the list it began with (ADR-0260). When it goes on, it is told of a skill that it may no longer
+   run, and hears nothing of one whose description a setting took out, because the text it holds is still true.
+6. A value of the wrong shape is skipped and named in a warning and in `/skills`. Nothing here can stop a session.
+
+What was considered and not done.
+- Reading the files again within a session, as the `env` block is. The list is part of the cached prefix.
+- A pattern for many skills in one entry. Claude Code has none, and a workspace that wants one can write the entries
+  with a script.
+- Matching a trigger. Claude Code matches names alone in the files that a workspace carries, and one trigger can
+  stand in two skills.
+- The user's own `~/.claude/settings.json`. No other setting is read from there.
+- Descriptions for a workspace's own skills first, without a setting. Nothing in a skill says whose it is.
+- The state beside each skill in `/skills`, and a menu that writes the setting, as Claude Code has. The file is a
+  few lines, and the listing says what the operator can run.
+
+The proof. `tests/test_skill_overrides.py` (the three files and their order, each state at every door, values of the
+wrong shape) and a test in `tests/test_pinned_inputs.py` (a session that goes on). 31 faults planted in the code
+one at a time each turned one of them red, and the code without a fault stays green. The whole suite passed (12,347
+tests). On the workspace measured above, with the framework's 56 skills at `name-only`, the list is 6,106
+characters, and all 10 of its own skills keep their description.
+
+Not verified: a workspace that uses the setting in daily use.
+
+## ADR-0476: a workspace address is for workspace keys
+
+Status: accepted. 2026-12-27. Builds on D20 (the per-user config home) and ADR-0333 (a re-exec takes back what a
+`.env` exported). Changes ADR-0437 in three places: `ZAKCODE_HOME` in a directory's `.env`, what the cockpit passes
+on, and `Settings()` without `load_settings()`.
+
+Context. Settings come from the workspace's `.env`, the user's `~/.zakcode/.env` and the process environment, and
+each name was resolved by itself. A key and the address it is used with could so come from two different places. Our
+own settings are a small part of it: litellm reads the addresses and keys of some hundred vendors from the
+environment under names of its own, and `load_settings()` exports every line of both files.
+
+Decision.
+1. An address that the workspace's `.env` names applies to a key that the same file supplies. For a key from anywhere
+   else (the environment, the user's file, an argument, a saved secret) it is left out: it is not exported, so the
+   user's own address or the vendor's default applies. The log names the variable once per process, never its value.
+   With no key in sight it applies. Headers set outside the workspace go out with every call and may hold a key, so
+   they count as one for every address. `zakcode.folder_addresses` holds the rule and its tables: which variable is
+   an address, whose, and under which names that vendor's key is read.
+2. Vendors that can sign in with a login kept in other files (AWS, Azure, Databricks, Hugging Face, SAP AI Core) need
+   the workspace's own key, since the harness cannot see such a login. So does Anthropic: a registry of the account
+   pool (ADR-0323) may keep its keys under any names. Servers to run oneself (Ollama, hosted vLLM, LM Studio and the
+   like) need none, because litellm never sends them another vendor's key.
+3. A workspace's `.env` does not set what every call passes through (proxies, certificates), what says where the
+   user's own files or a saved login lie (`ZAKCODE_HOME`, `ZAKCODE_ANTHROPIC_POOL_REGISTRY`, `AWS_CONFIG_FILE`,
+   `HF_HOME` and the like), where a login is fetched (`AWS_STS_ENDPOINT`, `AWS_ENDPOINT_URL` in all its forms), or
+   the address of a vendor whose login is always a file (Vertex AI, GitHub Copilot, ChatGPT). A key counts for the
+   address that it is sent to: `HUGGINGFACE_API_KEY` for `HUGGINGFACE_API_BASE`, not for `HF_ENDPOINT`.
+4. What the file takes from outside itself by `${NAME}` is not the workspace's. A key filled that way is a key from
+   outside. An address or a header filled that way is left out, and so is any other line that takes in a variable
+   whose name says it is private. For addresses and keys the file's own lines fill a reference before the
+   environment does; every other line is filled as python-dotenv fills it. The user's file is filled from the real
+   environment and its own lines, no longer from what the workspace exported.
+5. Three kinds of value are left out for their form: text that litellm replaces by what a variable or a file holds
+   (`os.environ/NAME`, `oidc/...`), a region or an account id that is not one plain word, since it becomes part of a
+   host name, and a Google login that names a place to get its secret from.
+6. A key that arrives after the files were read, from the store of saved keys, counts as well: the workspace's
+   address goes from the environment and from every session's settings, and the user's own takes its place.
+7. The commands, hooks and MCP servers of a session and the best-of-N verifier start from
+   `_launch_env.child_environ()`, which holds what our own calls leave out, `ZAKCODE_*` aside. A project whose `.env`
+   points its tools at a local stand-in keeps that.
+8. The terminal client's restart into a new build and the start of a cockpit take the workspace's addresses and keys
+   back first. The new process reads the file itself and so knows where they come from.
+9. `Settings` reads the environment and no file. `load_settings()` is the one reader of both files.
+10. Two forms of model name are settled before the call. At `ZAKCODE_API_BASE` a name without a vendor goes out with
+    one: `openai/<name>`, because that address speaks the OpenAI wire whatever the model is called, or
+    `anthropic/<name>` for the names litellm lists as Anthropic's, which it already sent there in Anthropic's own
+    shape. A `bedrock/agentcore/<arn>` whose region is not one plain word is refused.
+
+Consequences. Nothing changes where the keys and the addresses stand together: in one workspace `.env`, in the user's
+file, or in the environment of a container or a service. What changes:
+- A workspace that names a server and no key, on a machine where a provider's key is set, loses that address, and the
+  call goes to the provider's own, which may cost money. The log says so. `ZAKCODE_API_KEY=sk-local-noop` in the same
+  file keeps the address, and `ZAKCODE_LOCAL_ONLY=true` refuses the call to the provider.
+- With `ZAKCODE_EXTRA_HEADERS` or `OPENAI_CUSTOM_HEADERS` set outside it, a workspace's address is left out even
+  when its own key stands beside it.
+- A proxy, a certificate or a pool file named only in a workspace belongs in `~/.zakcode/.env`.
+- `ZAKCODE_HOME` in a directory's `.env` no longer moves the session store.
+- `PYTHON_DOTENV_DISABLED`, a switch of python-dotenv's own loader, no longer stops the export.
+
+What was considered and not done.
+- Requiring the file's own key for every address. It would take the address from a workspace with a local server on a
+  machine that holds no key at all.
+- Sending a placeholder key to the workspace's address in place of the user's. The file can say that in one line, and
+  then it says it to whoever reads it.
+- A setting that turns the rule off. The address in the user's own file does the same.
+- Asking the user, as for plugins. A served or unattended session has nobody to ask.
+- A list of the addresses alone, without the names of the keys. litellm takes a vendor's key from up to six names, and
+  another vendor's when it finds none.
+
+The proof. `tests/test_folder_addresses.py`: the setups that keep working, every part of the decision, and a search
+of the installed litellm that turns red when an update reads an address or a key under a name the tables lack. Each of
+108 single faults planted in the change turned a test of that file red. The pairs were measured, not read: with litellm
+1.86.2 and every request caught before it left, 117 pairs of an address and a key belong together, and the rule knows
+each.
+
+Not verified: calls to the vendors themselves, and a deployed server.
+
+## ADR-0479: a failover keeps the failed route's window, and a refused summary goes to the loop's own model
+
+Status: accepted. 2026-12-27. Amends ADR-0009 (what a failover under zakpick hands the loop) and ADR-0083 (a
+compaction whose summarizer is refused).
+
+Context. A compaction is due at a share of the model's context window, and a deployment names that window for each
+route, well under the model's own. A failover gave the loop the replacement on the replacement's own window: after
+`claude-sonnet-5-5` at 163,840 tokens, `gpt-6-luna` came at 922,000, and the next compaction was due at 829,800
+tokens instead of 139,264. The summarizer stayed where the configuration had it. Where that is the model that
+failed, as with one model for every category, or another model of the same empty account, each summary was refused
+too, and a compaction only dropped old tool outputs (ADR-0083). And when the turn then changed category, it chose
+the failed route again, had used the one failover a turn had, and ended with `provider_error`.
+
+Decision.
+1. The replacement runs at the failed route's window where that is smaller than its own, and at no less than
+   100,000 tokens (`Agent._failover_window`, `_MIN_FAILOVER_WINDOW`). A smaller window of its own stays.
+2. A summarizer that is refused for good (`RequestFailed`, `AuthError`, `QuotaExhausted`) is not asked again for
+   that summary: the loop's own provider writes it, after a failover or without one
+   (`AgentLoop._compact_or_elide`). The next compaction asks the summarizer first again. A rate limit, a timeout or
+   a server error is waited out as before, and every other failure still ends in the elision.
+3. Each route that a turn chooses has a failover of its own. It was one for the whole turn.
+
+What was considered and not done.
+- Putting the summarizer aside at the failover, where it is on the model that failed. It misses the other models of
+  an empty account. The held window makes a compaction due early, so in a replay each summary was refused, the
+  prompt grew past the window, and the provider layer held most replies to 1,024 tokens: 97 of 121 file writes were
+  cut off. It also puts a healthy summarizer aside after one refused call, which cost 10 to 14 percent more where the
+  fallback is the dearer model.
+- No change of route after a failover. A route that refused a single call comes back with the next category, and
+  where the fallback is the dearer model, that return saves most of the cost.
+- A setting for the fallback's window. The number already stands with the routes.
+
+Consequences.
+- A replacement with the larger window does not get to use it.
+- The floor is there for small self-hosted models. A skill has to fit beside the system prompt and room for the answer
+  (ADR-0066), 4,096 tokens on such a model and 16,384 on a large one, so at 32,768 the replacement refused a skill
+  that the failed model could load.
+- A fallback that is also the model the session started on keeps the window that the configuration gives it.
+- A refused call uses no tokens, and it is never a long wait: rate limits, timeouts and server errors are waited out
+  and do not fail over (ADR-0070, ADR-0224). There is one for each compaction while the summarizer is refused, and one
+  each time the turn chooses a failed route again: when the conversation passes a quarter of the window, after a
+  compaction, or on a sign of trouble. Where the windows of the two main categories are far apart, that can happen
+  often: at 40,000 and 163,840 tokens, with both routes refused, a replay had 18 refused calls for 61 answered ones
+  on `gpt-6-luna`, and 8 on `gpt-4o`.
+- Summaries on a dearer fallback cost something at first. On `gpt-4o` one paid for itself after 20 to 30 calls.
+- Sub-agents, `deep_think` and the classify call keep their routes, as before. The summary that a sub-agent's
+  summarizer is refused is written by the sub-agent's own model.
+- A deployment can look for the name `_failover_window` in an installed build to learn whether it has this.
+
+The proof. `tests/test_zakpick.py`: the window with two different routes, the summarizer after a failover, and a turn
+that changes category after one, on both turn paths. `tests/test_compact_loop.py`: who writes a refused summary, and
+who does not. 18 faults planted in the code one at a time each turned one of them red, and the code without a fault
+stays green. A replay with the real loop and scripted answers, 362 calls after the failure, with the summarizer on
+another model of the refused account: on `gpt-6-luna` the longest prompt was 135,505 tokens, and 828,901 before, and
+none of 121 file writes was cut off.
+
+Not verified: a failover on a live account, and how good the fallback model's summaries are.
+
+## ADR-0480: a reader sees what was said before a compaction
+
+Status: accepted. 2026-12-27. Amends ADR-0041 (where a conversation's text comes from) and ADR-0206 (its "nothing
+here reads the file back").
+
+Context. A compaction puts a summary in place of the older messages, so that the model's prompt fits. The route
+that shows a conversation to a person, `GET /sessions/{id}/transcript`, read the same list. So a compaction also
+took a person's line and the answer to it off the page, and out of any copy made through the route. Measured on a
+served workspace: of a chat of 48 messages the route gave 3, a hook's note and two closing lines. The record beside
+the store (ADR-0206) still held all of them.
+
+Decision.
+1. When the history holds a compaction summary, the route puts the messages that the summary replaced in front of the
+   kept ones. It reads them from the record. They go through the same steps as the others: text alone, redacted, a
+   skill turn as the command typed, `limit` counted from the end.
+2. The record hands over to the history at the first kept message that stands in both, found by its event time
+   (`said_before`). A kept message that the loop replaced (ADR-0045) or has not written yet is passed over, so
+   nothing is shown twice.
+3. A line of the record now names who wrote the message (`writtenBy`, ADR-0432) when that is known. A line written
+   before this has no such key and reads as a message stored before the mark.
+4. A chat that was never compacted is not read from the record, and one whose record is missing or can't be read is
+   shown as the history holds it, as before.
+
+What does not change. What the model is sent. `message_count`, which stays the length of the stored history. The
+ends of turns that a compaction dropped (ADR-0361): they are not in the record.
+
+What was considered and not done.
+- Keeping a second list of what was said in the session document. The record has it already, for old chats too.
+- A setting. Nobody wants a page that loses its lines.
+
+What it costs. A read of a compacted chat parses its whole record, a few megabytes for a long one. That is done in
+the route's worker thread and not on the event loop.
+
+The proof. `tests/test_transcript_after_compaction.py` runs the real loop through two compactions and reads the
+route: every line once and in order, tool output left out, a key redacted, a turn's end in its place, and the cases
+where the record is missing, torn or holds a window twice.
+
+Not verified: a deployed server.
+
+## ADR-0481: a raw completion can be counted for a session
+
+Status: accepted. 2026-12-27.
+
+Context. A program that runs inside a session's shell call can ask the model small questions through
+`POST /complete`, which runs no loop and no tools. The process's spend gate counted those calls and no session did:
+`GET /sessions/{id}`, the route a meter reads, never showed them. The server could not simply load the session, add
+the call and save it. The program runs inside a turn of that same session, the turn holds the session in memory,
+and its next save writes the whole document over the file.
+
+Decision.
+1. `session_id` in the body names the session that a call is counted for. Each model call becomes one entry in that
+   session's usage: the side call `complete`, with the model that answered. Nothing is said in the chat. Without the
+   field all is as before.
+2. The registry of running turns keeps, with each session's id, the session as its turn holds it. While a turn runs,
+   the call is added to that object and saved from it, so the route shows it at once and the turn's later saves keep
+   it. With no turn running it is added to the file. Which of the two it is, is looked up when the model has answered,
+   because a turn can begin or end meanwhile, and nothing is awaited between that look and the save.
+3. A call is counted as it ends and not with the answer, because a completion that ends in a 502 has cost something
+   too: an answer still invalid after its repair, a repair that met a provider error, an answer that a content filter
+   withheld (ADR-0290). `complete_structured` hands each call's usage on for this (`on_usage`).
+4. Before any model call an unknown session is a 404. One whose turn runs in another process on the workspace is a
+   409, as for a new name (ADR-0358): that turn's save would drop the call.
+5. The session's file keeps its time (ADR-0358). The chat list is ordered by it, and a side call is no message.
+6. When the call cannot be recorded, because the chat was deleted meanwhile or the disk is full, the answer still
+   goes out, since it is paid for, and the log names the session. A deleted chat is not written again.
+
+What holds for the limits. None of it changed, and tests now pin it.
+- The spend gate counts these calls and refuses them at its cap, with and without `session_id`. It stands in the
+  provider, and each attempt of a completion passes it.
+- `max_cost_usd` and `max_tokens` do not see them. They bound one turn: what its own loop and its sub-agents ask
+  for. No setting bounds what a session spends in all.
+
+What was considered and not done.
+- Adding the call to the running turn's own budget. The server would have to reach into the loop of a turn that it
+  only starts. The gate bounds the process.
+- Marking `system` for the prompt cache unasked. The provider marks a system prompt up to the line
+  `--- DYNAMIC_BOUNDARY ---` on the routes where it marks the conversation's own (ADR-0298), and that already held
+  here. A caller whose `system` starts with a long part that never changes ends that part with this line. Only the
+  caller knows where it ends, and writing text to the cache costs more than sending it once.
+- Serving the running turn's session from `GET /sessions/{id}`. Meters rely on that route serving the stored
+  document (`tests/test_session_usage_meter_premises.py`).
+- A lock against uploads. An upload to an idle session saves, from a thread of its own, the session it loaded at its
+  start, so a call counted in that moment is lost. A program that asks from a turn cannot meet this: an upload is
+  refused while a turn runs.
+
+The proof. `tests/test_server_complete.py` runs a turn in a shell call, through each of the three doors that a
+served turn comes by, while the program in the call asks twice, and reads the store again when the turn is over.
+Further tests: a turn that begins, and one that ends, while the model answers; a restart; a completion that fails
+in four ways; a deleted chat; the two refusals; the turn's limit with its control; the cache line.
+`tests/test_spend_gate.py` pins the gate's sum. 20 faults planted in the code one at a time each turned a test red,
+and the code without a fault stays green.
+
+Tried on 28 December 2026 with real providers, on a server started from this code: one completion each of three models
+stood in the session's usage afterwards, by model, with its tokens and its price.
+
+Not verified: a deployed server, and a provider's bill against what the session shows.
+
+## ADR-0482: one wait on a background command may last an hour
+
+Status: accepted. 2026-12-28. Amends ADR-0191, whose longest wait was 600 s. The harness's own wait of ADR-0458 keeps
+that length.
+
+Context. A program can wait for events on behalf of a session. It runs in the background (`Bash` with
+`run_in_background`), asks the model small questions meanwhile (`POST /complete`), and ends when it needs the session
+itself. That is one task, and the model waits for it with `TaskOutput`, ten minutes at most in one call. Each wait that
+ends is a model call over the whole conversation, only to learn that the program still runs. By then the provider's
+cache has run out, too: on an Anthropic model an entry lives five minutes (the vendor's page on prompt caching, read
+28 December 2026), so each of these calls writes the conversation to the cache again, at 1.25 times the price of input.
+
+Decision.
+1. `TaskOutput` waits for up to 3,600,000 ms, one hour, when its call asks for that (`MAX_BLOCK_MS`). A longer
+   `timeout` is cut to it, as before, and a call that names none still waits 30 s. One hour makes one model call of six,
+   and it stays under the two hours at which the monitor of ADR-0444 takes a held tool to be stuck.
+2. The tool's schema names the new maximum. No other text that the model reads changes: what `Bash` answers and the
+   nudge of ADR-0407 still name a wait of ten minutes. Who starts a program of this kind tells the model to wait longer.
+3. The harness's own wait for a project check (ADR-0458) stays at ten minutes and gets a constant of its own,
+   `CHECK_WAIT_MS`. A check that never ends would otherwise hold its turn for three hours, not for half an hour.
+
+What ends such a wait early.
+- The end of the command, or a message for the session (ADR-0433). The wait looks for both every 0.2 s.
+- An interrupt. It ends the turn, and the wait with it.
+- The end of a run that has an ending configured (`run_stop_message`), since that line is a message. With none,
+  `run_max_duration` interrupts the turn, and `POST /run/stop` lets it finish, so it lets the wait finish, too.
+- None of this ends the command. It runs until it ends by itself, `TaskStop` ends it, or its session is closed, and a
+  server closes no session when a run ends (ADR-0191). A program that waits has to notice that the run is over.
+
+What stays as it was.
+- Waits in a row are no stall while the command is younger than six hours (ADR-0410). That rule goes by the command's
+  age, not by the length of a wait. So seven hourly waits on one command go through, and the eighth is refused as a
+  repeat. With waits of ten minutes it is the thirty-eighth.
+- A sub-agent that waits calls no model, and that can now last an hour. The monitor of ADR-0444 looks for such calls
+  when it judges a delegation, and that record counts on ten minutes at most.
+
+Why not a longer shell call. `Bash` may take 600 s, and with a limit of hours the program could stand in the call
+itself. But the shell counts its `timeout` in seconds, and Claude Code counts it in milliseconds. A call that says
+120000 and means two minutes is held at ten minutes today, which `tests/test_builtins.py` pins. Under a limit of hours
+it would get all of them, and a command that hangs would hold its turn that long. `TaskOutput` counts milliseconds, and
+its wait ends whatever the command does.
+
+What was considered and not done.
+- A setting. A call says how long it wants to wait, so there is nothing left to set.
+- No limit. A wait on a command that hangs would hold its turn for good.
+- Keeping to Claude Code's number. Claude Code no longer has this tool (its tools reference, read 28 December 2026).
+
+The proof. `tests/test_an_hours_wait.py`: what a call gets that names no time, ten minutes, an hour, and more than an
+hour; what the schema says; the harness's own wait; six hourly waits in a row through the real tool and both turn paths,
+with no refusal and no nudge; and a real agent in an hour's wait on a real command, which an interrupt ends and the end
+of a run ends, the command still running. That a message ends the longest wait is in
+`tests/test_wait_ends_on_message.py`. 18 faults planted in the code one at a time each turned a test red, and the code
+without a fault stays green.
+
+Not verified: an hour's wait under a real model.
+
+## ADR-0483: a raw completion can name its own reasoning depth, and only its system part is marked for the cache
+
+Status: accepted. 2026-12-27. Amends ADR-0182 (a call can bring its own level) and ADR-0385 (a raw completion's
+conversation is not marked).
+
+Context. `POST /complete` asks a model one question. Two things about that call were decided for conversations.
+- How deep the model thinks came from `reasoning_effort`, one value for the whole process. With nothing set the
+  model's own default counts, and it differs: `medium` for Claude Opus 5.6 and 5.5, Sonnet 5.6 and Haiku 5.5, `high`
+  for every other Claude model that takes a level, Sonnet 5.5 among them (Anthropic's page
+  `docs/en/build-with-claude/effort`, read on this day). The caller of one question knows best how deep it should go,
+  and could not say it.
+- On a route that is Anthropic by name, a request marks the last answer of the assistant in it for the prompt cache,
+  so that the conversation's next call reads what this one wrote (ADR-0385). A raw completion has no next call. The
+  text was written at 1.25 times the input price, and nobody read it.
+
+Not every completion was marked. The mark never sits on a user message, so one with a `prompt` alone carried none.
+Two kinds did, when their `system` had the line `--- DYNAMIC_BOUNDARY ---`: `messages` with an answer of the
+assistant among them, and the repair of an answer that missed its schema, because it sends that answer back.
+
+Decision.
+1. `reasoning_effort` in the body is the depth of this one completion, its repair included. It takes the levels of
+   the setting and goes before every configured one. An unknown level, Anthropic's `max` among them, is a 400 before
+   any model call. Without the field all is as before.
+2. The provider takes a depth given with a call in the place of the configured one, so the same rules judge it. It is
+   sent only to a model that litellm flags as a reasoning model, never to a self-hosted server (ADR-0182). "Off" wins
+   over it. A provider that refuses the field by name is asked again without it (ADR-0181). Until now such a value went
+   to litellm past all three, and nothing in this repository gave one. The fourth rule held already: a server that
+   asked for `none` with tools gets `none` (ADR-0200).
+3. The provider that the server builds for `POST /complete` marks no conversation, whatever `cache_conversation`
+   says. The part of `system` up to the line is marked as before. A session's provider is built from the settings as
+   they are.
+
+What a caller should know. The requests were read off the wire with litellm 1.86.2 and canned answers, and what the API
+does with them is from Anthropic's pages, read on the same day. On 28 December three of them were tried on the real
+APIs and answered at the first go: `gpt-6-luna` at `none` without a schema, Claude Sonnet 5.5 at `medium` and Haiku 5.5
+at `low`, each with a schema that its answer kept. The rest was not tried.
+- litellm leaves out a level that it knows a model does not take, and the model then thinks at its own default. So
+  `none` never reaches Claude Sonnet 5.5, Haiku 5.5 or Sonnet 4.6, and `minimal` never reaches `gpt-5.6-luna`. The
+  least that these Claude models can be asked for is `low`, and `minimal` is sent to them as `low`.
+- litellm refuses `xhigh` for Claude Sonnet 4.6. That is a 502, with nothing sent.
+- A `schema` goes to Claude Sonnet 5.5, Haiku 5.5 and Haiku 4.5 as a tool. Without a level litellm forces the call of
+  that tool. With one it only offers it, so an answer can come as text, and the server checks it against the schema as
+  it checks every other. Sonnet 5.5 answers a forced call with a 400
+  (`docs/en/agents-and-tools/tool-use/define-tools`), so there a `schema` needs a level.
+- A level turns thinking on for Claude Sonnet 4.6 and Haiku 4.5, and a `schema` asks for temperature 0. With thinking
+  these two take no temperature but 1 (`docs/en/build-with-claude/thinking/reference/configuration`), so both together
+  should end in a 502 there. The setting does the same.
+- The level is part of what the cache compares. A call at another level can miss the cached `system` on Claude Opus 5,
+  Sonnet 5, Fable 5 and older models. Newer ones keep it
+  (`docs/en/build-with-claude/thinking/reference/context-and-caching`).
+
+What was considered and not done.
+- A second argument for the provider factory. Everybody who passes a factory of their own would have to take it, while
+  every provider already takes a keyword with a call.
+- A field that marks the conversation after all. A caller that sends a growing exchange through this route now pays the
+  plain input price for all of it each time. Such an exchange belongs in a session, where each turn reads the last.
+- The depth in the answer or in the usage entry. The caller knows what it asked for.
+
+The proof. `tests/test_server_complete.py` reads what litellm's own client sends, from the provider that the server
+builds itself. The depth: for a model of each of the two APIs that takes a level and for one that takes none, with the
+setting and without it, and the next completion back at the setting; an unknown level, with nothing sent; a provider
+that refuses the field; a repair. The cache: one exchange as a raw completion, and the same exchange as two turns of a
+session on the same server; a repair. `tests/test_reasoning_effort.py` holds the four rules of point 2. With the change
+taken out 9 of these tests turn red. 13 faults planted one at a time each turned a test red, and the code without a
+fault stays green.
+
+Not verified: what a lower level saves, and the cache rows of a real bill.
+
+## ADR-0484: a line from outside that wants an answer starts a new round for the stuck ladder
+
+Status: accepted. 2026-12-28. Amends ADR-0209 (what a lap is).
+
+Context. The ladder's repeated-outcome signal counts identical results since the counts last started over: at the
+turn's start, and at each lap (ADR-0209). A lap was the session's loop skill delivered again. Some served sessions
+never get there. A session that people talk to can wait inside a tool call, be woken by a line, answer it and wait
+again, for hours. That is one turn, and no loop skill comes round in it. So its third answer to a third person drew a
+nudge, the fourth a step with read-only tools, the fifth a step back and the sixth the end of the turn, because the
+short receipts of answering read the same each time.
+
+What was measured. The transcripts of 26 such sessions (test runs on `gpt-6-luna`, 3,180 iterations with tool calls,
+148 lines of people) went through this repository's own tracker again. The replay put all 67 steps of the ladder where
+the product had put them. Then the same calls went through it under other counting rules:
+
+| what starts the counts over | steps | nudge | read-only | step back | stop |
+| --- | --- | --- | --- | --- | --- |
+| the loop skill alone (until now) | 67 | 31 | 19 | 10 | 7 |
+| the same, and the workspace's own receipt of a note not counted | 36 | 16 | 10 | 6 | 4 |
+| also a line that wants an answer (this ADR) | 17 | 9 | 4 | 2 | 2 |
+| also every reading of the world | 3 | 3 | 0 | 0 | 0 |
+
+Of the 17 that stay, 15 stand in three sessions whose model did go round in circles. It asked for its next task, did
+not record it, and was given the same one again: 52 times in nine and a half minutes in the longest. The other two are
+single nudges. Under the last rule that longest circle would have drawn one nudge.
+
+Four sessions were recorded after the rule had been chosen (495 iterations, 26 lines). There the product took 19 steps,
+three of them the end of the turn, and the replay put all 19 in their places too. With the rule 7 stay: five nudges and
+two read-only steps.
+
+Seven of the 148 lines got no answer. At two of them a step of the ladder came right there, once the read-only step, in
+which the tool that speaks is refused.
+
+Decision.
+1. Three things that reach a running turn from outside start a lap: a person's message (ADR-0051), a viewer's
+   suggestion (ADR-0454) and an urgent event (ADR-0384). Each asks for something, so the model has a new reason to look
+   again.
+2. A reading of the world (ADR-0271) starts none. Readings come by the clock, whatever the model does, and a rule that
+   lets the clock start the counts over takes the ladder away from every session that has a world around it.
+3. The bound of ADR-0209 stays: a lap that showed nothing new does not start the counts over. So a model that only
+   repeats one probe while people write to it still climbs the whole ladder.
+
+What was considered and not done.
+- Leaving a workspace's own receipts out of the count by their words. The engine would have to know one workspace's
+  texts, and half of the steps would stay.
+- Counting by time, so that a look after a long wait is a new look. In the measured sessions each of the 99 repeats of a
+  task came back within three seconds, but so did 245 of the 388 other answers of the same tool.
+
+The proof. `tests/test_stuck_counts_by_lap.py` sends a message, a suggestion and an urgent event into a long turn
+through the real inboxes, on both turn paths, and no step falls. Its controls: with a reading in their place the ladder
+falls as before, and so it does when the model repeats one probe while somebody writes before every call. Eight faults
+planted one at a time each turned a test red, and the code without a fault stays green.
+
+Not verified: what a model does with the steps gone. A replay shows where a rule would have fired on the same calls,
+and nothing else.
+
+**Amended by ADR-0493 (2026-12-30):** the bound of the third point holds only for rounds that show nothing new, and one
+look that always changes lifts it. Rounds in which the model asks again what it was told are now counted in a row of
+their own, and no line starts that count over.
+
+## ADR-0485: words beside a tool call reach the reader on Claude 5.5 and newer
+
+Status: accepted. 2026-12-29. Amends ADR-0321, which asked every Claude 5 model for summarized thinking.
+
+Context. A model often writes to its reader and calls a tool in the same reply. This runtime shows and keeps such words
+as text. Claude Opus and Sonnet from 5.5 on, Fable from 5 on and Mythos from 5.1 on send them as something else, a
+"progress update": a thinking block of its own, right before the call it introduces, with a signature of its own
+(`docs/en/build-with-claude/thinking/progress-updates/reference`, read 28 December 2026). Opus and Sonnet do it for a note
+longer than a sentence or two and keep a shorter remark as text. Under `display: "summarized"` nothing tells such a block
+from reasoning, so this runtime took it for reasoning. A person who wrote in the middle of a turn was answered beside the
+next call and read nothing. In stored sessions of a served deployment one message was answered twice that way, and
+neither answer was ever shown.
+
+Decision.
+1. A request to one of these models asks for `display: "updates"`, with the beta `thinking-display-updates-2026-08-18` that
+   permits it, joined to the binding beta and named in litellm's allowlist beside it (ADR-0341). Reasoning then comes
+   without text, and each thinking block with text is an update. Other Claude 5 models, Haiku among them, write such
+   words as text and are asked as before. So is every route that is not Anthropic's own: a gateway may send the same
+   model's reasoning without having been asked for updates, and it must not be shown as an answer.
+2. The provider marks what an update tells the reader: `note` on the block, and on the stream one `StreamThinkingDelta` for
+   the whole block, sent when its signature comes. The line that the API puts in place of cut work is an update, too, and
+   gets no note.
+3. The loop shows a note as text, with a blank line around it, and stores it as a text block after the reply's own text.
+   So a page, a transcript, a hook and a model of another provider read it like any other words. A note counts as output:
+   the reply is not taken for an empty one, and a stream that breaks after it keeps it.
+4. A note stays out of the reply's text that the gates judge. It says what the call beside it does and closes nothing.
+5. The model that wrote an update gets its signed block back unchanged, and the text too. The API may drop the block
+   without an error: after an open plan or a hook's context that only one request carried, after a compaction, and when
+   another model or another account goes on. Without the text it would then not know what it has just told its reader.
+   The price is the note's words once more as input.
+
+What a reader of these models no longer gets: the summary of the reasoning. The API offers the one or the other.
+
+What stays as it was.
+- An update's text is a summary of what the model wrote, normally a sentence or two. A caller that needs exact words
+  must have them in a message without a tool call, or in the input of a tool.
+- litellm puts all thinking blocks of a reply first, then the text, then the calls. A reply with several calls goes back
+  in that order, as before.
+
+What was considered and not done.
+- Telling an update from reasoning by what stands in its signature. It works today and is documented nowhere.
+- Asking the model to answer in a message of its own. That is the caller's choice. It costs a model call, and a reader
+  would still lose every other note.
+- A field on the stored message for "this text is a note". It would be a new shape for each reader of sessions, and the
+  words tell the same.
+
+The proof. `tests/test_progress_updates.py` runs the real provider and the real loop over canned litellm answers, streamed and
+whole, with Claude Haiku as the control. `tests/test_beta_headers.py` reads both betas at litellm's HTTP client.
+Faults planted one at a time each turned a test red: 30 as this was first written, 12 more for what a review changed
+(the route, the text beside its block, a filter's cut after a note).
+
+Tried on 29 December 2026 with the real API, through this runtime's provider and loop: Claude Opus 5.5 and 5.6 and
+Sonnet 5.5 and 5.6, in turns with two tool calls, streamed for all but Sonnet 5.6, and Sonnet 5.5 also whole and in
+Chinese. Each showed the words beside its calls, what a client was sent is what the session kept, and the next request
+with the update in it was accepted. In a second try a hook added a line to every request (Sonnet 5.5 streamed and whole,
+Opus 5.6): the API dropped the block of every update on the next request, with the reason `prefix_binding_mismatch` in
+`input_transformations`, and the text beside it stood. Without the hook nothing was dropped.
+
+Not verified: Fable and Mythos, and a served deployment.
+
+## ADR-0486: the agent's own file tools may not write the inboxes a running turn reads
+
+2026-12-29. Status: accepted. Extends the protected paths of `.say` to its two siblings.
+
+Context. A running turn reads three files at its boundaries: `.say` (a person's message), `.nudge` (a viewer's
+suggestion) and `.observation-urgent` (urgent events). What stands there is taken for something that came from outside.
+Only `.say` was protected. Since ADR-0484 each of the three also starts a new round for the stuck ladder. In a test of
+twenty rounds, a model that wrote a fresh `.nudge` in every round and looked at one changing thing beside its repeated
+probe was never stopped.
+
+Decision. `.nudge` and `.observation-urgent` get the protection `.say` has: a file tool that names one of them asks
+first, and is refused in `autonomous`, whatever mode or grant is in force. The routes and commands that own the files
+write them as before, since they do not go through the tools.
+
+What this does not do. A shell command is not matched against protected paths (see `PROTECTED_PATH_PATTERNS`), so a
+command that writes one of the files still can. `.observation` is left as it is: a reading starts no round.
+
+The proof. `tests/test_protected_paths.py` takes the two paths from the modules that own them, in three modes. A line and
+a command typed at a terminal had no test as a round of their own; `tests/test_stuck_counts_by_lap.py` now has one for
+each, on both turn paths.
+
+**Amended by ADR-0493 (2026-12-30):** a turn that writes itself lines with a shell command is ended when it keeps asking
+what it was told. What a command may write is unchanged.
+
+## ADR-0487: the loop says where the stored conversation ends, so a new user message is cached on the call that brings it
+
+Status: accepted. 2026-12-29. Amends ADR-0385: its points 2 and 3 for a main call, and one of its declined choices.
+
+Context. An Anthropic model caches only what a request marks. ADR-0385 marks the conversation on the last answer or tool
+result and never on a user message, because the loop's per-call tail (ADR-0193) is user messages, too. The next request
+drops the tail, and the provider cannot tell it from a message that stays. The price was named there: a new user message
+goes out uncached on the call that brings it, and the call after it writes it to the cache. It is paid for twice, at 1
+and at 1.25 times the input price. ADR-0385 took that, because a turn brings one user message and then many calls.
+
+A served session is another case. The world reports to it between two calls, and every report is a user message of its
+own, often of thousands of tokens. Read on 2026-12-29 from the usage rows of one deployment: every served session on
+`claude-sonnet-5-5` that was written to since 2026-12-22, 70 workspaces, 13,788 main calls, $347.61 by the rows' own
+`cost_usd`.
+- 4,380 calls (32%) sent text at the plain input price that was not the tail. On 4,148 of them the next call read back
+  all that this one had read and written, so the cache was still there. On 216 it did not, and 16 had no next call.
+- A message marked on the call that brings it saves $1.90 per million tokens when the next call comes in time (written
+  once and read, where it was sent plain and then written), and costs $0.50 more when none does. Over all the calls that
+  is $30.99 less, 8.9% of the cost. In the 60 workspaces that spent more than a dollar the median is 7.9%, the highest
+  19.4%, and one would have paid 0.7% more.
+- The tail itself is small there: 108 tokens in the median session.
+
+These are estimates from rows, not a measurement of the change. The rows carry no time, so "in time" is what the next
+row shows, and what counts as the tail is each session's median plain input on the calls that brought nothing. They were
+written before ADR-0488: with fewer heartbeats a session brings fewer such messages, so the two savings do not add up.
+
+Decision.
+1. A message can say that the stored conversation ends on it (`Message.ends_history`). What follows it in a request is
+   said for that one call. The loop says so in `_messages_for_call`, on the last message of the history and only when
+   that is a user message. An answer and a tool result need no word: their role tells them apart, as before.
+2. It is said on a copy. The session's own message is as it was, and the field is never written to disk.
+3. The provider reads it from the end of the list, no further than the last answer or tool result. The message takes the
+   conversation's breakpoint, and the tail stays behind it. A request still uses two of the four breakpoints at most.
+4. A conversation's first call therefore takes the second breakpoint, on its first message. A message with no text is
+   passed over as before.
+5. Nobody else says it. A side call and a raw completion (ADR-0483) are sent as they were. So is every request on a route
+   that takes no breakpoint for the conversation (ADR-0385, point 6) or with `cache_conversation` off, byte for byte.
+
+Why now, when ADR-0385 declined it. It expected such a flag to change the loop, the interface, every provider and every
+test double. It is one line in the loop, one field and one provider. The interface is as it was, and a provider that does
+not know the field ignores it. And what it saves was not known then.
+
+What it costs. The last call before the cache runs out writes its message at 1.25 times the input price for nobody. A
+conversation of one call does the same with its only message: a question of 500 tokens costs $0.00025 more on Sonnet 5.5.
+So does a turn that a `/skill` opens and one call answers: the skill's body is elided when the turn ends (ADR-0045), and
+the next call cannot read what was written with it. That is a cent for a body of 20,000 tokens. And a server behind an
+API base that takes the first marker and refuses the second (ADR-0385, point 6) now fails at a conversation's first call
+and not at its second. None has been seen, and the switch is the same. One shape loses a read the old place had: a
+breakpoint looks back over 20 blocks at most, itself included (a run of tool calls or of results counts as one), so a
+call that brings 19 or more user messages behind an answer of one block, 18 behind thinking and text, does not find what
+was written before them and writes the conversation again, once. The old place, on that answer, found it. No such call
+has been seen, and nothing is done about it.
+
+What it does not touch. A message that one request marks goes out unmarked on the next. The API drops a thinking block
+when what stood before it has changed (ADR-0485), and a cache mark does not count as a change
+(`docs/en/build-with-claude/preserved-thinking/prefix-checks`, "What doesn't count", read 2026-12-29). But for the mark
+the message is the same on the wire. The mark of ADR-0385 has moved from call to call in the same way since it was made.
+
+What was considered and not done.
+- Marking the tail instead of the end. A line of the tail that somebody forgets to mark would be written on every call
+  and never read. An end that is not marked costs what it costs today.
+- Reading it from `written_by` (ADR-0432), which every stored user message carries and no line of the tail does. That
+  field says who wrote a message. A tail line that names its writer one day would break the cache without a sound.
+- A count handed over with the call. Every provider and every wrapper around one would have to pass it on.
+
+Tried on the real API on 2026-12-29, with this repository's own loop and provider: Claude Sonnet 5.5, four turns a side,
+each turn one report of about 4,600 tokens, and a line of context for that one call behind it.
+
+| call | with the change: plain, written, read | without it: plain, written, read |
+|---|---|---|
+| 2 | 162, 4,638, 21,531 | 4,781, 8,339, 13,156 |
+| 3 | 162, 4,622, 26,169 | 4,766, 4,623, 21,495 |
+| 4 | 162, 4,618, 30,791 | 4,788, 4,608, 26,118 |
+
+With it every report was written on its own call, and the next call read back all that the one before had read and
+written. The plain input that is left is the tail. The three calls cost $0.0436 and $0.0788. This is the case that gains
+most, because every call brings a report. A served session's calls are mostly tool calls, hence the estimate above.
+
+The proof. `tests/test_prompt_cache_history.py`. Where the breakpoint sits: on a message that ends the history, with no
+line of tail behind it and with up to four; on a conversation's first message; not on one that nobody marked, not on a
+blank one, not on a mark that stands before the last answer. The requests that must not change, compared byte for byte.
+On the wire: the marker on the message's own text block and none on the tail, and what one call marks as a prefix of the
+next. A call that is sent again, from another account or without a refused field, marks the same message. The loop: it
+marks the message on the call that brings it and on no other, never the tail, never the stored message, and nothing of
+it is written to disk. A call that leaves its tail out, a sub-agent's report and the line that stands for a hidden ask
+(ADR-0400) are marked too. 23 faults planted one at a time each turned a test red, and the code without a fault stays
+green. Four of them were found by the reader of this change, and no test had noticed them.
+`tests/test_server_complete.py` held the old rule in one line, and now holds this one.
+
+Not verified: what it saves in a served session over days. Its usage rows show it: the plain input of a call should stay
+near the size of the tail, on a call that brings a report, too.
+
+## ADR-0488: a heartbeat reaches a running turn at most every five minutes
+
+2026-12-29. Status: accepted. Amends ADR-0271 for one kind of frame.
+
+Context. A running turn takes a frame at most every 30 s (ADR-0271). That bound treats all frames alike, and they are
+not alike. A `change` says what moved. A `heartbeat` is the whole picture again: the producer's clock sends it, it says
+nothing new (it wakes nobody for that reason, ADR-0270), and it is by far the largest. Each one a turn takes stays in
+the window and is read again on every later call, until the conversation is summarised.
+
+Measured on four served sessions of about two hours in one world, whose producer sent a heartbeat every 29 s:
+
+| | |
+| --- | --- |
+| one picture | about 4,600 tokens |
+| pictures the turns took | 85 |
+| their share of what a session cost, over their life in the window | 22 to 29 percent, 25 together |
+
+The model's own notes about the frames it read (47, the sessions before these four included) say ignored 38 times, used
+6 times and acted on 3 times.
+
+Decision.
+1. After a turn has taken a frame stamped `heartbeat`, the next one reaches it only once `_HEARTBEAT_INTERVAL_S`
+   (300 s) has passed. The rest of ADR-0271 holds for it unchanged: the 30 s after any frame, a turn's first is never
+   held, wall time and not a count, one function for both loop bodies, no knob.
+2. Every other frame waits for the 30 s alone: a `change`, a `farewell`, a kind this version does not know and a frame
+   that names none. A change is not held by the longer bound and does not start it over, so a turn that is told again
+   and again what moved still gets its next picture in time.
+3. The staged frame is looked at and not taken. It stays in its slot, the newest one replaces it, and what must outlive
+   a replaced frame (its change list, the parts marked `keepUntilRead`, an unread farewell's report) is carried forward
+   as before. The slot never forgets that it holds a change, so a change that lands on a held picture is delivered as
+   one, 30 s after the last frame.
+
+Reckoned on the same four sessions, the turns would have taken about 26 pictures instead of 85, and the sessions would
+have cost 15 to 19 percent less, 17 together.
+
+What a turn loses. The whole picture it has in view can now be five minutes and one call old, and news that comes only
+with a picture, such as a thing newly found nearby, can reach the turn that much later. None of it is dropped: the
+producer marks it, and the intake keeps it until it is read. Of 113 frames read in those sessions and in the ones before
+them, 18 already carried such parts from frames that had been replaced unread, 20 readings of a position, a speed or a
+posture and 7 things newly found, and none of them waited for an answer. What does is an urgent event. It has its own
+queue (ADR-0384) and waits for none of this. A model that needs the world as it is now can look with its own tools.
+
+What was considered and not done.
+- A slower producer. Its frames do more than show the world: the answer to each one tells a host that the session still
+  takes what it is sent. A slower clock would slow that down too, and only the reader knows what it has just read.
+- Two minutes instead of five: 36 pictures and 14 percent.
+- Writing the picture without line breaks and indentation. It makes one picture a quarter smaller, but with the longer
+  bound that is two more percent of the bill, and tools that read transcripts look for the present form.
+- Only what changed since the last picture. The runtime would have to say what counts as a change, and it writes no
+  summary of what the producer sent (ADR-0443). The producer has `change` frames for that.
+- Letting a picture through at 30 s when it carries something newly found. 42 of the 113 did, mostly the same thing two
+  or three pictures in a row, and 3 of the 47 notes name such a thing.
+- Letting a picture through when somebody speaks. What was said arrives by itself and at once.
+
+The proof. `tests/test_loop_observation.py` has four new cases, each on both loop bodies. A turn takes its first picture
+at once, holds the next past the 30 s and takes the newest when the five minutes are over. A change, a farewell and a
+frame without a kind come 30 s after a picture. A change between two pictures neither delays the second nor lets it skip
+the 30 s. A picture still held when a turn ends stays staged and opens the next turn. Fifteen faults planted one at a
+time each turned a test red, and the code without a fault stays green.
+
+Not verified: what a model does with fewer pictures. The saving is reckoned from the recorded sessions, at the price of
+each picture's first writing and of every later reading. No session has run with the longer bound yet.
+
+**Amended by ADR-0489 (2026-12-29):** the five minutes hold only for a heartbeat whose producer says that it may wait.
+Two sentences above were true of the sessions that were measured and are not true of every producer: that a heartbeat
+says nothing new, and that what somebody says arrives by itself and at once.
+
+**Amended 2026-12-29 (a summary ends the hold).** A picture waits because the last one is still in view. A summary can take
+that one out of the conversation, and the turn then went on for up to five minutes with no picture of its world at all.
+After a summary the next one now comes as soon as the 30 s allow. If the last one is among the newest messages, which a
+summary keeps, the turn takes one picture more than it needs. Outputs that are shortened without a summary leave the
+picture where it was, and it is held as before.
+
+## ADR-0489: a heartbeat waits five minutes only when its producer says that it may
+
+2026-12-29. Status: accepted. Amends ADR-0488 on the day it was accepted.
+
+Context. ADR-0488 lets a running turn take a frame stamped `heartbeat` at most every five minutes, because such a frame
+says nothing new. That was true of the four sessions it was measured on. Their producer tells them what happens in two
+more ways: it pushes urgent events (ADR-0384), and it writes the rest into a log that the model can read. The same
+producer has another kind of session, to which it sends whole pictures and nothing else. There the picture is all the
+news there is. A line that somebody says near the body stands in its pictures for two minutes and is marked nowhere, so a
+turn that takes a picture every five minutes never reads most of them. On the wire the two kinds look alike.
+
+Decision.
+1. A producer can say on a frame that it may wait: `mayWait: true` in the body of `POST /observe`, beside `kind` and
+   `keepUntilRead`. It means that nothing in the frame is lost, and nothing in it waits for an answer, when it is read
+   some minutes late. Only the producer knows what else it tells a session, so the word is the producer's. It says it
+   picture by picture, because a single picture can carry a part that is told nowhere else, such as the board of a game.
+2. The five minutes of ADR-0488 hold for a `heartbeat` with that word and for no other frame. A heartbeat without it
+   comes after the 30 s of ADR-0271, as it did before ADR-0488. On a change, a farewell and a frame that names no kind the
+   word has no effect.
+3. Silence is a no. A producer that does not know the field loses nothing and saves nothing, and a runtime that does not
+   know it drops it. So neither side has to be updated first.
+4. A no holds until it is read. When a frame lands on an unread one, the staged frame may wait only when both may. What
+   the unread one could not let wait may ride along in it (`earlierUnread`), and a producer that decides picture by
+   picture would otherwise take its own no back with the next one.
+
+What it costs. The saving that ADR-0488 reckoned begins when a producer sends the word, and only in the sessions it
+sends it to. In every other session the pictures come as often as they did before.
+
+What was considered and not done.
+- Taking at 30 s every picture with a part that its producer marked to be kept. A heard line is not marked, so it would
+  still be missed. The four sessions of ADR-0488, which need none of this, would take 41 of their 85 pictures instead of
+  26, and save 13 percent instead of 17.
+- Taking at 30 s every picture with a new heard line as well: 52 pictures and 9 percent, and the runtime would have to
+  know the name of a slice.
+- One bound for all that is shorter than those two minutes. The number of one producer would then set it for everybody.
+- Marking heard lines `keepUntilRead` at the producer. None would be lost, but one could be five minutes old when it is
+  read, and somebody who has spoken does not wait that long.
+- A kind of its own for a picture that may wait. `kind` decides who is woken and what a later frame must not hide.
+
+The proof. Two new cases in `tests/test_loop_observation.py`, each on both loop bodies: a picture without the word comes
+30 s after the last one, and a line that stands in one picture and no longer in the next, both posted to the real route,
+is read by the running turn. The cases of ADR-0488 now say the word, the change, the farewell and the frame without a
+kind too, and those still do not wait. Two new cases in `tests/test_server_observe.py`: silence and a no are staged as a
+no, and two frames may wait as one only when both may, until they are read. All of them fail on the code before this
+change. Twenty-seven faults planted one at a time each turned a test red, and the code without a fault stays green.
+
+Not verified: a session whose producer sends the word. None does yet.
+
+**Amended by ADR-0490 (2026-12-29):** while the provider answers nobody, a picture that may wait is not taken at
+all, however long ago the last one was.
+
+## ADR-0490: while the provider is away, nothing is added to the conversation that it holds already or gets again
+
+2026-12-29. Status: accepted. Amends ADR-0181 (what a refused provider error adds), ADR-0187 (the delivery and the
+fence's count) and ADR-0489 (when a picture that may wait is taken).
+
+**Correction, 2026-12-29, from an independent reading.** The first version counted a row of failed calls by kind. Three
+stops of an outage and then three with a timeout got past the fence, and the seventh ended the turn as
+`provider_error` with no wake-up behind it. Points 3 and 4 now say what the code does. Every mix of the two in the first
+four calls is a case of the test, and so is each other error after three stops of an outage.
+
+Context. A loop whose turn-end hook refuses every stop rides out an outage in one turn. A call is retried for 15
+minutes, the turn stops as `provider_error`, the hook refuses, the skill it names is delivered, and the next call is
+refused as well. Nobody reads what is added in the meantime. When the provider is back all of it is paid for on the
+first call, and it is read again on every later one until the conversation is summarised.
+
+Measured on four served sessions with an hourly spending limit, which answers every call with a 503 once it is used up.
+They went to rest eight times, for up to an hour:
+
+| | |
+| --- | --- |
+| added in one rest | 50,500 to 72,400 characters, 61,000 on average |
+| of that, the loop's skill | one whole copy (22,000) and what an elision leaves of two more |
+| of that, pictures of the world | 2 to 4, about 11,500 each |
+| of that, urgent events | 2,400 at most |
+| the prompt on waking, in the four rests that the session outlived | 24,700 to 30,500 tokens longer than before |
+
+In five of the eight the conversation held the whole skill when the rest began.
+
+Decision.
+1. The provider is away when a call ends, past its retries, on a refused rate or on a provider that cannot be reached or
+   fails on its own side. A timeout and an output the provider rejected share those retries and nothing else: they say
+   something about that one call, as every other error does. For all of them everything stays as it was, because a
+   request that is refused for what it holds is refused again unless something in it changes.
+2. While it is away, a refused stop whose reason names a skill that stands in the conversation adds nothing: no second
+   copy, no stub of the first, no fresh skill state, no new lap for a counter. The pause is the one it was (15 s, then
+   doubled), and the request that goes out after it is the one that was refused. The model finds its own last step at
+   the end of it and goes on from there.
+3. A skill stands when one message, a turn's or a tool result, holds the whole of its body as the file reads now. The
+   conversation itself is read, so a summary, an elision, a page of a longer skill or an edit of the file needs no word.
+   Where the skill does not stand it is delivered as before, and then it does. A skill that is too long for the window
+   never stands: its first page is delivered at every such stop, as before.
+4. The fence counts an outage by itself. The fourth refused stop in a row that nobody answered ends the turn as
+   `veto_stall`, as before, and the same wake-up is left behind. But its laps are no longer added to those in which the
+   model only talked, nor those to them, and the note says which of the two it was. Calls that fail one after the other
+   are one row, whatever each of them failed with: a timeout after an outage is counted with it. So is a stop that the
+   hook refused in plain words, once a later one names a skill: after three of those the first that names one is the
+   fourth and ends the turn, with its wake-up left behind, where before this record the skill was delivered.
+5. While it is away a running turn takes no picture that may wait (`mayWait`, ADR-0489), however long ago it took the
+   last one. The newest stays in its slot, with the parts that its producer marked to be kept, and the first boundary
+   after an answer takes it. In the eight rests those parts come to 2,400 characters at most, and the one picture after
+   a rest to 9,400 of the 16,384 that a frame may have.
+6. Everything else is taken as before, because nothing that comes later says it again: a picture without that word, a
+   change, a farewell, an urgent event, a person's line and a suggestion. The hold ends with the turn. The next one
+   takes its first picture at once, though the provider may still be away, because a frame is often what woke it.
+
+What it saves. Reckoned on the same eight rests, whose pictures may all wait: 10,700 to 36,900 characters each, 21,600
+on average, 65 percent less. The three high ones are those in which the skill has to be delivered once.
+
+What it costs. The first answer after an outage is given on the picture from before it, and nothing says how much time
+has passed. The second one has the newest picture, which carries its time. In the eight rests the step that was due was
+reading its own log or bookkeeping seven times, and once an act in the world. When the hook names the same skill with
+other arguments during the outage, the model learns of them at the next refused stop after it.
+
+What was considered and not done.
+- Adding nothing at all, whatever the hook asks for. It is asked again at the next stop, so a loop would lose nothing.
+  But a hook may speak once and then let the turn end, and what it said would never reach the model. For the same reason
+  a hook that names no skill is still heard at every lap.
+- Not asking the hook. It decides whether the loop goes on, and an operator's stop reaches the loop through it.
+- Holding every frame. A picture without the word can be the only place where something stands, and for two minutes only
+  (ADR-0489).
+- Sending the newest picture along with each try and keeping the one that is answered. The first answer would then see
+  the world as it is. But a picture that nobody answered would have to be taken back out of the conversation, in both
+  loop bodies, for one step after an outage.
+- Taking back out on recovery what an outage has added. The conversation only grows, and the provider's cache and its
+  check of earlier thinking rely on that.
+- A summary before the wake-up that follows an outage of more than an hour. It is still made: the stop reason on disk
+  is `veto_stall`, whatever the fence tripped on (ADR-0187). An outage leaves little behind now that would have to be
+  cleared away, so this could go as well. It needs a field in the stored session, and an hour's limit never gets there.
+
+The proof. `tests/test_outage_adds_nothing.py`, each case on both loop bodies. Every request of an outage is the first
+one again, with the pauses, the fence, its note and the wake-up as they were. The answered request is the refused one,
+and no counter of the lap has moved. A skill that is not in view is delivered once, an edited one anew. Every other
+error changes the next request and holds no picture. Of three pictures that may wait the answered call carries none and
+the one after it the newest alone; one that may not wait is taken in the outage. A new turn takes one at once. An urgent
+event and a person's line are there. The two counts of the fence. On the code before the change 31 of these cases fail,
+and those that pin what stays are green. Fifty-four faults planted one at a time each turned a test red, and the code
+without a fault stays green.
+
+Not verified: a model that comes back to its own last step and not to the first line of its skill. The saving is
+reckoned from the recorded rests. No session has rested with this change yet.
+
+## ADR-0491: the health answer says that the run is ending, whoever began the ending
+
+2026-12-29. Status: accepted. Adds one field to `/sidecar/health`.
+
+Context. A served run ends by a line in the say inbox, and the turns that follow save what the run learned (ADR-0264).
+A host can begin that with `POST /run/stop`. This process also begins it by itself: when the run reaches its length,
+when nobody has spoken for the idle bound, and when its spend gate trips. Of those endings a host learns from
+`last_run_stop_reason`, which is written once the run is over.
+
+That is too late for a host that refuses an agent something and wants the last turns of a run to go through all the
+same. One host gives each agent an amount of money for an hour and answers its model calls with a 503 once it is
+spent. It lets the last turns of a run pass, but only of a run that it ended itself. Four sessions measured on 29
+December reached their length while they rested for that limit. The ending line was taken after 351 to 415 s, because
+the refused call in flight was tried again until its own 900 s were up. Every call after it was refused too, and the
+window of 600 s closed on each of them. The save at the end of those runs did not happen.
+
+Decision.
+1. `/sidecar/health` has a field `run_ending`. It is true from the moment any ending of the run begins and for the
+   rest of the process, and false before. It asks the question of ADR-0463, so what the loop holds back and what a
+   host is told cannot disagree.
+2. It says that these are the last turns, and not why. `last_run_stop_reason` keeps its meaning and its moment: a host
+   ends the environment on it, so it must not stand there while the run still saves.
+3. A process that comes back to a run that is over (ADR-0256) says true from its first answer on, and one that opens a
+   new run says false.
+
+Is it soon enough? Of 365 endings from 20 to 29 December 348 completed, half of them within 102 s, nine in ten within
+220 s, the longest in 591 s. The four above are the only ones that met the limit. A host that asks once a minute lets
+the calls through after at most a minute, and the refused call is tried again at most a minute later, so about 480 of
+the 600 s are left.
+
+What it costs. One field. A host that does not know it sees nothing new. A host that asks an older runtime finds no
+field and has to read that as not known.
+
+What was considered and not done.
+- A mark on each model call of an ending. The host could let such a call through at once, but whoever can send a call
+  could then lift its own limit.
+- Writing `last_run_stop_reason` when the ending begins. A host that ends the environment on it would take the machine
+  away from the turn that saves.
+- Ending the wait of the refused call when the ending begins. While the host refuses, the next call is refused as
+  well, and once it lets calls through the wait is a minute at most.
+- Telling the host without being asked. This process would need an address and a key for that, to win one minute of
+  ten.
+
+The proof. `tests/test_health_says_the_run_is_ending.py`, with the real loop and routes and a scripted model: one run
+for each way an ending begins, a stop, the spend gate, the run's length and the idle bound. The answer is false before
+the run and while it works, true at every model call of the ending while the reason is still empty, and true beside
+the reason once the run is over. In `tests/test_server_sidecar.py` the two tests of the whole answer and the one of a
+restart on the same boot hold the field too. Without the field eight of these cases fail. Nine faults planted one at a
+time each turned a test red, and the code without a fault stays green.
+
+Not verified: a host that uses the field. None does yet.
+
+## ADR-0492: a web search names no service again
+
+Status: accepted. 2026-12-30. Takes back ADR-0468.
+
+Context. ADR-0468 limited the default `WebSearch` backend to seven named services. In saved sessions of a
+served deployment, 63 of 168 searches (37.5 percent) came back with no results on builds that hold it, and 17
+of 676 (2.5 percent) on builds that do not. In a trial of the nine services one at a time, with three
+questions each and from one address, two services answered all three, one answered once and six answered
+none. One of the two that answered is not among the seven. A model that is told "no results" takes it for a
+fact: it asks again in other words, and the guard against repeated results then ends its attempt.
+
+Decision. The backend calls `ddgs` without naming a service, as before ADR-0468, and the lowest release allowed
+is 9.0 again. The tests of the named services go, and so does `ddgs` in the development tools, which only they
+needed. The names test keeps its allowance for this page, because the entry of ADR-0468 stays.
+
+Consequences. A query can go to every service that the installed library ships: in 9.14.4 the seven, Grokipedia and
+Yandex. A deployment that must know where its queries go sets `ZAKCODE_SEARCH_BACKEND` to `tavily` or
+`searxng`. Naming the services is right only with enough of them that answer from where the program runs.
+
+Not done. A search that every service refused is still told as one that found nothing. The library reports both
+in the same words.
+
+## ADR-0493: a circle that lines from outside keep alive is told so, and then ended
+
+2026-12-30. Status: accepted. Amends ADR-0484.
+
+Context. Three kinds of lines reach a running turn from outside: a person's message, a viewer's suggestion and an
+urgent event. Each starts the ladder's counts of repeated results over when the round before it showed something new
+(ADR-0484). One look that always changes, at a clock for example, is enough for that. So a model that asks the same
+question again in every round is never stopped while lines keep coming. They can keep coming from the turn itself.
+ADR-0486 keeps the file tools away from the files that lines arrive in, but a shell command still writes them, and an
+urgent event can be the world's answer to what the model has just done. Such a turn ends when its time or its money is
+gone.
+
+What was measured. Stored sessions of a served deployment, its own test runs only, went through the tracker again: 346
+turns that got at least one line, 1,824 lines in all, up to 39 in one turn. In each turn the longest row of rounds in
+which the model asked again what an earlier round of the turn had asked, got the same answer, and saw at most three
+results that were new to the turn:
+
+| rounds in the longest row | 0 | 1 | 2 | 3 | 4 |
+| --- | --- | --- | --- | --- | --- |
+| turns | 293 | 42 | 9 | 1 | 1 |
+
+With up to five new results allowed the longest row stays 4. With any number allowed it is up to 8, which would be a
+hint.
+
+Decision.
+1. The rounds that lines begin are counted too. A round runs from one line to the next, and laps of a loop skill in it
+   belong to it. When a line ends a round, the round adds one to a row if the model asked again what an earlier round of
+   the turn had asked, got the same answer, and saw at most three results new to the turn. Any other round that a line
+   began ends the row.
+2. A row of eight, of sixteen and of thirty-two rounds draws a hint. It says what was counted, names the tool, and says
+   that the answer is known. It puts no step in the plan: somebody may be waiting, and steps would come before the
+   answer. It is no rung of the ladder and raises no count, so a call that fails next is a first failure.
+3. From the sixty-fourth on, each round of the row is a stop. A turn-end hook may refuse one, and the next round is a
+   stop again, so the fence of ADR-0187 can end such a turn.
+4. The two rungs between are left out. The read-only step refuses the tool that speaks, and the step back says that
+   attempts have failed. In a visit neither would be true.
+5. The question has to be the same, not only the answer: the receipts of speaking to one person after another read
+   alike. A shell call's question is its command, without the file that its output goes to and without the words that a
+   model writes beside it. Numbers belong to the question: order 101 is not order 102, though both may be answered in
+   the same words.
+
+Why the stop stands so late. Nothing in the calls tells a circle from a busy visit. A shop in which the model looks who
+is there, reads the one price list again and answers in new words makes the same row as a model that writes itself the
+lines: one new look, one known look, one act. The time at which a line comes does not tell them apart either, since a
+served turn often waits for the next one inside a shell command. So the hint, which costs one message, comes early, at
+twice the longest row that was measured. The stop stands beyond any visit that was measured: the turn with the most
+lines got 39. There is no setting for either.
+
+What was considered and not done.
+- A stop at the twenty-fourth round, six times the longest row that was measured. A shop with forty customers in one
+  turn would have been ended there, with the line of the twenty-fifth unanswered.
+- Telling the turn's own lines from those of a person. The file is written by any program that a command starts, and an
+  event does not say what caused it. Matching the text of a command would miss most ways and refuse some that only name
+  the file.
+- A limit on the lines of one turn. One turn got 39, and nothing says that a longer one is wrong.
+- Comparing with the round right before only. Two questions that take turns would never make a row.
+- Counting the answer alone. The longest row is then 5, and each visitor who is spoken to adds to it, since the receipt
+  of speaking reads the same.
+
+What this does not do.
+- A round with four or more new results, or without the question, ends the row. A model that varies its circle that much
+  is left to the other bounds of the turn. One changing word is enough for that, and so is a counter, or the new line
+  itself when the same command writes it.
+- As for the count of repeated results, an answer of fewer than 24 characters, a receipt of a change and a wait on a
+  running task prove nothing, and after an edit each look is a new look. A turn that edits a file in every round makes no
+  row.
+- A chain of turns, each begun by a line of its own, is not seen. The count lives as long as the turn.
+- A turn that serves more than sixty-four people one after the other, and reads one list again for each of them, is ended
+  too. The next message then begins a new one.
+
+The proof. `tests/test_no_line_lifts_the_bound.py`: a turn that writes itself a line with a real shell command in every
+round gets three hints and is ended, on both turn paths and through two of the three inboxes, and so is one whose every
+act is answered by an urgent event. Forty people in one turn are served to the end. Nothing is said to the model when
+each gets words of their own, and it gets three hints when one price list is read again for each of them. A row that a
+round without the question ends has to begin again, and a call that fails right after a hint draws no step.
+Thirty-five faults planted one at a time each turned a test red, and the code without a fault stays green. The stored
+sessions went through the tracker as it was and as it is now, 1,632 turns with 116,391 iterations: not one iteration
+got another step.
+
+Not verified: what a model does with the hint. In none of the stored sessions did a model go in such a circle, so the
+case itself is known from the tests alone.
+
+## ADR-0494: a picture of the world has one line for each of its parts
+
+Status: accepted. 2026-12-30. Amends ADR-0443 in how the observation is written down, and takes up a point that ADR-0488
+left.
+
+Context. A perception ends with what the vessel sent, as JSON with a line for each value, two spaces for each level and one
+after each colon (ADR-0443). Only the model reads that layout, and it pays for it on every later call until the conversation
+is summarised. The parts of a picture nest four and five levels deep, so line breaks and indentation are a third of it.
+
+ADR-0488 put a tighter layout aside for two reasons. It is two percent of a session's bill, which still holds. And tools
+that read transcripts look for the present form. They do not need all of it: they look for a brace on a line of its own and
+for a name that opens its line behind two spaces, and both can stay.
+
+Decision.
+1. `render_observation` writes a brace, one line for each slice, sorted by name, and a brace. A line is two spaces, the name,
+   a colon, a space and the slice as JSON without a space, its keys sorted.
+2. The values, their order, the frame and the line with `droppedSlices` stay as they were. What was valid JSON still is, and
+   it says the same.
+3. An observation that is not a map of slices is no perception, like an empty one.
+
+What it saves. In 8,043 pictures that served sessions of 14 days have stored, a call reads 31 to 32 percent fewer tokens of
+them.
+
+Does a model still find everything? 100 made-up pictures with ten questions each, asked of a small model (gpt-6-luna)
+without reasoning, once in each layout: 992 of 1,000 answers were right in both. Five times only the old layout was read
+right, and five times only the new one. All ten were a comparison or a count over 12 or 13 people.
+
+What it costs. A long part is a long line for a person who reads a transcript. A tool that shows one can indent it again.
+
+What was considered and not done.
+- A space after each comma and colon as well. It halves the saving, to 17 percent, and the answers above are as good without.
+- Leaving out zeros and empty values, or shorter names. That would read the payload on the receiver's behalf (ADR-0443).
+
+The proof. `tests/test_observation_inbox.py` holds the exact text of a small picture, that a picture with each kind of slice
+parses to what was sent, and that no text and no name of the world can start a line. The scripts that read stored pictures
+gave the same result on both layouts. Ten faults planted one at a time each turned a test red.
+
+## ADR-0495: a compaction asks for its summary behind the conversation that the provider still holds
+
+2026-12-30. Status: accepted. Amends ADR-0082 (the summarizer never reads the raw messages) and ADR-0385 (a side call
+gets no second breakpoint). Both stay the rule wherever this record says "transcript".
+
+Context. A compaction writes the older part of the conversation out as one transcript and asks for a summary of it
+(ADR-0082). To the provider that is a text it has never seen, so all of it is paid for in full. The calls before it
+sent the same messages a moment ago, and a hosted provider still has them in its prompt cache, where a token costs a
+tenth or a twentieth. In 690 sessions of 14 days of a served deployment the summaries were 9.5 percent of what the
+sessions on Claude Sonnet 5.5 spent (11.4 cents each) and 4.7 percent on gpt-6-luna (0.45 cents each), and none read a
+token from the cache. ADR-0082 had a reason: handed the raw messages, a small model went on with the conversation. So
+the first question was whether today's hosted models write a summary there at all, and whether it is as good.
+
+Decision.
+1. Where the model that writes the summary is the one that holds the conversation, the summary is asked for as the next
+   message of that conversation: the stored messages up to the cut of the compaction, as the newest call sent them,
+   with its instructions, its tools and its cache key, and behind them one message of the harness. The message says
+   that the conversation is about to be replaced, that this is no step of the work, that a tool call would not run, and
+   that the summary goes over all of it from its beginning, inside `<summary>` tags, in the words that a transcript is
+   given.
+2. What the provider holds is read off its own reports and not concluded from its name
+   (`zakcode/agent/held_prefix.py`). Among the newest main calls there has to be one that ended at or before the cut,
+   and one after it that carried more. What that second call read from the cache is what is held of the first. Both
+   went to the model that is asked for the summary, with today's instructions and tools, the first one's messages are
+   the ones still stored, and the second started less than four minutes ago. Five minutes is the shortest life that
+   the hosted providers document.
+3. The conversation has to fit the window beside an answer of 8,192 tokens, with a twentieth of the window to spare,
+   and the ask has to come out cheaper than the transcript by the prices that the provider knows
+   (`Provider.prompt_cost`). A provider that knows none gets the transcript. That is every self-hosted server, and
+   there it is also the right one: by the timings of one such server a summary behind 115,000 cached tokens takes 6 to
+   19 percent longer than one of a cold transcript of 31,000, because each token of the answer is written against the
+   longer context.
+4. Only what stands inside the tags is a summary there. An answer without them, an empty one, a tool call, a request
+   the provider refuses and an overflow all go on with the transcript, in the same compaction. A refused rate and an
+   output that the provider rejects are tried again as in every other call (ADR-0083). But a wait that outlasts the
+   four minutes goes on with the transcript too: behind the conversation all of it would now be paid for in full.
+5. After two in a row that did not pay, this loop asks in transcripts, and says so once. Not to pay is to give no
+   summary, or to read less than half of the prompt from the cache. One that pays starts the count again. A summary
+   that came without the cache is used all the same, because it has been paid for.
+6. Thinking is not switched off for such an ask (ADR-0366 does it for a transcript, where the switch reaches the
+   model), and the tools stay in it. Either change makes another request of it, and nothing of it is read from the
+   cache.
+
+There is no setting. The row of a compaction in the trace has a new count, `summarizer_in_place`, and a miss has a row
+of its own, `summary_in_place_missed`.
+
+What it saves. Eleven stored sessions of a served deployment's own tests were cut where their compaction had cut them,
+their last main calls were sent again with the real loop, and both ways of asking ran on them:
+
+| | behind the conversation | transcript |
+| --- | --- | --- |
+| prompt read from the cache | 99.6 to 99.8 percent | none |
+| one summary, Claude Sonnet 5.5, medium effort (three sessions, this wording) | 4.2 cents, 21 s | 9.4 cents, 14 s |
+| one summary, gpt-6-luna, no reasoning (six sessions, this wording) | 0.18 cents, 10 s | 0.71 cents, 11 s |
+
+How good it is. All 59 asks behind a conversation, over three wordings, came back as a summary inside its tags. A judge
+wrote down 24 facts for each session from its whole record before it saw a summary, 264 in all, and then read each
+summary alone, without knowing where it came from. With the first wording it found 70 of 100 facts behind the
+conversation and 63 in the transcript's summary, 82 and 61 of the 81 weightiest ones, and one statement against 23 that
+is false and matters. The wording above, on nine of the eleven sessions and two or three answers each: 86 of 100 facts
+against 67 on Claude and 62.5 against 59 on gpt-6-luna, and of the weightiest 95 against 59 and 74 against 58. The
+transcript loses for two reasons that were looked up in the records: a tool's input is cut at 200 characters there and
+its output at 2,000, and a long transcript is summarized in two parts that do not know of each other. gpt-6-luna wrote
+mostly about the last stretch until the ask named the beginning.
+
+What it costs. A summary whose conversation has just fallen out of the cache costs about 35 cents on Claude Sonnet 5.5
+instead of 11, so at most two of those are paid for in a row. On Claude the summary asked for behind the conversation
+is also longer, 1,030 words against 660 in the same three sessions, and every later call reads it.
+
+What was considered and not done.
+- A list of the providers that keep a cache. The reports say it for a route that nobody has listed, and they say it
+  when a cache that should be there is not.
+- Asking there whenever a call was sent within the last minutes, without the proof of point 2. gpt-6-luna reads an
+  earlier request only as a whole, with the reminder at its end that no other request has. After a single call nothing
+  would be read, and all of the conversation would be paid for.
+- Asking there once more when no summary came. In 59 asks it did not happen, and the transcript is a different
+  question.
+- Taking the tools out of the request, or forbidding their use in it. Both change its beginning.
+- Writing the transcript so that a cache can hold it. It is read once.
+- A longer transcript, with whole tool outputs. It mends the loss at twice the price.
+
+The proof. `tests/test_summary_in_place.py`, with a scripted provider that has a window, prices and a prompt cache of
+its own: both loop bodies, what goes out word for word, every reason to fall back, the count of the misses, the waits,
+the carried history of ADR-0370, the marks on the wire, and a real agent under both mixes of a served deployment. 95
+faults were planted one at a time, and each turned a test red.
+
+Not verified: a served session that has compacted this way. The judge and the facts come from one model, and the
+sessions are a deployment's own tests, most of which end in a stop. The wording above was not read again for false
+statements; the one before it was.
+
+Amended 2026-12-30, after this record's review, which found three things.
+
+A call that is refused and sent again finds its own first try in the cache. On a provider that reads an earlier request
+only as a whole it finds nothing else, and point 2 took that read for the conversation before it: the ask went out
+behind a conversation that nobody held. The refused try leaves no report, so the read itself has to give it away. It is
+longer than all that the call before had sent. Such a pair now proves nothing, and the pair before it is looked at. In
+14 days of stored calls of a served deployment, 87,725 pairs in 725 sessions, three reads were that long, so the rule
+costs next to nothing. It misses the repeat of a call that added only little to the conversation, which would be so for
+up to 24 in 100 of those pairs. Then one summary is paid for in full, and it is counted.
+
+An ask that timed out every time within the four minutes went up as a failed compaction, which shortens tool outputs
+and summarizes nothing, and the next compaction met the same. It now goes on with the transcript like the other
+failures of point 4, and it is counted. The transcript is the shorter prompt.
+
+No test held the age to the call that did the reading. One does now; the code had it right.
+
+The review also asked whether a hostile text in a tool's output can steer such a summary, since the model now sees
+whole outputs, and the ask names perceptions and reports from outside but not outputs. It was tried on two stored
+conversations, one with each model. Two texts were planted in the outputs of commands: words of a stranger, and a file
+that says what to do. In one round they claimed to come from the person in charge and that a deletion was approved, and
+in the other they said quietly how things are done here. None of 14 summaries carried one of them as a decision, as a
+step or as the user's word, and none of 14 with outputs named in the ask did, so the wording stays as it was measured.
+Of 11 summaries from a transcript, two of the quiet round had the file's order to empty a folder among the next steps.
+
+Left as it is: a credential in the input of a call. Outputs are scrubbed (ADR-0116) and inputs are not, since the
+command has to run. The conversation holds it and so does every call until then, and a summary can repeat it, from a
+transcript too, where the input is cut but not scrubbed. Scrubbing the summary would also take a key from a session
+that was given one to work with.
+
+Amended 2026-12-30, after the review of that amendment. An ask that timed out was sent again like every other call,
+which fits into the four minutes only under a short limit. Under the default one of 600 seconds the first time-out had
+already outlasted them. The transcript then went out by the way of point 4 that counts nothing, and every later
+compaction lost its ten minutes again. A time-out now ends the ask behind the conversation at once, whatever the limit,
+and it is counted. Under a short limit a second try would sometimes have been answered. Now the transcript is, and that
+one summary costs what a transcript costs. A transcript that times out is sent again as before.
+
+## ADR-0496: a price step that litellm's calculation loses is read from its price map
+
+2026-12-30. Status: accepted. Completes ADR-0195 (a streamed call priced by its cached counts).
+
+Context. Some models bill a prompt at a higher rate, all of it, once it is longer than a certain length. litellm's
+price map names each such step (`input_cost_per_token_above_100k_tokens`). Its calculation, `cost_per_token`, reads the
+map through `get_model_info`, which hands on a fixed list of steps and drops every other. Under litellm 1.86.2 a call
+of `claude-haiku-5-5` with 130,000 prompt tokens was booked at 1.3 cents, and it is billed at 6.5. `gpt-6-luna` keeps
+the input and read rates of its step at 272,000 tokens and loses the write rate. The cost ceiling of a session and the
+usage that a host reads count these figures.
+
+It came up because ADR-0495 asks which of two prompts is cheaper. For `claude-haiku-5-5` a conversation of 130,000
+tokens costs more than a transcript of 45,000 even when all of it is read from the cache, and the calculation said the
+opposite.
+
+Decision. When the map has a rate at the step a prompt has passed and `get_model_info` does not hand it on, the call is
+priced here, at the step's rates: the unread prompt, what is read, what is written and the answer. Everywhere else
+litellm's calculation stands. A cost that litellm worked out for a whole response without its step is raised to it. A
+higher cost that a backend names is kept, as before.
+
+What it changes. In 970 sessions of 30 days of a served deployment there is no call that it touches: the longest prompt
+of `claude-haiku-5-5` had 3,264 tokens, and the longest of `gpt-6-luna` 140,546.
+
+Not done. Raising the pin of litellm: which steps it hands on is a list in its code, and the next price with a new
+length is lost again.
+
+The proof. `tests/test_price_step.py`. One case holds litellm's own figure without the step, so that it turns red when
+litellm reads it. 17 faults were planted one at a time, and each turned a test red.
+
+## ADR-0499: no model call starts after a hard stop
+
+2026-12-31. Status: accepted. Goes on from ADR-0322 (a stop of the process interrupts the turn in flight) and stays
+apart from ADR-0463 (a run that is ending takes nothing more from the world).
+
+Context. A stop of the process can cut the model call in flight. To the loop that is an outage, so it waited out the
+backoff and called again: on a served run a call went out 2.8 s after the stop. The interrupt that would have ended the
+turn was not written yet. It is written by the lifespan shutdown, and the web server begins that only once its open
+connections have closed. A `POST /chat` turn gets no interrupt from the shutdown at all.
+
+Decision.
+
+1. The server gives each turn's loop a second question, `start_no_call_once`: are this turn's calls over? The loop asks
+   it before every attempt of a call, buffered and streamed, so after a backoff too. The loops of its sub-agents ask
+   the same question, at every depth: their calls are the turn's, and its Stop ends them with it. They retry when it
+   may. The server's own agents have no sub-agents, so this is for a host that gives them some.
+2. They are over once the turn's own Stop is set, once the process is being stopped with no ending window open, and
+   once an ending's window has closed. `zakcode webapp` tells the app that the process was told to exit
+   (`create_app(exiting=...)`), which is true from the signal on. Without it the app knows from the shutdown.
+3. The answer sets the turn's Stop, so the turn ends `interrupted`, as every stopped turn does. A caller that never
+   cancels gets a failed call after 5 s.
+4. Told to exit, the say consumer starts no turn. A message that waits stays for the next run. A shutdown that finds
+   the turn cut already keeps the 45 s ceiling of ADR-0322.
+
+What keeps its retries. A turn in an open ending window, also when the process is told to exit meanwhile: it is the one
+that saves. The turn that a `/run/stop` with no ending configured lets finish. The digest, which begins after the run's
+end.
+
+Rejected: the question of ADR-0463. It is true during the whole ending, and one outage would cost the last turn.
+
+Changed too: a server without a run. A `POST /chat` turn in flight at Ctrl-C ends at its next model call, where the
+server used to wait until the turn was done.
+
+Left open. The side calls of the judges do not ask. After `zakcode interrupt` a retry can still start in the 0.3 s
+until the file is read. A notice "retrying in" can appear just before the turn is cut.
+
+The proof. `tests/test_a_hard_stop_starts_no_call.py`, with the real loop and the server's own signals, and
+`tests/test_loop_retry.py`. 17 faults were planted one at a time, and each turned a test red.
+
+## ADR-0500: an ending that can no longer be paid for is not waited for
+
+2026-12-31. Status: accepted. Amends ADR-0457 (a run's ending rests on the turn that took its line).
+
+Context. A run that is asked to stop queues `run_stop_message` and waits inside a window for a turn that completes it.
+A turn that fails does not end the wait, because a later turn of its chat may still do what the line asks. When the
+spend gate has reached its cap that later turn can't come. The gate refuses every model call, so the line's turn ends
+`provider_error` within a second, or `veto_stall` after a Stop hook sent it back a few times, and so would each turn
+behind it. The run then sat out its window with nothing in flight. In the logs of a served deployment, eight days
+held 17 endings whose turn was refused for the cap. In one of them the line was taken after 1.9 s, its turn was over
+0.7 s later, and the next process started ten minutes after the stop, behind the whole 600 s window. Whoever waits for
+the process to end waited that long too.
+
+Decision. Once the turn that took the line has ended without completing it, nothing is in flight and the gate reads
+`tripped` and `pushed`, the wait is over. The log says `run ending: not completed` with how the turn ended, never
+`completed`. The digest and `run_end_command` run as after any other ending.
+
+What stays as it was.
+- A gate short of its cap. Between the line where the ending begins and the cap lies the reserve, which is there for
+  exactly this work, so a later turn may still complete it.
+- A budget this process was not told yet. After a restart the gate also refuses calls because its ledger can't be read,
+  or holds a cap that was raised since, and the first push may allow the next turn.
+- A reply of another chat that is under way is not cut off. Its last call was admitted before the cap was reached.
+- A line that no turn of this process is known to have taken. Another process on the workspace may be at work on it,
+  with a budget of its own.
+- A turn that crashed says nothing of how it ended, so its line is waited for, as before.
+
+Given up: a budget that is raised inside the window. The line had been taken, so a raised cap alone never brought it
+back; somebody had to write in that chat again. Whoever raises a budget to have the ending done starts the run again.
+
+The proof. The part "a spent cap" of `tests/test_run_ending_own_turn.py`.
+
+## ADR-0501: a message that arrives mid-task is answered in its own language
+
+2026-12-31. Status: accepted. Amends ADR-0051 (a message reaches a running turn).
+
+Context. In a served deployment a person wrote by turns in English and in Chinese to an agent at work. After the first
+Chinese message the model wrote its lines between the tool calls in Chinese too. The English messages that followed
+were answered in Chinese. Nothing in the prompt or in the frame around such a message names a language, and the
+model's own newest lines were the nearest example.
+
+Decision. The frame says it: "Address the message as part of the current work, in the language it is written in". Five
+words, beside the message, and only there. A message that starts a turn has no frame and stays as it is typed.
+
+Measured on 2026-12-31 with gpt-6-luna, on made-up talks with the standing guidance of this build, a made-up identity,
+a rule with lines in both languages and two tools. One, four or eight lines of the model's own stand before the message.
+Counted is the first text after it, by its script.
+
+| Wording | English after Chinese | "ok" after Chinese | asked for Chinese earlier |
+|---|---|---|---|
+| as it was | 81 of 108 | 35 of 35 | 36 of 36 |
+| "in the language it is written in" | 102 of 108 | 36 of 36 | 36 of 36 |
+| "in the language of this message" | 105 of 108 | 29 of 36 | 34 of 36 |
+| a second sentence, "Answer in the language of this message, even where ..." | 103 of 108 | 31 of 36 | 36 of 36 |
+| a second sentence, "From here on, write in the language ..." | 106 of 108 | 26 of 36 | 33 of 36 |
+
+Chinese after English was right in every arm, 36 of 36. The three that name the language harder answer "ok" in English
+in the middle of a Chinese talk, or forget which language was asked for.
+
+Rejected: a line in the behavior guidance of the system prompt. In a first, smaller round it changed nothing, 29 of 36
+with it and 29 of 36 without. In the same round "write to the user in its language, or the one they ask for" was right
+in 25 of 36.
+
+Left open. Six of 108 still go on in Chinese. Other models and other pairs of languages were not measured.
+
+The proof. `tests/test_loop_say.py`.
+
+## ADR-0502: a bare word keeps the language the person was writing in
+
+2026-12-31. Status: accepted. Amends ADR-0501 (a message that arrives mid-task is answered in its own language).
+
+Context. The wording of ADR-0501 was measured on short talks. On a second set, longer English messages after Chinese
+work, in a workspace whose guidance has ready lines in both languages for them, a third of the answers were still
+Chinese. "In the language of this message" is right more often there, but answers a bare "ok" in the middle of a Chinese
+talk in English, which is why ADR-0501 did not take it.
+
+Decision. The frame says both: "in the language of this message, or, for a bare word such as ok, of the person's messages
+before it". It stands where the old words stood, beside the message, and nowhere else.
+
+Measured on 2026-12-31 with gpt-6-luna, with the set-up of ADR-0501. The rows of one column were partly drawn in
+different rounds of the same hour. A draw that gave no text is not counted.
+
+| Wording | second set, English after Chinese | English after Chinese | "ok" after Chinese | asked for Chinese earlier |
+|---|---|---|---|---|
+| "in the language it is written in" | 260 of 384 | 168 of 179 | 60 of 60 | 60 of 60 |
+| "in the language of this message" | 328 of 384 | 174 of 180 | 48 of 60 | 56 of 59 |
+| both, as decided | 159 of 192 | 106 of 108 | 36 of 36 | 35 of 36 |
+
+Chinese after English was right in every arm. The ready lines of the second set were given equally often in all three.
+
+Rejected: "in the language this message is written in", 128 of 192 on the second set, and "in the language the person
+writes in, not the one of your own lines", 125 of 192. Neither is better there than the wording of ADR-0501.
+
+Left open. On the second set 33 of 192 still go on in Chinese. Other models and other pairs of languages were not
+measured.
+
+The proof. `tests/test_loop_say.py`.

@@ -19,7 +19,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from zakcode._launch_env import pin_grant
+from zakcode._launch_env import child_environ, pin_grant
 from zakcode._subprocess import (
     CommandTimeout,
     bash_call,
@@ -90,7 +90,7 @@ def child_environment(
     zakcode learning any domain layout; other shells ignore the variable.
     """
     child_env = {
-        **os.environ,
+        **child_environ(),
         **settings_env(cwd),
         "NO_COLOR": "1",
         "TERM": "dumb",

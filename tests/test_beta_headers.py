@@ -29,6 +29,8 @@ from zakcode.providers.beta_headers import allow_provider_betas
 
 _ROOT = Path(__file__).resolve().parents[1]
 _BETA = "thinking-binding-controls-2026-08-01"
+_UPDATES_BETA = "thinking-display-updates-2026-08-18"  # ADR-0485
+_BOTH = f"{_BETA},{_UPDATES_BETA}"
 
 
 def _bundled() -> dict[str, Any]:
@@ -335,21 +337,23 @@ def _vessel(*, unshim: bool) -> Any:
 
 
 class TestTheBetaReachesAnthropic:
-    def test_litellms_bundled_list_still_lacks_the_beta(self) -> None:
-        """The premise of ADR-0341. When it fails, the litellm in use names the beta itself, and
-        ``allow_provider_betas`` and the ADR can be removed."""
-        bundled = _run_json(_BUNDLED_PROBE.replace("__BETA__", repr(_BETA)))
+    @pytest.mark.parametrize("beta", [_BETA, _UPDATES_BETA])
+    def test_litellms_bundled_list_still_lacks_the_beta(self, beta: str) -> None:
+        """The premise of ADR-0341. When it fails for both, the litellm in use names them itself,
+        and ``allow_provider_betas`` and the ADR can be removed."""
+        bundled = _run_json(_BUNDLED_PROBE.replace("__BETA__", repr(beta)))
 
         assert bundled["entries"] > 0, "the bundled list was not read; 'lacks' would mean nothing"
         assert bundled["named"] is False, (
-            f"litellm's bundled list now names {_BETA}: allow_provider_betas is redundant"
+            f"litellm's bundled list now names {beta}: allow_provider_betas is redundant for it"
         )
 
     def test_on_litellms_bundled_list_the_request_carries_the_beta(self) -> None:
         wire = _wire(unshim=False)
 
-        assert wire["anthropic_beta"] == _BETA
+        assert wire["anthropic_beta"] == _BOTH
         assert wire["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}
+        assert wire["thinking"]["display"] == "updates"
 
     def test_without_the_helper_litellm_drops_the_beta_and_keeps_the_field(self) -> None:
         """The control: the same request on the same list, with litellm's own loader.
@@ -366,8 +370,9 @@ class TestTheBetaReachesAnthropic:
         wire = _vessel(unshim=False)
 
         assert wire["sync_hosts"] == ["raw.githubusercontent.com"]  # the fetch ran once, refused
-        assert wire["anthropic_beta"] == _BETA
+        assert wire["anthropic_beta"] == _BOTH
         assert wire["thinking"]["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}
+        assert wire["thinking"]["display"] == "updates"
 
     def test_the_refused_fetch_without_the_helper_loses_the_beta(self) -> None:
         """The control for the test above: the same served path with litellm's own loader."""

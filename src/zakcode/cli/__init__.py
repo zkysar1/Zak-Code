@@ -58,6 +58,7 @@ from rich.text import Text
 
 from zakcode import __version__
 from zakcode._launch_env import launch_trusted_plugins, pin_grant_in_environment
+from zakcode.agent.compact import is_summary
 from zakcode.background import prepare_restart
 from zakcode.build_info import (
     build_dir,
@@ -95,6 +96,7 @@ from zakcode.config import (
     PermissionTier,
     Settings,
     drop_dotenv_exports,
+    drop_folder_key_exports,
     env_source,
     load_settings,
     zakcode_home,
@@ -1888,9 +1890,11 @@ def _restart_into_new_build(console: Console, agent: Any) -> None:
     sys.stdout.flush()
     sys.stderr.flush()
     pin_grant_in_environment()  # the new build gets the plugin-trust grant this one launched with
+    drop_folder_key_exports()  # and reads this folder's addresses and keys itself (ADR-0476)
     try:
         os.execv(sys.executable, _exec_argv([sys.executable, "-m", "zakcode", *args]))
     except OSError as exc:
+        load_settings()  # this process goes on, so it needs them again
         get_writer().set_idle(agent.session.id)  # still serving, so no longer "restarting"
         notice_error(console, "restart failed — still on the previous build", str(exc))
 
@@ -1930,8 +1934,8 @@ def _render_transcript(
 
     for index, msg in enumerate(messages):
         ends_up_to(index)
-        if msg.role not in ("user", "assistant"):
-            continue
+        if msg.role not in ("user", "assistant") or is_summary(msg):
+            continue  # a compaction summary is not a line anyone said
         role = msg.role
         tool_count = len(msg.tool_uses) if role == "assistant" else 0
         text = msg.text.strip()
@@ -3478,8 +3482,8 @@ def _build_chat_agent(
     # labels here, before the Agent logs its startup model while it is built (ADR-0314).
     set_provider_labels(settings.provider_labels)
     # The transcript store (~/.zakcode/sessions): persists every turn so -s can resume it later.
-    # Opened after the load, so a ZAKCODE_HOME that a .env names holds the transcript, and a
-    # restart into a new build, which inherits it, finds the session there (ADR-0437).
+    # Opened after the load, so a ZAKCODE_HOME that the user's .env names holds the transcript,
+    # and a restart into a new build, which inherits it, finds the session there (ADR-0437).
     store = SessionStore()
     session = store.load(session_id) if session_id else None
     return Agent(
@@ -3694,6 +3698,7 @@ def chat(
         from zakcode.cli.cockpit import launch_cockpit
 
         root = Path(workspace).resolve() if workspace else load_settings().workspace_root
+        drop_folder_key_exports()  # the chat reads its own folder's addresses and keys (ADR-0476)
         launch_cockpit(Path(root))
         return
     if obstacle == "no-tmux":
@@ -4552,6 +4557,10 @@ def serve(
             # shutdown path that persists sessions.
             server.should_exit = True
 
+    def _exiting() -> bool:
+        # Set by the signal handler, well before the lifespan shutdown (ADR-0499).
+        return bool(getattr(server_holder.get("server"), "should_exit", False))
+
     async def _on_new_build(build: NewBuild) -> None:
         # ADR-0333: the same cooperative stop, then an exec into the new build once uvicorn has
         # returned (below). It closes the page's streams too: sse-starlette ends them when it
@@ -4592,6 +4601,7 @@ def serve(
             on_new_build=_on_new_build,
             resume_turn=resume_turn,
             served_url=served_url,
+            exiting=_exiting,
         )
         if workspace is not None
         else create_app(
@@ -4600,6 +4610,7 @@ def serve(
             on_new_build=_on_new_build,
             resume_turn=resume_turn,
             served_url=served_url,
+            exiting=_exiting,
         )
     )
     auth_note = " [auth: on]" if resolved_settings.auth_token else ""

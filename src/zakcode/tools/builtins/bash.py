@@ -642,6 +642,15 @@ _ENOENT_RES = (
 )
 #: Names that are never a file the model meant: stdin markers and apport's `-c` artefact.
 _NOT_A_FILE = frozenset({"-", "-c", "<stdin>", "<string>"})
+#: A shell or Python that could not open the script it was told to run, capturing the path. A
+#: tool that only reads or lists a file words its own "No such file" and is not matched.
+_SCRIPT_NOT_RUN_RES = (
+    re.compile(
+        r"(?m)^(?:[\w.\-/]*/)?(?:bash|sh): (?:(?:line )?\d+: )?([^\s:'\"]+\.(?:sh|bash|py)): "
+        r"(?:No such file or directory|(?:command )?not found)"
+    ),
+    re.compile(r"can't open file '([^']+\.py)': \[Errno 2\]"),
+)
 
 
 def _enoent_path(output: str) -> str | None:
@@ -652,6 +661,15 @@ def _enoent_path(output: str) -> str | None:
         if m and (best is None or m.start() < best.start()):
             best = m
     return best.group(1).rstrip(".,;:") if best is not None else None
+
+
+def _script_not_run(output: str) -> str | None:
+    """The path of a script the shell or Python could not open, else None."""
+    for rx in _SCRIPT_NOT_RUN_RES:
+        m = rx.search(output)
+        if m:
+            return m.group(1)
+    return None
 
 
 def _skill_as_command_fix(output: str, exit_code: int, resolver: Any) -> str | None:
@@ -676,6 +694,31 @@ def _skill_as_command_fix(output: str, exit_code: int, resolver: Any) -> str | N
     return (
         f"'{m.group(1)}' is not a command on this machine, but it is the name of a skill: run "
         f'it with Skill(skill="{match}") if that is what you meant.'
+    )
+
+
+def _skill_script_lead(path: str | None, roots: list[Path], resolver: Any) -> str | None:
+    """For a script that is nowhere and is named after a workspace skill, the Skill call.
+
+    A model also types a skill as a script (``bash scripts/<skill>.sh``). The refusal then
+    named no skill and could offer a near-named script in its place. When a file of that name
+    is found where the other leads look, the script was meant and there is nothing to add.
+    """
+    if path is None or resolver is None:
+        return None
+    name = Path(path).name
+    stem, suffix = os.path.splitext(name)
+    if suffix not in (".sh", ".bash", ".py"):
+        return None
+    try:
+        match = _match_skill_name(stem, list(resolver.names()))
+    except Exception:  # noqa: BLE001 — a hint must never break the tool
+        return None
+    if match is None or any(_locate_all(Path(r), name) for r in roots):
+        return None
+    return (
+        f"'{stem}' is the name of a skill: run it with Skill(skill=\"{match}\") if that is "
+        "what you meant."
     )
 
 
@@ -1161,7 +1204,9 @@ def _cwd_following_cds(prefix: str, root: Path) -> Path | None:
     return cwd
 
 
-def _script_path_missing(command: str, root: Path, extra_roots: list[Path]) -> str | None:
+def _script_path_missing(
+    command: str, root: Path, extra_roots: list[Path], resolver: Any = None
+) -> str | None:
     """The refusal for a script invocation naming a file that does not exist, else None.
 
     Measured 2026-08-29 (eight worker sessions, 24 h): 13 of 340 `bash|python3 <path>`
@@ -1197,7 +1242,9 @@ def _script_path_missing(command: str, root: Path, extra_roots: list[Path]) -> s
         # the shell stayed put, which the last-`cd` reading shows better.
         base = followed if os.path.isdir(followed) else base
         where = f"'{path}' does not exist" + ("" if base == root else f" under {base}")
-        lead = _enoent_fix(f"bash: {path}: No such file or directory", base, list(extra_roots))
+        skill = _skill_script_lead(path, [base, *extra_roots], resolver)
+        other = _enoent_fix(f"bash: {path}: No such file or directory", base, list(extra_roots))
+        lead = " ".join(part for part in (skill, other) if part)
         return f"{where}, so `{interp} {path}` was not run — nothing in this command ran. " + (
             lead or "`ls` the directory before guessing another name."
         )
@@ -1269,7 +1316,10 @@ class BashTool(Tool):
                 typed, data={"command": command, "tool_typed_as_command": True}, fix=typed
             )
         missing = _script_path_missing(
-            command, Path(str(ctx.workspace_root)), list(ctx.extra_workspace_roots)
+            command,
+            Path(str(ctx.workspace_root)),
+            list(ctx.extra_workspace_roots),
+            ctx.skill_resolver,
         )
         if missing is not None:
             return ToolResult.error(
@@ -1401,6 +1451,13 @@ class BashTool(Tool):
                 or _json_first_line_fix(command, output)
                 or _windows_shell_fix(command, output)
             )
+            # A skill typed as a script leads whatever else is suggested: its name is exact.
+            skill = _skill_script_lead(
+                _script_not_run(output),
+                [Path(str(ctx.workspace_root)), *ctx.extra_workspace_roots],
+                ctx.skill_resolver,
+            )
+            fix = " ".join(part for part in (skill, fix) if part) or None
         else:
             # Exit 0 can be a trailing pipe's (`python3 x.sh … | tail -40`): the interpreter
             # choked and `tail` reported success (ADR-0093, measured on the coordinating

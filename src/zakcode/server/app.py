@@ -27,7 +27,7 @@ Endpoints (see ``docs/ARCHITECTURE.md`` — Server API surface):
 * ``DELETE /sessions/{id}``   — move it to the workspace's trash
 * ``POST /chat``              — run one buffered turn → :class:`ChatResponse`
 * ``POST /chat/stream``       — run one turn, streaming ``AgentEvent``s as SSE
-* ``POST /complete``          — raw schema-valid completion (no tools / loop / session)
+* ``POST /complete``          — raw schema-valid completion (no tools / loop)
 * ``POST /interrupt``         — stop one chat's turn, or ask through the ``.interrupt`` file
 * ``GET  /watch/{id}``        — read-only SSE tail of a session (``POST …/marker``: a notice on it)
 * ``POST /say``, ``/nudge``, ``/observe`` — queue a message, a suggestion, a perception frame
@@ -69,7 +69,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -83,6 +83,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from zakcode import __version__
 from zakcode._subprocess import create_group_subprocess_exec, terminate_process_tree
+from zakcode.agent.compact import is_summary
 from zakcode.agent.loop import (
     TurnResult,
     harness_skill_turn_text,
@@ -103,10 +104,12 @@ from zakcode.conversation_starters import conversation_starters
 from zakcode.events import AgentEvent
 from zakcode.hooks import HookEvent, HookManager, LifecyclePayload
 from zakcode.hooks.settings_loader import SettingsHooks
+from zakcode.hooks.transcript import said_before
 from zakcode.knowledge import okf_bundle, read_knowledge_bundle
 from zakcode.messages import Message, WrittenBy
 from zakcode.permissions import PermissionOutcome, PermissionPrompter, PermissionRequest
 from zakcode.providers.base import Provider, ProviderError
+from zakcode.providers.routing import normalise_reasoning_effort
 from zakcode.providers.spend_gate import STOP_REASON as SPEND_STOP_REASON
 from zakcode.providers.spend_gate import decide_at_once, get_gate
 from zakcode.providers.structured import complete_structured, schema_error
@@ -176,6 +179,7 @@ from zakcode.session.say_inbox import (
     write_nudge,
     write_say,
 )
+from zakcode.session.status_file import get_writer as _status_writer
 from zakcode.session.store import (
     Session,
     SessionCorruptError,
@@ -553,13 +557,17 @@ def _default_provider_factory(settings: Settings) -> ProviderFactory:
     Deliberately NOT wrapped in the text-tool protocol — ``/complete`` is a raw completion (no
     tools) and the wrapper's tool-less branch is a literal passthrough anyway. A per-request
     ``model`` override swaps only the model via :meth:`Settings.model_copy`, preserving the rest
-    of the posture (including the excluded ``api_key``).
+    of the posture (including the excluded ``api_key``), all but one thing: the conversation of a
+    raw completion is never marked for the prompt cache. No later call would read it, and writing
+    it costs more than sending it (ADR-0483).
     """
     from zakcode.providers.litellm_provider import LiteLLMProvider
 
     def factory(model: str | None) -> Provider:
-        resolved = settings.model_copy(update={"default_model": model}) if model else settings
-        return LiteLLMProvider(resolved)
+        changed: dict[str, Any] = {"cache_conversation": False}
+        if model:
+            changed["default_model"] = model
+        return LiteLLMProvider(settings.model_copy(update=changed))
 
     return factory
 
@@ -840,7 +848,12 @@ def _chat_title(session: Session, redact: Callable[[str], str]) -> str:
     text = session.title
     if not text:
         text = session.task or next(
-            (m.text for m in session.messages if m.role == "user" and m.text.strip()), ""
+            (
+                m.text
+                for m in session.messages
+                if m.role == "user" and m.text.strip() and not is_summary(m)
+            ),
+            "",
         )
         text = typed_command(text) or text
     line = " ".join(redact(text).split())
@@ -848,6 +861,21 @@ def _chat_title(session: Session, redact: Callable[[str], str]) -> str:
         return line
     head = line[: _CHAT_TITLE_CHARS + 1]
     return (head.rsplit(" ", 1)[0] if " " in head else head[:_CHAT_TITLE_CHARS]) + "…"
+
+
+def _said_before_the_summary(record: Path, messages: Sequence[Message]) -> list[Message]:
+    """What was said before the compaction summary in ``messages``, read from the chat's
+    append-only ``record`` (ADR-0206, ADR-0480). Empty when nothing was summarized, and when the
+    record is not there or cannot be read: the chat is then shown as the history holds it."""
+    if not any(is_summary(message) for message in messages):
+        return []
+    kept = [m for m in messages if m.role != "system" and not is_summary(m)]
+    try:
+        with record.open(encoding="utf-8", errors="replace") as lines:
+            return said_before(lines, kept)
+    except OSError:
+        logger.warning("no record to read the start of a compacted chat from: %s", record.name)
+        return []
 
 
 def _turn_failure_error(exc: BaseException, redact: Callable[[str], str]) -> str:
@@ -899,6 +927,7 @@ def create_app(
     on_new_build: Callable[[NewBuild], Awaitable[None]] | None = None,
     resume_turn: str | None = None,
     served_url: str | None = None,
+    exiting: Callable[[], bool] | None = None,
 ) -> FastAPI:
     """Construct the Zak Code HTTP app.
 
@@ -931,6 +960,10 @@ def create_app(
     ``served_url`` is where a process on this machine reaches this server. It goes into the
     workspace's served marker, so a cockpit pane on the workspace can show the chat the server
     has open (ADR-0352). Omitted, the marker names no address and a pane keeps to its own chat.
+
+    ``exiting`` says whether the process was told to exit. The lifespan shutdown comes only once the
+    open connections have closed, and no model call may start in between (ADR-0499). Omitted, the
+    app learns of a stop from the shutdown alone.
     """
     resolved_settings = settings or load_settings()
     resolved_store = store or SessionStore.for_workspace(resolved_settings.workspace_root)
@@ -990,8 +1023,10 @@ def create_app(
     # so REST/SSE refuse a second turn with 409 while one is running. In asyncio the
     # check-then-add in each endpoint is atomic (no await between them). The say consumer
     # honors the same set: it starts no turn while any session is in it, and its own turn's
-    # session is in it too, so a chat turn on that session is refused.
-    inflight: set[str] = set()
+    # session is in it too, so a chat turn on that session is refused. Each id keeps the session
+    # as its turn holds it: that turn saves it over the file, so ``POST /complete`` counts a call
+    # in this object while the turn runs (ADR-0481).
+    inflight: dict[str, Session] = {}
     # How each chat's newest turn here ended, whichever door it came by; None from its start until
     # it says. One that ends without saying (a crash, a refused command, a client that went away)
     # leaves None, never the reason of the turn before it (ADR-0457).
@@ -1294,7 +1329,8 @@ def create_app(
         watch's ``since``: where the oldest turn the bus holds whole begins, ADR-0325), whether a
         turn is running (``running``) and which bus that is (``bus_epoch``, the name a watch
         response carries): the served page draws the saved messages older than the cut and lets
-        the watch replay draw the rest, so a reopened page shows the whole conversation. The
+        the watch replay draw the rest, so a reopened page shows the whole conversation. What a
+        compaction took out of the history stands first, read from the record (ADR-0480). The
         literal id ``current`` resolves to the workspace's current conversation (404 when there is
         none), like ``/watch/current``. A running turn the bus no longer holds the start of is read
         from its loop instead, with what its model call has written so far (``partial``, ADR-0363).
@@ -1367,11 +1403,17 @@ def create_app(
             elif latest:
                 bus_since = latest  # the tail of an ended, saved turn: drawn from here alone
 
+        # A compaction took the messages before its summary out of the chat the model is sent, not
+        # out of what was said: they come from the append-only record beside the store (ADR-0480).
+        stored = len(messages)
+        earlier = _said_before_the_summary(resolved_store.transcript_path(session.id), messages)
+        messages = [*earlier, *messages]
+
         # A turn's end goes after the messages it followed, counted among the spoken ones; an end
         # that names more messages than there are is not drawn (ADR-0361).
         placed: dict[int, list[TurnEnd]] = {}
         for kept in turn_ends:
-            placed.setdefault(kept.after, []).append(kept)
+            placed.setdefault(kept.after + len(earlier), []).append(kept)
         spoken: list[TranscriptMessage] = []
         ends: list[TranscriptTurnEnd] = []
 
@@ -1390,8 +1432,8 @@ def create_app(
 
         for index, message in enumerate(messages):
             ends_at(index)
-            if message.role not in ("user", "assistant"):
-                continue
+            if message.role not in ("user", "assistant") or is_summary(message):
+                continue  # a compaction summary is not a spoken turn
             text = message.text
             if not text.strip():
                 continue  # a tool-only or empty turn is not a spoken one
@@ -1422,7 +1464,7 @@ def create_app(
             session_id=session.id,
             messages=spoken,
             ends=ends,
-            message_count=len(messages),
+            message_count=stored,
             bus_from=bus_from,
             bus_since=bus_since,
             bus_epoch=bus.epoch if bus is not None else None,
@@ -1601,7 +1643,7 @@ def create_app(
             # turn, whose first permission prompt would take it as a "no" (ADR-0462). Another chat's
             # turn never looks at the file.
             take_interrupt(interrupt_path(resolved_settings.workspace_root))
-        inflight.add(session.id)
+        inflight[session.id] = session
         turn_ends[session.id] = None
         stop = turn_stops[session.id] = asyncio.Event()
         return stop
@@ -1619,7 +1661,7 @@ def create_app(
             return
         del turn_stops[session_id]
         turn_agents.pop(session_id, None)
-        inflight.discard(session_id)
+        inflight.pop(session_id, None)
 
     def _turn_agent(
         session: Session,
@@ -1648,6 +1690,9 @@ def create_app(
         hold_world_input = getattr(loop, "hold_world_input_while", None)
         if hold_world_input is not None:
             hold_world_input(_run_is_ending)
+        start_no_call = getattr(loop, "start_no_call_once", None)
+        if start_no_call is not None:
+            start_no_call(_calls_over_for(turn_stops.get(session.id)))
         return agent
 
     async def _release_turn_agent(agent: AgentLike | None, session_id: str) -> None:
@@ -1906,17 +1951,28 @@ def create_app(
 
     @app.post("/complete")
     async def complete(request: CompleteRequest) -> CompleteResponse:
-        """Raw schema-valid completion — NO tools, NO agent loop, NO session, NO permission gate.
+        """Raw schema-valid completion — NO tools, NO agent loop, NO permission gate.
 
         A thin proxy over a provider for callers that want bounded structured output (e.g. a
         semantic extractor): supply ``prompt`` or ``messages`` (+ optional ``schema``/``model``)
         and get back JSON the server validated. On a malformed request -> 400; on a provider
         error or schema-invalid output (after the bounded repair) -> 502 with a
-        ``{error, detail, raw_text}`` body. This endpoint never creates or touches a session.
+        ``{error, detail, raw_text}`` body. It creates no session and says nothing in one. With
+        ``session_id`` each model call, one that ends in a 502 included, is counted in that
+        session's usage (ADR-0481); before any call an unknown session is a 404, and one with a
+        turn in another process on this workspace a 409. ``reasoning_effort`` is the depth of this
+        one completion (ADR-0483); an unknown level is a 400 before any call.
         """
         _check_model(request.model)
+        session_id = request.session_id
+        if session_id is not None and session_id not in inflight:
+            refusal = _turn_refusal(session_id, "ask again")
+            if refusal is not None:
+                raise HTTPException(status_code=409, detail=refusal)
+            _load_session_or_404(session_id)
         try:
             messages = request.to_messages()
+            effort = normalise_reasoning_effort(request.reasoning_effort)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1931,6 +1987,19 @@ def create_app(
                     detail={"error": "invalid_schema", "detail": schema_problem, "raw_text": None},
                 )
 
+        def count(usage: Any) -> None:
+            if session_id is None:
+                return
+            # A running turn saves the session as it holds it, so the call goes into that object,
+            # not into the file. Looked up only now, with no await before the save: a turn can
+            # have begun or ended while the model answered.
+            try:
+                session = inflight.get(session_id) or resolved_store.load(session_id)
+                session.add_usage(usage, model=provider.model_id(), side_call="complete")
+                resolved_store.save(session, keep_time=True)
+            except Exception:  # noqa: BLE001 — the answer is paid for, so it still goes out
+                logger.exception("POST /complete: a call for session %s is not counted", session_id)
+
         # Build the provider AND run the completion inside ONE guard so a construction error
         # (e.g. a bad request.model) becomes a clean 502, never an unhandled 500.
         try:
@@ -1939,9 +2008,18 @@ def create_app(
             # gate's ledger holds is a 502 now, not a hold for the vessel's first push: a held
             # request is still billed when the push lands after its client has gone, and it keeps
             # the server from stopping inside the supervisor's timeout.
-            with decide_at_once():
+            with (
+                decide_at_once(),
+                _status_writer().side_call(session_id or "", "complete", model=provider.model_id()),
+            ):
                 result = await complete_structured(
-                    provider, messages, system=request.system, schema=request.schema_, max_repairs=1
+                    provider,
+                    messages,
+                    system=request.system,
+                    schema=request.schema_,
+                    max_repairs=1,
+                    on_usage=count,
+                    reasoning_effort=effort,
                 )
         except ProviderError as exc:
             raise HTTPException(
@@ -2594,6 +2672,10 @@ def create_app(
             # None until this session's run ends; consumed by the env-server to end
             # the environment on a bounded-run completion.
             "last_run_stop_reason": _current_run_stop_reason(),
+            # True from the moment an ending of the run begins, whoever began it (ADR-0491). This
+            # process also ends a run by itself, on its own clocks and at its spend gate, and a host
+            # that refuses the agent something can tell by this that these are the last turns.
+            "run_ending": _run_is_ending(),
             # Perception intake by outcome, plus how stale the last frame was when it
             # landed. Beside last_run_stop_reason deliberately: this is the
             # surface the env-server already polls, so the bridge becomes observable
@@ -2678,6 +2760,10 @@ def create_app(
         an unread one, each part that frame marked rides forward in ``earlierUnread``, oldest
         first, until the mind reads it (:func:`carry_unread`, which knows no slice name). Every
         unmarked slice takes the newest value.
+
+        The producer also says whether a frame may wait (``mayWait``), and the word is staged for
+        the loop that delivers it (ADR-0489). A no holds until it is read, like the kind of a
+        change: a frame that lands on an unread one may wait only when both may.
 
         An ``urgent`` frame is the third case, and it does not use the slot at all. It carries
         ONE event the producer wants answered rather than merely seen (``urgentEvent``:
@@ -2849,6 +2935,10 @@ def create_app(
                         if isinstance(pending_observation, dict)
                         else None,
                     ),
+                    # A no holds until it is read (ADR-0489): what the unread frame could not let
+                    # wait may ride along in this one.
+                    "mayWait": request.mayWait
+                    and (pending is None or pending.get("mayWait") is True),
                     "changedSlices": changed_slices,
                     # The frame travels WITH the payload so whatever reads this file cannot
                     # present untrusted world text to the model unframed (P1).
@@ -3224,7 +3314,7 @@ def create_app(
             bus.publish(
                 WatchMarkerRequest(event="user_message", text=fired_line(text) if wakeup else text)
             )
-        inflight.add(session.id)
+        inflight[session.id] = session
         turn_ends[session.id] = None
         _line_goes_to(session.id, text)
         # The turn's own Stop, which `POST /interrupt` naming this chat sets, as it sets a
@@ -3359,7 +3449,7 @@ def create_app(
                         restart_pending.set()
                     await _release_turn_agent(agent, session.id)
                 turn_agents.pop(session.id, None)  # in the step `running` ends, so they agree
-                inflight.discard(session.id)
+                inflight.pop(session.id, None)
                 # Host-neutral ending: check SEEN and DONE after every turn.
                 if run_ending_until is not None:
                     _check_run_ending_seen()
@@ -3559,6 +3649,11 @@ def create_app(
     effective_reserve = 0.0
     run_stopping = asyncio.Event()
     run_ended = asyncio.Event()
+    # Whether a stop of the process with no ending window open has reached the run's turns. It stays
+    # true once a turn has asked, also if the cap or the idle bound still opens a window before the
+    # shutdown begins: no turn takes the ending line then. It is retracted as the window closes, or
+    # dropped at the next start.
+    hard_stopped = False
     # Whether the run's loop has left and ``on_run_end`` ends the process behind the digest.
     run_exits = False
     # ── the ending (run_stop_message) ───────────────────────────────────────────
@@ -3579,7 +3674,8 @@ def create_app(
     # Whether THIS process removed its own line from the slot at an overrun. An empty slot after
     # that is our doing, never evidence that the agent read the line.
     run_ending_retracted = False
-    # Whether the line was refused as a command, so no turn will ever act on it (ADR-0457).
+    # Whether no turn will ever act on the line: it was refused as a command (ADR-0457), or its own
+    # turn failed with the spend at its cap (ADR-0500).
     run_ending_refused = False
     # When the ending opened (monotonic): what the ``taken`` and ``completed`` log lines count from.
     run_ending_opened_at: float | None = None
@@ -3844,6 +3940,42 @@ def create_app(
             and time.monotonic() >= run_ending_until
         )
 
+    def _is_hard_stopped() -> bool:
+        """True once the process is being stopped with no ending window open (ADR-0499).
+
+        Not ``run_stopping``: ``/run/stop`` and the spend gate set that too, and theirs is an ending
+        in which the turn in flight still works, with a window or, when none is configured, without.
+        """
+        if hard_stopped:
+            return True
+        told = exiting is not None and exiting()
+        return told and not run_ended.is_set() and not _ending_window_open()
+
+    def _calls_over_for(stop: asyncio.Event | None) -> Callable[[], bool]:
+        """Whether a turn that begins now, with ``stop`` as its Stop, may start no more model calls.
+
+        So it is once its Stop is set, the run is hard-stopped, or the ending's window has closed.
+        The answer then sets the Stop, so the turn ends as any stopped turn does and not later. A
+        turn that begins after the run's end, the digest, is held to its own Stop alone.
+        """
+        after_the_run = run_ended.is_set()
+
+        def calls_over() -> bool:
+            nonlocal hard_stopped
+            if stop is not None and stop.is_set():
+                return True
+            if after_the_run:
+                return False
+            if _is_hard_stopped():
+                hard_stopped = True  # the shutdown to come finds the turn cut already
+            elif not _ending_window_closed():
+                return False
+            if stop is not None:
+                stop.set()
+            return True
+
+        return calls_over
+
     def _begin_run_ending() -> None:
         """Queue the configured line through the say inbox and open the ending window.
 
@@ -3981,6 +4113,7 @@ def create_app(
             return
         finish = run_ending_finish or last_stop_reason
         if finish not in ("completed", "recipe_stalled", "verification_failed"):
+            _check_run_ending_unpaid(last_stop_reason)
             return
         # Kept only of the chat that took the line, not of the one that stands in for it.
         run_ending_finish = finish if run_ending_chat is not None else None
@@ -3992,6 +4125,29 @@ def create_app(
         # A turn that ended otherwise says so, or an unmet script check would read as a clean end.
         why = "" if finish == "completed" else f" (its turn ended {finish})"
         logger.info("run ending: completed after %.1fs%s", _run_ending_age(), why)
+
+    def _check_run_ending_unpaid(last_stop_reason: str | None) -> None:
+        """End the wait when the line's own turn failed and the spend gate refuses every call.
+
+        A later turn of its chat could still do what the line asks, which is why a failed turn does
+        not end the wait (ADR-0457). With the spend at its cap no turn can: each one ends in the
+        same refusal, and the window was waited out for nothing (ADR-0500). Only of the chat that
+        is known to have the line: when no turn of ours took it, another process may be at work.
+        And only once this process was told its budget: before that the gate also refuses calls
+        that the push will allow.
+        """
+        nonlocal run_ending_refused
+        if run_ending_refused or run_ending_chat is None or last_stop_reason is None:
+            return
+        spend = get_gate().snapshot()
+        if spend["tripped"] and spend["pushed"]:
+            run_ending_refused = True
+            logger.warning(
+                "run ending: not completed after %.1fs (its turn ended %s, and the spend cap "
+                "refuses every other)",
+                _run_ending_age(),
+                last_stop_reason,
+            )
 
     def _refuse_run_ending(why: str) -> None:
         """End the wait for an ending whose line was refused: there is nothing to wait for, and
@@ -4045,8 +4201,8 @@ def create_app(
         """Whether the say consumer gets another beat.
 
         While the ending window is open we keep beating, bounded BOTH ways: the DONE check
-        (the line taken and its turn completed) or a refused line ends the wait early, once
-        nothing is in flight, and the window ends it at all. A chat turn can start in the beat
+        (the line taken and its turn completed), a refused line or a spent cap ends the wait early,
+        once nothing is in flight, and the window ends it at all. A chat turn can start in the beat
         behind the DONE check, so ``inflight`` is read here too (ADR-0465). A wedged mind can never
         hold a paid vessel open, which is why the window is checked FIRST. With no window open the
         consumer beats until a stop is requested.
@@ -4243,7 +4399,8 @@ def create_app(
                     if not _ending_window_open() or not _keep_beating():
                         break
                 try:
-                    ran = await _consume_one_say()
+                    # Told to exit, the process starts no turn: what waits is the next one's.
+                    ran = not _is_hard_stopped() and await _consume_one_say()
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 — a bad beat must not kill the runner
@@ -4442,9 +4599,13 @@ def create_app(
         say turn. The wait is then capped at
         `_HARD_STOP_WAIT_SECONDS` so the process leaves before SIGKILL. A window already
         open, a run already ended and a server with no ending configured (budget 0, which
-        cancels at once) are left exactly as they were.
+        cancels at once) are left exactly as they were. Whatever the budget, no turn of the run
+        starts another model call after a stop with no window open (ADR-0499).
         """
+        nonlocal hard_stopped
         run_stopping.set()
+        cut_already = hard_stopped  # by its own next call, while the connections closed
+        hard_stopped = cut_already or not (run_ended.is_set() or _ending_window_open())
         budget = _graceful_stop_budget()
         if budget > 0 and inflight and not run_ended.is_set() and not _ending_window_open():
             logger.warning(
@@ -4455,6 +4616,8 @@ def create_app(
             # Fail-open: shutdown must reach the cancel below even if the file cannot be written.
             with contextlib.suppress(OSError):
                 request_interrupt(interrupt_path(resolved_settings.workspace_root))
+            budget = min(budget, _HARD_STOP_WAIT_SECONDS)
+        elif cut_already:
             budget = min(budget, _HARD_STOP_WAIT_SECONDS)
         for task in consumer_tasks:
             if budget > 0 and not task.done():

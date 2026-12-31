@@ -360,6 +360,10 @@ def apply_vault_provider_keys(settings: object) -> list[str]:
         logger.info(
             "BYOK: provider key(s) sourced from the environment vault: %s", ", ".join(applied)
         )
+        # A saved key is not the working folder's, so the folder's address for it goes (ADR-0476).
+        from zakcode.config import drop_folder_addresses  # lazy: config imports this package
+
+        drop_folder_addresses(settings)
     return applied
 
 

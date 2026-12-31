@@ -96,9 +96,11 @@ from zakcode.providers.base import (
 from zakcode.providers.beta_headers import allow_provider_betas
 from zakcode.providers.endpoints import (
     LocalOnlyViolation,
+    agent_region_is_plain,
     classify_destination,
     is_sentinel,
     model_uses_generic_endpoint,
+    provider_prefix,
 )
 from zakcode.providers.hipaa import (
     HipaaEndpointViolation,
@@ -684,29 +686,65 @@ def _is_anthropic_adaptive_thinking_model(model: str) -> bool:
     return match is not None and int(match.group(1)) >= 5
 
 
+_CLAUDE_VERSION = re.compile(r"^claude-([a-z]+)-(\d+)(?:[.-](\d{1,2})(?!\d))?")
+#: The first version of each Claude family that writes progress updates (Anthropic's page
+#: ``docs/en/build-with-claude/thinking/progress-updates/reference``, read 2026-12-28).
+_FIRST_WITH_UPDATES = {"fable": (5, 0), "mythos": (5, 1), "opus": (5, 5), "sonnet": (5, 5)}
+
+
+def _writes_progress_updates(model: str) -> bool:
+    """Whether ``model`` writes its words beside a tool call as a thinking block (ADR-0485).
+
+    Anthropic calls such a block a progress update. Claude Opus and Sonnet write one for a note
+    longer than a sentence or two and keep a shorter remark as text. Any other model, every
+    Claude Haiku included, writes all such words as text. Where the request goes is the call
+    site's question.
+    """
+    match = _CLAUDE_VERSION.match(model.split("/")[-1].lower())
+    first = _FIRST_WITH_UPDATES.get(match.group(1)) if match else None
+    return bool(match and first and (int(match.group(2)), int(match.group(3) or 0)) >= first)
+
+
+#: What the API writes in place of the work that a cut response left unfinished. It comes as a
+#: progress update and is no word of the model's.
+_CUT_RESPONSE = "This part of the response was interrupted before it finished."
+
+
+def _note_in(update: str) -> str:
+    """What the progress update ``update`` tells the reader; "" when it tells nothing."""
+    note = update.strip()
+    return "" if note == _CUT_RESPONSE else note
+
+
 #: The beta that lets a request set ``thinking.block_binding`` (preserved thinking): without
 #: it the field is a 400, "block_binding: Extra inputs are not permitted".
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
+#: The beta that lets a request ask for ``thinking.display: "updates"`` (ADR-0485): without it
+#: that value is a 400.
+_PROGRESS_UPDATES_BETA = "thinking-display-updates-2026-08-18"
 # litellm drops, without a word, an ``anthropic-beta`` value its allowlist does not name, and a
 # process that cannot fetch the remote allowlist reads the copy bundled in the installed release,
 # which predates this beta. The request would then carry ``thinking.block_binding`` and not the
 # beta that permits it, and Anthropic would answer 400 "thinking.adaptive.block_binding: Extra
 # inputs are not permitted" -- measured on a served deployment whose fetch of the list was
 # answered 403, where every session failed over to its fallback model on its first call
-# (ADR-0341). Name the beta in whatever list litellm loads, here and on a reload. A litellm
-# release with no such module has no list to name it in, and the import is skipped.
+# (ADR-0341). Name both betas in whatever list litellm loads, here and on a reload. A litellm
+# release with no such module has no list to name them in, and the import is skipped.
 try:
     from litellm import anthropic_beta_headers_manager
 except ImportError:
     pass
 else:
     if not allow_provider_betas(
-        anthropic_beta_headers_manager, "anthropic", [_THINKING_BINDING_BETA]
+        anthropic_beta_headers_manager,
+        "anthropic",
+        [_THINKING_BINDING_BETA, _PROGRESS_UPDATES_BETA],
     ):
         logger.warning(
-            "could not name %s in litellm's anthropic beta list: a process that cannot fetch "
-            "the list will drop it, and Claude 5 requests will be refused (ADR-0341)",
+            "could not name %s and %s in litellm's anthropic beta list: a process that cannot "
+            "fetch the list will drop them, and Claude 5 requests will be refused (ADR-0341)",
             _THINKING_BINDING_BETA,
+            _PROGRESS_UPDATES_BETA,
         )
 
 
@@ -1060,23 +1098,45 @@ def _carries_cache_breakpoint(call_kwargs: dict[str, Any]) -> bool:
     return False
 
 
-#: The roles whose message can take the conversation's cache breakpoint (ADR-0385).
+#: The roles whose message can take the conversation's cache breakpoint by role alone (ADR-0385).
 _CONVERSATION_BREAKPOINT_ROLES = frozenset({"assistant", "tool"})
 
 
-def _conversation_breakpoint(wire_messages: list[dict[str, Any]]) -> int | None:
+def _history_end(messages: list[Message], wire_messages: list[dict[str, Any]]) -> int | None:
+    """Where ``wire_messages`` holds the user message that ends the stored conversation, or
+    ``None`` when no message says so (:attr:`~zakcode.messages.Message.ends_history`, ADR-0487).
+
+    Read from the end and only as far as the last answer or tool result. What follows the mark is
+    the per-call tail, which is user messages, and a user message is one message on the wire, so
+    the two lists are walked in step."""
+    wire_index = len(wire_messages)
+    for message in reversed(messages):
+        wire_index -= 1
+        if message.role != "user":
+            return None
+        if message.ends_history:
+            return wire_index
+    return None
+
+
+def _conversation_breakpoint(
+    wire_messages: list[dict[str, Any]], history_end: int | None = None
+) -> int | None:
     """Which message takes the conversation's cache breakpoint, or ``None`` (ADR-0385).
 
-    The last assistant or tool message that has text. Every user message after it stays outside
-    the cached prefix, because the loop's per-call tail (ADR-0193) is user messages appended
-    after the persisted history and gone from the next request: a breakpoint behind the tail
-    would write a prefix no later request can read. This layer cannot tell a tail from the
-    turn's own new user message, so that message waits one call too, and the next request,
-    whose breakpoint has moved past it, caches it. ``None`` on a conversation's first call and
-    on a side call, which send no assistant or tool message, so neither pays for a write that
-    nothing reads. A message with no text (an empty tool result, an assistant message that only
-    calls tools) is passed over: the marker needs a block to sit on.
+    The user message at ``history_end``, when the caller said that the stored conversation ends
+    there (ADR-0487): it comes again with every later request, so it is cached on the call that
+    brings it. Otherwise the last assistant or tool message that has text. Every user message
+    after either stays outside the cached prefix, because the loop's per-call tail (ADR-0193) is
+    user messages appended after the persisted history and gone from the next request: a
+    breakpoint behind the tail would write a prefix no later request can read. This layer cannot
+    tell a tail by itself, so a user message nobody marked is never cached. ``None`` on a side
+    call, which sends one unmarked user message, so it pays for no write that nothing reads. A
+    message with no text (an empty tool result, an assistant message that only calls tools) is
+    passed over: the marker needs a block to sit on.
     """
+    if history_end is not None and wire_messages[history_end]["content"].strip():
+        return history_end
     for index in range(len(wire_messages) - 1, 0, -1):
         message = wire_messages[index]
         if message.get("role") not in _CONVERSATION_BREAKPOINT_ROLES:
@@ -1482,6 +1542,16 @@ class LiteLLMProvider(Provider):
     # ------------------------------------------------------------------
     # Translation: zakcode Message -> OpenAI-shaped dicts
     # ------------------------------------------------------------------
+    @property
+    def _asks_for_updates(self) -> bool:
+        """Whether this provider's requests ask for progress updates (ADR-0485), so that a
+        thinking block with text is words to the reader and no reasoning. Only on Anthropic's
+        own route: a gateway or a self-hosted server may send the reasoning of the same model
+        without having been asked for updates, and it must not be shown as an answer."""
+        route, _, name = self.model.lower().rpartition("/")
+        own = route == "anthropic" or (not route and self.api_base is None)
+        return own and _writes_progress_updates(name)
+
     @staticmethod
     def _translate_messages(messages: list[Message], system: str | None) -> list[dict[str, Any]]:
         wire: list[dict[str, Any]] = []
@@ -1519,6 +1589,9 @@ class LiteLLMProvider(Provider):
             thinking_blocks: list[dict[str, Any]] = []
             for block in msg.blocks:
                 if isinstance(block, TextBlock):
+                    # A progress update is stored twice, as its signed block and as the text its
+                    # reader was shown (ADR-0485), and both go back: the API may drop the block
+                    # without an error, and then the text alone tells the model what it said.
                     text_parts.append(block.text)
                 elif isinstance(block, ThinkingBlock):
                     # Anthropic adaptive-thinking models take their thinking blocks
@@ -1700,7 +1773,11 @@ class LiteLLMProvider(Provider):
             derived_write = max(0, prompt - cache_read)
             cache_creation = derived_write
 
-        if (cost == 0.0 and (prompt or completion)) or unsplit or derived_write:
+        # A cost litellm worked out for a whole response without the price step its prompt reached
+        # is a floor as well (ADR-0496).
+        stepped = cost > 0.0 and cls._step_litellm_drops(model, prompt) is not None
+
+        if (cost == 0.0 and (prompt or completion)) or unsplit or derived_write or stepped:
             # Streaming chunks carry NO response_cost: litellm nulls it on the chunk and computes
             # the cost later in an async callback the consumer never sees, so /cost and the
             # budget ceiling would under-report to $0 on the streaming path. Recompute from
@@ -1784,8 +1861,45 @@ class LiteLLMProvider(Provider):
             return 0
         return 0
 
-    @staticmethod
+    #: A price step in litellm's map. The plain names only: a rate that ends in ``_batches`` or
+    #: ``_priority`` is another service's.
+    _PRICE_STEP = re.compile(r"input_cost_per_token_above_(\d+)(k?)_tokens")
+
+    @classmethod
+    def _step_litellm_drops(cls, model: str, prompt_tokens: int) -> dict[str, float] | None:
+        """The rates of the price step a prompt reaches, where litellm's calculation loses it.
+
+        Past a step the whole call is billed at the step's rates, and the price map names them
+        (``input_cost_per_token_above_100k_tokens``). ``cost_per_token`` reads the map through
+        ``get_model_info``, which hands on a fixed list of them and drops the rest: under litellm
+        1.86.2 a ``claude-haiku-5-5`` prompt above 100,000 tokens was priced at a fifth of its
+        rate (ADR-0496). ``None`` where the prompt reaches no step, and where litellm kept all of
+        the one it reaches and prices the call itself. Never raises.
+        """
+        with contextlib.suppress(Exception):
+            import litellm
+
+            info = litellm.get_model_info(model)
+            entry = litellm.model_cost[info["key"]]
+            steps = {
+                int(found[1]) * (1000 if found[2] else 1): f"_above_{found[1]}{found[2]}_tokens"
+                for name in entry
+                if (found := cls._PRICE_STEP.fullmatch(name)) and entry[name] is not None
+            }
+            reached = steps[max(step for step in steps if prompt_tokens > step)]
+            names = (
+                "input_cost_per_token",
+                "output_cost_per_token",
+                "cache_read_input_token_cost",
+                "cache_creation_input_token_cost",
+            )
+            if any(info.get(name + reached) != entry.get(name + reached) for name in names):
+                return {name: entry.get(name + reached) or entry.get(name) or 0.0 for name in names}
+        return None
+
+    @classmethod
     def _litellm_token_cost(
+        cls,
         model: str,
         prompt_tokens: int,
         completion_tokens: int,
@@ -1820,6 +1934,9 @@ class LiteLLMProvider(Provider):
         at $0 otherwise (measured: 1,687 of its 3,096 priced chat models list no cache-read rate),
         and an unpriced token must cost the input rate, never nothing: the ceiling this feeds is
         better early than blind.
+
+        A prompt past a price step that litellm's calculation loses is priced here, at the step's
+        rates (:meth:`_step_litellm_drops`).
         """
         if not model:
             return None
@@ -1836,6 +1953,13 @@ class LiteLLMProvider(Provider):
                 read = min(max(0, cache_read_tokens), prompt_tokens)
             if rates.get("cache_creation_input_token_cost") is not None:
                 written = min(max(0, cache_creation_tokens), prompt_tokens - read)
+            if (step := cls._step_litellm_drops(model, prompt_tokens)) is not None:
+                return (
+                    (prompt_tokens - read - written) * step["input_cost_per_token"]
+                    + read * step["cache_read_input_token_cost"]
+                    + written * step["cache_creation_input_token_cost"]
+                    + max(0, completion_tokens) * step["output_cost_per_token"]
+                )
             prompt_cost, completion_cost = litellm.cost_per_token(
                 model=model,
                 prompt_tokens=prompt_tokens,
@@ -1848,7 +1972,9 @@ class LiteLLMProvider(Provider):
             return None
 
     @classmethod
-    def _normalize(cls, response: Any, *, carried_breakpoint: bool = False) -> LLMResult:
+    def _normalize(
+        cls, response: Any, *, carried_breakpoint: bool = False, updates: bool = False
+    ) -> LLMResult:
         choices = _get(response, "choices")
         message = None
         finish_reason: str | None = None
@@ -1884,6 +2010,12 @@ class LiteLLMProvider(Provider):
                         raw_thinking_blocks.append(block)
                     elif hasattr(block, "__getitem__"):
                         raw_thinking_blocks.append(dict(block))
+            if updates:  # every thinking block with text is words to the reader (ADR-0485)
+                thinking = ""
+                raw_thinking_blocks = [
+                    {**block, "note": _note_in(block.get("thinking") or "")}
+                    for block in raw_thinking_blocks
+                ]
             tool_calls = cls._parse_tool_calls(_get(message, "tool_calls"))
 
         served = _get(response, "model")
@@ -2318,12 +2450,14 @@ class LiteLLMProvider(Provider):
         *,
         response_format: dict[str, Any] | None = None,
         prompt_cache_key: str | None = None,
+        history_end: int | None = None,
         **kw: Any,
     ) -> dict[str, Any]:
         """Assemble the kwargs handed to ``litellm.acompletion``.
 
         Factored out of :meth:`acomplete` so the request shape (model, endpoint,
-        tool wiring) is unit-testable without a network call.
+        tool wiring) is unit-testable without a network call. ``history_end`` is where the
+        stored conversation ends in ``wire_messages`` (:func:`_history_end`).
         """
         # ── local_only: the APPLICATION gate (fail CLOSED) ────────────────────────────
         # Every completion path in the engine funnels through here, so this is the one
@@ -2356,11 +2490,13 @@ class LiteLLMProvider(Provider):
                     f"covered in ZAKCODE_HIPAA_ALLOWED_MODELS, or unset ZAKCODE_HIPAA_MODE "
                     f"for a home that handles no patient data."
                 )
+        if not agent_region_is_plain(self.model):
+            raise RequestFailed(f"the region in the model name {self.model!r} is not a region")
         # Prompt caching (parity #2): stamp cache_control on the stable system prefix for
         # caching-capable Anthropic models, and on the conversation behind it (ADR-0385).
         # Mutates wire_messages in place; a no-op for every other backend and for a system
         # prompt with no DYNAMIC_BOUNDARY.
-        self._apply_prompt_cache(wire_messages)
+        self._apply_prompt_cache(wire_messages, history_end)
         call_kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": wire_messages,
@@ -2413,10 +2549,13 @@ class LiteLLMProvider(Provider):
         # switch is rendered: "off" there (a category's thinking=false, the overflow retry's
         # per-call switch) wins over a depth, and a destination litellm does not flag
         # reasoning-capable — or a generic api_base — gets nothing rather than a 400.
+        # A depth given with this one call (ADR-0483) stands in for the configured one, so it
+        # meets the same rules, the refused-field filter below included. Left in ``kw`` it would
+        # pass them all, and come back on the call re-issued after a refusal.
         effort_kwargs = render_reasoning_effort(
             self.model,
             self.api_base,
-            self.reasoning_effort,
+            kw.pop("reasoning_effort", None) or self.reasoning_effort,
             merged_body,
             supports_reasoning=_litellm_supports_reasoning,
         )
@@ -2499,6 +2638,12 @@ class LiteLLMProvider(Provider):
         # and forcing a failover to the openai/gpt-4o-mini fallback.)
         if self.api_base is not None and _model_uses_generic_endpoint(self.model):
             call_kwargs["api_base"] = self.api_base
+            # A bare name goes out with its vendor, which litellm would otherwise look up in its
+            # lists (ADR-0476). The address speaks the OpenAI wire whatever the model behind it is
+            # called, but a name that litellm lists as Anthropic's goes there in Anthropic's.
+            if not provider_prefix(self.model):
+                vendor = "anthropic" if self.model in litellm.anthropic_models else "openai"
+                call_kwargs["model"] = f"{vendor}/{self.model}"
             # Only forward api_key ALONGSIDE a custom endpoint — the local/generic-server
             # case the placeholder key exists for. For a bare cloud model (no api_base),
             # omit it so litellm reads the REAL key from the standard env var (OPENAI_API_KEY,
@@ -2606,16 +2751,21 @@ class LiteLLMProvider(Provider):
             # the reasoning text; the default is a signature-only block with no text, so the
             # thinking deltas would carry nothing to show. litellm keeps an explicit
             # ``thinking`` beside ``reasoning_effort`` and still maps the effort to
-            # ``output_config`` (measured, same day; ADR-0321).
+            # ``output_config`` (measured, same day; ADR-0321). A model that writes its words
+            # beside a tool call as thinking blocks is asked for ``updates`` instead, under a
+            # beta of its own: with ``summarized`` nothing tells those words from reasoning, and
+            # the reader never got them (ADR-0485).
+            updates = self._asks_for_updates
             call_kwargs["thinking"] = {
                 "type": "adaptive",
-                "display": "summarized",
+                "display": "updates" if updates else "summarized",
                 "block_binding": {"prefix_mismatch_behavior": "drop_block"},
             }
             headers = dict(call_kwargs.get("extra_headers") or {})
             betas = [b.strip() for b in headers.get("anthropic-beta", "").split(",") if b.strip()]
-            if _THINKING_BINDING_BETA not in betas:
-                betas.append(_THINKING_BINDING_BETA)
+            for beta in (_THINKING_BINDING_BETA, *((_PROGRESS_UPDATES_BETA,) if updates else ())):
+                if beta not in betas:
+                    betas.append(beta)
             headers["anthropic-beta"] = ",".join(betas)
             call_kwargs["extra_headers"] = headers
         # Function tools with the model's DEFAULT depth is a 400 on the gpt-5.6 tier's
@@ -2713,7 +2863,10 @@ class LiteLLMProvider(Provider):
         # and that stays the operator's.
         if self.hipaa_mode:
             ok, reason = check_chat_completions_only(
-                self.model, call_kwargs, route_mode=_litellm_route, api_base=self.api_base
+                call_kwargs["model"],
+                call_kwargs,
+                route_mode=_litellm_route,
+                api_base=self.api_base,
             )
             if not ok:
                 raise HipaaEndpointViolation(
@@ -2732,7 +2885,9 @@ class LiteLLMProvider(Provider):
                 raise QuotaExhausted(str(empty)) from empty
         return call_kwargs
 
-    def _apply_prompt_cache(self, wire_messages: list[dict[str, Any]]) -> None:
+    def _apply_prompt_cache(
+        self, wire_messages: list[dict[str, Any]], history_end: int | None = None
+    ) -> None:
         """Stamp the request's cache breakpoints: the stable system block, then the conversation.
 
         When the model supports cache_control (Anthropic) or the route opted in (ADR-0298), and
@@ -2772,7 +2927,7 @@ class LiteLLMProvider(Provider):
             return
         if not _carries_cache_breakpoint({"messages": wire_messages[:1]}):
             return
-        index = _conversation_breakpoint(wire_messages)
+        index = _conversation_breakpoint(wire_messages, history_end)
         if index is not None:
             wire_messages[index] = {**wire_messages[index], "cache_control": {"type": "ephemeral"}}
 
@@ -2844,12 +2999,15 @@ class LiteLLMProvider(Provider):
         prompt_cache_key: str | None = None,
         **kw: Any,
     ) -> LLMResult:
-        wire_messages = self._translate_messages(_pair_tool_calls(messages), system)
+        paired = _pair_tool_calls(messages)
+        wire_messages = self._translate_messages(paired, system)
+        history_end = _history_end(paired, wire_messages)
         call_kwargs = self._build_kwargs(
             wire_messages,
             tools,
             response_format=response_format,
             prompt_cache_key=prompt_cache_key,
+            history_end=history_end,
             **kw,
         )
         clamped = self._clamped_output_cap
@@ -2878,6 +3036,7 @@ class LiteLLMProvider(Provider):
                         tools,
                         response_format=response_format,
                         prompt_cache_key=prompt_cache_key,
+                        history_end=history_end,
                         **kw,
                     )
                     clamped = self._clamped_output_cap
@@ -2906,13 +3065,16 @@ class LiteLLMProvider(Provider):
                     tools,
                     response_format=response_format,
                     prompt_cache_key=prompt_cache_key,
+                    history_end=history_end,
                     **kw,
                 )
                 clamped = self._clamped_output_cap
                 used = self._built_member
 
         result = self._normalize(
-            response, carried_breakpoint=_carries_cache_breakpoint(call_kwargs)
+            response,
+            carried_breakpoint=_carries_cache_breakpoint(call_kwargs),
+            updates=self._asks_for_updates,
         )
         result.clamped_output_cap = clamped  # ADR-0310: what the request that answered carried
         # The spend gate: the answered call counts against this Mind's cap, before the filter check
@@ -2944,7 +3106,11 @@ class LiteLLMProvider(Provider):
         )
         self._raise_if_filtered(
             result.finish_reason,
-            delivered=bool(result.text or result.tool_calls),
+            delivered=bool(
+                result.text
+                or result.tool_calls
+                or any(block.get("note") for block in result.thinking_blocks)
+            ),
             usage=result.usage,
         )
         return result
@@ -3251,8 +3417,14 @@ class LiteLLMProvider(Provider):
         is always emitted last, even on an empty stream. Any litellm exception —
         whether raised by the setup call or during async iteration — is mapped
         through the error taxonomy; a raw vendor exception never escapes.
+
+        Where the request asks for progress updates (ADR-0485), a thinking block is ONE event,
+        sent when the block ends, with what it tells the reader in ``note``.
         """
-        wire_messages = self._translate_messages(_pair_tool_calls(messages), system)
+        updates = self._asks_for_updates
+        paired = _pair_tool_calls(messages)
+        wire_messages = self._translate_messages(paired, system)
+        history_end = _history_end(paired, wire_messages)
         # The first chunk waits out the prefill, so its bound is sized to the prompt
         # (ADR-0248). The rough count is the same one the rate was learned against.
         prompt_estimate = max(self._rough_token_estimate(wire_messages), 1)
@@ -3267,6 +3439,7 @@ class LiteLLMProvider(Provider):
                 tools,
                 response_format=response_format,
                 prompt_cache_key=prompt_cache_key,
+                history_end=history_end,
                 **kw,
             )
             clamped = self._clamped_output_cap
@@ -3284,6 +3457,7 @@ class LiteLLMProvider(Provider):
         streamed_usage: Usage | None = None  # summed as the loop sums it, for a filtered end
         completed = False  # the chunk loop ran to its end, so the booking after it runs
         repairs = 0  # re-issues this call has spent, at most _MAX_REQUEST_REPAIRS (ADR-0303)
+        update = ""  # the thinking block being read, where such a block is a progress update
         chunk_stream: AsyncGenerator[Any, None] | None = None  # the response being read
         await self._pace()
         try:
@@ -3326,6 +3500,15 @@ class LiteLLMProvider(Provider):
                         if fr is not None:
                             finish_reason = fr
                         for event in events:
+                            if updates and isinstance(event, StreamThinkingDelta):
+                                update += event.text
+                                if event.signature is None:
+                                    continue  # the block goes on
+                                event = event.model_copy(
+                                    update={"text": update, "note": _note_in(update)}
+                                )
+                                update = ""
+                                delivered = delivered or bool(event.note)
                             if isinstance(event, StreamTextDelta | StreamToolCallDelta):
                                 delivered = True
                             elif isinstance(event, StreamUsage):
@@ -3335,6 +3518,8 @@ class LiteLLMProvider(Provider):
                                     else streamed_usage + event.usage
                                 )
                             yield event
+                    if update:  # cut before its signature: the words still reach the reader
+                        yield StreamThinkingDelta(text=update, note=_note_in(update))
                     completed = True
                     break
                 except ProviderError:
@@ -3458,6 +3643,12 @@ class LiteLLMProvider(Provider):
 
     def model_id(self) -> str:
         return self.model
+
+    def prompt_cost(self, tokens: int, *, cached: int = 0) -> float | None:
+        """By the price map, as :meth:`_extract_usage` prices a call: what is not read from the
+        cache is a cache write where the model bills it as one (ADR-0343)."""
+        written = tokens - cached if self._bills_uncached_as_write(self.model) else 0
+        return self._litellm_token_cost(self.model, tokens, 0, cached, written)
 
     def unreachable(self, timeout: float = _REACHABILITY_PROBE_TIMEOUT) -> str | None:
         """Why a call would not reach the configured ``api_base`` right now, or ``None``

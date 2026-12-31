@@ -106,8 +106,9 @@ that skill** (ADR-0187): the loop composes it — command frame with the reason 
 page 1, plan steps — instead of relaying the instruction; after three such vetoes with no
 skill run and no lap of real work between them (ADR-0438: three successful calls, or one the
 turn had not made before) the next ends the turn `veto_stall` and arms the autonomous-loop
-sentinel wake-up when none is held. Any other reason is relayed as a `[harness] Hint:`
-line, unbounded.
+sentinel wake-up when none is held. While the provider answers nobody, such a veto adds nothing
+to a conversation that still holds the whole skill (ADR-0490). Any other reason is relayed as a
+`[harness] Hint:` line, unbounded.
 
 ### 2. Per-turn context injection (`PreLLMCall`)
 
@@ -153,7 +154,8 @@ precedence: bundled → `~/.config/zakcode/skills` → `<workspace>/.zakcode/ski
 compatibility). The frontmatter parser reads `name`/`description`/`version`/
 `allowed-tools` and **tolerates any extra keys** (`user-invocable`, `triggers`,
 `forged`, …). The `name` + `description` catalog goes into the cacheable prompt tier;
-the body loads on demand.
+the body loads on demand. A settings file can shorten or hide a skill's line in it with
+Claude Code's `skillOverrides` (ADR-0475), which leaves the `SKILL.md` as it is.
 
 A framework can **author** skills two ways: write `SKILL.md` files directly (they
 are discovered next session), or call `zakcode.skills.save_skill(...)` (validates a
