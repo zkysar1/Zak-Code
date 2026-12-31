@@ -1,0 +1,446 @@
+"""No model call starts after a hard stop, and a run that ends in its own time retries (ADR-0499).
+
+A stop cuts the call in flight, which reads as an outage, and the loop used to call again after the
+backoff. The real loop and the real server signals are driven here, with a model whose calls fail
+when the test says so.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+import zakcode.agent.subagent as subagent_module
+import zakcode.server.app as app_module
+from zakcode.agent.budget import IterationBudget
+from zakcode.agent.loop import AgentLoop
+from zakcode.agent.subagent import GENERAL_PURPOSE, SubAgentManager, SubAgentRunner
+from zakcode.config import Settings, load_settings
+from zakcode.events import AgentEvent
+from zakcode.messages import ToolResultBlock
+from zakcode.providers.base import (
+    Capabilities,
+    LLMResult,
+    Provider,
+    ProviderUnavailable,
+    ToolCall,
+)
+from zakcode.server.app import create_app
+from zakcode.session.say_inbox import say_path, write_say
+from zakcode.session.store import Session, SessionStore
+from zakcode.tools.base import ToolRegistry
+from zakcode.tools.builtins.task import TaskTool
+
+STOP_LINE = "/stop probe"
+DIGEST = "what was done?"
+
+
+class _Model(Provider):
+    """Its first ``cuts`` calls fail once ``cut`` is set, and every other one answers."""
+
+    def __init__(self, cuts: int, backoff: float) -> None:
+        self.cuts = cuts
+        self.backoff = backoff
+        self.cut = asyncio.Event()
+        self.asked: list[str] = []
+
+    async def acomplete(self, messages: list[Any], **kwargs: Any) -> LLMResult:
+        self.asked.append("digest" if any(DIGEST in m.text for m in messages) else "turn")
+        if len(self.asked) <= self.cuts:
+            await self.cut.wait()
+            raise ProviderUnavailable("connection lost", retry_after=self.backoff)
+        return LLMResult(text="all done")
+
+    def count_tokens(self, messages: list[Any], *, system: str | None = None) -> int:
+        return 0
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities(context_window=200_000)
+
+
+class _LoopAgent:
+    def __init__(self, session: Session, loop: AgentLoop) -> None:
+        self.session = session
+        self.loop = loop
+
+    async def astream_turn(self, user_text: str, **kwargs: Any) -> AsyncIterator[AgentEvent]:
+        async for event in self.loop.astream_turn(user_text, **kwargs):
+            yield event
+
+    async def arun_turn(self, user_text: str, **kwargs: Any) -> Any:
+        return await self.loop.arun_turn(user_text, **kwargs)
+
+
+class _Run:
+    """One served run. ``told`` is the process having been told to exit."""
+
+    def __init__(self, root: Path, *, cuts: int = 1, backoff: float = 0.05, **over: Any) -> None:
+        self.root = root
+        self.model = _Model(cuts, backoff)
+        self.told = False
+        self.ended: list[str] = []
+        self.sessions: list[Session] = []
+        self.app = create_app(
+            settings=Settings(
+                default_model="scripted/test",
+                context_window=200_000,
+                workspace_root=root,
+                **over,
+            ),
+            store=SessionStore(base_dir=root / "sessions"),
+            agent_factory=lambda session, model, prompter: self._agent(session),
+            on_run_end=self._on_run_end,
+            exiting=lambda: self.told,
+        )
+
+    async def _on_run_end(self, reason: str) -> None:
+        self.ended.append(reason)
+
+    def _agent(self, session: Session) -> _LoopAgent:
+        self.sessions.append(session)
+        settings = load_settings(workspace_root=self.root)
+        return _LoopAgent(
+            session, AgentLoop(self.model, ToolRegistry(), session, settings=settings)
+        )
+
+    def ends(self) -> list[str]:
+        """How the first turn ended, when not plainly done."""
+        return [end.stop_reason for end in self.sessions[0].turn_ends]
+
+    async def post(self, path: str, body: dict[str, Any]) -> httpx.Response:
+        transport = httpx.ASGITransport(app=self.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            return await client.post(path, json=body)
+
+    async def say(self) -> None:
+        """Start the run with a say whose model call is in flight."""
+        assert write_say(say_path(self.root), "hello")
+        await self.app.state.start_consumer()
+        await _until(lambda: self.model.asked == ["turn"])
+
+    async def finish(self) -> None:
+        await _until(lambda: bool(self.ended))
+        await self.app.state.stop_consumer()
+
+
+async def _until(condition: Callable[[], bool], timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "the awaited condition never got there"
+        await asyncio.sleep(0.01)
+
+
+# ── a hard stop ──────────────────────────────────────────────────────────────
+
+
+def test_a_call_cut_before_the_shutdown_reaches_the_app_is_not_made_again(tmp_path: Path) -> None:
+    """The process is told to exit, and the interrupt is written only once the connections have
+    closed. The retry fell into that gap."""
+
+    async def scenario() -> None:
+        run = _Run(tmp_path)
+        await run.say()
+        run.told = True
+        run.model.cut.set()
+        await _until(lambda: run.ends() == ["interrupted"])
+        assert write_say(say_path(tmp_path), "one more thing")
+        await asyncio.sleep(1.0)
+        assert run.model.asked == ["turn"]
+        assert say_path(tmp_path).exists(), "a message was taken by a process that is leaving"
+        await run.app.state.stop_consumer()
+        assert run.model.asked == ["turn"]
+        assert run.ended == ["stopped"]
+
+    asyncio.run(scenario())
+
+
+def test_a_stop_that_lands_during_the_backoff_starts_no_call(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        run = _Run(tmp_path, backoff=0.5)
+        await run.say()
+        run.model.cut.set()
+        await asyncio.sleep(0.2)
+        assert run.ends() == []  # in the backoff
+        run.told = True
+        await _until(lambda: run.ends() == ["interrupted"])
+        await run.app.state.stop_consumer()
+        assert run.model.asked == ["turn"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("path", ["/chat", "/chat/stream"])
+def test_the_shutdown_alone_ends_the_retry_of_a_chat_turn(tmp_path: Path, path: str) -> None:
+    """A chat turn never reads the interrupt file, and the run's end does not bring its calls back:
+    the consumer has left, and the run is over, before this one fails."""
+
+    async def scenario() -> None:
+        run = _Run(tmp_path)
+        await run.app.state.start_consumer()
+        chat = asyncio.create_task(run.post(path, {"message": "hello"}))
+        await _until(lambda: run.model.asked == ["turn"])
+        await run.app.state.stop_consumer()
+        assert run.ended == ["stopped"]
+        run.model.cut.set()
+        response = await asyncio.wait_for(chat, 10.0)
+        assert "interrupted" in response.text
+        assert run.ends() == ["interrupted"]
+        assert run.model.asked == ["turn"]
+
+    asyncio.run(scenario())
+
+
+def test_the_digest_behind_a_hard_stop_is_still_retried(tmp_path: Path) -> None:
+    """The digest is the one turn a hard stop leaves time for, and it keeps its retries."""
+
+    async def scenario() -> None:
+        run = _Run(
+            tmp_path, cuts=2, run_consolidation_message=DIGEST, run_consolidation_reserve=10.0
+        )
+        await run.say()
+        run.told = True
+        run.model.cut.set()
+        await _until(lambda: run.ends() == ["interrupted"])
+        await run.app.state.stop_consumer()
+        assert run.model.asked == ["turn", "digest", "digest"]
+        assert run.ended == ["stopped"]
+
+    asyncio.run(scenario())
+
+
+def test_a_turn_cut_early_keeps_the_ceiling_of_the_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shutdown finds no turn in flight then, and must not wait the whole reserve for it."""
+    monkeypatch.setattr(app_module, "_HARD_STOP_WAIT_SECONDS", 1.0)
+
+    async def scenario() -> float:
+        run = _Run(
+            tmp_path,
+            cuts=2,
+            run_consolidation_message=DIGEST,
+            run_consolidation_reserve=20.0,
+        )
+        await run.say()
+        run.told = True
+        run.model.cut.set()
+        await _until(lambda: run.ends() == ["interrupted"])
+        run.model.backoff = 60.0  # the digest hangs in its own backoff
+        started = time.monotonic()
+        await run.app.state.stop_consumer()
+        return time.monotonic() - started
+
+    assert asyncio.run(scenario()) < 8.0
+
+
+# ── an ending in its own time ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("told", [False, True], ids=["run-stop", "then-told-to-exit"])
+def test_in_the_ending_window_the_call_is_made_again(tmp_path: Path, told: bool) -> None:
+    """The last turn is the one that saves, so an outage in it is waited out as ever, also when
+    the process is told to exit while the window is open."""
+
+    async def scenario() -> None:
+        run = _Run(tmp_path, run_stop_message=STOP_LINE, run_consolidation_reserve=20.0)
+        await run.say()
+        assert (await run.post("/run/stop", {})).json()["stopping"] is True
+        run.told = told
+        run.model.cut.set()
+        await run.finish()
+        assert run.model.asked[:2] == ["turn", "turn"]
+        assert run.ends() == []  # it completed
+
+    asyncio.run(scenario())
+
+
+def test_a_run_stop_with_no_ending_configured_lets_the_turn_retry(tmp_path: Path) -> None:
+    """There the turn in flight finishes (ADR-0047), and a retry is part of that."""
+
+    async def scenario() -> None:
+        run = _Run(tmp_path)
+        await run.say()
+        await run.post("/run/stop", {})
+        run.model.cut.set()
+        await run.finish()
+        assert run.model.asked == ["turn", "turn"]
+        assert run.ends() == []
+
+    asyncio.run(scenario())
+
+
+def test_once_the_ending_window_has_closed_no_call_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before the watcher's next tick too, which is put out of reach here."""
+    monkeypatch.setattr(app_module, "_DEADLINE_WATCH_SECONDS", 60.0)
+
+    async def scenario() -> None:
+        run = _Run(tmp_path, run_stop_message=STOP_LINE, run_consolidation_reserve=0.3)
+        await run.say()
+        await run.post("/run/stop", {})
+        await asyncio.sleep(0.4)
+        run.model.cut.set()
+        await run.finish()
+        assert run.model.asked == ["turn"]
+        assert run.ends() == ["interrupted"]
+
+    asyncio.run(scenario())
+
+
+# ── the calls of a sub-agent ─────────────────────────────────────────────────
+
+
+class _Delegating(_Model):
+    """Each level hands its work to a sub-agent one level down; the calls of the last one fail."""
+
+    def __init__(self, cuts: int, depth: int) -> None:
+        super().__init__(cuts, backoff=0.05)
+        self.depth = depth
+        self.levels: list[int] = []
+
+    async def acomplete(self, messages: list[Any], **kwargs: Any) -> LLMResult:
+        text = "\n".join(m.text for m in messages)
+        level = max((int(n) for n in re.findall(r"level (\d)", text)), default=0)
+        self.levels.append(level)
+        if level == self.depth and self.levels.count(level) <= self.cuts:
+            await self.cut.wait()
+            raise ProviderUnavailable("connection lost", retry_after=self.backoff)
+        # A digest follows the first turn in the same chat, so only what came after it counts.
+        asked = max((i for i, m in enumerate(messages) if DIGEST in m.text), default=0)
+        answered = any(isinstance(b, ToolResultBlock) for m in messages[asked:] for b in m.blocks)
+        if level == self.depth or answered:
+            return LLMResult(text="all done")
+        work = {"tasks": [{"prompt": f"level {level + 1}"}]}
+        call = ToolCall(id=f"c{len(self.levels)}", name="task", arguments=work)
+        return LLMResult(text="", tool_calls=[call])
+
+
+class _DelegatingRun(_Run):
+    """A served run whose turn delegates. The product nests one level; a second one is wired here,
+    each level with a spawner of its own."""
+
+    def __init__(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch, *, cuts: int = 1, depth: int = 1, **over
+    ) -> None:
+        super().__init__(root, **over)
+        self.model = self.delegating = _Delegating(cuts, depth)
+        self.registry = ToolRegistry()
+        self.registry.register(TaskTool())
+
+        def child_loop(*args: Any, **kwargs: Any) -> AgentLoop:
+            return AgentLoop(*args, spawner=self._spawner(), **kwargs)
+
+        monkeypatch.setattr(subagent_module, "AgentLoop", child_loop)
+
+    def _spawner(self) -> SubAgentManager:
+        runner = SubAgentRunner(
+            provider=self.model,
+            registry=self.registry,
+            settings=load_settings(workspace_root=self.root),
+            budget=IterationBudget(100),
+        )
+        return SubAgentManager(runner, [GENERAL_PURPOSE], default=GENERAL_PURPOSE.name)
+
+    def _agent(self, session: Session) -> _LoopAgent:
+        self.sessions.append(session)
+        settings = load_settings(workspace_root=self.root)
+        spawner = self._spawner()
+        return _LoopAgent(
+            session,
+            AgentLoop(self.model, self.registry, session, settings=settings, spawner=spawner),
+        )
+
+    async def begin(self) -> None:
+        """Start the run with a say, until the call of the last sub-agent is in flight."""
+        assert write_say(say_path(self.root), "hello")
+        await self.app.state.start_consumer()
+        await _until(lambda: self.delegating.depth in self.delegating.levels)
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_a_cut_call_of_a_sub_agent_is_not_made_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int
+) -> None:
+    """Its calls are the turn's: the turn ends interrupted, and not with a sub-agent's failure."""
+
+    async def scenario() -> None:
+        run = _DelegatingRun(tmp_path, monkeypatch, depth=depth)
+        await run.begin()
+        run.told = True
+        run.model.cut.set()
+        await _until(lambda: run.ends() == ["interrupted"], timeout=3.0)
+        await run.app.state.stop_consumer()
+        assert run.delegating.levels == list(range(depth + 1))
+        assert run.ended == ["stopped"]
+
+    asyncio.run(scenario())
+
+
+def test_a_cut_call_of_a_chat_turns_sub_agent_is_not_made_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The buffered twin, which only the shutdown reaches."""
+
+    async def scenario() -> None:
+        run = _DelegatingRun(tmp_path, monkeypatch)
+        await run.app.state.start_consumer()
+        chat = asyncio.create_task(run.post("/chat", {"message": "hello"}))
+        await _until(lambda: 1 in run.delegating.levels)
+        await run.app.state.stop_consumer()
+        run.model.cut.set()
+        response = await asyncio.wait_for(chat, 3.0)
+        assert response.json()["stop_reason"] == "interrupted"
+        assert run.delegating.levels == [0, 1]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_in_the_ending_window_a_sub_agent_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int
+) -> None:
+    async def scenario() -> None:
+        run = _DelegatingRun(
+            tmp_path,
+            monkeypatch,
+            depth=depth,
+            run_stop_message=STOP_LINE,
+            run_consolidation_reserve=20.0,
+        )
+        await run.begin()
+        await run.post("/run/stop", {})
+        run.told = True
+        run.model.cut.set()
+        await run.finish()
+        assert run.delegating.levels[: depth + 2] == [*range(depth + 1), depth]
+        assert run.ends() == []  # it completed
+
+    asyncio.run(scenario())
+
+
+def test_a_sub_agent_of_the_digest_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        run = _DelegatingRun(
+            tmp_path,
+            monkeypatch,
+            cuts=2,
+            run_consolidation_message=DIGEST,
+            run_consolidation_reserve=10.0,
+        )
+        await run.begin()
+        run.told = True
+        run.model.cut.set()
+        await _until(lambda: run.ends() == ["interrupted"], timeout=3.0)
+        await run.app.state.stop_consumer()
+        assert run.delegating.levels == [0, 1, 0, 1, 1, 0]
+        assert run.ended == ["stopped"]
+
+    asyncio.run(scenario())

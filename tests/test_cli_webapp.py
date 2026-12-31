@@ -39,6 +39,7 @@ def _patch(monkeypatch: pytest.MonkeyPatch, captured: dict[str, Any]) -> None:
         captured["on_new_build"] = kw.get("on_new_build")
         captured["resume_turn"] = kw.get("resume_turn")
         captured["served_url"] = kw.get("served_url")
+        captured["exiting"] = kw.get("exiting")
         return object()  # dummy ASGI app; the server is stubbed so it is never served
 
     class _FakeServer:
@@ -210,6 +211,21 @@ def test_run_end_callback_asks_the_server_to_exit(
 
     asyncio.run(on_run_end("duration_cap"))
     assert captured["server"].should_exit is True
+
+
+@pytest.mark.parametrize("workspace", [False, True])
+def test_the_app_can_ask_whether_the_server_was_told_to_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, workspace: bool
+) -> None:
+    """A signal sets ``should_exit`` well before the shutdown reaches the app (ADR-0499)."""
+    captured: dict[str, Any] = {}
+    _patch(monkeypatch, captured)
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ["webapp", *(["--workspace", str(tmp_path)] if workspace else [])])
+    assert result.exit_code == 0, result.stdout
+    assert captured["exiting"]() is False
+    captured["server"].should_exit = True
+    assert captured["exiting"]() is True
 
 
 # ── the served process runs on the stdlib event loop (ADR-0197) ────────────────────
