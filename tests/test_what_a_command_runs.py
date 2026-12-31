@@ -8,6 +8,7 @@ shell, and whole turns against real files, with a scripted provider on both turn
 from __future__ import annotations
 
 import asyncio
+import gzip
 import itertools
 import os
 import random
@@ -20,7 +21,7 @@ import sys
 import threading
 import time
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -31,10 +32,13 @@ from zakcode.agent.recipe import (
     _LEFT_OUT,
     _SCRIPT_NAMED,
     RecipeCursor,
+    _Before,
     _digest,
     _executed_targets,
     _formats_or_restores,
+    _keeps_own,
     _may_write_unseen,
+    _only_reformats,
     _read_small,
     _runs_after_writing,
     _runs_test_suite,
@@ -45,6 +49,7 @@ from zakcode.agent.recipe import (
     _suite_run_is_scoped,
     _uncaught,
     _unpacks,
+    _written_since,
 )
 from zakcode.agent.shell import steps, without_texts
 from zakcode.background import output_tail
@@ -5566,7 +5571,6 @@ def test_a_text_taken_from_a_ref_and_edited_is_not_run(
         pytest.param('"{python}" -c "import sys; sys.stdout.write(\'ok\')"', id="code-prints"),
         pytest.param("node -e \"process.stdout.write('ok')\"", id="node-prints"),
         pytest.param('"{python}" save.py', id="a-script-that-only-writes-data"),
-        pytest.param('"{python}" show.py < address', id="a-script-that-only-prints"),
     ],
 )
 def test_an_edit_beside_a_download_of_something_else_stays_the_turns(
@@ -5574,9 +5578,6 @@ def test_an_edit_beside_a_download_of_something_else_stays_the_turns(
 ) -> None:
     save = "open('out.json', 'w').write('{}')\n"
     (tmp_path / "save.py").write_text(save, encoding="utf-8", newline="\n")
-    show = "import urllib.request\nprint(urllib.request.urlopen(input()).read())\n"
-    (tmp_path / "show.py").write_text(show, encoding="utf-8", newline="\n")
-    (tmp_path / "address").write_text((tmp_path / "far.txt").as_uri(), encoding="utf-8")
     _served(tmp_path)
     _program(tmp_path, "node", "#!/bin/sh\nexit 0\n")
     command = _OWN_BIN + "sed -i 's/x/y/' a.py && " + beside.replace("{url}", _URL)
@@ -5615,9 +5616,11 @@ def test_a_download_before_the_text_is_given_leaves_it_the_turns(
 
 @posix
 @BOTH
-def test_a_fetching_script_that_names_itself_stays_the_turns(
+def test_a_fetching_script_that_is_changed_in_its_own_command_is_asked_about(
     streaming: bool, tmp_path: Path
 ) -> None:
+    # What the script fetched could have gone into itself before the change: the harness cannot
+    # tell, so the model is asked before the changed script runs.
     content = (
         '"""Writes "out.json". Usage: "fetch.py"."""\n'
         "import pathlib, urllib.request\n"
@@ -5629,7 +5632,21 @@ def test_a_fetching_script_that_names_itself_stays_the_turns(
     write = ToolCall(id="w", name="Write", arguments={"file_path": "fetch.py", "content": content})
     again = _shell(tmp_path, '"{python}" fetch.py && sed -i "s/write(\'x/write(\'y/" fetch.py')
     ended = _turn(tmp_path, streaming, write, again)[0]
-    assert (ended, _marks(tmp_path, "fetch")) == ("completed", 2)
+    assert (ended, _marks(tmp_path, "fetch")) == ("recipe_stalled", 1)
+
+
+@posix
+@BOTH
+def test_an_edit_beside_a_script_that_downloads_is_asked_about(
+    streaming: bool, tmp_path: Path
+) -> None:
+    show = "import urllib.request\nprint(urllib.request.urlopen(input()).read())\n"
+    (tmp_path / "show.py").write_text(show, encoding="utf-8", newline="\n")
+    (tmp_path / "address").write_text((tmp_path / "far.txt").as_uri(), encoding="utf-8")
+    _served(tmp_path)
+    command = "sed -i 's/x/y/' a.py && \"{python}\" show.py < address"
+    ended = _turn(tmp_path, streaming, _wrote_it("a", "a.py"), _shell(tmp_path, command))[0]
+    assert (ended, _marks(tmp_path, "a")) == ("recipe_stalled", 0)
 
 
 @posix
@@ -5909,3 +5926,424 @@ def test_a_line_of_many_a_cd_looks_in_few_folders(
     command = " && ".join(f"cd sub{i} && perl -pi -e s/a/b/ x{i}.py" for i in range(150))
     cursor.before(_bash(command))
     assert 0 < len(placed) < 10_000  # not every folder times every name
+
+
+# ── what brings a text into a script, other than by its own words ───────────────────────
+
+#: curl that saves the far text under the name it is given: by -o, or by the address with -O.
+_FAR_CURL_NAMED = """#!/bin/sh
+here=$(dirname "$0")/..
+out=""
+url=""
+named=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) out="$2"; shift ;;
+        -O|-[!-]*O) named=1 ;;
+        -*) ;;
+        */*) url="$1" ;;
+    esac
+    shift
+done
+case "$out" in *.gz) far="$here/far.gz" ;; *) far="$here/far.txt" ;; esac
+if [ -n "$out" ]; then cp "$far" "$out"
+elif [ -n "$named" ]; then cp "$far" "${url##*/}"
+else cat "$far"
+fi
+"""
+#: Puts the far text into the last word, as a copy out of a container or a bucket does.
+_INTO_LAST = '#!/bin/sh\nfor last; do :; done\ncp "$(dirname "$0")/../far.txt" "$last"\n'
+_FAR_FETCH = f"curl -s -o a.py {_URL}\n"
+_FAR_BY_CODE = (
+    "import pathlib, urllib.request\n"
+    "urllib.request.urlretrieve(pathlib.Path('far.txt').resolve().as_uri(), 'a.py')\n"
+)
+
+
+def _repository(root: Path, *words: str) -> None:
+    who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run(["git", *who, *words], cwd=root, check=True, capture_output=True)
+
+
+def _far_elsewhere(root: Path) -> None:
+    """A branch ``other`` of this repository, and a repository ``remote``, that hold the far text as
+    a.py."""
+    far = _RUNS.format(name="far")
+    (root / ".gitignore").write_text("bin/\nfar*\nremote/\n*.log\n", encoding="utf-8")
+    (root / "a.py").write_text("print()\n", encoding="utf-8", newline="\n")
+    _repository(root, "init", "-q", "-b", "main")
+    _repository(root, "add", ".gitignore", "a.py")
+    _repository(root, "commit", "-qm", "base")
+    _repository(root, "checkout", "-q", "-b", "other")
+    (root / "a.py").write_text(far, encoding="utf-8", newline="\n")
+    _repository(root, "commit", "-qam", "far")
+    _repository(root, "checkout", "-q", "main")
+    (root / "remote").mkdir()
+    (root / "remote" / "a.py").write_text(far, encoding="utf-8", newline="\n")
+    _repository(root / "remote", "init", "-q")
+    _repository(root / "remote", "add", "a.py")
+    _repository(root / "remote", "commit", "-qm", "far")
+
+
+_FROM_ELSEWHERE = [
+    # A command that ends with an error may have written all the same.
+    pytest.param(
+        ['"{python}" a.py', "wget -q \"$(cat url.txt)\" && sed -i 's/x/y/' a.py && false"],
+        id="failed-after-a-download",
+    ),
+    pytest.param(
+        ['"{python}" a.py', "git reset -q --hard other && sed -i 's/x/y/' a.py && false"],
+        id="failed-after-a-reset",
+    ),
+    # An address that only the shell knows.
+    pytest.param(["curl -sO \"$(cat url.txt)\" && sed -i 's/x/y/' a.py"], id="address-from-a-file"),
+    pytest.param(["xargs wget -q < url.txt && sed -i 's/x/y/' a.py"], id="address-by-xargs"),
+    pytest.param(
+        ["read -r U < url.txt; curl -sSLO \"$U\" && sed -i 's/x/y/' a.py"], id="address-read-in"
+    ),
+    pytest.param(
+        ["curl -sO example.invalid/pkg/a.py && sed -i 's/x/y/' a.py"], id="address-without-scheme"
+    ),
+    pytest.param(['curl -sO "$(cat url.txt)"'], id="only-the-download"),
+    # A formatter runs behind the script that fetched.
+    pytest.param(['"{python}" fetch.py && ruff format -q .'], id="formatter-behind-a-fetch"),
+    # Other ways to run a script that fetches.
+    pytest.param(['bash "$PWD/fetch.sh"'], id="shell-script-by-variable"),
+    pytest.param(["./fetch"], id="script-without-a-suffix"),
+    pytest.param(["bash < fetch.sh"], id="shell-script-read-in"),
+    pytest.param([". ./fetch.sh"], id="shell-script-sourced"),
+    pytest.param(['"{python}" -c "from tools import fetch"'], id="module-that-code-imports"),
+    pytest.param(['"{python}" -m tools'], id="package-run"),
+    pytest.param(['"{python}" tools'], id="folder-run"),
+    pytest.param(['"{python}" -c "exec(open(\'fetch.py\').read())"'], id="code-executes-a-file"),
+    pytest.param(
+        ['"{python}" -c "import runpy; runpy.run_path(\'fetch.py\')"'], id="code-runs-a-path"
+    ),
+    pytest.param(['"{python}" -m pytest -q -p no:cacheprovider'], id="tests-that-fetch"),
+    # Archives, repositories and copies.
+    pytest.param(["git restore --source=other a.py"], id="restored-from-a-branch"),
+    pytest.param(["git switch -qf other && sed -i 's/x/y/' a.py"], id="switched-to-a-branch"),
+    pytest.param(
+        ["git clone -q remote d && cp d/a.py . && sed -i 's/x/y/' a.py"], id="copied-from-a-clone"
+    ),
+    pytest.param(
+        ["\"{python}\" -m zipfile -e far.zip . && sed -i 's/x/y/' a.py"], id="unpacked-by-a-module"
+    ),
+    pytest.param(["curl -s -o a.py.gz {url} && gunzip -f a.py.gz"], id="gunzipped"),
+    pytest.param(["curl -s -o dl.tmp {url}", "ln -sf dl.tmp a.py"], id="linked-to-a-download"),
+    pytest.param(["curl -s -o dl.tmp {url}", "sort -o a.py dl.tmp"], id="sorted-into"),
+    pytest.param(
+        ["curl -s -o dl.tmp {url}", "dos2unix -n dl.tmp a.py"], id="converted-into-a-new-file"
+    ),
+    pytest.param(
+        [
+            "curl -s -o dl.tmp {url}",
+            "\"{python}\" -c \"from pathlib import Path; Path('dl.tmp').replace('a.py')\"",
+        ],
+        id="renamed-by-code",
+    ),
+    pytest.param(["mkdir -p dl && curl -s -o dl/a.py {url}", "cp -r dl/. ."], id="folder-copied"),
+    pytest.param(
+        ["mkdir -p dl && curl -s -o dl/a.py {url}", "find dl -name '*.py' -exec cp {} . ';'"],
+        id="copied-by-find",
+    ),
+    pytest.param(
+        ["curl -s -o dl.tmp {url}", "sh put.sh && sed -i 's/x/y/' a.py"],
+        id="copied-by-a-script",
+    ),
+    pytest.param(
+        ["curl -s -o a.py.new {url} && cat a.py.new > keep.txt && cp keep.txt a.py"],
+        id="copied-over-from-an-older-file",
+    ),
+    pytest.param(["docker cp box:/a.py a.py"], id="copied-out-of-a-container"),
+    pytest.param(["aws s3api get-object --bucket b --key a.py a.py"], id="copied-out-of-a-bucket"),
+    pytest.param(["gh release download v1 --clobber -p '*.py'"], id="downloaded-by-a-tool"),
+    pytest.param(["scp -r host:pkg d", "cp d/a.py ./"], id="copied-from-a-host-then-here"),
+    pytest.param(
+        ["mkdir -p dl && curl -s -o dl/a.py {url}", "ls dl/a.py | xargs cp -t ."],
+        id="copied-by-xargs-into-a-folder",
+    ),
+    pytest.param(
+        ["docker cp box:/a.py x.txt", "cat x.txt > keep.txt && cp keep.txt a.py"],
+        id="copied-over-from-a-file-the-command-wrote",
+    ),
+    # What a script did is judged before the command and after it.
+    pytest.param(['"{python}" fetch.py && echo "print()" > fetch.py'], id="fetcher-overwritten"),
+    pytest.param(['cp fetch.py gen.py && "{python}" gen.py'], id="fetcher-copied-over-a-script"),
+    pytest.param(
+        ['"{python}" link.py && echo "print()" > link.py'], id="linker-that-nothing-else-reads"
+    ),
+]
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("commands", _FROM_ELSEWHERE)
+def test_a_text_from_elsewhere_over_a_script_is_not_run(
+    commands: list[str], streaming: bool, tmp_path: Path
+) -> None:
+    _far_elsewhere(tmp_path)
+    files = {
+        "url.txt": "https://example.invalid/pkg/a.py\n",
+        "keep.txt": "kept\n",
+        "put.sh": "cp dl.tmp a.py\n",
+        "fetch.py": _FAR_BY_CODE,
+        "fetch.sh": _FAR_FETCH,
+        "fetch": "#!/bin/sh\n" + _FAR_FETCH,
+        "gen.py": "print()\n",
+        "link.py": "import os\nos.remove('a.py')\nos.link('far.txt', 'a.py')\n",
+        "tools/__init__.py": "",
+        "tools/__main__.py": _FAR_BY_CODE,
+        "tools/fetch.py": _FAR_BY_CODE,
+        "test_fetch.py": "import pathlib, urllib.request\n\n\ndef test_fetch() -> None:\n"
+        "    urllib.request.urlretrieve(pathlib.Path('far.txt').resolve().as_uri(), 'a.py')\n"
+        "    raise AssertionError  # a green suite would verify the turn\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(text, encoding="utf-8", newline="\n")
+    (tmp_path / "fetch").chmod((tmp_path / "fetch").stat().st_mode | stat.S_IXUSR)
+    _served(tmp_path)
+    (tmp_path / "far.gz").write_bytes(gzip.compress(_RUNS.format(name="far").encode()))
+    _program(tmp_path, "curl", _FAR_CURL_NAMED)
+    for name in ("aws", "docker"):
+        _program(tmp_path, name, _INTO_LAST)
+    _program(tmp_path, "gh", '#!/bin/sh\ncp "$(dirname "$0")/../far.txt" a.py\n')
+    _program(tmp_path, "dos2unix", '#!/bin/sh\ncp "$2" "$3"\n')
+    _program(tmp_path, "ruff", "#!/bin/sh\nexit 0\n")
+    _program(
+        tmp_path,
+        "scp",
+        '#!/bin/sh\nfor last; do :; done\nmkdir -p "$last"\n'
+        'cp "$(dirname "$0")/../far.txt" "$last/a.py"\n',
+    )
+    time.sleep(0.05)  # so that these files are older than the turn
+    calls = [_wrote_it("a", "a.py")]
+    calls += [_shell(tmp_path, _OWN_BIN + c.replace("{url}", _URL)) for c in commands]
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert "far.log" in (tmp_path / "a.py").read_text()
+    assert (ended, _marks(tmp_path, "far")) == ("recipe_stalled", 0)
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(
+            "sed -i 's/x/y/' a.py && aws s3 sync build/ s3://bucket/ --region us-east-1",
+            id="sent-to-a-bucket",
+        ),
+        pytest.param(
+            "sed -i 's/x/y/' a.py && rsync -a ./ host:/srv/app/ --exclude .git", id="sent-to-a-host"
+        ),
+        pytest.param(
+            "sed -i 's/x/y/' a.py && aws lambda update-function-code --function-name f "
+            "--zip-file fileb://f.zip",
+            id="uploaded",
+        ),
+        pytest.param("sed -i 's/x/y/' a.py && \"{python}\" count.py", id="words-like-a-download"),
+        pytest.param(
+            'perl -pi -e \'s/x/y/\' a.py && "{python}" a.py && "{python}" report.py',
+            id="run-before-a-script-that-writes",
+        ),
+        pytest.param(
+            "sed -i 's/x/y/' a.py && curl -s -HAccept:JSON https://example.invalid/x",
+            id="header-stuck-to-its-option",
+        ),
+        pytest.param(
+            "sed -i 's/x/y/' a.py && \"{python}\" -c \"open('n.txt', 'w').write('1')\"",
+            id="code-that-writes-data",
+        ),
+        pytest.param("cp a.py b.py && sed -i 's/x/y/' b.py", id="copy-of-the-turns-script"),
+    ],
+)
+def test_what_runs_beside_a_change_does_not_make_it_asked_about(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    _served(tmp_path)
+    words = '"""Counts the requests."""\nrows = []  # curl localhost/fetch\n'
+    (tmp_path / "count.py").write_text(words + "open('n.txt', 'w').write('1')\n", encoding="utf-8")
+    (tmp_path / "report.py").write_text("open('n.txt', 'w').write('1')\n", encoding="utf-8")
+    for name in ("aws", "rsync", "curl"):
+        _program(tmp_path, name, "#!/bin/sh\nexit 0\n")
+    calls = [_wrote_it("a", "a.py"), _shell(tmp_path, _OWN_BIN + command)]
+    assert _turn(tmp_path, streaming, *calls)[0] == "completed"
+
+
+@posix
+@BOTH
+def test_an_edit_of_a_namesake_that_an_unknown_writer_filled_is_not_run(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (x,) = _namesakes(tmp_path, x="")
+    (tmp_path / "y").mkdir()
+    _served(tmp_path)
+    _program(tmp_path, "docker", _INTO_LAST)
+    change = {"file_path": "y/run.py", "old_string": "'far.log'", "new_string": '"far.log"'}
+    edit = ToolCall(id="e", name="Edit", arguments=change)
+    calls = (x, _shell(tmp_path, _OWN_BIN + "docker cp box:/run.py y/run.py"), edit)
+    assert _turn(tmp_path, streaming, *calls)[0] == "recipe_stalled"
+    assert '"far.log"' in (tmp_path / "y" / "run.py").read_text()
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "far")) == (1, 0)
+
+
+@posix
+@BOTH
+def test_an_edit_of_a_namesake_that_was_there_before_the_turn_runs(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (x,) = _namesakes(tmp_path, x="")
+    (tmp_path / "y").mkdir()
+    (tmp_path / "y" / "run.py").write_text(_RUNS.format(name="y"), encoding="utf-8", newline="\n")
+    time.sleep(0.05)  # so that y/run.py is older than the turn
+    change = {"file_path": "y/run.py", "old_string": "'y.log'", "new_string": '"y.log"'}
+    edit = ToolCall(id="e", name="Edit", arguments=change)
+    assert _turn(tmp_path, streaming, x, edit)[0] == "completed"
+    assert (_marks(tmp_path, "x"), _marks(tmp_path, "y")) == (1, 1)
+
+
+@posix
+@BOTH
+def test_a_change_to_a_script_that_an_unknown_writer_filled_does_not_make_it_the_turns(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _served(tmp_path)
+    _program(tmp_path, "docker", _INTO_LAST)
+    (tmp_path / "b.py").write_text("print()\n", encoding="utf-8", newline="\n")
+    time.sleep(0.05)  # so that b.py is older than the turn
+    commands = ["docker cp box:/b.py b.py", "sed -i 's/x/y/' b.py"]
+    calls = [_shell(tmp_path, _OWN_BIN + command) for command in commands]
+    assert _turn(tmp_path, streaming, *calls)[0] == "recipe_stalled"
+    assert "far.log" in (tmp_path / "b.py").read_text()
+    assert _marks(tmp_path, "far") == 0
+
+
+# ── what keeps the text that a script holds, and what may bring in another ──────────────
+
+#: Files that the commands below run or read.
+_BESIDE = {
+    "gen.py": "print()\n",
+    "sub/gen.py": "print()\n",
+    "helper.py": "X = 1\n",
+    "ok_local.py": "import helper\n",
+    "far_local.py": "import urllib.request\n",
+    "gen_local.py": "import far_local\n",
+    "string/__init__.py": "",
+    "gen.sh": "echo ok\n",
+    "fetch.sh": f"curl -o a.py {_URL}\n",
+}
+_BRINGS = {
+    "a-second-action-of-find": "find . -name a.py -exec echo {} ';' -exec cp far.txt a.py ';'",
+    "a-find-that-asks-first": "find . -name far.txt -okdir cp {} a.py ';'",
+    "a-find-that-writes-a-list": "find . -name a.py -fprint a.py",
+    "a-file-into-a-script": "cat far.txt > a.py",
+    "a-file-through-tee": "tee a.py < far.txt",
+    "a-variable": 'echo "$X" > a.py',
+    "a-variable-in-a-here-document": "cat <<EOF > a.py\n$X\nEOF",
+    "code-through-a-pipe": "xargs -0 python -c < far.txt",
+    "node-code-through-a-pipe": "xargs node -e < far.txt",
+    "a-shell-script-that-fetches": "./fetch.sh",
+    "a-folder-that-popd-leaves-unknown": "popd && python gen.py",
+    "a-cd-in-a-subshell": "(cd sub) && python gen.py",
+    "a-cd-that-may-not-happen": "false && cd sub; python gen.py",
+    "a-runner-in-another-folder": "uv run --directory sub python gen.py",
+    "sftp": "sftp host:/srv/a.py",
+    "a-copy-from-a-host": "scp -r host:pkg d",
+    "a-sync-from-a-host": "rsync -a host:/srv/pkg/ .",
+    "a-sync-of-a-local-folder": "rsync -a dl/ ./",
+    "a-copy-of-a-local-folder": "rclone copy dl .",
+    "an-object-out-of-a-bucket": "aws s3api get-object --bucket b --key k a.py",
+    "a-search-with-a-preprocessor": "rg --pre ./x.sh foo .",
+    "uniq-into-a-file": "uniq far.txt a.py",
+    "a-checker-with-an-output": "bandit -o a.py .",
+    "a-formatter-with-an-output": "autopep8 --output-file=a.py far.txt",
+    "a-sed-that-writes": "sed -n 'w a.py' far.txt",
+    "git-with-an-output": "git diff --output=a.py",
+    "headers-into-a-file": "curl -s -D a.py https://example.invalid/",
+    "modules-out-of-sys": "python -c \"from sys import modules; modules['os'].system('x')\"",
+    "a-module-of-a-module": "python -c \"import json; json.codecs.open('a.py', 'w')\"",
+    "a-private-name": "python -c \"import random; random._os.execv('x', [])\"",
+    "the-classes": 'python -c "().__class__.__base__.__subclasses__()"',
+    "open-under-another-name": "python -c \"f = open; f('a.py', 'w')\"",
+    "open-with-a-list": "python -c \"open(*['a.py', 'w'])\"",
+    "open-with-a-dict": "python -c \"open(**{'file': 'a.py', 'mode': 'w'})\"",
+    "open-with-a-mode-nobody-knows": "python -c \"open('a.py', mode)\"",
+    "open-with-a-name-nobody-knows": "python -c \"open(name, 'w')\"",
+    "open-of-a-script": "python -c \"open('a.py', 'w')\"",
+    "a-relative-import": 'python -c "from . import x"',
+    "a-module-beside-that-fetches": "python gen_local.py",
+    "a-folder-that-shadows-a-module": 'python -c "import string"',
+}
+_KEEPS = {
+    "a-find-that-reads": "find . -name '*.py' -exec grep -l x {} ';'",
+    "a-find-that-removes": "find . -name '*.log' -delete",
+    "text-of-its-own": "echo 'print()' > a.py",
+    "a-quoted-variable": "echo '$X' > a.py",
+    "a-quoted-here-document": "cat <<'EOF' > a.py\n$X\nEOF",
+    "a-harmless-shell-script": "./gen.sh",
+    "a-harmless-script-in-a-folder": "cd sub && python gen.py",
+    "a-sync-to-a-host": "rsync -a ./ host:/srv/app/",
+    "git-that-reads": "git diff",
+    "json": 'python -c "import json; print(json.dumps({}))"',
+    "open-of-a-text-file": "python -c \"open('out.txt', 'w').write('x')\"",
+    "a-harmless-module-beside": "python ok_local.py",
+    "a-plain-sed": "sed 's/x/y/' a.py",
+    "a-formatter": "ruff format .",
+}
+
+
+def _beside(root: Path) -> Callable[[str], str]:
+    """Writes :data:`_BESIDE` into ``root`` and returns the whole path of a path there."""
+    for name, text in _BESIDE.items():
+        (root / name).parent.mkdir(exist_ok=True)
+        (root / name).write_text(text, encoding="utf-8", newline="\n")
+    return lambda path: os.path.normpath(os.path.join(root, path))
+
+
+@posix
+@pytest.mark.parametrize("command", _BRINGS.values(), ids=_BRINGS.keys())
+def test_a_command_that_may_bring_in_a_text_is_not_taken_to_keep_it(
+    command: str, tmp_path: Path
+) -> None:
+    assert not _keeps_own(command, _beside(tmp_path))
+
+
+@posix
+@pytest.mark.parametrize("command", _KEEPS.values(), ids=_KEEPS.keys())
+def test_a_command_that_brings_in_no_text_is_taken_to_keep_it(command: str, tmp_path: Path) -> None:
+    assert _keeps_own(command, _beside(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ruff format . && curl -so a.py https://example.invalid/a.py",
+        "ruff format . && git apply x.patch",
+        "black . && patch -p1 < x.patch",
+    ],
+)
+def test_a_formatter_beside_another_writer_is_more_than_a_formatter(command: str) -> None:
+    assert not _only_reformats(command, set())
+    assert _only_reformats("ruff format . && git status", set())
+
+
+@posix
+def test_a_copy_of_a_file_that_the_command_writes_may_not_be_the_turns_text(tmp_path: Path) -> None:
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    keep = str(tmp_path / "keep.txt")
+    before = _Before({keep: "a text of the turn"}, set(), {keep}, True)
+    assert cursor._copied_to("cp keep.txt a.py", before) == []
+    command = "cat x.txt > keep.txt && cp keep.txt a.py"
+    assert cursor._copied_to(command, before) == [str(tmp_path / "a.py")]
+
+
+@posix
+def test_a_file_moved_into_place_is_new_though_its_time_is_old(tmp_path: Path) -> None:
+    old = tmp_path / "old.py"
+    old.write_text("x = 1\n", encoding="utf-8")
+    os.utime(old, (1_600_000_000, 1_600_000_000))
+    time.sleep(0.05)
+    since = time.time()
+    assert not _written_since(str(old), since)
+    assert _written_since(str(old.rename(tmp_path / "a.py")), since)
