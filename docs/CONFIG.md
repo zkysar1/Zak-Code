@@ -453,8 +453,8 @@ touches that dial, and that bound remains the backstop.
 A `run_stop_message` that is refused as a command before its turn (a skill no person may invoke, a body
 that cannot be read) ends the run's wait as soon as nothing is in flight, with the reason in a warning
 and no `run ending: completed` line: no turn will ever act on it (ADR-0457). So does a line whose own
-turn failed when the spend gate's cap is spent, since every later turn is refused too: the log says
-`run ending: not completed after <s>` with how that turn ended (ADR-0500).
+turn failed when the spend gate's cap, as the host pushed it, is spent, since every later turn is
+refused too: the log says `run ending: not completed after <s>` with how that turn ended (ADR-0500).
 
 **Learned refusals last one turn here.** The server builds a new agent, and so a new
 provider, for each turn: each `POST /chat` and `POST /chat/stream`, and each say a served

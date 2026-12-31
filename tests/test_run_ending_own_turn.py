@@ -1108,6 +1108,37 @@ def test_a_failed_ending_is_waited_for_while_the_cap_leaves_something(
     assert UNPAID not in _ending(caplog)
 
 
+@pytest.mark.parametrize("ledger", ["unreadable", "old cap"])
+def test_a_failed_ending_is_waited_for_until_the_budget_is_known(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, gate: SpendGate, ledger: str
+) -> None:
+    """After a restart the gate refuses calls that the first push may allow."""
+    path = tmp_path / "spend.json"
+    if ledger == "unreadable":
+        path.write_text("{not json", encoding="utf-8")
+    else:
+        SpendGate(path).set_budget(cap_usd=1.0, reserve_usd=0.0, floor_usd=1.0)
+    reset_gate_for_tests(SpendGate(path))
+    assert get_gate().snapshot()["tripped"], "premise"
+    log: list[str] = []
+    app = _served(tmp_path, LONG, log, then={STOP_LINE: "provider_error"})
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            await _post_stop(app)
+            await _until(lambda: STOP_LINE in log)
+            await asyncio.sleep(0.3)  # its turn is over, and some beats behind it
+            assert not run.beats.done()
+            get_gate().set_budget(cap_usd=2.0, reserve_usd=0.0, floor_usd=1.0)
+            assert write_say(say_path(tmp_path), "go on")
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == [STOP_LINE, "go on"]
+    assert _ending(caplog).count("completed") == 1
+    assert UNPAID not in _ending(caplog)
+
+
 @CHAT
 def test_a_spent_cap_does_not_cut_off_another_chats_reply(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, gate: SpendGate, door: str

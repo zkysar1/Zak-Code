@@ -4133,11 +4133,14 @@ def create_app(
         not end the wait (ADR-0457). With the spend at its cap no turn can: each one ends in the
         same refusal, and the window was waited out for nothing (ADR-0500). Only of the chat that
         is known to have the line: when no turn of ours took it, another process may be at work.
+        And only once this process was told its budget: before that the gate also refuses calls
+        that the push will allow.
         """
         nonlocal run_ending_refused
         if run_ending_refused or run_ending_chat is None or last_stop_reason is None:
             return
-        if get_gate().snapshot()["tripped"]:
+        spend = get_gate().snapshot()
+        if spend["tripped"] and spend["pushed"]:
             run_ending_refused = True
             logger.warning(
                 "run ending: not completed after %.1fs (its turn ended %s, and the spend cap "

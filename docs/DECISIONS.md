@@ -31996,12 +31996,14 @@ held 17 endings whose turn was refused for the cap. In one of them the line was 
 the process to end waited that long too.
 
 Decision. Once the turn that took the line has ended without completing it, nothing is in flight and the gate reads
-`tripped`, the wait is over. The log says `run ending: not completed` with how the turn ended, never `completed`. The
-digest and `run_end_command` run as after any other ending.
+`tripped` and `pushed`, the wait is over. The log says `run ending: not completed` with how the turn ended, never
+`completed`. The digest and `run_end_command` run as after any other ending.
 
 What stays as it was.
 - A gate short of its cap. Between the line where the ending begins and the cap lies the reserve, which is there for
   exactly this work, so a later turn may still complete it.
+- A budget this process was not told yet. After a restart the gate also refuses calls because its ledger can't be read,
+  or holds a cap that was raised since, and the first push may allow the next turn.
 - A reply of another chat that is under way is not cut off. Its last call was admitted before the cap was reached.
 - A line that no turn of this process is known to have taken. Another process on the workspace may be at work on it,
   with a budget of its own.
