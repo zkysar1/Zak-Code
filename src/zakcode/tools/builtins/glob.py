@@ -92,13 +92,13 @@ class GlobTool(Tool):
             if not resolved_base.is_dir():
                 return ToolResult.error(f"Base path is not a directory: {base}")
 
-            matcher = resolved_base.rglob if "**" in pattern else resolved_base.glob
-            # rglob already recurses, so the first ``**/`` is dropped, wherever it stands:
-            # ``src/**/*.py`` becomes ``src/*.py``, which finds only the files directly in ``src``.
-            effective = pattern.replace("**/", "", 1) if "**" in pattern else pattern
-
+            # ``Path.glob`` walks ``**`` itself: a ``**`` after a folder name
+            # (``src/**/*.py``) searches the whole subtree, and one at the front
+            # (``**/*.py``) does the same. No pattern surgery — dropping the
+            # first ``**/`` (as rglob needs) would flatten ``src/**/*.py`` to
+            # ``src/*.py`` and list only the files directly in ``src``.
             try:
-                raw_matches = list(matcher(effective))
+                raw_matches = list(resolved_base.glob(pattern))
             except (ValueError, NotImplementedError):
                 # e.g. '../*' under rglob, or other patterns pathlib refuses;
                 # treat an un-matchable pattern as simply having no matches.

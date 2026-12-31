@@ -457,6 +457,8 @@ _RETRY_MAX_DELAY = 60.0
 _RETRY_AFTER_CEILING = 120.0
 _RATE_LIMIT_RETRY_HORIZON = 900.0
 _MAX_INTERRUPT_RETRIES = 3
+#: How long a call that may not start any more waits for the Stop that cancels its turn (ADR-0499).
+_STOP_ARRIVES_SECONDS = 5.0
 
 #: How much of the provider's own answer a pure rate-limit or outage notice carries: its first
 #: line, cut here (ADR-0337). The notice is a line on the page, not the error's whole text.
@@ -2098,11 +2100,14 @@ _CHALLENGE_RAIL = (
 #: a message waiting on a turn boundary starves forever (measured 2026-08-27: an operator
 #: directive sat unconsumed in a served workspace's inbox for 3 days while the loop worked on).
 #: Delivering at the iteration boundary is what the reference harness does with input
-#: typed mid-turn.
+#: typed mid-turn. It names the language because the model's own lines between its tool calls
+#: carry the one of the message before, and it went on in that (ADR-0501). A bare "ok" has no
+#: language of its own, so it keeps the one the person was writing in (ADR-0502).
 _MIDTURN_SAY_FRAME = (
     "[user message — arrived mid-task]\n{text}\n"
-    "(Address the message as part of the current work; abandon or reorder the task only "
-    "if the message says to.)"
+    "(Address the message as part of the current work, in the language of this message, or, "
+    "for a bare word such as ok, of the person's messages before it; "
+    "abandon or reorder the task only if the message says to.)"
 )
 
 #: Framing for a viewer nudge delivered mid-turn. The nudge slot is
@@ -3593,6 +3598,8 @@ class AgentLoop:
         self._consume_observation_inbox = consume_observation_inbox
         # Says whether the run this loop serves is ending (ADR-0463); None outside a served run.
         self._run_ending: Callable[[], bool] | None = None
+        # Says whether this turn may start no model call any more (ADR-0499); None likewise.
+        self._calls_over: Callable[[], bool] | None = None
         # Monotonic moment the last perception reached THIS turn (ADR-0271); the mid-turn bound
         # measures from it. Reset per turn, so a turn's first perception is never held.
         self._observation_delivered_at: float | None = None
@@ -7534,6 +7541,7 @@ class AgentLoop:
             call_kw: dict[str, Any] = (
                 {} if next_temperature is None else {"temperature": next_temperature}
             )
+            await self._hold_call_once_over()
             try:
                 return await complete(call_kw)
             except RateLimited as exc:
@@ -9556,6 +9564,28 @@ class AgentLoop:
     def _world_input_held(self) -> bool:
         """True while the run is ending: perceptions and suggestions stay where they are."""
         return self._run_ending is not None and self._run_ending()
+
+    def start_no_call_once(self, calls_over: Callable[[], bool]) -> None:
+        """Start no model call of this turn once ``calls_over()``, a retry least of all (ADR-0499).
+
+        Asked before each attempt of a call, so also after a backoff. Not the question of
+        :meth:`hold_world_input_while`: a run that ends in its own time still works, and its calls
+        are retried. Whoever answers yes also cancels the turn, as every Stop does. The sub-agents
+        this loop starts ask the same question: their calls are this turn's too.
+        """
+        self._calls_over = calls_over
+        hand_on = getattr(self.spawner, "start_no_call_once", None)
+        if hand_on is not None:
+            hand_on(calls_over)
+
+    async def _hold_call_once_over(self) -> None:
+        """Let no call start once the turn's calls are over: wait here for the Stop to cancel it.
+
+        A caller that never cancels gets the failure of a call instead of a turn that hangs.
+        """
+        if self._calls_over is not None and self._calls_over():
+            await asyncio.sleep(_STOP_ARRIVES_SECONDS)
+            raise ProviderError("stopped: no model call starts any more")
 
     def end_turn_on_quota_refusal(self) -> None:
         """End this loop's turns on a quota refusal, without asking a Stop hook (ADR-0393).
@@ -12948,6 +12978,7 @@ class AgentLoop:
                         self.session.id, model=self.provider.model_id()
                     )
                     try:
+                        await self._hold_call_once_over()
                         async for ev in self.provider.astream(
                             call_messages,
                             system=system,

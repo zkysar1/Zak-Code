@@ -122,6 +122,13 @@ async def test_say_written_mid_turn_reaches_the_next_provider_call(tmp_path: Pat
     framed = [m for m in session.messages if m.role == "user" and "also check the logs" in m.text]
     assert len(framed) == 1
     assert "arrived mid-task" in framed[0].text
+    # …says that the answer is in its own language, not in that of the lines before (ADR-0501),
+    # and that a bare word keeps the language the person was writing in (ADR-0502)…
+    assert framed[0].text.endswith(
+        "(Address the message as part of the current work, in the language of this message, or, "
+        "for a bare word such as ok, of the person's messages before it; "
+        "abandon or reorder the task only if the message says to.)"
+    )
     # …and the provider call AFTER the tool iteration actually saw it.
     assert any("also check the logs" in m.text for m in provider.seen[1] if m.role == "user")
     assert taken == ["also check the logs"]
