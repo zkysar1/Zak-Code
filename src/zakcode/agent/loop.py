@@ -2101,10 +2101,12 @@ _CHALLENGE_RAIL = (
 #: directive sat unconsumed in a served workspace's inbox for 3 days while the loop worked on).
 #: Delivering at the iteration boundary is what the reference harness does with input
 #: typed mid-turn. It names the language because the model's own lines between its tool calls
-#: carry the one of the message before, and it went on in that (ADR-0501).
+#: carry the one of the message before, and it went on in that (ADR-0501). A bare "ok" has no
+#: language of its own, so it keeps the one the person was writing in (ADR-0502).
 _MIDTURN_SAY_FRAME = (
     "[user message — arrived mid-task]\n{text}\n"
-    "(Address the message as part of the current work, in the language it is written in; "
+    "(Address the message as part of the current work, in the language of this message, or, "
+    "for a bare word such as ok, of the person's messages before it; "
     "abandon or reorder the task only if the message says to.)"
 )
 
