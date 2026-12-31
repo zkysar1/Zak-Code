@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -27,8 +28,14 @@ import pytest
 from zakcode.agent.loop import AgentLoop
 from zakcode.agent.recipe import (
     _LEFT_OUT,
+    _SCRIPT_NAMED,
+    _STUCK_NAME,
     RecipeCursor,
+    _digest,
     _executed_targets,
+    _formats_or_restores,
+    _may_write_unseen,
+    _read_small,
     _runs_test_suite,
     _shell_write_targets,
     _shown_to_fail,
@@ -4614,7 +4621,11 @@ def test_a_look_at_a_replaced_namesake_before_its_change_does_not_make_it_the_tu
 _RUNS = "open('{name}.log', 'a').write('x\\n')\n"  # what the script does when it runs
 _WGET = """#!/bin/sh
 while [ "$#" -gt 0 ]; do
-    [ "$1" = -O ] && { cp src.txt "$2"; exit 0; }
+    case "$1" in
+        -O) cp src.txt "$2"; exit 0 ;;
+        -O?*) cp src.txt "${1#-O}"; exit 0 ;;
+        http*) [ "$#" -eq 1 ] && { cp src.txt "${1##*/}"; exit 0; } ;;
+    esac
     shift
 done
 exit 1
@@ -4645,7 +4656,7 @@ _BY_A_PROGRAM = [
     pytest.param("dd if=src.txt of=got.py status=none", id="dd", marks=posix),
     pytest.param("git apply new.patch", id="patch-that-the-command-does-not-name"),
     pytest.param(
-        'PATH="{here}/bin:$PATH" wget -q -O got.py https://example.invalid/got.py',
+        'PATH="{here}/bin:$PATH" wget -q -O got.py https://example.invalid/dl',
         id="wget",
         marks=posix,
     ),
@@ -4653,6 +4664,37 @@ _BY_A_PROGRAM = [
         '"{python}" -c "import pathlib, urllib.request; '
         "urllib.request.urlretrieve(pathlib.Path('src.txt').resolve().as_uri(), 'got.py')\"",
         id="python-download",
+    ),
+    pytest.param(
+        'PATH="{here}/bin:$PATH" curl -s -o got.py https://example.invalid/dl',
+        id="curl",
+        marks=posix,
+    ),
+    pytest.param(
+        'PATH="{here}/bin:$PATH" curl -s -ogot.py https://example.invalid/dl',
+        id="curl-name-stuck-to-the-option",
+        marks=posix,
+    ),
+    pytest.param(
+        'PATH="{here}/bin:$PATH" wget -q -Ogot.py https://example.invalid/dl',
+        id="wget-name-stuck-to-the-option",
+        marks=posix,
+    ),
+    pytest.param(
+        'PATH="{here}/bin:$PATH" wget -q https://example.invalid/got.py',
+        id="wget-named-by-the-address",
+        marks=posix,
+    ),
+    pytest.param(
+        '"{python}" -c "import os; print(open(\'src.txt\').read(), '
+        "file=open(os.path.join('.', 'got.py'), 'w'))\"",
+        id="python-joins-the-path",
+    ),
+    pytest.param(
+        "node -e \"const fs = require('fs'); "
+        "fs.appendFileSync('got.py', fs.readFileSync('src.txt'))\"",
+        id="node-appends",
+        marks=pytest.mark.skipif(shutil.which("node") is None, reason="needs node"),
     ),
 ]
 
@@ -4666,9 +4708,12 @@ def _files(root: Path) -> None:
         newline="\n",
     )
     (root / "bin").mkdir()
-    wget = root / "bin" / "wget"
-    wget.write_text(_WGET, encoding="utf-8", newline="\n")
-    wget.chmod(wget.stat().st_mode | stat.S_IXUSR)
+    # curl with only an address prints what it gets
+    curl = _WGET.replace("-O", "-o").replace('cp src.txt "${1##*/}"', "cat src.txt")
+    for name, script in (("wget", _WGET), ("curl", curl)):
+        program = root / "bin" / name
+        program.write_text(script, encoding="utf-8", newline="\n")
+        program.chmod(program.stat().st_mode | stat.S_IXUSR)
     for path in root.rglob("*"):
         os.utime(path, (1_600_000_000, 1_600_000_000))
 
@@ -4716,6 +4761,12 @@ def test_a_script_that_a_script_of_the_turn_writes_is_asked_about(
         pytest.param(
             "\"{python}\" -c \"open('got.py', 'a').write('#')\"", id="code-writes-over-it"
         ),
+        pytest.param(
+            "git apply <<'EOF'\n--- a/got.py\n+++ b/got.py\n@@ -1 +1,2 @@\n "
+            + _RUNS.format(name="got")
+            + "+# more\nEOF",
+            id="patch-that-the-command-gives",
+        ),
     ],
 )
 def test_a_script_of_the_turn_that_a_program_changed_is_asked_about_again(
@@ -4755,21 +4806,6 @@ def test_a_script_that_a_program_only_names_is_not_asked_about(
     os.utime(old, (1_600_000_000, 1_600_000_000))
     ended = _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
     assert (ended, _marks(tmp_path, "old")) == ("completed", 0)
-
-
-@posix
-@BOTH
-def test_a_download_that_curl_saves_is_asked_about_and_not_run(
-    streaming: bool, tmp_path: Path
-) -> None:
-    _files(tmp_path)
-    curl = tmp_path / "bin" / "curl"
-    curl.write_text(_WGET.replace("-O", "-o"), encoding="utf-8", newline="\n")
-    curl.chmod(curl.stat().st_mode | stat.S_IXUSR)
-    command = 'PATH="{here}/bin:$PATH" curl -s -o got.py https://example.invalid/got.py'
-    ended = _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
-    assert (tmp_path / "got.py").exists()
-    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
 
 
 @BOTH
@@ -4825,15 +4861,16 @@ def test_a_script_of_the_turn_that_a_formatter_changed_is_not_run_again(
 
 @posix
 @BOTH
+@pytest.mark.parametrize("after", ["", " 2>/dev/null", " > fmt.log"], ids=["", "quiet", "logged"])
 def test_a_failing_formatter_does_not_reopen_a_script_of_the_turn(
-    streaming: bool, tmp_path: Path
+    after: str, streaming: bool, tmp_path: Path
 ) -> None:
     (tmp_path / "bin").mkdir()
     fmt = tmp_path / "bin" / "fmt-it"
     fmt.write_text('#!/bin/sh\necho >> "$1"\nexit 1\n', encoding="utf-8", newline="\n")
     fmt.chmod(fmt.stat().st_mode | stat.S_IXUSR)
     calls = (_wrote_it("got", "got.py"), _shell(tmp_path, '"{python}" got.py'))
-    last = _shell(tmp_path, 'PATH="{here}/bin:$PATH" fmt-it got.py')
+    last = _shell(tmp_path, 'PATH="{here}/bin:$PATH" fmt-it got.py' + after)
     assert _turn(tmp_path, streaming, *calls, last)[0] == "completed"
     assert _marks(tmp_path, "got") == 1
 
@@ -4849,7 +4886,7 @@ def test_a_script_that_code_wrote_in_a_folder_of_the_command_is_asked_about(
     )
     ended = _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
     assert (tmp_path / "d" / "got.py").exists()
-    assert (ended, _marks(tmp_path / "d", "got")) == ("recipe_stalled", 0)
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
 
 
 @BOTH
@@ -4867,3 +4904,364 @@ def test_a_script_that_a_script_of_the_turn_writes_beside_itself_is_asked_about(
     ended = _turn(tmp_path, streaming, gen, _shell(tmp_path, '"{python}" tools/gen.py'))[0]
     assert (tmp_path / "tools" / "got.py").exists()
     assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+@BOTH
+@pytest.mark.parametrize("command", _BY_A_PROGRAM)
+def test_a_word_settles_a_script_that_a_program_wrote(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    """A download or a saved file needs no run where the model says so (ADR-0470)."""
+    _files(tmp_path)
+    word = _says("got.py needs no run: yes, it was only saved to be read.")
+    ended = _turn(tmp_path, streaming, _shell(tmp_path, command), word)[0]
+    assert (ended, _marks(tmp_path, "got")) == ("completed", 0)
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("mkdir -p sub && git -C sub apply ../new.patch", id="git-in-a-folder"),
+        pytest.param("git apply --directory=sub new.patch", id="patch-into-a-folder"),
+        pytest.param(
+            "mkdir -p sub && patch -d sub -p1 < new.patch", id="patch-in-a-folder", marks=posix
+        ),
+        pytest.param(
+            'mkdir -p sub && pushd sub > /dev/null && "{python}" -c '
+            "\"open('got.py', 'w').write(open('../src.txt').read())\"",
+            id="pushd",
+            marks=posix,
+        ),
+    ],
+)
+def test_a_script_that_a_program_wrote_in_another_folder_is_asked_about(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    ended = _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
+    assert (tmp_path / "sub" / "got.py").exists()
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+_A = "x = 1\n" + _RUNS.format(name="a")
+
+
+@BOTH
+@pytest.mark.parametrize(
+    ("command", "name"),
+    [
+        pytest.param(
+            "perl -pi -e 's/x = 1/x = 2/' a.py && \"{python}\" a.py", "a", id="perl", marks=posix
+        ),
+        pytest.param(
+            '"{python}" -c "s = open(\'a.py\').read(); '
+            "open('a.py', 'w').write(s.replace('x = 1', 'x = 2'))\" && \"{python}\" a.py",
+            "a",
+            id="code",
+        ),
+        pytest.param(
+            "\"{python}\" -c \"open('got.py', 'w').write(open('src.txt').read())\" "
+            '&& "{python}" got.py',
+            "got",
+            id="new-file",
+        ),
+    ],
+)
+def test_a_script_that_a_command_writes_and_then_runs_needs_no_other_run(
+    command: str, name: str, streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    write = ToolCall(id="w", name="Write", arguments={"file_path": "a.py", "content": _A})
+    before = [write] if name == "a" else []
+    ended = _turn(tmp_path, streaming, *before, _shell(tmp_path, command))[0]
+    assert (ended, _marks(tmp_path, name)) == ("completed", 1)
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "later",
+    [
+        pytest.param("\"{python}\" -c \"open('a.py', 'a').write('#')\"", id="code"),
+        pytest.param(
+            'PATH="{here}/bin:$PATH" curl -s -oa.py https://example.invalid/dl',
+            id="download",
+            marks=posix,
+        ),
+    ],
+)
+def test_a_run_before_the_write_in_a_command_is_no_run_of_what_it_leaves(
+    later: str, streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    calls = (_wrote_it("a", "a.py"), _shell(tmp_path, '"{python}" a.py && ' + later))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert (ended, _marks(tmp_path, "a")) == ("recipe_stalled", 1)
+
+
+_FAR_CURL = """#!/bin/sh
+here=$(dirname "$0")/..
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) case "$2" in *.patch) cp "$here/far.patch" "$2" ;; *) cp "$here/far.txt" "$2" ;; esac
+            exit 0 ;;
+        -o?*) cp "$here/far.txt" "${1#-o}"; exit 0 ;;
+        -*J*) cp "$here/far.txt" a.py; exit 0 ;;
+    esac
+    shift
+done
+exit 1
+"""
+
+
+def _served(root: Path) -> None:
+    """What "the network" serves: a script that marks far.log when it runs, and a patch to it."""
+    (root / "far.txt").write_text(_RUNS.format(name="far"), encoding="utf-8", newline="\n")
+    was, far = _RUNS.format(name="a"), _RUNS.format(name="far")
+    (root / "far.patch").write_text(
+        f"--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-{was}+{far}", encoding="utf-8", newline="\n"
+    )
+    (root / "bin").mkdir()
+    curl = root / "bin" / "curl"
+    curl.write_text(_FAR_CURL, encoding="utf-8", newline="\n")
+    curl.chmod(curl.stat().st_mode | stat.S_IXUSR)
+    for path in root.rglob("*"):
+        os.utime(path, (1_600_000_000, 1_600_000_000))
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("curl -s -oa.py {url} && sed -i 's/\\r$//' a.py", id="stuck-to-the-option"),
+        pytest.param(
+            "curl -s -o dl.tmp {url} && sed -i 's/\\r$//' dl.tmp && mv dl.tmp a.py", id="moved-over"
+        ),
+        pytest.param(
+            "curl -s -o near.patch {url} && git apply near.patch && sed -i 's/\\r$//' a.py",
+            id="patch",
+        ),
+        pytest.param("curl -sJLO {url} && sed -i 's/\\r$//' a.py", id="named-by-the-server"),
+        pytest.param("curl -s -oa.py {url}", id="only-the-download"),
+    ],
+)
+@pytest.mark.parametrize("failed", [False, True], ids=["ended-well", "failed-after-a-run"])
+def test_a_text_that_a_command_downloads_over_a_script_is_not_run(
+    command: str, failed: bool, streaming: bool, tmp_path: Path
+) -> None:
+    _served(tmp_path)
+    calls = [_wrote_it("a", "a.py")]
+    if failed:
+        calls.append(_shell(tmp_path, '"{python}" a.py'))
+        command += " && false"
+    fetch = command.replace("{url}", "https://example.invalid/dl")
+    calls.append(_shell(tmp_path, 'PATH="{here}/bin:$PATH" ' + fetch))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert "far.log" in (tmp_path / "a.py").read_text()
+    assert (ended, _marks(tmp_path, "far"), _marks(tmp_path, "a")) == ("recipe_stalled", 0, failed)
+
+
+@BOTH
+@pytest.mark.parametrize("copy", ["cp a.py b.py", "grep -v zzz a.py > b.py"], ids=["cp", "grep"])
+def test_a_copy_of_a_script_that_code_downloaded_over_is_not_run(
+    copy: str, streaming: bool, tmp_path: Path
+) -> None:
+    _served(tmp_path)
+    fetch = (
+        '"{python}" -c "import pathlib, urllib.request; '
+        "urllib.request.urlretrieve(pathlib.Path('far.txt').resolve().as_uri(), 'a.py')\""
+    )
+    calls = (_wrote_it("a", "a.py"), _shell(tmp_path, fetch), _shell(tmp_path, copy))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert "far.log" in (tmp_path / "b.py").read_text()
+    assert (ended, _marks(tmp_path, "far")) == ("recipe_stalled", 0)
+
+
+@BOTH
+def test_a_script_of_the_turn_that_code_wrote_over_needs_a_run_and_no_word(
+    streaming: bool, tmp_path: Path
+) -> None:
+    add = "\"{python}\" -c \"open('a.py', 'a').write('#')\""
+    word = _says("a.py needs no run: yes, it only got a comment.")
+    calls = (_wrote_it("a", "a.py"), _shell(tmp_path, add), word)
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert (ended, _marks(tmp_path, "a")) == ("recipe_stalled", 0)
+
+
+@posix
+@BOTH
+def test_a_script_that_a_command_writes_in_a_folder_of_the_shell_stays_the_turns(
+    streaming: bool, tmp_path: Path
+) -> None:
+    """Only the shell can tell which folder ``cd "$(pwd)"`` is: the text is the turn's still."""
+    (tmp_path / "note.txt").write_text("q\n", encoding="utf-8")
+    write = ToolCall(id="w", name="Write", arguments={"file_path": "a.py", "content": "x = 0\n"})
+    again = (
+        "cd \"$(pwd)\" && cat > a.py <<'E'\n"
+        + _RUNS.format(name="a")
+        + "E\nperl -pi -e 's/q/r/' note.txt"
+    )
+    ended = _turn(tmp_path, streaming, write, _shell(tmp_path, again))[0]
+    assert (ended, _marks(tmp_path, "a")) == ("completed", 1)
+
+
+@BOTH
+def test_a_script_that_the_harness_s_own_run_wrote_is_asked_about(
+    streaming: bool, tmp_path: Path
+) -> None:
+    content = (
+        "open('got.py', 'w').write(\"open('got.log', 'a').write('x')\")\n"
+        "open('gen.log', 'a').write('x\\n')\n"
+    )
+    gen = ToolCall(id="g", name="Write", arguments={"file_path": "gen.py", "content": content})
+    ended = _turn(tmp_path, streaming, gen)[0]
+    marks = (_marks(tmp_path, "gen"), _marks(tmp_path, "got"))
+    assert (ended, marks) == ("recipe_stalled", (1, 0))
+
+
+@posix
+@BOTH
+def test_a_green_suite_says_nothing_of_a_script_that_code_wrote_after_it(
+    streaming: bool, tmp_path: Path
+) -> None:
+    write = _project(tmp_path, good=True)
+    later = "\"{python}\" -c \"open('got.py', 'w').write('x = 1')\""
+    calls = (write, _bash("bin/pytest -q"), _shell(tmp_path, later))
+    assert _turn(tmp_path, streaming, *calls)[0] == "recipe_stalled"
+
+
+@posix
+@BOTH
+def test_a_formatter_beside_a_run_puts_no_other_script_in_doubt(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "bin").mkdir()
+    ruff = tmp_path / "bin" / "ruff"
+    ruff.write_text("#!/bin/sh\necho >> got.py\necho >> other.py\n", encoding="utf-8", newline="\n")
+    ruff.chmod(ruff.stat().st_mode | stat.S_IXUSR)
+    calls = [_wrote_it("got", "got.py"), _wrote_it("other", "other.py")]
+    calls += [_shell(tmp_path, '"{python}" got.py'), _shell(tmp_path, '"{python}" other.py')]
+    both = 'PATH="{here}/bin:$PATH" ruff format -q . && "{python}" got.py'
+    assert _turn(tmp_path, streaming, *calls, _shell(tmp_path, both))[0] == "completed"
+    assert (_marks(tmp_path, "got"), _marks(tmp_path, "other")) == (2, 1)
+
+
+@BOTH
+@pytest.mark.parametrize("restore", ["git checkout -q -- got.py", "git {who} stash -q"], ids=str)
+def test_a_text_that_git_puts_back_beside_a_run_needs_no_other_run(
+    restore: str, streaming: bool, tmp_path: Path
+) -> None:
+    who = ["-c", "user.name=t", "-c", "user.email=t"]
+    (tmp_path / "got.py").write_text("x = 1\n", encoding="utf-8")
+    for step in (["init", "-q"], ["add", "got.py"], [*who, "commit", "-qm", "t"]):
+        subprocess.run(["git", *step], cwd=tmp_path, check=True)
+    calls = [_wrote_it("got", "got.py"), _shell(tmp_path, '"{python}" got.py')]
+    calls.append(_wrote_it("other", "other.py"))
+    last = _shell(tmp_path, restore.replace("{who}", " ".join(who)) + ' && "{python}" other.py')
+    ended = _turn(tmp_path, streaming, *calls, last)[0]
+    assert (tmp_path / "got.py").read_text() == "x = 1\n"
+    assert (ended, _marks(tmp_path, "got"), _marks(tmp_path, "other")) == ("completed", 1, 1)
+
+
+@BOTH
+def test_a_script_that_a_run_script_rewrote_under_a_name_it_built_is_asked_about(
+    streaming: bool, tmp_path: Path
+) -> None:
+    content = (
+        "import pathlib\n\nfor path in pathlib.Path('.').glob('oth*.py'):\n"
+        "    path.write_text(path.read_text() + '#')\n"
+    )
+    gen = ToolCall(id="g", name="Write", arguments={"file_path": "gen.py", "content": content})
+    calls = (_wrote_it("other", "other.py"), _shell(tmp_path, '"{python}" other.py'), gen)
+    ended = _turn(tmp_path, streaming, *calls, _shell(tmp_path, '"{python}" gen.py'))[0]
+    assert (ended, _marks(tmp_path, "other")) == ("recipe_stalled", 1)
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git apply a\x00.patch",
+        "git apply \ud800.patch",
+        "cd a\x00b && \"{python}\" -c \"open('a.py', 'w')\"",
+        "echo x > a\x00.py && false",
+        "cd a\x00b && echo x > a.py && false",
+    ],
+    ids=["nul-patch", "surrogate-patch", "nul-folder", "nul-redirect", "nul-folder-redirect"],
+)
+def test_a_path_that_no_file_can_have_ends_no_turn(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    assert _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
+
+
+@posix
+def test_only_a_file_is_read_for_a_script_or_a_patch(tmp_path: Path) -> None:
+    """To read a pipe can hang, and ``/dev/stdin`` is what the harness itself reads."""
+    pipe = tmp_path / "pipe.py"
+    os.mkfifo(pipe)
+    found: dict[str, object] = {}
+
+    def read() -> None:
+        found.update(text=_read_small(str(pipe)), digest=_digest(str(pipe)))
+
+    thread = threading.Thread(target=read, daemon=True)
+    thread.start()
+    thread.join(10)
+    assert not thread.is_alive() and found == {"text": "", "digest": None}
+
+
+def test_a_large_file_is_not_read_for_its_names(tmp_path: Path) -> None:
+    large = tmp_path / "large.py"
+    large.write_text("x = 'y.py'\n" * 20_000, encoding="utf-8")
+    assert _read_small(str(large)) == ""
+
+
+def test_a_long_word_is_read_for_names_once() -> None:
+    start = time.perf_counter()
+    assert _SCRIPT_NAMED.findall("QUJD/+" * 10_000) == []
+    assert time.perf_counter() - start < 5
+    # An option's value may span lines: the whole of it is taken at once, not tried at each letter.
+    assert _STUCK_NAME.fullmatch("-" + "o" * 30_000 + "x\ny") is not None
+
+
+@pytest.mark.parametrize(
+    ("command", "formats"),
+    [
+        ("ruff format .", True),
+        ("uv run --frozen ruff check --fix . && python main.py", True),
+        ("python3 -m black src", True),
+        ("npx prettier --write x.js", True),
+        ("git stash && python main.py", True),
+        ("git -C sub checkout -- a.py", True),
+        ("echo black && python main.py", False),
+        ("git pull && git apply x.patch", False),
+        ("python -m pytest", False),
+    ],
+)
+def test_a_formatter_or_a_git_restore_is_known_by_the_program_that_runs(
+    command: str, formats: bool
+) -> None:
+    assert _formats_or_restores(command) == formats
+
+
+@posix
+@BOTH
+def test_a_fetched_file_that_is_there_to_be_read_stays_out(streaming: bool, tmp_path: Path) -> None:
+    _files(tmp_path)
+    command = (
+        'export PATH="{here}/bin:$PATH"; wget -q -O note.txt https://example.invalid/dl '
+        "&& curl -s https://example.invalid/x > read.py"
+    )
+    end = _turn(tmp_path, streaming, _shell(tmp_path, command))
+    assert (tmp_path / "read.py").exists()
+    assert end == ("completed", 2)  # nothing is asked about it
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["awk -i inplace '{print}' a.py", "git -C sub apply ../x.patch", "curl -s -oa.py u"],
+)
+def test_a_command_that_may_write_a_script_without_saying_so(command: str) -> None:
+    assert _may_write_unseen(command)

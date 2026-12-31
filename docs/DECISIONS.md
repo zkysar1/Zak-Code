@@ -31955,26 +31955,35 @@ untried. Where such a command changed a script of the turn, the script still cou
 ran whatever was there by then, also a patch that the same command had downloaded. A command that ended with an error
 hid what it had written.
 
-Decision. Before a shell command runs, the gate reads the scripts that the command may write without saying so. After
-it, a script whose text is new is taken for written, and nobody can tell its text to be the turn's own: the harness runs
-none of those (ADR-0470), and the model is asked about them.
+Decision. Before a shell command runs, the gate reads the scripts that the command may write without showing it. After
+it, one that has a new text, and whose write the reader of shell writes did not see, is taken for written: nobody can
+tell its text to be the turn's own, so the harness does not run it (ADR-0470), and the model is asked about it. Where
+that reader did see the write, what it says holds, unless the command may also bring in a text that it does not give (a
+download, `dd`, a patch, code that writes) and does not give the whole file: `curl -oa.py … && sed -i … a.py` leaves
+`a.py` in doubt. A file that is fetched only to be read stays out. A command that ends with an error is judged the same
+way. What `install`, `cp` or `mv` take from `/dev/stdin` is in doubt.
 
-A command may write so when code in it writes a file or downloads one, when it applies a patch or changes a file in
-place (`perl -pi`, `sed -i`), and when it is `dd`, `wget` or a `curl` that saves. The gate then reads what the command
-names, what a patch that it names writes, the folders it goes into, and every script of the turn. Where a command runs a
-script of the turn, the gate also reads what that script names, from the command's folders and from the script's own.
-What `install`, `cp` or `mv` take from `/dev/stdin` is in doubt.
+Where the gate looks. A command may write without showing it when code in it writes a file or downloads one, when it
+applies a patch or changes a file in place (`perl -pi`, `sed -i`), and when it is `dd`, `wget` or a `curl` that saves.
+The gate then reads what the command names (also `-oa.py`), what a patch that it applies writes, the folders it goes
+into (`cd`, `pushd`, `git -C`, `--directory`, `patch -d`) and every script of the turn. Where a command runs a script
+of the turn, the gate also reads what that script names, and every script of the turn, because a script that runs may
+write under a name it builds. A formatter, or a git command that puts a text back (`git stash`, `git checkout`), is not
+a reason to read every script. Only regular files are read: a pipe would make the gate wait.
 
-A command that ends with an error is judged the same way. A script of the turn that holds another text then needs
-another run, and it counts as the turn's own only where the command gives that text itself.
+What follows. A run counts when it comes after the last write of the script in its command, so
+`perl -pi … a.py && python a.py` needs no other run. A new script in doubt is asked about like any that has not run
+(ADR-0470): the model runs it, or says that it needs no run. A change in place or a patch over a script of the turn
+needs another run, also where the command gives the patch itself.
 
 The texts decide, not the list. Comparing before and after says whether a script was written, whatever wrote it. The
-list only says where to look, so that a formatter or a `git checkout`, which change files for a living, do not put a
-script back into doubt.
+list only says where to look.
 
-Not seen, as before: a program that is not on the list and writes a file by itself (a code generator that came with
-the project), a name that code puts together from parts, a write that a command in the background makes after the call
-has answered, and a patch that reaches `git apply` through a pipe.
+Not seen: a new file under a name that no word of the command shows (code that builds it from parts, a patch from a
+pipe); what a program that is not on the list writes by itself (a code generator of the project, `tar x`, `unzip`,
+`git pull`, PowerShell's `-OutFile`); and a write that a command in the background makes after the call has answered.
+Where such a program or command replaces a script of the turn that has not run, the harness can still run what is there.
 
-The proof. `tests/test_what_a_command_runs.py`, both turn loops: 34 of the new cases fail on the code before this
-change and pass with it. 8 faults were planted in the change one at a time, and each turned a test red.
+The proof. `tests/test_what_a_command_runs.py`, both turn loops: 86 of the new cases fail on the code before this
+change, and the others hold the gate back from asking for more than before. 27 faults planted in the change one at a
+time each turned a test red.
