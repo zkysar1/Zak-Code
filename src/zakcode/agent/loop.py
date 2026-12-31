@@ -3581,6 +3581,9 @@ class AgentLoop:
         #: Told each line that this loop takes from that inbox in the middle of a turn. A server
         #: learns from it which chat's turn has the line that ends its run (ADR-0457).
         self.on_say_taken: Callable[[str], None] | None = None
+        #: Asked about each such line: did a program write it, so that nobody waits for an answer
+        #: (ADR-0497)? With nobody to ask, a person said it.
+        self.program_wrote: Callable[[str], bool] | None = None
         # Perception delivery (Portability P4): when True — the MAIN loop only — every
         # iteration boundary consumes whatever the vessel last staged at
         # <workspace>/.observation and folds it in as framed, untrusted DATA. Separate from
@@ -10358,6 +10361,7 @@ class AgentLoop:
             return None
         if not typed and self.on_say_taken is not None:
             self.on_say_taken(text)
+        from_program = not typed and self.program_wrote is not None and self.program_wrote(text)
         self._turn_checks.note_message_taken()
         self._loop_floor = False  # a person has spoken (ADR-0421)
         self._turn_stood_down = False  # and is owed an answer (ADR-0464)
@@ -10367,7 +10371,7 @@ class AgentLoop:
         self.session.add_message(
             Message.user(_MIDTURN_SAY_FRAME.format(text=text), written_by="said")
         )
-        self._open_lines.arrived(text, time.monotonic())
+        self._open_lines.arrived(text, time.monotonic(), from_program=from_program)
         self._persist()
         self._note("intervention", f"user message delivered mid-turn from {source}", kind="say")
         logger.info("%s: delivered a user message mid-turn (%d chars)", source, len(text))

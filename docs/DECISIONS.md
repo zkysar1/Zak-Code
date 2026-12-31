@@ -31970,6 +31970,10 @@ answer.
 What it costs. The same sessions replayed through this code: 151 namings for 174 lines, 62 tokens a line. Kept in the
 conversation they would be read again on every later call, about twenty times that.
 
+- A line that came with `from_program` on `POST /say` was written by a program and nobody waits on it: it is delivered
+  like any other and never named. Without the field a person said it. The mark is kept beside the queued line, not in it,
+  so a person who quotes such a line is still named.
+
 Not done. The message that opens a turn is not tracked, because the turn's end answers it. Lines that arrive inside a
 picture of the world are not either: they belong to whoever sent the picture. The open lines are not stored, so a
 restart forgets them. Languages written without spaces share no words with an answer, so there an older line stays open

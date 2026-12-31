@@ -150,11 +150,15 @@ class OpenLines:
         """The open lines that want an answer, oldest first."""
         return [line.text for line in self._lines if line.owed]
 
-    def arrived(self, text: str, now: float) -> None:
-        """A person's line was delivered. The ones still open before it are due to be named."""
+    def arrived(self, text: str, now: float, *, from_program: bool = False) -> None:
+        """A line was delivered. The ones still open before it are due to be named.
+
+        One that a program wrote (``from_program``) is never open. Like a courtesy it is kept only
+        to take the words that are about it, so that they don't close a person's line."""
         self._name_all()
         self._just_named = []
-        line = _Line(text, now, not wants_no_answer(text), _stems(text), _names(text))
+        owed = not from_program and not wants_no_answer(text)
+        line = _Line(text, now, owed, _stems(text), set() if from_program else _names(text))
         self._lines.append(line)
         self._people |= line.names
 
