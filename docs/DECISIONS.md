@@ -32113,7 +32113,13 @@ Endless loops of that kind, in model calls until the ladder ended the turn, with
 | 40 calls | 202 | 282 |
 | 62 calls, the longest tried | 312 | 374 |
 
-So such a turn grows by at most 40 calls and one round.
+The table is of equal rounds, where the largest growth was 80 calls. Uneven rounds can grow a turn by more. The worst case
+measured grew by 248 calls, from 73 to 321: a first round with four looks at the same thing, then rounds of 62 calls. One
+counted round clears the looks made so far, and the ladder then needs up to six new ones, however long the rounds are by
+then. The 40 are the turn's own model calls, so a delegate's are not among them: with a delegate of 11 calls in each round
+a turn grew from 72 calls to 254, the delegate's counted. The highest total measured is 374. What always holds: no round
+is counted that begins more than 40 of the turn's own calls after the first counted one, and from there the ladder runs
+as in a fresh turn.
 
 Left open. A loop that a hook has named and that shows something new each round is not caught by these counts, as since
 ADR-0209. A healthy loop of more than about 14 rounds in one turn, or of long rounds that go on for much more
