@@ -220,6 +220,9 @@ class SubAgentRunner:
         # The summarizer's thinking setting (ADR-0366), as the session resolved it: a child asks
         # its summarizer the way the parent does.
         self.summarizer_thinking = summarizer_thinking
+        # Says whether the parent's turn may start no model call any more (ADR-0499); None when
+        # nobody asked for that.
+        self.calls_over: Callable[[], bool] | None = None
 
     def child_registry(self, definition: SubAgentDefinition) -> ToolRegistry:
         """The tool registry a child of ``definition`` will see (full, or a subset)."""
@@ -338,6 +341,8 @@ class SubAgentRunner:
             # (ADR-0435). None when nothing is relaying: the child runs unreported.
             tool_observer=progress,
         )
+        if self.calls_over is not None:
+            loop.start_no_call_once(self.calls_over)
         try:
             # The child's session is its own, which the status file ignores. Registered here, the
             # child's model calls show in the parent's file for as long as it runs (ADR-0444).
@@ -438,6 +443,10 @@ class SubAgentManager:
         if definition is None:
             raise KeyError(f"unknown sub-agent type {type_name!r}")
         return await self._runner.run(definition, prompt, progress=progress)
+
+    def start_no_call_once(self, calls_over: Callable[[], bool]) -> None:
+        """Hand the parent turn's question to every sub-agent started from now on (ADR-0499)."""
+        self._runner.calls_over = calls_over
 
     def available_types(self) -> list[str]:
         return list(self._defs)

@@ -41,6 +41,7 @@ _DEFAULT_MODELS = [
     "gpt-5-mini",
     "gpt-5-nano",
     "gpt-6-luna",
+    "gpt-6.1-terra",
 ]
 
 _SNAPSHOT_PATH = (

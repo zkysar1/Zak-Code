@@ -927,6 +927,7 @@ def create_app(
     on_new_build: Callable[[NewBuild], Awaitable[None]] | None = None,
     resume_turn: str | None = None,
     served_url: str | None = None,
+    exiting: Callable[[], bool] | None = None,
 ) -> FastAPI:
     """Construct the Zak Code HTTP app.
 
@@ -959,6 +960,10 @@ def create_app(
     ``served_url`` is where a process on this machine reaches this server. It goes into the
     workspace's served marker, so a cockpit pane on the workspace can show the chat the server
     has open (ADR-0352). Omitted, the marker names no address and a pane keeps to its own chat.
+
+    ``exiting`` says whether the process was told to exit. The lifespan shutdown comes only once the
+    open connections have closed, and no model call may start in between (ADR-0499). Omitted, the
+    app learns of a stop from the shutdown alone.
     """
     resolved_settings = settings or load_settings()
     resolved_store = store or SessionStore.for_workspace(resolved_settings.workspace_root)
@@ -1696,6 +1701,9 @@ def create_app(
         hold_world_input = getattr(loop, "hold_world_input_while", None)
         if hold_world_input is not None:
             hold_world_input(_run_is_ending)
+        start_no_call = getattr(loop, "start_no_call_once", None)
+        if start_no_call is not None:
+            start_no_call(_calls_over_for(turn_stops.get(session.id)))
         return agent
 
     async def _release_turn_agent(agent: AgentLike | None, session_id: str) -> None:
@@ -3660,6 +3668,11 @@ def create_app(
     effective_reserve = 0.0
     run_stopping = asyncio.Event()
     run_ended = asyncio.Event()
+    # Whether a stop of the process with no ending window open has reached the run's turns. It stays
+    # true once a turn has asked, also if the cap or the idle bound still opens a window before the
+    # shutdown begins: no turn takes the ending line then. It is retracted as the window closes, or
+    # dropped at the next start.
+    hard_stopped = False
     # Whether the run's loop has left and ``on_run_end`` ends the process behind the digest.
     run_exits = False
     # ── the ending (run_stop_message) ───────────────────────────────────────────
@@ -3680,7 +3693,8 @@ def create_app(
     # Whether THIS process removed its own line from the slot at an overrun. An empty slot after
     # that is our doing, never evidence that the agent read the line.
     run_ending_retracted = False
-    # Whether the line was refused as a command, so no turn will ever act on it (ADR-0457).
+    # Whether no turn will ever act on the line: it was refused as a command (ADR-0457), or its own
+    # turn failed with the spend at its cap (ADR-0500).
     run_ending_refused = False
     # When the ending opened (monotonic): what the ``taken`` and ``completed`` log lines count from.
     run_ending_opened_at: float | None = None
@@ -3945,6 +3959,42 @@ def create_app(
             and time.monotonic() >= run_ending_until
         )
 
+    def _is_hard_stopped() -> bool:
+        """True once the process is being stopped with no ending window open (ADR-0499).
+
+        Not ``run_stopping``: ``/run/stop`` and the spend gate set that too, and theirs is an ending
+        in which the turn in flight still works, with a window or, when none is configured, without.
+        """
+        if hard_stopped:
+            return True
+        told = exiting is not None and exiting()
+        return told and not run_ended.is_set() and not _ending_window_open()
+
+    def _calls_over_for(stop: asyncio.Event | None) -> Callable[[], bool]:
+        """Whether a turn that begins now, with ``stop`` as its Stop, may start no more model calls.
+
+        So it is once its Stop is set, the run is hard-stopped, or the ending's window has closed.
+        The answer then sets the Stop, so the turn ends as any stopped turn does and not later. A
+        turn that begins after the run's end, the digest, is held to its own Stop alone.
+        """
+        after_the_run = run_ended.is_set()
+
+        def calls_over() -> bool:
+            nonlocal hard_stopped
+            if stop is not None and stop.is_set():
+                return True
+            if after_the_run:
+                return False
+            if _is_hard_stopped():
+                hard_stopped = True  # the shutdown to come finds the turn cut already
+            elif not _ending_window_closed():
+                return False
+            if stop is not None:
+                stop.set()
+            return True
+
+        return calls_over
+
     def _begin_run_ending() -> None:
         """Queue the configured line through the say inbox and open the ending window.
 
@@ -4082,6 +4132,7 @@ def create_app(
             return
         finish = run_ending_finish or last_stop_reason
         if finish not in ("completed", "recipe_stalled", "verification_failed"):
+            _check_run_ending_unpaid(last_stop_reason)
             return
         # Kept only of the chat that took the line, not of the one that stands in for it.
         run_ending_finish = finish if run_ending_chat is not None else None
@@ -4093,6 +4144,29 @@ def create_app(
         # A turn that ended otherwise says so, or an unmet script check would read as a clean end.
         why = "" if finish == "completed" else f" (its turn ended {finish})"
         logger.info("run ending: completed after %.1fs%s", _run_ending_age(), why)
+
+    def _check_run_ending_unpaid(last_stop_reason: str | None) -> None:
+        """End the wait when the line's own turn failed and the spend gate refuses every call.
+
+        A later turn of its chat could still do what the line asks, which is why a failed turn does
+        not end the wait (ADR-0457). With the spend at its cap no turn can: each one ends in the
+        same refusal, and the window was waited out for nothing (ADR-0500). Only of the chat that
+        is known to have the line: when no turn of ours took it, another process may be at work.
+        And only once this process was told its budget: before that the gate also refuses calls
+        that the push will allow.
+        """
+        nonlocal run_ending_refused
+        if run_ending_refused or run_ending_chat is None or last_stop_reason is None:
+            return
+        spend = get_gate().snapshot()
+        if spend["tripped"] and spend["pushed"]:
+            run_ending_refused = True
+            logger.warning(
+                "run ending: not completed after %.1fs (its turn ended %s, and the spend cap "
+                "refuses every other)",
+                _run_ending_age(),
+                last_stop_reason,
+            )
 
     def _refuse_run_ending(why: str) -> None:
         """End the wait for an ending whose line was refused: there is nothing to wait for, and
@@ -4146,8 +4220,8 @@ def create_app(
         """Whether the say consumer gets another beat.
 
         While the ending window is open we keep beating, bounded BOTH ways: the DONE check
-        (the line taken and its turn completed) or a refused line ends the wait early, once
-        nothing is in flight, and the window ends it at all. A chat turn can start in the beat
+        (the line taken and its turn completed), a refused line or a spent cap ends the wait early,
+        once nothing is in flight, and the window ends it at all. A chat turn can start in the beat
         behind the DONE check, so ``inflight`` is read here too (ADR-0465). A wedged mind can never
         hold a paid vessel open, which is why the window is checked FIRST. With no window open the
         consumer beats until a stop is requested.
@@ -4344,7 +4418,8 @@ def create_app(
                     if not _ending_window_open() or not _keep_beating():
                         break
                 try:
-                    ran = await _consume_one_say()
+                    # Told to exit, the process starts no turn: what waits is the next one's.
+                    ran = not _is_hard_stopped() and await _consume_one_say()
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 — a bad beat must not kill the runner
@@ -4543,9 +4618,13 @@ def create_app(
         say turn. The wait is then capped at
         `_HARD_STOP_WAIT_SECONDS` so the process leaves before SIGKILL. A window already
         open, a run already ended and a server with no ending configured (budget 0, which
-        cancels at once) are left exactly as they were.
+        cancels at once) are left exactly as they were. Whatever the budget, no turn of the run
+        starts another model call after a stop with no window open (ADR-0499).
         """
+        nonlocal hard_stopped
         run_stopping.set()
+        cut_already = hard_stopped  # by its own next call, while the connections closed
+        hard_stopped = cut_already or not (run_ended.is_set() or _ending_window_open())
         budget = _graceful_stop_budget()
         if budget > 0 and inflight and not run_ended.is_set() and not _ending_window_open():
             logger.warning(
@@ -4556,6 +4635,8 @@ def create_app(
             # Fail-open: shutdown must reach the cancel below even if the file cannot be written.
             with contextlib.suppress(OSError):
                 request_interrupt(interrupt_path(resolved_settings.workspace_root))
+            budget = min(budget, _HARD_STOP_WAIT_SECONDS)
+        elif cut_already:
             budget = min(budget, _HARD_STOP_WAIT_SECONDS)
         for task in consumer_tasks:
             if budget > 0 and not task.done():

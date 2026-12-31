@@ -96,7 +96,8 @@ class _Hosted(Provider):
 
     def __init__(self, main: Callable[[int], LLMResult]) -> None:
         self.main = main
-        self.summaries: list[Any] = [SUMMARY]  # per summary ask: a text, a result or an exception
+        self.summaries: list[Any] = [SUMMARY]  # per summary ask: a text, a result, an exception,
+        # or a function that gives one
         self.requests: list[_Request] = []
         self.held: list[list[str]] = []
         self.caches = True
@@ -118,6 +119,7 @@ class _Hosted(Provider):
             answer: Any = self.main(len(self.kinds("main")))
         else:
             answer = self.summaries.pop(0) if len(self.summaries) > 1 else self.summaries[0]
+            answer = answer() if callable(answer) else answer
         ends = max(
             (i for i, m in enumerate(messages) if m.role != "user" or m.ends_history), default=-1
         )
@@ -685,17 +687,42 @@ def test_an_answer_the_provider_refuses_is_sampled_again_as_everywhere(
         assert provider.asks == ["place"] * times + ["transcript"] and len(_missed(rows)) == 1
 
 
-def test_an_ask_that_is_never_answered_in_time_goes_on_with_the_transcript(tmp_path: Path) -> None:
-    # The conversation is the longer prompt, so its transcript may be answered in time. And it is
-    # counted: a way of asking that only costs time is not gone on with.
+@pytest.mark.parametrize("limit", [30.0, 600.0])
+def test_an_ask_that_is_not_answered_in_time_goes_on_with_the_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: float
+) -> None:
+    # The conversation is the longer prompt, so its transcript may be answered in time. It is asked
+    # for at once: under the default limit of 600 seconds one time-out has outlasted the cache. And
+    # it is counted under any limit: a way of asking that only costs time is not gone on with.
+    clock = _Clock()
+    monkeypatch.setattr(loop_mod.time, "monotonic", clock)
+
+    def late() -> TimedOut:
+        clock.gone += limit
+        return TimedOut("no first token", retry_after=0.0)
+
     loop, provider = _after_a_turn(tmp_path)
-    tries = 1 + _MAX_INTERRUPT_RETRIES
-    provider.summaries = [*[TimedOut("no first token", retry_after=0.0)] * tries, SUMMARY]
     rows = _trace(loop)
+    for n in (1, 2):
+        provider.requests = provider.kinds("main")
+        provider.summaries = [late, SUMMARY]
+        assert STATE.strip() in _compact(loop)
+        assert provider.asks == ["place", "transcript"]
+        assert len(_missed(rows)) == n
+        assert "it was not answered in time: no first token" in _missed(rows)[-1]
+        _again(loop, provider)
+    provider.requests = provider.kinds("main")
+    _compact(loop)
+    assert provider.asks == ["transcript"]
+
+
+def test_a_transcript_that_is_not_answered_in_time_is_sent_again(tmp_path: Path) -> None:
+    loop, provider = _after_a_turn(tmp_path)
+    provider.prices = None  # so it is a transcript from the start
+    late = TimedOut("no first token", retry_after=0.0)
+    provider.summaries = [*[late] * _MAX_INTERRUPT_RETRIES, SUMMARY]
     assert STATE.strip() in _compact(loop)
-    assert provider.asks == ["place"] * tries + ["transcript"]
-    (said,) = _missed(rows)
-    assert "TimedOut: no first token" in said
+    assert provider.asks == ["transcript"] * (1 + _MAX_INTERRUPT_RETRIES)
 
 
 def test_two_in_a_row_and_the_loop_asks_in_transcripts(tmp_path: Path) -> None:
