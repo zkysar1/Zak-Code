@@ -1746,10 +1746,9 @@ def _sed_files(words: list[str], plain: re.Pattern[str] = _SED_EDITS) -> list[st
     return positional
 
 
-#: A line that can give no file a text but by ``sed``: programs that only print, compare, wait or
-#: make folders and empty files, each word as the shell takes it (plain, or quoted with nothing to
-#: fill in), and no output but to ``/dev/null``. No redirect to a file, no substitution and no
-#: backslash outside quotes.
+#: A line that can give no file a text but by ``sed``: no other program of it changes what a file
+#: holds, each word is as the shell takes it (plain, or quoted with nothing to fill in), and no
+#: output goes to a file but ``/dev/null``. So no substitution and no backslash outside quotes.
 _WORD = r"""(?:[\w./,+-]|'[^']*'|"[^"$`\\]*")+"""
 _SILENCED = r"(?:2>&1|[12]?>[ \t]*/dev/null(?![\w./,+-]))"
 _PRINTER = (

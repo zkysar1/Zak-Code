@@ -30633,9 +30633,8 @@ of a command from its words, so a text that came in by a way it did not read pas
   where the command failed (`_doubt_unseen`). A whole text that the command gives, or that the turn wrote
   before, is its own. A doubt that the files raise is not lifted by another word of the same command. In a
   folder that cannot be told, the one write that counts as read is an in-place edit by a plain `sed`, on a
-  line that can give no file a text by other means: its programs only print, compare, wait or make folders and
-  empty files, its words are plain or quoted, and no output goes to a file (`_edited_unplaced`,
-  `_writes_by_sed_alone`).
+  line that can give no file a text by other means: no other program of it changes what a file holds, its words
+  are plain or quoted, and no output goes to a file (`_edited_unplaced`, `_writes_by_sed_alone`).
 - A command that failed may not have written. Its words only take from what is known of a text.
 - What `cp`, `mv` or `install` put into a folder is no write that can be read, and a change in place there is
   one of a file from somewhere else, in a later command too where the folder can be told (`_filled_by`,
