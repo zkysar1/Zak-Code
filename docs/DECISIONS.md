@@ -31942,3 +31942,109 @@ length is lost again.
 
 The proof. `tests/test_price_step.py`. One case holds litellm's own figure without the step, so that it turns red when
 litellm reads it. 17 faults were planted one at a time, and each turned a test red.
+
+## ADR-0499: no model call starts after a hard stop
+
+2026-12-31. Status: accepted. Goes on from ADR-0322 (a stop of the process interrupts the turn in flight) and stays
+apart from ADR-0463 (a run that is ending takes nothing more from the world).
+
+Context. A stop of the process can cut the model call in flight. To the loop that is an outage, so it waited out the
+backoff and called again: on a served run a call went out 2.8 s after the stop. The interrupt that would have ended the
+turn was not written yet. It is written by the lifespan shutdown, and the web server begins that only once its open
+connections have closed. A `POST /chat` turn gets no interrupt from the shutdown at all.
+
+Decision.
+
+1. The server gives each turn's loop a second question, `start_no_call_once`: are this turn's calls over? The loop asks
+   it before every attempt of a call, buffered and streamed, so after a backoff too. The loops of its sub-agents ask
+   the same question, at every depth: their calls are the turn's, and its Stop ends them with it. They retry when it
+   may. The server's own agents have no sub-agents, so this is for a host that gives them some.
+2. They are over once the turn's own Stop is set, once the process is being stopped with no ending window open, and
+   once an ending's window has closed. `zakcode webapp` tells the app that the process was told to exit
+   (`create_app(exiting=...)`), which is true from the signal on. Without it the app knows from the shutdown.
+3. The answer sets the turn's Stop, so the turn ends `interrupted`, as every stopped turn does. A caller that never
+   cancels gets a failed call after 5 s.
+4. Told to exit, the say consumer starts no turn. A message that waits stays for the next run. A shutdown that finds
+   the turn cut already keeps the 45 s ceiling of ADR-0322.
+
+What keeps its retries. A turn in an open ending window, also when the process is told to exit meanwhile: it is the one
+that saves. The turn that a `/run/stop` with no ending configured lets finish. The digest, which begins after the run's
+end.
+
+Rejected: the question of ADR-0463. It is true during the whole ending, and one outage would cost the last turn.
+
+Changed too: a server without a run. A `POST /chat` turn in flight at Ctrl-C ends at its next model call, where the
+server used to wait until the turn was done.
+
+Left open. The side calls of the judges do not ask. After `zakcode interrupt` a retry can still start in the 0.3 s
+until the file is read. A notice "retrying in" can appear just before the turn is cut.
+
+The proof. `tests/test_a_hard_stop_starts_no_call.py`, with the real loop and the server's own signals, and
+`tests/test_loop_retry.py`. 17 faults were planted one at a time, and each turned a test red.
+
+## ADR-0500: an ending that can no longer be paid for is not waited for
+
+2026-12-31. Status: accepted. Amends ADR-0457 (a run's ending rests on the turn that took its line).
+
+Context. A run that is asked to stop queues `run_stop_message` and waits inside a window for a turn that completes it.
+A turn that fails does not end the wait, because a later turn of its chat may still do what the line asks. When the
+spend gate has reached its cap that later turn can't come. The gate refuses every model call, so the line's turn ends
+`provider_error` within a second, or `veto_stall` after a Stop hook sent it back a few times, and so would each turn
+behind it. The run then sat out its window with nothing in flight. In the logs of a served deployment, eight days
+held 17 endings whose turn was refused for the cap. In one of them the line was taken after 1.9 s, its turn was over
+0.7 s later, and the next process started ten minutes after the stop, behind the whole 600 s window. Whoever waits for
+the process to end waited that long too.
+
+Decision. Once the turn that took the line has ended without completing it, nothing is in flight and the gate reads
+`tripped` and `pushed`, the wait is over. The log says `run ending: not completed` with how the turn ended, never
+`completed`. The digest and `run_end_command` run as after any other ending.
+
+What stays as it was.
+- A gate short of its cap. Between the line where the ending begins and the cap lies the reserve, which is there for
+  exactly this work, so a later turn may still complete it.
+- A budget this process was not told yet. After a restart the gate also refuses calls because its ledger can't be read,
+  or holds a cap that was raised since, and the first push may allow the next turn.
+- A reply of another chat that is under way is not cut off. Its last call was admitted before the cap was reached.
+- A line that no turn of this process is known to have taken. Another process on the workspace may be at work on it,
+  with a budget of its own.
+- A turn that crashed says nothing of how it ended, so its line is waited for, as before.
+
+Given up: a budget that is raised inside the window. The line had been taken, so a raised cap alone never brought it
+back; somebody had to write in that chat again. Whoever raises a budget to have the ending done starts the run again.
+
+The proof. The part "a spent cap" of `tests/test_run_ending_own_turn.py`.
+
+## ADR-0501: a message that arrives mid-task is answered in its own language
+
+2026-12-31. Status: accepted. Amends ADR-0051 (a message reaches a running turn).
+
+Context. In a served deployment a person wrote by turns in English and in Chinese to an agent at work. After the first
+Chinese message the model wrote its lines between the tool calls in Chinese too. The English messages that followed
+were answered in Chinese. Nothing in the prompt or in the frame around such a message names a language, and the
+model's own newest lines were the nearest example.
+
+Decision. The frame says it: "Address the message as part of the current work, in the language it is written in". Five
+words, beside the message, and only there. A message that starts a turn has no frame and stays as it is typed.
+
+Measured on 2026-12-31 with gpt-6-luna, on made-up talks with the standing guidance of this build, a made-up identity,
+a rule with lines in both languages and two tools. One, four or eight lines of the model's own stand before the message.
+Counted is the first text after it, by its script.
+
+| Wording | English after Chinese | "ok" after Chinese | asked for Chinese earlier |
+|---|---|---|---|
+| as it was | 81 of 108 | 35 of 35 | 36 of 36 |
+| "in the language it is written in" | 102 of 108 | 36 of 36 | 36 of 36 |
+| "in the language of this message" | 105 of 108 | 29 of 36 | 34 of 36 |
+| a second sentence, "Answer in the language of this message, even where ..." | 103 of 108 | 31 of 36 | 36 of 36 |
+| a second sentence, "From here on, write in the language ..." | 106 of 108 | 26 of 36 | 33 of 36 |
+
+Chinese after English was right in every arm, 36 of 36. The three that name the language harder answer "ok" in English
+in the middle of a Chinese talk, or forget which language was asked for.
+
+Rejected: a line in the behavior guidance of the system prompt. In a first, smaller round it changed nothing, 29 of 36
+with it and 29 of 36 without. In the same round "write to the user in its language, or the one they ask for" was right
+in 25 of 36.
+
+Left open. Six of 108 still go on in Chinese. Other models and other pairs of languages were not measured.
+
+The proof. `tests/test_loop_say.py`.

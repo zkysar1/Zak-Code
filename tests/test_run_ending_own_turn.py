@@ -13,7 +13,7 @@ import asyncio
 import contextlib
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +30,7 @@ from zakcode.events import AgentDone, AgentEvent
 from zakcode.messages import Message
 from zakcode.permissions import PermissionRequest
 from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
+from zakcode.providers.spend_gate import SpendGate, get_gate, reset_gate_for_tests
 from zakcode.server.app import SayInboxPrompter, create_app
 from zakcode.session.say_inbox import read_say, say_path, say_pending, write_say
 from zakcode.session.store import Session, SessionStore
@@ -1029,3 +1030,164 @@ def test_a_client_that_leaves_while_its_turn_is_released_does_not_hold_the_chat(
             assert (await run.post(door, "again", run.other)).status_code == 200
 
     asyncio.run(scenario())
+
+
+# ── a spent cap ──────────────────────────────────────────────────────────────
+
+UNPAID = "not completed (its turn ended provider_error, and the spend cap refuses every other)"
+
+
+@pytest.fixture
+def gate() -> Iterator[SpendGate]:
+    """The gate belongs to the process, so no other test may find the budget pushed here."""
+    reset_gate_for_tests(SpendGate())
+    yield get_gate()
+    reset_gate_for_tests(None)
+
+
+@pytest.mark.parametrize("door", [None, "/chat", "/chat/stream"])
+def test_a_failed_ending_is_not_waited_for_once_the_cap_is_spent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, gate: SpendGate, door: str | None
+) -> None:
+    """Every later turn is refused too, so the window would be waited out for nothing."""
+    log: list[str] = []
+    app = _served(tmp_path, LONG, log, then={STOP_LINE: "provider_error"})
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            if door is not None:
+                run.post(door, "work", run.chat)
+                await _until(lambda: "work" in log)
+            await _post_stop(app)
+            gate.set_budget(cap_usd=1.0, reserve_usd=0.0, floor_usd=1.0)
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log[-1] == STOP_LINE, "premise"
+    assert _ending(caplog).count(UNPAID) == 1
+    assert "completed" not in _ending(caplog)
+
+
+def test_a_spent_cap_does_not_unmake_a_completed_ending(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, gate: SpendGate
+) -> None:
+    log: list[str] = []
+    app = _served(tmp_path, LONG, log)
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            await _post_stop(app)
+            gate.set_budget(cap_usd=1.0, reserve_usd=0.0, floor_usd=1.0)
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert _ending(caplog).count("completed") == 1
+    assert UNPAID not in _ending(caplog)
+
+
+def test_a_failed_ending_is_waited_for_while_the_cap_leaves_something(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, gate: SpendGate
+) -> None:
+    """Past the line where the ending begins and short of the cap: a later turn can do the work."""
+    log: list[str] = []
+    app = _served(tmp_path, LONG, log, then={STOP_LINE: "provider_error"})
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            await _post_stop(app)
+            gate.set_budget(cap_usd=2.0, reserve_usd=1.0, floor_usd=1.5)
+            await _until(lambda: STOP_LINE in log)
+            await asyncio.sleep(0.3)  # its turn is over, and some beats behind it
+            assert not run.beats.done()
+            assert write_say(say_path(tmp_path), "go on")
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == [STOP_LINE, "go on"]
+    assert _ending(caplog).count("completed") == 1
+    assert UNPAID not in _ending(caplog)
+
+
+@pytest.mark.parametrize("ledger", ["unreadable", "old cap"])
+def test_a_failed_ending_is_waited_for_until_the_budget_is_known(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, gate: SpendGate, ledger: str
+) -> None:
+    """After a restart the gate refuses calls that the first push may allow."""
+    path = tmp_path / "spend.json"
+    if ledger == "unreadable":
+        path.write_text("{not json", encoding="utf-8")
+    else:
+        SpendGate(path).set_budget(cap_usd=1.0, reserve_usd=0.0, floor_usd=1.0)
+    reset_gate_for_tests(SpendGate(path))
+    assert get_gate().snapshot()["tripped"], "premise"
+    log: list[str] = []
+    app = _served(tmp_path, LONG, log, then={STOP_LINE: "provider_error"})
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            await _post_stop(app)
+            await _until(lambda: STOP_LINE in log)
+            await asyncio.sleep(0.3)  # its turn is over, and some beats behind it
+            assert not run.beats.done()
+            get_gate().set_budget(cap_usd=2.0, reserve_usd=0.0, floor_usd=1.0)
+            assert write_say(say_path(tmp_path), "go on")
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == [STOP_LINE, "go on"]
+    assert _ending(caplog).count("completed") == 1
+    assert UNPAID not in _ending(caplog)
+
+
+@CHAT
+def test_a_spent_cap_does_not_cut_off_another_chats_reply(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, gate: SpendGate, door: str
+) -> None:
+    """Its last call was admitted before the cap was reached."""
+    log: list[str] = []
+    gates = {STOP_LINE: asyncio.Event(), "long": asyncio.Event()}
+    app = _served(tmp_path, LONG, log, then={STOP_LINE: "provider_error"}, gates=gates)
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            await _post_stop(app)
+            await _until(lambda: STOP_LINE in log)
+            reply = run.post(door, "long", run.other)
+            await _until(lambda: "long" in log)
+            gate.set_budget(cap_usd=1.0, reserve_usd=0.0, floor_usd=1.0)
+            gates[STOP_LINE].set()
+            await asyncio.sleep(0.3)
+            assert not run.beats.done()
+            gates["long"].set()
+            await run.ends()
+            assert (await reply).status_code == 200
+
+    asyncio.run(scenario())
+    assert _ending(caplog).count(UNPAID) == 1
+
+
+def test_a_line_that_another_process_took_is_waited_for_although_our_cap_is_spent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, gate: SpendGate
+) -> None:
+    """How the current chat's newest turn ended says nothing about a line that it never had."""
+    log: list[str] = []
+    gates = {"long": asyncio.Event()}
+    app = _served(tmp_path, 1.5, log, then={"later": "provider_error"}, gates=gates)
+
+    async def scenario() -> None:
+        async with _running(app) as run:
+            reply = run.post("/chat", "long", run.other)
+            await _until(lambda: "long" in log)
+            await _post_stop(app)
+            assert read_say(say_path(tmp_path)) == STOP_LINE
+            await _until(lambda: "taken" in _ending(caplog))
+            gate.set_budget(cap_usd=1.0, reserve_usd=0.0, floor_usd=1.0)
+            assert (await run.post("/chat", "later", run.chat)).status_code == 200
+            gates["long"].set()
+            await reply
+            await run.ends()
+
+    asyncio.run(scenario())
+    assert log == ["long", "later"], "premise"
+    assert "taken" in _ending(caplog)
+    assert UNPAID not in _ending(caplog)

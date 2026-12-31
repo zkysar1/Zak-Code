@@ -4558,6 +4558,10 @@ def serve(
             # shutdown path that persists sessions.
             server.should_exit = True
 
+    def _exiting() -> bool:
+        # Set by the signal handler, well before the lifespan shutdown (ADR-0499).
+        return bool(getattr(server_holder.get("server"), "should_exit", False))
+
     async def _on_new_build(build: NewBuild) -> None:
         # ADR-0333: the same cooperative stop, then an exec into the new build once uvicorn has
         # returned (below). It closes the page's streams too: sse-starlette ends them when it
@@ -4598,6 +4602,7 @@ def serve(
             on_new_build=_on_new_build,
             resume_turn=resume_turn,
             served_url=served_url,
+            exiting=_exiting,
         )
         if workspace is not None
         else create_app(
@@ -4606,6 +4611,7 @@ def serve(
             on_new_build=_on_new_build,
             resume_turn=resume_turn,
             served_url=served_url,
+            exiting=_exiting,
         )
     )
     auth_note = " [auth: on]" if resolved_settings.auth_token else ""
