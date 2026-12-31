@@ -3871,7 +3871,8 @@ class AgentLoop:
         # has been delivered AGAIN, by either door: the harness at a refused stop
         # (:meth:`_deliver_veto_skill`), or the BODY answering the model's own Skill call for
         # it (:meth:`_seed_loaded_skill_skeletons`; a pointer is no delivery, another skill's
-        # body is no lap). Or something from outside that wants an answer reached the turn
+        # body is no lap). Before a hook has named one, any skill the model asks for again after
+        # work (ADR-0503). Or something from outside that wants an answer reached the turn
         # (ADR-0484): a person's message, a viewer's suggestion, an urgent event. A reading of
         # the world is none: readings come by the clock, whatever the model does.
         # A served perpetual loop is ONE turn for the whole run, and the
@@ -6429,7 +6430,7 @@ class AgentLoop:
                         kind="skill_reentry_pointer",
                         skill=name,
                     )
-                    self._skill_went_round(name)
+                    self._skill_went_round(name, again=True)
                 else:
                     self._note(
                         "intervention",
@@ -6448,22 +6449,23 @@ class AgentLoop:
                     skill=name,
                 )
             self._register_skill_load(name)  # a paged skill starts over at page 1 (ADR-0067)
-            self._skill_went_round(name)
+            self._skill_went_round(name, again=bool(data.get("reentry")))
             steps = self._seed_skill_skeleton(name, block.output, seeded)
             if steps:
                 out.append((name, steps))
         return out
 
-    def _skill_went_round(self, name: str) -> None:
+    def _skill_went_round(self, name: str, *, again: bool) -> None:
         """The model's own call for a skill ran: the ADR-0187 fence starts over, and a call for
         the skill a hook named as this session's loop is a lap — whether it was answered by the
-        body or, at a re-entry, by the pointer (ADR-0430)."""
+        body or, at a re-entry, by the pointer (ADR-0430). Until a hook has named one, a skill
+        asked for ``again`` in this turn after work is a lap too (ADR-0503)."""
         self._vetoes_without_skill = 0  # a skill ran: the ADR-0187 fence starts over
         loop_skill = str(self.session.loop_skill or "").split()
-        if loop_skill and loop_skill[0].lower() == name.lower():
+        if loop_skill[0].lower() == name.lower() if loop_skill else again:
             # ADR-0209: the skill a hook named as this session's loop, called by the model
-            # itself: the loop went round. Until a hook has named one, no skill is known to be
-            # the loop and nothing is a lap.
+            # itself: the loop went round. A loop that never stops is never refused, so no hook
+            # names its skill: there the second call for one, with work in between, says it.
             self._loop_laps += 1
 
     # ── skill paging: one section at a time, turned by the plan (ADR-0067) ─────────────

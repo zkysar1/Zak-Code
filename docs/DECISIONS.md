@@ -32079,3 +32079,24 @@ Left open. On the second set 33 of 192 still go on in Chinese. Other models and 
 measured.
 
 The proof. `tests/test_loop_say.py`.
+
+## ADR-0503: a skill asked for again after work is a round, before any hook has named the loop
+
+2026-12-31. Status: accepted. Amends ADR-0209 (the stuck ladder counts per lap of the session's loop).
+
+Context. The ladder starts its counts over when the session's loop goes round, and it knows the loop only by the skill
+a turn-end hook named when it refused a stop. A loop that works well never stops: it closes each round by calling its own
+skill again, no hook refuses anything, and no skill is ever named. All its rounds then count as one, so the same state
+probe once a round climbs the ladder, up to a stop, in a turn where nothing is wrong.
+
+Decision. Until a hook has named the loop's skill, a call for a skill that already ran in this turn, with work done since,
+is a round. The loader says which call that is (its re-entry flag, ADR-0196), and it is answered by the body or by the
+pointer of ADR-0430. Once a hook has named a skill, only that one counts, as before.
+
+What still catches a model that circles. The bound of ADR-0209 stays: a round that showed nothing new to the turn does
+not start the counts over. A second call for a skill with nothing run in between is no re-entry, and a first call is none.
+
+Left open. A model that calls one skill again and again and sees something new each time is not caught by these counts.
+ADR-0209 has the same limit for a named loop.
+
+The proof. `tests/test_stuck_counts_by_lap.py`.

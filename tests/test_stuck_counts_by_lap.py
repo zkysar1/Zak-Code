@@ -402,10 +402,14 @@ class _Work(Tool):
 
 class _Resolver:
     """Answers the REAL Skill tool. ``pointers`` names the skills answered with the loader's
-    "[already loaded]" pointer; every other known skill gets its body, flagged a re-entry."""
+    "[already loaded]" pointer; every other known skill gets its body, flagged a re-entry (with
+    ``first_is_a_load`` from its second call on, as the real loader does)."""
 
-    def __init__(self, pointers: frozenset[str] = frozenset()) -> None:
+    def __init__(
+        self, pointers: frozenset[str] = frozenset(), *, first_is_a_load: bool = False
+    ) -> None:
         self._pointers = pointers
+        self._to_load = {"cycle", "report"} if first_is_a_load else set()
 
     def names(self) -> list[str]:
         return ["cycle", "report"]
@@ -417,7 +421,9 @@ class _Resolver:
         if name in self._pointers:
             text = f"[already loaded] the instructions for skill {name!r} are in your context."
             return SkillLoad(found=True, name=name, body=text, pointer=True)
-        return SkillLoad(found=True, name=name, body=self.body(name), reentry=True)
+        again = name not in self._to_load
+        self._to_load.discard(name)
+        return SkillLoad(found=True, name=name, body=self.body(name), reentry=again)
 
 
 def _call(tool: str, n: int, **arguments: object) -> LLMResult:
@@ -431,6 +437,7 @@ def _served(
     hook: _Hook,
     pointers: frozenset[str] = frozenset(),
     outside: Tool | None = None,
+    first_is_a_load: bool = False,
 ) -> AgentLoop:
     """The ADR-0205 tests' loop (a vetoable turn, an in-process hook, a fake composer) with the
     two tools of a lap and the real Skill tool in front of a scripted resolver. With ``outside``
@@ -450,7 +457,7 @@ def _served(
         max_iterations=60,
         turn_end_vetoable=True,
         compose_skill=_compose,
-        skill_resolver=_Resolver(pointers),
+        skill_resolver=_Resolver(pointers, first_is_a_load=first_is_a_load),
         permission_policy=PermissionPolicy(PermissionMode.ALLOW),
         consume_say_inbox=outside is not None,
         consume_observation_inbox=outside is not None,
@@ -542,13 +549,39 @@ async def test_control_the_body_of_another_skill_is_not_a_lap(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_control_no_skill_is_the_loop_until_a_hook_has_named_one(tmp_path: Path) -> None:
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+async def test_a_skill_asked_for_again_after_work_is_a_lap_before_a_hook_names_one(
+    tmp_path: Path, streamed: bool
+) -> None:
+    """ADR-0503. A loop that never stops is never refused, so no hook has named its skill. The
+    first call loads it, and each of the four after it is a round."""
     provider = _Scripted(_own_loads("cycle", 5))
-    loop = _served(provider, tmp_path, _Hook([]))
-    assert loop.session.loop_skill == ""
-    assert (await loop.arun_turn("run the loop")).stop_reason == "completed"
+    loop = _served(provider, tmp_path, _Hook([]), first_is_a_load=True)
+    assert await _run(loop, "run the loop", streamed=streamed) == "completed"
+    assert (loop.session.loop_skill, loop._loop_laps) == ("", 4)
+    assert _stuck_notes(loop) == []
+
+
+@pytest.mark.asyncio
+async def test_control_the_first_call_for_a_skill_is_no_lap(tmp_path: Path) -> None:
+    """Two skills loaded once each, with the same look at the world around them: no round."""
+    script = [_call("Skill", 0, skill="cycle"), *_lap_of_work(0)[:2], _call("probe", 1)]
+    script += [_call("Skill", 1, skill="report"), _call("probe", 2), _say("the run is over")]
+    loop = _served(_Scripted(script), tmp_path, _Hook([]), first_is_a_load=True)
+    assert (await loop.arun_turn("look twice")).stop_reason == "completed"
     assert loop._loop_laps == 0
-    assert _stuck_notes(loop) == [("probe", 3), ("probe", 4), ("probe", 5)]
+    assert _stuck_notes(loop) == [("probe", 3)]
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_repeats_a_skill_and_shows_nothing_new_is_still_caught(
+    tmp_path: Path,
+) -> None:
+    """The bound of ADR-0209 holds here too: a round with nothing new starts no count over."""
+    lap = [_call("Skill", 0, skill="cycle", args="loop"), _call("probe", 0)]
+    loop = _served(_Scripted(lap * 12), tmp_path, _Hook([]), first_is_a_load=True)
+    assert (await loop.arun_turn("run the loop")).stop_reason == "stuck"
+    assert [n for tool, n in _stuck_notes(loop) if tool == "probe"] == [3, 4, 5, 6]
 
 
 @pytest.mark.asyncio

@@ -159,7 +159,8 @@ SIG_NO_PROGRESS = "no-progress"
 #: * the counts start over when the loop goes round (``lap``, which the loop counts: a line from
 #:   outside that wants an answer (ADR-0484), or the
 #:   session's loop skill delivered again, by the harness at a refused stop or as the BODY
-#:   answering the model's own Skill call). THE BOUND: only if the lap that just ended showed
+#:   answering the model's own Skill call; before a hook has named that skill, any skill the
+#:   model asks for again after work (ADR-0503)). THE BOUND: only if the lap that just ended showed
 #:   at least one outcome never seen before in this turn. A lap that showed nothing new was no
 #:   lap of work, so a model that stops after every probe and is sent round again still climbs;
 #: * a result whose tool flags it ``RECEIPT_OF_CHANGE`` (the plan tool's "Plan updated") is the
