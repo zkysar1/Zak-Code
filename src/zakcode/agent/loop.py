@@ -3309,10 +3309,11 @@ def _critic_nudge(issues: str) -> str:
     )
 
 
-#: How many rounds a model can begin in one turn by asking for a skill again, before a hook has named
-#: the loop's skill (ADR-0503). The model sets the pace of these itself, and one new result a round is
-#: enough to start the stuck counts over, so without a bound such a turn never ended. With it, a round
-#: of three calls is stopped within 60, and a healthy loop of twelve rounds still finishes.
+#: How many rounds a model can begin in one turn by asking for a skill again, before a hook has
+#: named the loop's skill (ADR-0503). The model sets the pace of these itself, and one new result a
+#: round is enough to start the stuck counts over, so without a bound such a turn never ended. With
+#: it, a round of three calls is stopped within 60, and a healthy loop of twelve rounds still
+#: finishes.
 _UNNAMED_LAPS_PER_TURN = 13
 
 #: Fresh-eyes plan review (ADR-0117): once per turn, when the plan the model authored has
@@ -3873,14 +3874,16 @@ class AgentLoop:
         # tracker keys identical tool outputs on it, so edit → test → edit → test never reads
         # as re-measuring while probe → probe → probe with nothing changed does. Per-turn.
         self._turn_edit_calls = 0
-        # Rounds of this turn begun by a skill asked for again, before a hook named the loop (ADR-0503).
+        # Rounds of this turn begun by a skill asked for again, before a hook named the loop
+        # (ADR-0503).
         self._unnamed_laps = 0
         # Repeated-outcome LAP (ADR-0209): how many times so far the session's loop skill
         # has been delivered AGAIN, by either door: the harness at a refused stop
         # (:meth:`_deliver_veto_skill`), or the BODY answering the model's own Skill call for
         # it (:meth:`_seed_loaded_skill_skeletons`; a pointer is no delivery, another skill's
         # body is no lap). Before a hook has named one, any skill the model asks for again after
-        # work, up to a bound (ADR-0503). Or something from outside that wants an answer reached the turn
+        # work, up to a bound (ADR-0503). Or something from outside that wants an answer reached
+        # the turn
         # (ADR-0484): a person's message, a viewer's suggestion, an urgent event. A reading of
         # the world is none: readings come by the clock, whatever the model does.
         # A served perpetual loop is ONE turn for the whole run, and the
