@@ -31942,3 +31942,32 @@ length is lost again.
 
 The proof. `tests/test_price_step.py`. One case holds litellm's own figure without the step, so that it turns red when
 litellm reads it. 17 faults were planted one at a time, and each turned a test red.
+
+## ADR-0500: an ending that can no longer be paid for is not waited for
+
+2026-12-31. Status: accepted. Amends ADR-0457 (a run's ending rests on the turn that took its line).
+
+Context. A run that is asked to stop queues `run_stop_message` and waits inside a window for a turn that completes it.
+A turn that fails does not end the wait, because a later turn of its chat may still do what the line asks. When the
+spend gate has reached its cap that later turn can't come. The gate refuses every model call, so the line's turn ends
+`provider_error` within a second, or `veto_stall` after a Stop hook sent it back a few times, and so would each turn
+behind it. The run then sat out its window with nothing in flight. In the logs of a served deployment, eight days
+held 17 such endings: in one the line was taken after 1.9 s, its turn was refused 0.7 s later, and the process went on
+for the rest of its 600 s window. Whoever waits for the process to end waited that long too.
+
+Decision. Once the turn that took the line has ended without completing it, nothing is in flight and the gate reads
+`tripped`, the wait is over. The log says `run ending: not completed` with how the turn ended, never `completed`. The
+digest and `run_end_command` run as after any other ending.
+
+What stays as it was.
+- A gate short of its cap. Between the line where the ending begins and the cap lies the reserve, which is there for
+  exactly this work, so a later turn may still complete it.
+- A reply of another chat that is under way is not cut off. Its last call was admitted before the cap was reached.
+- A line that no turn of this process is known to have taken. Another process on the workspace may be at work on it,
+  with a budget of its own.
+- A turn that crashed says nothing of how it ended, so its line is waited for, as before.
+
+Given up: a budget that is raised inside the window. The line had been taken, so a raised cap alone never brought it
+back; somebody had to write in that chat again. Whoever raises a budget to have the ending done starts the run again.
+
+The proof. The part "a spent cap" of `tests/test_run_ending_own_turn.py`.

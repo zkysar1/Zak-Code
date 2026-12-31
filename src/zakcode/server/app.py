@@ -3661,7 +3661,8 @@ def create_app(
     # Whether THIS process removed its own line from the slot at an overrun. An empty slot after
     # that is our doing, never evidence that the agent read the line.
     run_ending_retracted = False
-    # Whether the line was refused as a command, so no turn will ever act on it (ADR-0457).
+    # Whether no turn will ever act on the line: it was refused as a command (ADR-0457), or its own
+    # turn failed with the spend at its cap (ADR-0500).
     run_ending_refused = False
     # When the ending opened (monotonic): what the ``taken`` and ``completed`` log lines count from.
     run_ending_opened_at: float | None = None
@@ -4063,6 +4064,7 @@ def create_app(
             return
         finish = run_ending_finish or last_stop_reason
         if finish not in ("completed", "recipe_stalled", "verification_failed"):
+            _check_run_ending_unpaid(last_stop_reason)
             return
         # Kept only of the chat that took the line, not of the one that stands in for it.
         run_ending_finish = finish if run_ending_chat is not None else None
@@ -4074,6 +4076,26 @@ def create_app(
         # A turn that ended otherwise says so, or an unmet script check would read as a clean end.
         why = "" if finish == "completed" else f" (its turn ended {finish})"
         logger.info("run ending: completed after %.1fs%s", _run_ending_age(), why)
+
+    def _check_run_ending_unpaid(last_stop_reason: str | None) -> None:
+        """End the wait when the line's own turn failed and the spend gate refuses every call.
+
+        A later turn of its chat could still do what the line asks, which is why a failed turn does
+        not end the wait (ADR-0457). With the spend at its cap no turn can: each one ends in the
+        same refusal, and the window was waited out for nothing (ADR-0500). Only of the chat that
+        is known to have the line: when no turn of ours took it, another process may be at work.
+        """
+        nonlocal run_ending_refused
+        if run_ending_refused or run_ending_chat is None or last_stop_reason is None:
+            return
+        if get_gate().snapshot()["tripped"]:
+            run_ending_refused = True
+            logger.warning(
+                "run ending: not completed after %.1fs (its turn ended %s, and the spend cap "
+                "refuses every other)",
+                _run_ending_age(),
+                last_stop_reason,
+            )
 
     def _refuse_run_ending(why: str) -> None:
         """End the wait for an ending whose line was refused: there is nothing to wait for, and
@@ -4127,8 +4149,8 @@ def create_app(
         """Whether the say consumer gets another beat.
 
         While the ending window is open we keep beating, bounded BOTH ways: the DONE check
-        (the line taken and its turn completed) or a refused line ends the wait early, once
-        nothing is in flight, and the window ends it at all. A chat turn can start in the beat
+        (the line taken and its turn completed), a refused line or a spent cap ends the wait early,
+        once nothing is in flight, and the window ends it at all. A chat turn can start in the beat
         behind the DONE check, so ``inflight`` is read here too (ADR-0465). A wedged mind can never
         hold a paid vessel open, which is why the window is checked FIRST. With no window open the
         consumer beats until a stop is requested.
