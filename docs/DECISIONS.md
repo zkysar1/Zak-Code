@@ -31943,69 +31943,88 @@ length is lost again.
 The proof. `tests/test_price_step.py`. One case holds litellm's own figure without the step, so that it turns red when
 litellm reads it. 17 faults were planted one at a time, and each turned a test red.
 
-## ADR-0498: a script that a program writes is seen
+## ADR-0498: a script that a program writes is seen, and is run only while it holds a text of the turn
 
-2026-12-31. Status: accepted. Amends ADR-0470 (a file that a program writes).
+2026-12-31. Status: accepted. Amends ADR-0470 (the harness runs only what the turn wrote), and makes the rule that
+ADR-0455, amended 2026-12-25, has for scripts of one name, that one is run only while it holds such a text, the rule
+for every script.
 
 Context. The finish gate reads what a shell command writes where the shell shows it: a redirect, `tee`, `cp`, `mv`,
 `sed -i`, a here-document. It did not see a write by code (`open("a.py", "w")` in a Python here-document,
 `writeFileSync`), by `dd of=`, by `install` from standard input, by `wget -O` or `curl -o`, or by `git apply` of a
 patch that the command does not spell out. Such a script was neither run nor asked about, and a turn could end with it
-untried. Where such a command changed a script of the turn, the script still counted as the turn's own, and the harness
-ran whatever was there by then, also a download that the same command, or a script that it ran, had put there. A
-command that ended with an error hid what it had written.
+untried. Where such a command changed a script of the turn, the script still counted as the turn's own, and the
+harness ran whatever was there by then, also a download that the same command, or a script that it ran, had put there.
+A command that ended with an error hid what it had written.
 
-Decision. Before a shell command runs, the gate reads the scripts that the command may write without showing it. After
-it, one that has a new text, and whose write the reader of shell writes did not see, is taken for written: nobody can
-tell its text to be the turn's own, so the harness does not run it (ADR-0470), and the model is asked about it. Where
-that reader did see the write, what it says holds, unless the command may also have brought a text into that file that
-it does not give, and does not give the whole file. So `curl -oa.py … && sed -i … a.py` leaves `a.py` in doubt, and
-`curl -o /dev/null … && sed -i … a.py` does not. A command that ends with an error is judged the same way. What
-`install`, `cp` or `mv` take from `/dev/stdin` is in doubt.
+Seeing more writes does not settle whether a script may be run. Rules that read from the words of a command whether it
+may have brought a text into a script (which programs download, copy or unpack, and under which names) were written
+and reviewed three times, and each review found another command that put a text from elsewhere into a script which the
+harness then ran. The ways in which a text can arrive have no end. The commands that are known to leave the texts
+alone are few.
 
-What a command may bring in. By its name: what `curl`, `wget` or `dd` save, by the names that their words tell; every
-file that code names, where the code writes a file, or downloads and writes one; what `cp` and `mv` make of those; and
-what `git checkout` or `git restore` puts back, where the same command changes it too. Any file: what a patch writes, or
-`git merge`, `pull`, `rebase` or `cherry-pick`; a name that a server picks (`curl -J`, `wget -r`) or that the shell
-fills in; a name that code builds (`"a" + ".py"`), or no name at all in code that downloads; what is unpacked
-(`tar x`, `unzip`, `extractall`); and what is copied from another host or a store (`scp`, `rsync`, `aws s3`). A script
-that the command runs, the turn's or another, also a test file that a test runner runs, is read too: a shell script by
-its commands. A script of another kind that both downloads and writes, or that unpacks, may put what it gets into any
-script of the turn but itself, under a name that no word shows (`python fetch.py -oa.py`, a name read from a file). A
-file that a redirect saves only to be read, and that is no script of the turn, stays out.
+Decision: the writes are seen. Before a shell command runs, the gate reads the scripts that it may write without
+showing it: those that its downloads name; where it writes a file from code, downloads, patches, changes a file in
+place or unpacks, those that it names and those that a patch which it applies writes; those that are named in a script
+which it runs and which writes; and, where it can write under a name that no word tells, every script of the turn.
+After the command, a script among these that has a new text, and whose write the reader of shell writes did not see,
+is taken for written. Nobody can tell whose text it holds, so the harness does not run it (ADR-0470) and the model is
+asked about it. What only a formatter changes, or a git command that puts a text back, is not taken for written. A
+command that ends with an error is judged the same way. Only regular files are read: to read a pipe would make the
+gate wait.
 
-Where the gate looks. A command may write without showing it when code in it writes a file or downloads one, when it
-applies a patch or changes a file in place (`perl -pi`, `sed -i`), unpacks an archive or copies from elsewhere, when
-it is `dd`, `wget` or a `curl` that saves, and when it runs a script that may put what it gets into any script. The
-gate then reads what the command names (also `-oa.py`), what a patch that it applies writes, the folders it goes into
-(`cd`, `pushd`, `git -C`, `--directory`, `patch -d`; the last 31) and every script of the turn. Where a command runs a
-script that writes, the gate also reads what that script names; where it runs a script of the turn, also every script
-of the turn, because a script that runs may write under a name that it builds. A formatter, or a git command that puts
-a text back (`git stash`, `git checkout`), is not a reason for either. Only regular files are read: a pipe would make
-the gate wait.
+Decision: a script is run only while it holds a text of the turn. The gate keeps the hashes of the texts that are the
+turn's (`RecipeCursor._own`), and the harness runs a script only while it holds one of them (`_in_doubt`). A text is
+the turn's where
+- a write tool wrote the file whole, or edited it; of two scripts that share a name, an edit counts only for one that
+  held a text of the turn before, or that nothing had written since before the turn;
+- a command gives all of it, in a here-document say;
+- a command changed a script that held such a text, also one that was there before the turn and has not been written
+  since, or wrote it anew with `>` or `tee`, and nothing that the command runs can bring in a text.
 
-What follows. For a script in doubt, a run counts only when it comes behind every command of its line that may have
-written it: `perl -pi … a.py && python a.py` needs no other run, and `python a.py && git apply fix.patch` does. A new
-script in doubt is asked about like any that has not run (ADR-0470): the model runs it, or says that it needs no run. A
-change in place or a patch over a script of the turn needs another run, also where the command gives the patch itself.
-So an edit beside a script that fetches is asked about, also where that script saves only data
-(`python fetch_data.py && sed -i … app.py`): its text does not tell where it saves.
+A copy or a move passes a text on only from a file that held one before the command, and that the command does not
+write itself.
 
-The texts decide, not the list. Comparing before and after says whether a script was written, whatever wrote it. The
-lists say where to look, and which visible edits not to trust.
+That nothing which a command runs can bring in a text is read from a list of what is known to be harmless, judged
+before the command runs and after it (`_keeps_own`): programs that only read, print or remove, or change the mode or
+the owner of a file; checkers and formatters with no option that says where to write; a `sed` that reads and writes no
+other file; `git add`, `blame`, `commit`, `diff`, `log`, `ls-files`, `show` and `status`; `cp`, `mv`, `install` and
+`tee`, whose results are judged as above, where a redirect or `tee` into a script takes only what `echo`, `printf` or
+a here-document give; `curl` or `wget` that save nothing that may be a script; a copy to another host or to a store;
+and a script of Python, node or a shell whose text shows that it writes no script. A script of Python shows that where
+it imports only a few modules of the standard library, or others like it beside it, and opens for writing only names
+that are no script's. Anything else may bring in a text, also a program that nobody here knows, a `$(…)`, a name that
+the shell fills in, and a `cd` whose folder is not plain to see.
 
-Not seen: a new file under a name that no word of the command shows (code that builds it from parts, a patch from a
-pipe); what another program writes by itself (another downloader, a code generator of the project, a build tool); what
-a script that is piped into a shell or an interpreter writes (`curl … | sh`), or a script that another script runs; a
-text that a script which the command runs takes from a file that an earlier command fetched; code in the command
-itself that takes the name of the file it writes from outside while it names another; and a write that a command in
-the background makes after the call has answered. Where such a thing replaces a script of the turn that has not run,
-the harness can still run what is there. A green test suite still verifies the turn, also where it ran before a write
-in the same command (unchanged).
+What it costs. The harness does not run a script where a command changes it and in the same line runs something that
+could bring in a text: a test runner, or a script or `python -c` that imports `os`, `pathlib` or `shutil` or reaches
+the network; `git pull`, `stash`, `checkout` or `restore`; a task runner; a `$(…)`; `xargs` into an interpreter; a
+download that saves a script, or under a name that no word tells; an archive; a copy from another host, or from a file
+that held no text of the turn. The model is asked, unless something else has shown that the script works, such as a
+test suite that ran green. So an edit beside a script that fetches is asked about, also where that script saves only
+data (`python fetch_data.py && sed -i … app.py`). A run that is missing costs a question, and a run that nobody wanted
+cannot be taken back (ADR-0470).
 
-The proof. `tests/test_what_a_command_runs.py`, both turn loops: 176 behaviour cases fail on the code before this
-change. The other new behaviour cases keep what that code already did, such as asking nothing where there is nothing to
-ask. 84 faults planted in the change one at a time each turned a test red.
+Not covered.
+- Only the script that the harness runs is checked, not what it imports or reads.
+- A file that was there before the turn and has not been written since counts as the workspace's own, also where an
+  earlier turn downloaded it.
+- An edit by a write tool makes the script the turn's, also one whose text came from elsewhere, except among scripts
+  of one name (ADR-0470: once the turn writes a text of its own over it, it is the turn's).
+- A write under a name that no word shows (code that builds it from parts, a patch from a pipe), and what another
+  program writes by itself (another downloader, a code generator, a build tool), is not asked about. The harness does
+  not run a script of the turn that such a write replaced, because it holds no text of the turn.
+- The scripts that a command runs are read as ordinary code: the check is no sandbox against a script that is written
+  to get past it.
+- On Windows a file carries the time when it was made, not when it got its name, so there a file that a script moved
+  into place can pass for one from before the turn.
+- A green test suite still verifies the turn, also where it ran before a write in the same command (unchanged).
+
+The proof. `tests/test_what_a_command_runs.py`, both turn loops. 247 behaviour cases fail on the code before this
+change, among them each of the write shapes above, and texts from the network that downloads, patches, copies, archives
+and scripts put over a script. The other new cases test the new parts by themselves, or keep what that code already did,
+such as asking nothing where there is nothing to ask. Of 88 faults planted in the change one at a time, 86 turned a test
+red; the two that did not are two conditions of one rule that cover each other.
 
 ## ADR-0499: no model call starts after a hard stop
 
