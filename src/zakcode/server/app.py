@@ -3649,7 +3649,10 @@ def create_app(
     effective_reserve = 0.0
     run_stopping = asyncio.Event()
     run_ended = asyncio.Event()
-    # Whether a stop of the process with no ending window open has reached the run's turns.
+    # Whether a stop of the process with no ending window open has reached the run's turns. It stays
+    # true once a turn has asked, also if the cap or the idle bound still opens a window before the
+    # shutdown begins: no turn takes the ending line then. It is retracted as the window closes, or
+    # dropped at the next start.
     hard_stopped = False
     # Whether the run's loop has left and ``on_run_end`` ends the process behind the digest.
     run_exits = False

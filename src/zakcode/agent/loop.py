@@ -9565,9 +9565,13 @@ class AgentLoop:
 
         Asked before each attempt of a call, so also after a backoff. Not the question of
         :meth:`hold_world_input_while`: a run that ends in its own time still works, and its calls
-        are retried. Whoever answers yes also cancels the turn, as every Stop does.
+        are retried. Whoever answers yes also cancels the turn, as every Stop does. The sub-agents
+        this loop starts ask the same question: their calls are this turn's too.
         """
         self._calls_over = calls_over
+        hand_on = getattr(self.spawner, "start_no_call_once", None)
+        if hand_on is not None:
+            hand_on(calls_over)
 
     async def _hold_call_once_over(self) -> None:
         """Let no call start once the turn's calls are over: wait here for the Stop to cancel it.

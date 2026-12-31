@@ -8,6 +8,7 @@ when the test says so.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -16,15 +17,26 @@ from typing import Any
 import httpx
 import pytest
 
+import zakcode.agent.subagent as subagent_module
 import zakcode.server.app as app_module
+from zakcode.agent.budget import IterationBudget
 from zakcode.agent.loop import AgentLoop
+from zakcode.agent.subagent import GENERAL_PURPOSE, SubAgentManager, SubAgentRunner
 from zakcode.config import Settings, load_settings
 from zakcode.events import AgentEvent
-from zakcode.providers.base import Capabilities, LLMResult, Provider, ProviderUnavailable
+from zakcode.messages import ToolResultBlock
+from zakcode.providers.base import (
+    Capabilities,
+    LLMResult,
+    Provider,
+    ProviderUnavailable,
+    ToolCall,
+)
 from zakcode.server.app import create_app
 from zakcode.session.say_inbox import say_path, write_say
 from zakcode.session.store import Session, SessionStore
 from zakcode.tools.base import ToolRegistry
+from zakcode.tools.builtins.task import TaskTool
 
 STOP_LINE = "/stop probe"
 DIGEST = "what was done?"
@@ -279,5 +291,156 @@ def test_once_the_ending_window_has_closed_no_call_starts(
         await run.finish()
         assert run.model.asked == ["turn"]
         assert run.ends() == ["interrupted"]
+
+    asyncio.run(scenario())
+
+
+# ── the calls of a sub-agent ─────────────────────────────────────────────────
+
+
+class _Delegating(_Model):
+    """Each level hands its work to a sub-agent one level down; the calls of the last one fail."""
+
+    def __init__(self, cuts: int, depth: int) -> None:
+        super().__init__(cuts, backoff=0.05)
+        self.depth = depth
+        self.levels: list[int] = []
+
+    async def acomplete(self, messages: list[Any], **kwargs: Any) -> LLMResult:
+        text = "\n".join(m.text for m in messages)
+        level = max((int(n) for n in re.findall(r"level (\d)", text)), default=0)
+        self.levels.append(level)
+        if level == self.depth and self.levels.count(level) <= self.cuts:
+            await self.cut.wait()
+            raise ProviderUnavailable("connection lost", retry_after=self.backoff)
+        # A digest follows the first turn in the same chat, so only what came after it counts.
+        asked = max((i for i, m in enumerate(messages) if DIGEST in m.text), default=0)
+        answered = any(isinstance(b, ToolResultBlock) for m in messages[asked:] for b in m.blocks)
+        if level == self.depth or answered:
+            return LLMResult(text="all done")
+        work = {"tasks": [{"prompt": f"level {level + 1}"}]}
+        call = ToolCall(id=f"c{len(self.levels)}", name="task", arguments=work)
+        return LLMResult(text="", tool_calls=[call])
+
+
+class _DelegatingRun(_Run):
+    """A served run whose turn delegates. The product nests one level; a second one is wired here,
+    each level with a spawner of its own."""
+
+    def __init__(
+        self, root: Path, monkeypatch: pytest.MonkeyPatch, *, cuts: int = 1, depth: int = 1, **over
+    ) -> None:
+        super().__init__(root, **over)
+        self.model = self.delegating = _Delegating(cuts, depth)
+        self.registry = ToolRegistry()
+        self.registry.register(TaskTool())
+
+        def child_loop(*args: Any, **kwargs: Any) -> AgentLoop:
+            return AgentLoop(*args, spawner=self._spawner(), **kwargs)
+
+        monkeypatch.setattr(subagent_module, "AgentLoop", child_loop)
+
+    def _spawner(self) -> SubAgentManager:
+        runner = SubAgentRunner(
+            provider=self.model,
+            registry=self.registry,
+            settings=load_settings(workspace_root=self.root),
+            budget=IterationBudget(100),
+        )
+        return SubAgentManager(runner, [GENERAL_PURPOSE], default=GENERAL_PURPOSE.name)
+
+    def _agent(self, session: Session) -> _LoopAgent:
+        self.sessions.append(session)
+        settings = load_settings(workspace_root=self.root)
+        spawner = self._spawner()
+        return _LoopAgent(
+            session,
+            AgentLoop(self.model, self.registry, session, settings=settings, spawner=spawner),
+        )
+
+    async def begin(self) -> None:
+        """Start the run with a say, until the call of the last sub-agent is in flight."""
+        assert write_say(say_path(self.root), "hello")
+        await self.app.state.start_consumer()
+        await _until(lambda: self.delegating.depth in self.delegating.levels)
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_a_cut_call_of_a_sub_agent_is_not_made_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int
+) -> None:
+    """Its calls are the turn's: the turn ends interrupted, and not with a sub-agent's failure."""
+
+    async def scenario() -> None:
+        run = _DelegatingRun(tmp_path, monkeypatch, depth=depth)
+        await run.begin()
+        run.told = True
+        run.model.cut.set()
+        await _until(lambda: run.ends() == ["interrupted"], timeout=3.0)
+        await run.app.state.stop_consumer()
+        assert run.delegating.levels == list(range(depth + 1))
+        assert run.ended == ["stopped"]
+
+    asyncio.run(scenario())
+
+
+def test_a_cut_call_of_a_chat_turns_sub_agent_is_not_made_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The buffered twin, which only the shutdown reaches."""
+
+    async def scenario() -> None:
+        run = _DelegatingRun(tmp_path, monkeypatch)
+        await run.app.state.start_consumer()
+        chat = asyncio.create_task(run.post("/chat", {"message": "hello"}))
+        await _until(lambda: 1 in run.delegating.levels)
+        await run.app.state.stop_consumer()
+        run.model.cut.set()
+        response = await asyncio.wait_for(chat, 3.0)
+        assert response.json()["stop_reason"] == "interrupted"
+        assert run.delegating.levels == [0, 1]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_in_the_ending_window_a_sub_agent_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, depth: int
+) -> None:
+    async def scenario() -> None:
+        run = _DelegatingRun(
+            tmp_path,
+            monkeypatch,
+            depth=depth,
+            run_stop_message=STOP_LINE,
+            run_consolidation_reserve=20.0,
+        )
+        await run.begin()
+        await run.post("/run/stop", {})
+        run.told = True
+        run.model.cut.set()
+        await run.finish()
+        assert run.delegating.levels[: depth + 2] == [*range(depth + 1), depth]
+        assert run.ends() == []  # it completed
+
+    asyncio.run(scenario())
+
+
+def test_a_sub_agent_of_the_digest_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def scenario() -> None:
+        run = _DelegatingRun(
+            tmp_path,
+            monkeypatch,
+            cuts=2,
+            run_consolidation_message=DIGEST,
+            run_consolidation_reserve=10.0,
+        )
+        await run.begin()
+        run.told = True
+        run.model.cut.set()
+        await _until(lambda: run.ends() == ["interrupted"], timeout=3.0)
+        await run.app.state.stop_consumer()
+        assert run.delegating.levels == [0, 1, 0, 1, 1, 0]
+        assert run.ended == ["stopped"]
 
     asyncio.run(scenario())

@@ -31956,7 +31956,9 @@ connections have closed. A `POST /chat` turn gets no interrupt from the shutdown
 Decision.
 
 1. The server gives each turn's loop a second question, `start_no_call_once`: are this turn's calls over? The loop asks
-   it before every attempt of a call, buffered and streamed, so after a backoff too.
+   it before every attempt of a call, buffered and streamed, so after a backoff too. The loops of its sub-agents ask
+   the same question, at every depth: their calls are the turn's, and its Stop ends them with it. They retry when it
+   may. The server's own agents have no sub-agents, so this is for a host that gives them some.
 2. They are over once the turn's own Stop is set, once the process is being stopped with no ending window open, and
    once an ending's window has closed. `zakcode webapp` tells the app that the process was told to exit
    (`create_app(exiting=...)`), which is true from the signal on. Without it the app knows from the shutdown.
@@ -31971,8 +31973,11 @@ end.
 
 Rejected: the question of ADR-0463. It is true during the whole ending, and one outage would cost the last turn.
 
+Changed too: a server without a run. A `POST /chat` turn in flight at Ctrl-C ends at its next model call, where the
+server used to wait until the turn was done.
+
 Left open. The side calls of the judges do not ask. After `zakcode interrupt` a retry can still start in the 0.3 s
 until the file is read. A notice "retrying in" can appear just before the turn is cut.
 
 The proof. `tests/test_a_hard_stop_starts_no_call.py`, with the real loop and the server's own signals, and
-`tests/test_loop_retry.py`. 14 faults were planted one at a time, and each turned a test red.
+`tests/test_loop_retry.py`. 17 faults were planted one at a time, and each turned a test red.
