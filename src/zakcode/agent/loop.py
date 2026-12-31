@@ -2100,11 +2100,12 @@ _CHALLENGE_RAIL = (
 #: a message waiting on a turn boundary starves forever (measured 2026-08-27: an operator
 #: directive sat unconsumed in a served workspace's inbox for 3 days while the loop worked on).
 #: Delivering at the iteration boundary is what the reference harness does with input
-#: typed mid-turn.
+#: typed mid-turn. It names the language because the model's own lines between its tool calls
+#: carry the one of the message before, and it went on in that (ADR-0501).
 _MIDTURN_SAY_FRAME = (
     "[user message — arrived mid-task]\n{text}\n"
-    "(Address the message as part of the current work; abandon or reorder the task only "
-    "if the message says to.)"
+    "(Address the message as part of the current work, in the language it is written in; "
+    "abandon or reorder the task only if the message says to.)"
 )
 
 #: Framing for a viewer nudge delivered mid-turn. The nudge slot is

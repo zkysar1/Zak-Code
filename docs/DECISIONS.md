@@ -32013,3 +32013,38 @@ Given up: a budget that is raised inside the window. The line had been taken, so
 back; somebody had to write in that chat again. Whoever raises a budget to have the ending done starts the run again.
 
 The proof. The part "a spent cap" of `tests/test_run_ending_own_turn.py`.
+
+## ADR-0501: a message that arrives mid-task is answered in its own language
+
+2026-12-31. Status: accepted. Amends ADR-0051 (a message reaches a running turn).
+
+Context. In a served deployment a person wrote by turns in English and in Chinese to an agent at work. After the first
+Chinese message the model wrote its lines between the tool calls in Chinese too. The English messages that followed
+were answered in Chinese. Nothing in the prompt or in the frame around such a message names a language, and the
+model's own newest lines were the nearest example.
+
+Decision. The frame says it: "Address the message as part of the current work, in the language it is written in". Five
+words, beside the message, and only there. A message that starts a turn has no frame and stays as it is typed.
+
+Measured on 2026-12-31 with gpt-6-luna, on made-up talks with the standing guidance of this build, a made-up identity,
+a rule with lines in both languages and two tools. One, four or eight lines of the model's own stand before the message.
+Counted is the first text after it, by its script.
+
+| Wording | English after Chinese | "ok" after Chinese | asked for Chinese earlier |
+|---|---|---|---|
+| as it was | 81 of 108 | 35 of 35 | 36 of 36 |
+| "in the language it is written in" | 102 of 108 | 36 of 36 | 36 of 36 |
+| "in the language of this message" | 105 of 108 | 29 of 36 | 34 of 36 |
+| a second sentence, "Answer in the language of this message, even where ..." | 103 of 108 | 31 of 36 | 36 of 36 |
+| a second sentence, "From here on, write in the language ..." | 106 of 108 | 26 of 36 | 33 of 36 |
+
+Chinese after English was right in every arm, 36 of 36. The three that name the language harder answer "ok" in English
+in the middle of a Chinese talk, or forget which language was asked for.
+
+Rejected: a line in the behavior guidance of the system prompt. In a first, smaller round it changed nothing, 29 of 36
+with it and 29 of 36 without. In the same round "write to the user in its language, or the one they ask for" was right
+in 25 of 36.
+
+Left open. Six of 108 still go on in Chinese. Other models and other pairs of languages were not measured.
+
+The proof. `tests/test_loop_say.py`.
