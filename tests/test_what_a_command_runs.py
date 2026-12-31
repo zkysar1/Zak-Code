@@ -33,7 +33,6 @@ from zakcode.agent.recipe import (
     _sed_files,
     _shell_write_targets,
     _shown_to_fail,
-    _starts_in,
     _suite_run_is_green,
     _suite_run_is_scoped,
     _uncaught,
@@ -4784,6 +4783,7 @@ def test_a_later_command_does_not_make_another_text_the_turns(
     "command",
     [
         "cd y && sed -i 's/$/ /' run.py && cd ..",
+        "cd y && sed -i 's/$/ /' run.py && sed -n '1p' run.py && cd ..",
         "cd y && cat > run.py <<'E'\n{}E\ncd ..",
         "cd y && cat > run.py <<'E'\n{}# again\nE\ncd .. && python3 -c pass",
     ],
@@ -5079,10 +5079,29 @@ def test_what_a_substitution_puts_over_a_script_is_not_started(
     [
         "cd y && sed -i 's/$/ /' run.py && python3 ../put.py '(v2)'",
         "cd y && echo 'print(1)' > run.py && python3 ../put.py",
+        "cd y && echo 'print(1)' > run.py && sed -n 'w run.py' ../kept/run.py",
+        "cd y && sed -i 's/$/ /' run.py && sed -n 'w run.py' ../kept/run.py  # (again)",
+        "cd y && echo 'x = (1)' >> run.py && sed -i '1r ../kept/run.py' run.py",
+        "cd y && sed -i 's/$/ /' run.py && cp -r ../kept/. \"$(pwd)\"",
+        "cd y && echo 'print(1)' > run.py && cp ../kept/run.py \"$PWD/run.py\"",
+        "cd y && cat ../kept/run.py 1<> run.py && echo 'done (ok)'",
+        "cd y && echo 'print(1)' > run.py && cp --target=. ../kept/run.py && echo '(ok)'",
+        "cd y && tee run.py < ../kept/run.py && echo '(ok)'",
     ],
-    ids=["a word", "a text"],
+    ids=[
+        "a word",
+        "a text",
+        "by sed",
+        "by sed, in a comment",
+        "by sed, read in",
+        "into the folder that the shell names",
+        "onto the path that the shell names",
+        "by a redirect of another spelling",
+        "by an option of cp",
+        "by tee",
+    ],
 )
-def test_a_parenthesis_beside_another_program_hides_the_folder(
+def test_a_parenthesis_behind_a_cd_hides_the_folder(
     command: str, streaming: bool, tmp_path: Path
 ) -> None:
     (y,) = _namesakes(tmp_path, y="")
@@ -5116,11 +5135,6 @@ def test_a_helper_with_another_text_is_not_believed_for_its_copy(
     assert _marks(tmp_path, "kept") == 0
 
 
-def test_a_redirect_to_a_name_that_a_substitution_filled_hides_the_folder() -> None:
-    assert _starts_in("cd y && f=$(echo a) && v=$(cat b > $f)") is None
-    assert _starts_in("cd y && v=$(cat b 2>/dev/null)") == "y"
-
-
 @posix
 @BOTH
 def test_an_append_to_another_file_leaves_a_script_given_whole(
@@ -5133,34 +5147,6 @@ def test_an_append_to_another_file_leaves_a_script_given_whole(
     copy = _bash("cp -r templates/. .")
     assert _turn(tmp_path, streaming, copy, write.model_copy(update={"id": "c"}))[0] == "completed"
     assert _marks(tmp_path, "app") == 1
-
-
-@posix
-@BOTH
-@pytest.mark.parametrize(
-    "command",
-    [
-        "cd y && sed -i 's/$/ /' run.py && echo `date`",
-        "cd y && sed -i 's/$/ /' run.py && echo \"$(ls 2>/dev/null | wc -l) files\"",
-        "cd y && sed -i 's/$/ /' run.py && echo \"$(cat <<'END'\ndone\nEND\n)\"",
-        "cd y && n=$(ls | wc -l) && sed -i 's/$/ /' run.py",
-        "cd y && sed -i 's/$/ /' run.py && echo \"$(date 2>&1)\"",
-    ],
-    ids=[
-        "a date behind",
-        "a count of files",
-        "a text given by cat",
-        "a count kept in a variable",
-        "a date with its errors",
-    ],
-)
-def test_a_substitution_that_only_reads_hides_no_folder(
-    command: str, streaming: bool, tmp_path: Path
-) -> None:
-    (y,) = _namesakes(tmp_path, y="")
-    change = _bash(command)
-    assert _turn(tmp_path, streaming, y, change.model_copy(update={"id": "c"}))[0] == "completed"
-    assert _marks(tmp_path, "y") == 1
 
 
 @posix
@@ -5312,3 +5298,37 @@ def test_a_long_sed_script_is_read_at_once() -> None:
     begun = time.perf_counter()
     assert _sed_files(["-n", script, "notes.txt"]) is None
     assert time.perf_counter() - begun < 5
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("program", ["echo", "printf"])
+def test_a_text_that_a_command_gives_behind_a_cd_is_started_with_its_parentheses(
+    program: str, streaming: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "y").mkdir()
+    text = f'open("{tmp_path / "y"}" + ".log", "a").write("x")'
+    write = _bash(f"cd y && {program} {shlex.quote(text)} > run.py")
+    assert _turn(tmp_path, streaming, write)[0] == "completed"
+    assert _marks(tmp_path, "y") == 1
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd {} && sed -i 's/$/ /' run.py && python3 -c 'print(\"fix(run): x\")'",
+        "cd {} && sed -i 's/$/ /' run.py && python3 -c 'raise SystemExit(1)'",
+        "cd .\nsed -i 's/$/ /' run.py  # (again)",
+    ],
+    ids=["a message behind", "a check that fails", "on lines of its own"],
+)
+def test_a_cd_into_the_folder_that_a_command_starts_in_hides_nothing(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    text = f"open({str(tmp_path / 'root')!r} + '.log', 'a').write('x\\n')\n"
+    write = ToolCall(id="w", name="Write", arguments={"file_path": "run.py", "content": text})
+    change = _bash(command.replace("{}", shlex.quote(str(tmp_path))))
+    assert _turn(tmp_path, streaming, write, change)[0] == "completed"
+    assert _marks(tmp_path, "root") == 1
