@@ -5368,7 +5368,7 @@ class AgentLoop:
         # ADR-0497: who still waits for an answer, on this call and not kept.
         open_lines = self._open_lines.take_naming(time.monotonic())
         if open_lines is not None:
-            tail.append(Message.user(open_lines, written_by="harness"))
+            tail.append(Message.user(open_lines))
             self._call_rails.append("open_lines")
         plan_msg = self._plan_reminder()
         if plan_msg is not None:
