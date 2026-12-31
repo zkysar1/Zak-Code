@@ -32162,3 +32162,50 @@ Left open. On the second set 33 of 192 still go on in Chinese. Other models and 
 measured.
 
 The proof. `tests/test_loop_say.py`.
+
+## ADR-0503: a skill asked for again after work is a round, before any hook has named the loop
+
+2026-12-31. Status: accepted. Amends ADR-0209 (the stuck ladder counts per lap of the session's loop).
+
+Context. The ladder starts its counts over when the session's loop goes round, and it knows the loop only by the skill
+a turn-end hook named when it refused a stop. A loop that works well never stops: it closes each round by calling its own
+skill again, no hook refuses anything, and no skill is ever named. All its rounds then count as one, so the same state
+probe once a round climbs the ladder, up to a stop, in a turn where nothing is wrong.
+
+Decision. Until a hook has named the loop's skill, a call for a skill that already ran in this turn, with work done since,
+is a round. The loader says which call that is (its re-entry flag, ADR-0196), and it is answered by the body or by the
+pointer of ADR-0430. Once a hook has named a skill, only that one counts, as before.
+
+What still catches a model that circles. The bound of ADR-0209 stays: a round that showed nothing new to the turn does
+not start the counts over. A second call for a skill with nothing run in between is no re-entry, and a first call is none.
+
+The bound of its own. Here the model sets the pace of the rounds, and one new result in each was enough to go on: a
+scripted model that asked for its skill, looked at the same thing and read another file was not stopped in 1,000 calls,
+where 17 had ended it before. So a turn counts at most 13 such rounds, and none that begins more than 40 model calls
+after the first of them. After that the counts run on. A healthy loop of twelve rounds still finishes, in 37 calls. Both
+counts belong to the turn. Once a hook has refused the stop and named the skill, the rule for a named loop holds.
+
+Endless loops of that kind, in model calls until the ladder ended the turn, with a scripted model:
+
+| a round | no such round counted | 13 rounds, 40 calls |
+|---|---|---|
+| 3 calls | 17 | 56 |
+| 9 calls, 4 of them the same look | 12 | 57 |
+| 11 calls | 57 | 101 |
+| 22 calls | 112 | 156 |
+| 40 calls | 202 | 282 |
+| 62 calls, the longest tried | 312 | 374 |
+
+The table is of equal rounds, where the largest growth was 80 calls. Uneven rounds can grow a turn by more. The worst case
+measured grew by 248 calls, from 73 to 321: a first round with four looks at the same thing, then rounds of 62 calls. One
+counted round clears the looks made so far, and the ladder then needs up to six new ones, however long the rounds are by
+then. The 40 are the turn's own model calls, so a delegate's are not among them: with a delegate of 11 calls in each round
+a turn grew from 72 calls to 254, the delegate's counted. The highest total measured is 374. What always holds: no round
+is counted that begins more than 40 of the turn's own calls after the first counted one, and from there the ladder runs
+as in a fresh turn.
+
+Left open. A loop that a hook has named and that shows something new each round is not caught by these counts, as since
+ADR-0209. A healthy loop of more than about 14 rounds in one turn, or of long rounds that go on for much more
+than 40 calls, with no hook to refuse its stop, is still ended.
+
+The proof. `tests/test_stuck_counts_by_lap.py`.

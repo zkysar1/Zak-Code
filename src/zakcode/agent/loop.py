@@ -3309,6 +3309,17 @@ def _critic_nudge(issues: str) -> str:
     )
 
 
+#: How many rounds a model can begin in one turn by asking for a skill again, before a hook has
+#: named the loop's skill (ADR-0503). The model sets the pace of these itself, and one new result a
+#: round is enough to start the stuck counts over, so without a bound such a turn never ended. With
+#: it, a round of three calls is stopped within 60, and a healthy loop of twelve rounds still
+#: finishes.
+_UNNAMED_LAPS_PER_TURN = 13
+
+#: The same bound for long rounds: a round begun more than this many model calls after the first
+#: such round of the turn is not counted either. The twelve healthy rounds take 30.
+_UNNAMED_LAPS_CALLS = 40
+
 #: Fresh-eyes plan review (ADR-0117): once per turn, when the plan the model authored has
 #: completed, the same independent critic reads the request against the answer AND the plan
 #: record (steps with their outcomes). A flagged gap is not only nudged — it is SEEDED as a
@@ -3867,11 +3878,18 @@ class AgentLoop:
         # tracker keys identical tool outputs on it, so edit → test → edit → test never reads
         # as re-measuring while probe → probe → probe with nothing changed does. Per-turn.
         self._turn_edit_calls = 0
+        # Rounds of this turn begun by a skill asked for again, before a hook named the loop
+        # (ADR-0503).
+        self._unnamed_laps = 0
+        self._unnamed_laps_from = 0  # the model call the first of them began at
+        self._turn_iterations = 0  # the turn's model calls so far
         # Repeated-outcome LAP (ADR-0209): how many times so far the session's loop skill
         # has been delivered AGAIN, by either door: the harness at a refused stop
         # (:meth:`_deliver_veto_skill`), or the BODY answering the model's own Skill call for
         # it (:meth:`_seed_loaded_skill_skeletons`; a pointer is no delivery, another skill's
-        # body is no lap). Or something from outside that wants an answer reached the turn
+        # body is no lap). Before a hook has named one, any skill the model asks for again after
+        # work, up to a bound (ADR-0503). Or something from outside that wants an answer reached
+        # the turn
         # (ADR-0484): a person's message, a viewer's suggestion, an urgent event. A reading of
         # the world is none: readings come by the clock, whatever the model does.
         # A served perpetual loop is ONE turn for the whole run, and the
@@ -6429,7 +6447,7 @@ class AgentLoop:
                         kind="skill_reentry_pointer",
                         skill=name,
                     )
-                    self._skill_went_round(name)
+                    self._skill_went_round(name, again=True)
                 else:
                     self._note(
                         "intervention",
@@ -6448,23 +6466,32 @@ class AgentLoop:
                     skill=name,
                 )
             self._register_skill_load(name)  # a paged skill starts over at page 1 (ADR-0067)
-            self._skill_went_round(name)
+            self._skill_went_round(name, again=bool(data.get("reentry")))
             steps = self._seed_skill_skeleton(name, block.output, seeded)
             if steps:
                 out.append((name, steps))
         return out
 
-    def _skill_went_round(self, name: str) -> None:
+    def _skill_went_round(self, name: str, *, again: bool) -> None:
         """The model's own call for a skill ran: the ADR-0187 fence starts over, and a call for
         the skill a hook named as this session's loop is a lap — whether it was answered by the
-        body or, at a re-entry, by the pointer (ADR-0430)."""
+        body or, at a re-entry, by the pointer (ADR-0430). Until a hook has named one, a skill
+        asked for ``again`` in this turn after work is a lap too, a bounded number of times
+        (ADR-0503)."""
         self._vetoes_without_skill = 0  # a skill ran: the ADR-0187 fence starts over
         loop_skill = str(self.session.loop_skill or "").split()
-        if loop_skill and loop_skill[0].lower() == name.lower():
+        if loop_skill:
             # ADR-0209: the skill a hook named as this session's loop, called by the model
-            # itself: the loop went round. Until a hook has named one, no skill is known to be
-            # the loop and nothing is a lap.
-            self._loop_laps += 1
+            # itself: the loop went round.
+            self._loop_laps += loop_skill[0].lower() == name.lower()
+        elif again and self._unnamed_laps < _UNNAMED_LAPS_PER_TURN:
+            # A loop that never stops is never refused, so no hook names its skill: there the
+            # second call for one, with work in between, says that it went round.
+            if not self._unnamed_laps:
+                self._unnamed_laps_from = self._turn_iterations
+            if self._turn_iterations - self._unnamed_laps_from <= _UNNAMED_LAPS_CALLS:
+                self._unnamed_laps += 1
+                self._loop_laps += 1
 
     # ── skill paging: one section at a time, turned by the plan (ADR-0067) ─────────────
 
@@ -10833,6 +10860,7 @@ class AgentLoop:
         self._turn_paging = {}  # skill pages delivered this turn (ADR-0067): per-turn
         self._turn_section_restores = {}  # dropped-section restores (ADR-0075): per-turn
         self._turn_edit_calls = 0  # repeated-outcome epoch (ADR-0038): per-turn
+        self._unnamed_laps = 0  # rounds begun by a skill asked for again (ADR-0503): per-turn
         self._turn_search_calls = 0  # missing-conclusion gate (ADR-0040): per-turn
         self._turn_silenced_cmd = None  # silenced-evidence gate (ADR-0144): per-turn
         self._turn_scripts_run = set()
@@ -10884,6 +10912,7 @@ class AgentLoop:
                 stop_reason = "max_iterations"
                 break
             iterations += 1
+            self._turn_iterations = iterations
             # Before every model call, not only at the turn's start (ADR-0079): a hook written
             # to the settings files while the previous batch ran gates this call's tools. No
             # hook is running at this boundary, so replacing the list cannot race a dispatch.
@@ -12713,6 +12742,7 @@ class AgentLoop:
             self._turn_paging = {}  # skill pages delivered this turn (ADR-0067): per-turn
             self._turn_section_restores = {}  # dropped-section restores (ADR-0075): per-turn
             self._turn_edit_calls = 0  # repeated-outcome epoch (ADR-0038): per-turn
+            self._unnamed_laps = 0  # rounds begun by a skill asked for again (ADR-0503): per-turn
             self._turn_search_calls = 0  # missing-conclusion gate (ADR-0040): per-turn
             self._turn_silenced_cmd = None  # silenced-evidence gate (ADR-0144): per-turn
             self._turn_scripts_run = set()
@@ -12765,6 +12795,7 @@ class AgentLoop:
                     stop_reason = "max_iterations"
                     break
                 iterations += 1
+                self._turn_iterations = iterations
                 # Settings hooks re-read before every model call (ADR-0079, see _run_turn).
                 if self._refresh_hooks is not None:
                     self._refresh_hooks()
