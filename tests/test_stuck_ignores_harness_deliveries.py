@@ -46,7 +46,8 @@ from zakcode.tools.base import (
 from zakcode.tools.builtins.schedule_wakeup import ScheduleWakeupTool
 from zakcode.wakeup import LOOP_SENTINEL, WakeupSlot
 
-#: The loader's reply to a skill that is already in context, as ``SkillLoader`` writes it.
+#: The loader's reply to a skill that is already in context, as
+#: ``zakcode._already_loaded_pointer`` writes it.
 POINTER = (
     "[arguments: loop]\n\n[already loaded] Nothing new was loaded: the full instructions for "
     "skill 'orchestrate' are already in your context THIS turn, unchanged — in the /command "

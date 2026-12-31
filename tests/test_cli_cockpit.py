@@ -1,4 +1,9 @@
-"""Tests for ``zakcode cockpit`` / ``zakcode say`` (tmux fully faked — no server needed)."""
+"""Tests for ``zakcode cockpit`` / ``zakcode say`` (tmux fully faked — no server needed).
+
+The cockpit is a tmux window: the chat in the upper pane, the message box in the lower one. A line
+typed in the box reaches the chat through the say inbox, never through tmux. ``_FakeTmux`` only
+records the commands; ``test_cockpit_tmux_e2e.py`` runs them in a real tmux.
+"""
 
 from __future__ import annotations
 
@@ -496,7 +501,7 @@ def test_elevation_yes_on_plain_interactive_chat(monkeypatch: pytest.MonkeyPatch
 
 
 def test_chat_elevates_into_cockpit(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """A plain interactive `zakcode chat` becomes the cockpit — no REPL banner,
+    """A plain interactive `zakcode cli` becomes the cockpit — no REPL banner,
     no second way to chat; launch_cockpit gets the resolved workspace."""
     from typer.testing import CliRunner
 
@@ -693,9 +698,10 @@ def test_chat_in_cockpit_pane_ignores_pane_keyboard(monkeypatch, tmp_path: Path)
 
 
 def test_chat_exit_tears_down_the_whole_cockpit(fake_tmux: _FakeTmux, tmp_path: Path) -> None:
-    """Leaving the chat (double ctrl-c / EOF / crash) must close the WHOLE cockpit — the
-    chat pane's command chains a kill-session, so a dead chat never strands a headless
-    say box (operator report 2026-08-25)."""
+    """When the chat's pane ends, the WHOLE cockpit must close — the pane's command chains
+    a kill-session, so a dead pane never strands a headless say box (operator report
+    2026-08-25). A chat that ends does not end the pane by itself: ``cockpit-main`` offers
+    to start it again, and Ctrl-C or EOF at that question ends it."""
     cockpit.cockpit(session="agentbox", workspace=tmp_path, ledger=None, attach=True)
     split = next(c for c in fake_tmux.calls if c[1] == "split-window")
     pane_cmd = split[-1]

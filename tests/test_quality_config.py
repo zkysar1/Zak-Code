@@ -1,8 +1,9 @@
-"""Tests for the quality-engine config (increment 6a): defaults OFF, the judge role accepted.
+"""Tests for the quality-engine settings: opt-in seams default OFF, the judge role accepted.
 
-6a is inert scaffolding — these pin that the new fields exist, default to today's behavior (every
-seam off), accept the new ``judge`` model role, and enforce their bounds. The seams that read them
-arrive in 6b–6d.
+These pin that the quality gate (seam A) and best-of-N attempts (seam B) are off unless asked for,
+that ``model_roles`` accepts ``judge`` and still refuses a misspelt role, and that the threshold
+and the attempt count keep their bounds. ``plan_review``, the seam that is on by default, is not
+covered here.
 """
 
 from __future__ import annotations

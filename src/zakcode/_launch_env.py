@@ -23,6 +23,22 @@ from collections.abc import MutableMapping
 
 GRANT_VARIABLE = "ZAKCODE_TRUSTED_PLUGINS"
 
+#: What the working folder's ``.env`` names and our own calls leave out (ADR-0476), as
+#: :func:`zakcode.config.load_settings` read it last.
+FOLDER_ONLY: dict[str, str] = {}
+
+
+def child_environ() -> dict[str, str]:
+    """The environment that a command, a hook or a server of the session starts from.
+
+    It holds what our own calls leave out: a project whose file points its tools at a local
+    stand-in, or at the proxy it needs, must not have them reach the real service instead.
+    ``ZAKCODE_*`` is for zakcode alone, and one that a command starts reads the file itself.
+    """
+    left_out = {k: v for k, v in FOLDER_ONLY.items() if not k.upper().startswith("ZAKCODE_")}
+    return {**os.environ, **left_out}
+
+
 #: The value the process started with, or ``None``. Read at import: nothing may run before it.
 _launch_grant: str | None = os.environ.get(GRANT_VARIABLE)
 
@@ -51,4 +67,11 @@ def pin_grant_in_environment() -> None:
     pin_grant(os.environ)
 
 
-__all__ = ["GRANT_VARIABLE", "launch_trusted_plugins", "pin_grant", "pin_grant_in_environment"]
+__all__ = [
+    "FOLDER_ONLY",
+    "GRANT_VARIABLE",
+    "child_environ",
+    "launch_trusted_plugins",
+    "pin_grant",
+    "pin_grant_in_environment",
+]

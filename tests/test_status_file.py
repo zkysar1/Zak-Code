@@ -5,6 +5,10 @@ counting, first-output write behavior, throttled writes, atomic write, daemon re
 7-day startup prune, error swallowing (never raises), privacy (no model/tool text leaks),
 the CLI command (live/stale/exited, --json, --all, -w, duration formatting, detail strings),
 atexit/restart paths, and ``leave_turn`` exception handling.
+
+One test class per topic. The ``TestIntegration*`` classes and ``TestAFailedModelCallIsOver``
+drive a real ``AgentLoop`` with a scripted model; the others call the writer, the reader or the
+CLI command directly.
 """
 
 from __future__ import annotations

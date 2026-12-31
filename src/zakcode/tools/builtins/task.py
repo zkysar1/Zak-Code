@@ -7,7 +7,7 @@ compact. Independent subtasks in one call run **concurrently** (``asyncio.gather
 
 The tool is a thin adapter over the :class:`~zakcode.tools.base.SubAgentSpawner`
 placed on the :class:`~zakcode.tools.base.ToolContext` by the loop. With no spawner
-(an ordinary turn, or inside a sub-agent — one-level nesting), it returns a
+(delegation is off, or the caller is itself a sub-agent — one-level nesting), it returns a
 recoverable error rather than raising, so the model can adapt.
 
 Delegation itself requires only :data:`READ_ONLY` permission: the *child's* tool

@@ -49,6 +49,8 @@ LAUNCH = re.compile(r"^\[run\] (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})Z zakcode so
 DOOR = "TURN_END hook vetoed"
 LOADED = "invoked via use_skill"
 POINTERS = ("use_skill deduped", "use_skill answered")
+#: No later build logs this line: see ``STOP`` in served_rests.py. Without it the back-to-work reading
+#: is refused.
 RUN_STOP = "zakcode.session.framework_stop framework stop requested"
 STATES = ("sent", "silent", "open", "rested", "none")
 ANSWERS = ("tools", "words_refused", "harness_stop_refused", "turn_end", "other")
