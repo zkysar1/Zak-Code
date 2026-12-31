@@ -32048,3 +32048,34 @@ in 25 of 36.
 Left open. Six of 108 still go on in Chinese. Other models and other pairs of languages were not measured.
 
 The proof. `tests/test_loop_say.py`.
+
+## ADR-0502: a bare word keeps the language the person was writing in
+
+2026-12-31. Status: accepted. Amends ADR-0501 (a message that arrives mid-task is answered in its own language).
+
+Context. The wording of ADR-0501 was measured on short talks. On a second set, longer English messages after Chinese
+work, in a workspace whose guidance has ready lines in both languages for them, a third of the answers were still
+Chinese. "In the language of this message" is right more often there, but answers a bare "ok" in the middle of a Chinese
+talk in English, which is why ADR-0501 did not take it.
+
+Decision. The frame says both: "in the language of this message, or, for a bare word such as ok, of the person's messages
+before it". It stands where the old words stood, beside the message, and nowhere else.
+
+Measured on 2026-12-31 with gpt-6-luna, with the set-up of ADR-0501. The rows of one column were partly drawn in
+different rounds of the same hour. A draw that gave no text is not counted.
+
+| Wording | second set, English after Chinese | English after Chinese | "ok" after Chinese | asked for Chinese earlier |
+|---|---|---|---|---|
+| "in the language it is written in" | 260 of 384 | 168 of 179 | 60 of 60 | 60 of 60 |
+| "in the language of this message" | 328 of 384 | 174 of 180 | 48 of 60 | 56 of 59 |
+| both, as decided | 159 of 192 | 106 of 108 | 36 of 36 | 35 of 36 |
+
+Chinese after English was right in every arm. The ready lines of the second set were given equally often in all three.
+
+Rejected: "in the language this message is written in", 128 of 192 on the second set, and "in the language the person
+writes in, not the one of your own lines", 125 of 192. Neither is better there than the wording of ADR-0501.
+
+Left open. On the second set 33 of 192 still go on in Chinese. Other models and other pairs of languages were not
+measured.
+
+The proof. `tests/test_loop_say.py`.
