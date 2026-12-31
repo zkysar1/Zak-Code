@@ -104,6 +104,23 @@ async def test_glob_recursive(ctx: ToolContext) -> None:
     assert any("deep.py" in m for m in res.data["matches"])
 
 
+async def test_glob_star_star_after_folder_recurses(ctx: ToolContext) -> None:
+    """A pattern whose ``**`` follows a folder name must search that folder's
+    whole subtree, not only the files directly inside it."""
+    (ctx.workspace_root / "src").mkdir()
+    (ctx.workspace_root / "src" / "top.py").write_text("x")
+    (ctx.workspace_root / "src" / "deep").mkdir()
+    (ctx.workspace_root / "src" / "deep" / "mid.py").write_text("x")
+    (ctx.workspace_root / "src" / "deep" / "deeper").mkdir()
+    (ctx.workspace_root / "src" / "deep" / "deeper" / "leaf.py").write_text("x")
+    res = await GlobTool().execute({"pattern": "src/**/*.py"}, ctx)
+    assert not res.is_error
+    assert res.data is not None
+    matched = {Path(m).name for m in res.data["matches"]}
+    assert matched == {"top.py", "mid.py", "leaf.py"}
+    assert res.data["count"] == 3
+
+
 async def test_grep_file_line_match(ctx: ToolContext) -> None:
     (ctx.workspace_root / "src.txt").write_text("alpha\nbeta needle here\ngamma\n")
     res = await GrepTool().execute({"pattern": "needle"}, ctx)
