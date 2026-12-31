@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import json
 import socket
 import sys
@@ -38,15 +39,20 @@ import httpx
 import pytest
 import uvicorn
 
+from tests.test_run_ending_holds_world_input import _Home, _Mind, _until
 from zakcode.agent.loop import TurnResult
 from zakcode.config import Settings
 from zakcode.events import AgentDone, AgentEvent, AgentTextDelta
 from zakcode.messages import Message
-from zakcode.server.app import IDLE_NUDGE_LINE, NUDGE_FRAME, OBSERVATION_FRAME, create_app
-from zakcode.session.observation_inbox import (
-    stage_urgent,
-    urgent_path,
+from zakcode.providers.base import QuotaExhausted
+from zakcode.server.app import (
+    IDLE_NUDGE_LINE,
+    IDLE_URGENT_LINE,
+    NUDGE_FRAME,
+    OBSERVATION_FRAME,
+    create_app,
 )
+from zakcode.session.observation_inbox import stage_urgent, urgent_path
 from zakcode.session.say_inbox import (
     interrupt_path,
     nudge_path,
@@ -1583,132 +1589,271 @@ def test_the_loop_sentinel_without_a_known_loop_skill_fires_as_its_line(tmp_path
     assert _current(store, tmp_path).messages[2].text == fired_line(LOOP_SENTINEL)
 
 
-# ── the urgent queue at the door: the fourth trigger ─────────────────────────────────
+# ── an urgent event on an idle chat opens a turn, and the loop reads it (ADR-0498) ────
+
+_SERVER = importlib.import_module("zakcode.server.app")
 
 
-def _urgent_event(
-    seq: int = 1, kind: str = "spoken-to", log_id: str = "log-a", **extra: object
-) -> dict[str, Any]:
-    """One urgent event, shaped as ``POST /observe``'s route queues it."""
-    event: dict[str, Any] = {
-        "urgentKind": kind,
-        "logId": log_id,
+def _queue_event(root: Path, seq: int, text: str = "") -> None:
+    """One urgent event in the queue, as ``POST /observe`` leaves it there."""
+    event = {
+        "urgentKind": "spoken-to",
+        "logId": "log-a",
         "seq": seq,
-        "entry": {"seq": seq, "t": "2026-11-15T10:00:00Z", "kind": "heard", "text": f"hello {seq}"},
+        "entry": {"text": text or f"hello {seq}"},
     }
-    event.update(extra)
-    return event
+    frame = OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z")
+    stage_urgent(urgent_path(root), frame, event, 100_000)
 
 
-def test_an_urgent_event_starts_a_turn_on_an_idle_inbox(tmp_path: Path) -> None:
-    """The urgent queue is the fourth trigger: an event nobody waits on no longer waits out
-    a whole sleep.
-
-    The beat read the say slot, the nudge, a finished background command and the wake-up —
-    never the urgent queue, which the intake route (``POST /observe``, kind ``urgent``)
-    fills. A Mind whose turn had just given up — no say pending, no wake-up held — was
-    deaf to every urgent event until its alarm fired. The event now opens a turn here, and
-    the queue is consumed exactly once.
-    """
-    app, store = _build(tmp_path)
-    assert write_say(say_path(tmp_path), "hello")
-    assert asyncio.run(app.state.consume_one_say()) is True  # boot the chat
-    stage_urgent(
-        urgent_path(tmp_path),
-        OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z"),
-        _urgent_event(),
-        100_000,
-    )
-
-    assert asyncio.run(app.state.consume_one_say()) is True  # no say, no nudge, no wake-up
-    assert not urgent_path(tmp_path).exists()  # consumed exactly once
-
-    session = _current(store, tmp_path)
-    assert [m.role for m in session.messages] == ["user", "assistant", "user", "assistant"]
-    delivered = session.messages[2].blocks[0].text
-    assert OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z") in delivered
-    assert "hello 1" in delivered  # the event's own text survived into the perception
-
-
-def test_an_urgent_event_delivered_after_a_gave_up_turn_hears_the_event(tmp_path: Path) -> None:
-    """The measured shape: a turn that ended gave-up hears the event queued while it slept.
-
-    A give-up (``gave_up``) leaves nothing in flight and, on a served session, nothing
-    else to trigger a beat — so pre-fix the urgent event sat in the queue until the next
-    wake-up fired. Now the beat itself opens the turn that reads it.
-    """
+def _booted(tmp_path: Path) -> tuple[Any, SessionStore]:
+    """An app whose chat has had one turn."""
     app, store = _build(tmp_path)
     assert write_say(say_path(tmp_path), "hello")
     assert asyncio.run(app.state.consume_one_say()) is True
-    session = _current(store, tmp_path)
-    session.keep_turn_end("gave_up", degraded=True)
+    return app, store
+
+
+def _beat(app: Any) -> bool:
+    return bool(asyncio.run(app.state.consume_one_say()))
+
+
+def _user_lines(session: Session) -> list[str]:
+    return [m.text for m in session.messages if m.role == "user"]
+
+
+def _end_turn(store: SessionStore, root: Path, stop_reason: str) -> None:
+    """The chat's newest turn ended this way, as the loop records it."""
+    session = _current(store, root)
+    session.last_stop_reason = stop_reason
     store.save(session)
 
-    stage_urgent(
-        urgent_path(tmp_path),
-        OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z"),
-        _urgent_event(seq=2, log_id="log-b"),
-        100_000,
+
+def test_an_urgent_event_opens_a_turn_on_a_chat_that_gave_up(tmp_path: Path) -> None:
+    """A served chat whose turn gave up heard no urgent event until its alarm fired."""
+    app, store = _booted(tmp_path)
+    _end_turn(store, tmp_path, "gave_up")
+    _queue_event(tmp_path, 1)
+
+    assert _beat(app) is True
+
+    assert _user_lines(_current(store, tmp_path)) == ["hello", IDLE_URGENT_LINE]
+    assert urgent_path(tmp_path).exists()  # the door reads nothing: the queue is the loop's
+
+
+def test_the_loop_hands_the_event_over_as_a_perception(tmp_path: Path) -> None:
+    """The line that opens the turn is the harness's, and the event is the loop's own perception."""
+    home = _Home(tmp_path / "one", brief=True)
+
+    async def scenario() -> None:
+        assert write_say(say_path(home.root), "hello")
+        assert await home.app.state.consume_one_say() is True
+        await home.urgent(1, "URGENT-WORD")
+        assert await home.app.state.consume_one_say() is True
+
+    asyncio.run(scenario())
+
+    session = _current(SessionStore(base_dir=home.root / "sessions"), home.root)
+    at = next(i for i, m in enumerate(session.messages) if m.text == IDLE_URGENT_LINE)
+    assert session.messages[at].written_by == "harness"
+    event = next(m for m in session.messages[at + 1 :] if m.written_by == "perception")
+    assert "URGENT-WORD" in event.text and "envelope=" in event.text
+    assert "URGENT-WORD" in home.read
+    assert not urgent_path(home.root).exists()
+
+
+def test_a_refused_turn_keeps_the_event_and_no_other_is_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The loop saves the event as it takes it, so a refused call loses nothing."""
+    monkeypatch.setattr(_SERVER, "_URGENT_TURN_GAP_S", 0.0)
+    home = _Home(tmp_path / "one", brief=True)
+
+    async def refuse(self: Any, messages: list[Any], **kwargs: Any) -> Any:
+        raise QuotaExhausted("no credit left")
+
+    async def scenario() -> None:
+        assert write_say(say_path(home.root), "hello")
+        assert await home.app.state.consume_one_say() is True
+        monkeypatch.setattr(_Mind, "acomplete", refuse)
+        await home.urgent(1, "URGENT-WORD")
+        assert await home.app.state.consume_one_say() is True
+        await home.urgent(2, "LATER-WORD")
+        assert await home.app.state.consume_one_say() is False
+
+    asyncio.run(scenario())
+
+    session = _current(SessionStore(base_dir=home.root / "sessions"), home.root)
+    assert session.last_stop_reason == "provider_error"
+    assert any("URGENT-WORD" in m.text for m in session.messages)
+    assert "LATER-WORD" in urgent_path(home.root).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("stop_reason", sorted(_SERVER._REFUSED_ENDS))
+def test_no_event_turn_behind_a_refused_or_limited_turn(tmp_path: Path, stop_reason: str) -> None:
+    app, store = _booted(tmp_path)
+    _end_turn(store, tmp_path, stop_reason)
+    _queue_event(tmp_path, 1)
+
+    assert _beat(app) is False
+
+    _end_turn(store, tmp_path, "completed")  # any other turn that ends otherwise lifts it
+    assert _beat(app) is True
+
+
+def test_no_event_turn_behind_a_turn_that_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_SERVER, "_URGENT_TURN_GAP_S", 0.0)
+    turns: list[str] = []
+
+    class _Breaking(_FakeAgent):
+        async def astream_turn(
+            self, user_text: str, *, written_by: str = "said"
+        ) -> AsyncIterator[AgentEvent]:
+            turns.append(user_text)
+            if user_text == IDLE_URGENT_LINE:
+                raise RuntimeError("the turn broke")
+            async for event in super().astream_turn(user_text, written_by=written_by):
+                yield event
+
+    app = create_app(
+        settings=Settings(
+            default_model="scripted/test", context_window=8192, workspace_root=tmp_path
+        ),
+        store=SessionStore(base_dir=tmp_path / "sessions"),
+        agent_factory=lambda session, model, prompter: _Breaking(session),
     )
-
-    assert asyncio.run(app.state.consume_one_say()) is True
-    assert not urgent_path(tmp_path).exists()  # consumed exactly once
-    # The give-up left no user turn after the first; the perception is the next user turn.
-    delivered = _current(store, tmp_path).messages[2].blocks[0].text
-    assert "hello 2" in delivered
-
-
-def test_an_urgent_event_turn_carries_the_queue_as_one_perception(tmp_path: Path) -> None:
-    """The queue drains WHOLE into ONE framed perception — an event is not a reading, so
-    nothing a later event did makes an earlier one stale."""
-    app, store = _build(tmp_path)
     assert write_say(say_path(tmp_path), "hello")
-    assert asyncio.run(app.state.consume_one_say()) is True
-    frame = OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z")
-    stage_urgent(urgent_path(tmp_path), frame, _urgent_event(seq=1, log_id="log-a"), 100_000)
-    stage_urgent(urgent_path(tmp_path), frame, _urgent_event(seq=2, log_id="log-b"), 100_000)
-
-    assert asyncio.run(app.state.consume_one_say()) is True
-
-    delivered = _current(store, tmp_path).messages[2].blocks[0].text
-    assert "hello 1" in delivered and "hello 2" in delivered
-    assert delivered.count(frame) == 1  # ONE frame for the whole queue
+    assert _beat(app) is True
+    _queue_event(tmp_path, 1)
+    assert _beat(app) is True  # the event's own turn, which raises
+    assert _beat(app) is False
+    assert write_say(say_path(tmp_path), "are you there")
+    assert _beat(app) is True
+    assert _beat(app) is True  # a turn that ran lifts it
+    assert turns == ["hello", IDLE_URGENT_LINE, "are you there", IDLE_URGENT_LINE]
 
 
-def test_an_urgent_queue_drains_once_then_the_beat_is_idle_again(tmp_path: Path) -> None:
-    """Read-then-delete is inherited from ``read_observation``: one queue, one turn, no
-    phantom turns afterwards."""
-    app, store = _build(tmp_path)
-    assert write_say(say_path(tmp_path), "hello")
-    assert asyncio.run(app.state.consume_one_say()) is True
-    stage_urgent(
-        urgent_path(tmp_path),
-        OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z"),
-        _urgent_event(),
-        100_000,
-    )
-
-    assert asyncio.run(app.state.consume_one_say()) is True
-    assert asyncio.run(app.state.consume_one_say()) is False  # slot empty, back to idle
-    assert not urgent_path(tmp_path).exists()
+def test_events_open_at_most_one_turn_in_ten_minutes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _ = _booted(tmp_path)
+    for seq in range(1, 7):
+        _queue_event(tmp_path, seq)
+    assert _beat(app) is True
+    _queue_event(tmp_path, 7)
+    assert _beat(app) is False
+    assert _SERVER._URGENT_TURN_GAP_S == 600.0
+    monkeypatch.setattr(_SERVER, "_URGENT_TURN_GAP_S", 0.0)  # as ten minutes later
+    assert _beat(app) is True
 
 
-def test_a_pending_say_wins_over_the_urgent_queue(tmp_path: Path) -> None:
-    """A person's message is the next turn's MESSAGE; the urgent queue is the perception
-    folded in front of it. The say is read first, so the event cannot displace it."""
-    app, store = _build(tmp_path)
-    assert write_say(say_path(tmp_path), "hello")
-    assert asyncio.run(app.state.consume_one_say()) is True
-    stage_urgent(
-        urgent_path(tmp_path),
-        OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z"),
-        _urgent_event(),
-        100_000,
-    )
+def test_a_waiting_say_goes_alone_and_leaves_the_queue_to_the_loop(tmp_path: Path) -> None:
+    """Nothing is put in front of a say: a command in it stays a command."""
+    app, store = _booted(tmp_path)
+    _queue_event(tmp_path, 1)
     assert write_say(say_path(tmp_path), "a person spoke")
 
-    assert asyncio.run(app.state.consume_one_say()) is True
+    assert _beat(app) is True
 
-    delivered = _current(store, tmp_path).messages[2].blocks[0].text
-    assert delivered.endswith("a person spoke")  # the say IS the body
-    assert "hello 1" in delivered  # and the urgent event rode the perception in front of it
+    assert _user_lines(_current(store, tmp_path))[-1] == "a person spoke"
+    assert urgent_path(tmp_path).exists()
+
+
+def test_a_due_wakeup_goes_before_an_urgent_event(tmp_path: Path) -> None:
+    app, store = _booted(tmp_path)
+    _arm(store, tmp_path, "check the build", due_in=-1)
+    _queue_event(tmp_path, 1)
+
+    assert _beat(app) is True
+
+    assert _user_lines(_current(store, tmp_path))[-1] == fired_line("check the build")
+
+
+class _Clock:
+    """The server's clock, moved by hand: what the idle bound measures."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def time(self) -> float:
+        return time.time()
+
+
+class _HearingAgent(_FakeAgent):
+    """A turn an event opened, during which the loop takes a say when ``speaks`` is set."""
+
+    def __init__(self, session: Session, turns: list[str], speaks: bool) -> None:
+        super().__init__(session)
+        self.loop = SimpleNamespace(on_say_taken=None)
+        self._turns = turns
+        self._speaks = speaks
+
+    async def astream_turn(
+        self, user_text: str, *, written_by: str = "said"
+    ) -> AsyncIterator[AgentEvent]:
+        self._turns.append(user_text)
+        if self._speaks and user_text == IDLE_URGENT_LINE:
+            assert self.loop.on_say_taken is not None
+            self.loop.on_say_taken("are you there?")
+        async for event in super().astream_turn(user_text, written_by=written_by):
+            yield event
+
+
+def _run_with_an_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, speaks: bool) -> None:
+    """A run with a 100 s idle bound: a say at 0 s, an urgent event's turn at 60 s. Returns once
+    the run has ended "idle", and checks when it did."""
+    clock = _Clock()
+    monkeypatch.setattr(_SERVER, "time", clock)
+    turns: list[str] = []
+    endings: list[str] = []
+
+    async def on_run_end(reason: str) -> None:
+        endings.append(reason)
+
+    app = create_app(
+        settings=Settings(
+            default_model="scripted/test",
+            context_window=8192,
+            workspace_root=tmp_path,
+            run_idle_timeout=100.0,
+        ),
+        store=SessionStore(base_dir=tmp_path / "sessions"),
+        agent_factory=lambda session, model, prompter: _HearingAgent(session, turns, speaks),
+        on_run_end=on_run_end,
+    )
+
+    async def scenario() -> None:
+        assert write_say(say_path(tmp_path), "hello")
+        task = asyncio.create_task(app.state.consume_say_loop())
+        await _until(lambda: turns == ["hello"])
+        await asyncio.sleep(0.5)
+        clock.now += 60
+        _queue_event(tmp_path, 1)
+        await _until(lambda: turns == ["hello", IDLE_URGENT_LINE])
+        await asyncio.sleep(0.5)
+        clock.now += 50  # 110 s after the say, 50 s after the event's turn
+        if speaks:
+            await asyncio.sleep(1.5)  # a few beats of the consumer
+            assert not task.done(), "the run stopped as idle 50 s after somebody spoke"
+            clock.now += 60
+        await asyncio.wait_for(task, timeout=10)
+
+    asyncio.run(scenario())
+    assert endings == ["idle"]
+
+
+def test_a_turn_only_an_event_opened_does_not_hold_off_the_idle_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _run_with_an_event(tmp_path, monkeypatch, speaks=False)
+
+
+def test_a_say_heard_during_an_event_turn_holds_off_the_idle_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _run_with_an_event(tmp_path, monkeypatch, speaks=True)
