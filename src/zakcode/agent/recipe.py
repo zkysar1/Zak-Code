@@ -1647,12 +1647,16 @@ _WRITES_A_FILE = re.compile(
     r"\bopen\([^()]*,\s*(?:mode\s*=\s*)?['\"][rb]*[wax+]|\.write(?:_text|_bytes|lines)?\(|\bwriteFile"
     r"|\bfileinput\b|\bos\.(?:rename|replace)\(|\bshutil\."
 )
+#: Code that unpacks an archive, whose files it does not name.
+_UNPACKS_CODE = re.compile(r"\bextractall\(|\bunpack_archive\(")
 #: And code that downloads one, appends to one, or opens one for writing under a path that it puts
 #: together: ``open(os.path.join(d, "a.py"), "w")``.
 _WRITES_UNSEEN = re.compile(
     _WRITES_A_FILE.pattern
     + r"|\burlretrieve\b|\bwriteTextFile\b|\bappendFile|\bcreateWriteStream\b|\bcopyFile"
     + r"|\brenameSync\b|\bopen\(.{0,200}?,\s*(?:mode\s*=\s*)?['\"][rb]*[wax+]"
+    + r"|"
+    + _UNPACKS_CODE.pattern
 )
 #: What may stand for a script in a command or in a text: ``open("src/a.py", "w")``, ``of=a.sh``.
 #: It starts where a word starts: to try every place in a long word takes too long.
@@ -1662,10 +1666,28 @@ _SCRIPT_NAMED = re.compile(
     + r")\b",
     re.IGNORECASE,
 )
-#: ``curl -o a.py``, ``curl -sLO``, ``--output``: it saves what it gets in a file.
-_CURL_SAVES = re.compile(r"-[a-zA-Z]*[oO]|--(?:output|remote-name)")
-#: ``curl -oa.py``, ``wget -Oa.py``: the name stuck to the option.
-_STUCK_NAME = re.compile(r"-[a-zA-Z]*?[oO]([^-].*)", re.DOTALL)
+#: Code that gets a text from elsewhere.
+_DOWNLOADS = re.compile(
+    r"\burl(?:retrieve|open)\b|\brequests\.|\bhttpx\b|\bhttp\.client\b|\bfetch\("
+    r"|\bhttps?\.(?:get|request)\(|\b(?:curl|wget)\b|\bInvoke-(?:WebRequest|RestMethod)\b"
+    r"|\bDownload(?:File|String)\b"
+)
+#: Code that writes a file, also through a program that it starts.
+_SCRIPT_WRITES = re.compile(
+    _WRITES_UNSEEN.pattern
+    + r"|\bsubprocess\b|\bos\.(?:system|popen)\b|\bchild_process\b|\bexecSync\b|\bspawn"
+    + r"|\b(?:Set-Content|Add-Content|Out-File|Invoke-(?:WebRequest|RestMethod)|DownloadFile)\b"
+)
+#: A file that code names in a text of its own: ``"data.json"``, but not an address.
+_FILE_LITERAL = re.compile(r"['\"](?![^'\"\n]*://)([^'\"\n]{0,200}\.[A-Za-z0-9]{1,8})['\"]")
+#: Git commands that take a text from elsewhere and name no file.
+_GIT_TAKES = frozenset({"cherry-pick", "merge", "pull", "rebase"})
+#: A place on another host or in a store: ``host:dir/``, ``user@host:x``, ``s3://bucket/``.
+_FAR_PLACE = re.compile(r"(?:s3|gs|rsync)://|(?:[\w.-]+@)?[\w.-]{2,}:")
+#: A script with one of these extensions, or with none that a shell is given, is read as commands.
+_SHELL_SCRIPTS = frozenset({"", ".bash", ".sh"})
+#: Task runners, whose ``fmt`` or ``lint`` targets format.
+_TASK_RUNNERS = frozenset({"bun", "just", "make", "npm", "pnpm", "task", "yarn"})
 #: Git commands that put a text back from the repository.
 _RESTORES = frozenset({"checkout", "reset", "restore", "stash", "switch"})
 #: Programs that rewrite files for a living.
@@ -1722,10 +1744,12 @@ def _brings_text(command: str) -> bool:
     code. What a here-document only holds, as for ``cat > a.py``, is no code that runs."""
     if _applies_patches(command):
         return True
-    for step in steps(command):
+    for step in steps(command) + in_substitutions(command):
         words = _behind_xargs(step.words)
         program = _program(words[0]) if words else ""
-        if program in ("dd", "wget") or (program == "curl" and any(map(_CURL_SAVES.match, words))):
+        if program in ("dd", "wget") or (program == "curl" and any(_saved_by(words))):
+            return True
+        if words and _unpacks(words):
             return True
         if program not in _HANDLERS and _WRITES_UNSEEN.search(" ".join([*step.words, step.reads])):
             return True
@@ -1734,8 +1758,8 @@ def _brings_text(command: str) -> bool:
 
 def _may_write_unseen(command: str) -> bool:
     """Whether a command may write a script in a way that the reader of shell writes does not see
-    (:func:`_shell_write_targets`): code that writes a file, a patch, a change in place, or a
-    program that says in an option where it writes, as ``dd`` and ``wget`` do."""
+    (:func:`_shell_write_targets`): code that writes a file, a patch, a change in place, a program
+    that says in an option where it writes, as ``dd`` and ``wget`` do, or one that unpacks."""
     if _WRITES_UNSEEN.search(command) or _brings_text(command):
         return True
     for step in steps(command):
@@ -1746,11 +1770,134 @@ def _may_write_unseen(command: str) -> bool:
     return False
 
 
-def _stuck_to_the_option(words: list[str]) -> list[str]:
-    """What ``curl -oa.py`` and ``wget -Oa.py`` save, where the name is stuck to the option."""
-    if not words or _program(words[0]) not in ("curl", "wget"):
+def _saved_by(words: list[str]) -> tuple[set[str], bool]:
+    """What one ``curl``, ``wget`` or ``dd`` saves, by the names that its words tell, and whether it
+    may also save under a name that they do not tell."""
+    program = _program(words[0])
+    if program == "dd":
+        names, unshown = {word[3:] for word in words if word.startswith("of=")}, False
+    else:
+        letter = "o" if program == "curl" else "O"
+        flag = re.compile(rf"-[a-zA-Z0-9#:]*{letter}|--output(?:-document)?")
+        stuck = re.compile(
+            rf"(?:-[a-zA-Z0-9#:]*?{letter}|--output(?:-document)?=)(.+)", re.DOTALL
+        )  # ``-oa.py``, ``-qO-``
+        names = {match[1] for word in words[1:] if (match := stuck.fullmatch(word))}
+        names |= {after for before, after in itertools.pairwise(words) if flag.fullmatch(before)}
+        addresses = {w.split("?")[0].rstrip("/").rsplit("/", 1)[-1] for w in words if "://" in w}
+        if program == "curl":
+            by_address = r"-[a-zA-Z0-9#:]*O[a-zA-Z0-9#:]*|--remote-name(?:-all)?"
+            if any(re.fullmatch(by_address, word) for word in words):
+                names |= addresses
+            by_server = r"-[a-zA-Z0-9#:]*[JK][a-zA-Z0-9#:]*|--remote-header-name|--config(?:=.*)?"
+        else:
+            if not names and "--spider" not in words:
+                names = addresses
+            by_server = (
+                r"-[a-zA-Z]*[ir]|--(?:recursive|mirror|content-disposition|input-file(?:=.*)?)"
+            )
+        unshown = any(re.fullmatch(by_server, word) for word in words)
+    return names, unshown or any("$" in name or "`" in name for name in names)
+
+
+def _unpacks(words: list[str]) -> bool:
+    """Whether one command writes files that no word of it shows: those of an archive that it
+    unpacks, or those that it copies from another host or from a store."""
+    program, rest = _program(words[0]), words[1:]
+    if program in ("bsdtar", "tar"):
+        flags = [*rest[:1], *(word for word in rest[1:] if word[:1] == "-")]  # ``tar xzf``
+        return any(f in ("--extract", "--get") or (f[:2] != "--" and "x" in f) for f in flags)
+    if program == "unzip":
+        return not any(re.fullmatch(r"-[a-zA-Z]*[lptvZ][a-zA-Z]*", word) for word in rest)
+    if program in ("aws", "gsutil", "rclone", "rsync", "scp", "sftp"):
+        operands = [word for word in rest if word[:1] != "-"]
+        sources = operands if program == "sftp" else operands[:-1]  # the last one is written to
+        return any(_FAR_PLACE.match(word) for word in sources)
+    return False
+
+
+def _shows_names(text: str) -> tuple[set[str], bool, bool]:
+    """The files that a code names, by basename; whether it puts the name of a script together, as
+    ``"a" + ".py"`` does; and whether it names no file at all."""
+    scripts = set(map(_basename_any, _SCRIPT_NAMED.findall(text)))
+    built = any(name.rfind(".") == 0 for name in scripts)
+    files = set(map(_basename_any, _FILE_LITERAL.findall(text)))  # ``dl.tmp``, for a later ``mv``
+    return files | scripts, built, not files
+
+
+def _brought(command: str) -> tuple[set[str], bool]:
+    """The files that a command may put a text into that it does not give, by basename: what
+    ``curl``, ``wget``, ``dd``, ``git checkout`` or code writes, and what ``cp`` or ``mv`` make of
+    those. And whether it may write such a file that no word of it shows, as a patch,
+    ``curl -J`` or ``tar x`` does."""
+    names: set[str] = set()
+    restored: set[str] = set()
+    unshown = _applies_patches(command)
+    for step in steps(command) + in_substitutions(command):
+        words = _behind_xargs(step.words)
+        if not words:
+            continue
+        program, text = _program(words[0]), " ".join([*step.words, step.reads])
+        if program in ("curl", "dd", "wget"):
+            saved, more = _saved_by(words)
+            names |= saved
+            unshown = unshown or more
+        elif program == "git":
+            unshown = unshown or bool(_GIT_TAKES & {*words})
+            if {"checkout", "restore"} & {*words}:
+                restored |= {*map(_basename_any, words[1:])}
+        elif _unpacks(words):
+            unshown = True
+        elif program not in _HANDLERS:
+            downloads = _DOWNLOADS.search(text)
+            if _WRITES_UNSEEN.search(text) or (downloads and _SCRIPT_WRITES.search(text)):
+                found, built, nameless = _shows_names(text)
+                names |= found
+                unshown = unshown or built or bool(downloads and nameless)
+                unshown = unshown or _UNPACKS_CODE.search(text) is not None
+    names = set(map(_basename_any, names))
+    if restored:
+        # What git puts back is the repository's text. An edit in place makes no own text of it.
+        names |= restored & set(map(_basename_any, _shell_write_targets(command)))
+    for path, (given, _) in _made_from(command).items():
+        if names & set(map(_basename_any, given)):
+            names.add(_basename_any(path))
+    return names, unshown
+
+
+def _writes_files(script: str, text: str) -> bool:
+    """Whether a script may write a file, as far as its text tells."""
+    if os.path.splitext(script)[1].lower() in _SHELL_SCRIPTS:
+        return bool(_shell_write_targets(text)) or _may_write_unseen(text)
+    return _SCRIPT_WRITES.search(text) is not None
+
+
+def _shell_script_brings(text: str) -> tuple[set[str], bool]:
+    """:func:`_brought` for a shell script that a command runs, by its commands."""
+    names, unshown = _brought(text)
+    if _DOWNLOADS.search(text):
+        targets = _shell_write_targets(text)
+        names |= set(map(_basename_any, targets))
+        unshown = unshown or any("$" in path or "`" in path for path in targets)
+    return names, unshown
+
+
+def _run_files(words: list[str]) -> list[str]:
+    """The files that one command runs, as it names them: ``python fetch.py``, ``bash fetch``,
+    ``python -m tools.fetch``."""
+    words = _behind_xargs(words)
+    if not words:
         return []
-    return [match[1] for word in words[1:] if (match := _STUCK_NAME.fullmatch(word))]
+    files = {_basename_any(word): word for word in words}
+    for module in [*words, *_IMPORTED_MODULES.findall(" ".join(words))]:
+        parts = module.split(".")
+        files.setdefault(parts[-1] + ".py", "/".join(parts) + ".py")
+    shell = _program(words[0]) in SHELLS
+    return [
+        files[base]
+        for base in _run_by(words, set(files))[0]
+        if _is_runnable_target(base) or (shell and files[base] != words[0])
+    ]
 
 
 def _named_folders(words: list[str]) -> list[str]:
@@ -1761,10 +1908,18 @@ def _named_folders(words: list[str]) -> list[str]:
 
 
 def _formats_or_restores(command: str) -> bool:
-    """Whether a command runs a formatter, also as ``uv run ruff`` or ``python -m black``, or a
-    git command that puts a text back, as ``git stash`` does."""
+    """Whether a command runs a formatter, also as ``uv run ruff``, ``python -m black`` or
+    ``make fmt``, or a git command that puts a text back, as ``git stash`` does."""
     for step in steps(command):
         words = _behind_xargs(step.words)
+        program = _program(words[0]) if words else ""
+        if program == "pre-commit":
+            return True
+        if program in _TASK_RUNNERS and any(
+            word[:1] != "-" and {"fmt", "format", "lint"} & {*re.split("[:_-]", word)}
+            for word in words[1:]
+        ):
+            return True
         if words and _program(words[0]) in _RUNNERS and words[1:2] == ["run"]:
             words = _behind_options(words[2:])[1]
         if words and _program(words[0]) in ("npx", *_PYTHONS):
@@ -1781,30 +1936,62 @@ def _step_writes(step: Step, base: str) -> bool:
     words, text = _behind_xargs(step.words), " ".join([*step.words, step.reads])
     if not words:
         return False
-    if base in map(_basename_any, _stuck_to_the_option(words)):
+    piped = [step.words, *map(list, step.into)]
+    targets = [*step.writes, _destination(step.words), *itertools.chain(*map(_tees, piped))]
+    if base in map(_basename_any, targets):
         return True
+    program = _program(words[0])
+    if program in ("curl", "dd", "wget"):
+        return base in map(_basename_any, _saved_by(words)[0])
     if not _mentions(text, base):
         return False
-    program = _program(words[0])
-    if program in _PATCHES | {"dd", "install", "wget"}:
+    if program in _PATCHES or program == "install":
         return True
-    if program == "git" and {"apply", "am"} & {*words}:
-        return True
-    if program == "curl":
-        return any(map(_CURL_SAVES.match, words))
     if program in ("awk", "gawk", "perl", "ruby", "sed") and _edits_in_place(words):
         return True
     return program not in _HANDLERS and _WRITES_UNSEEN.search(text) is not None
 
 
-def _runs_after_writing(command: str, base: str) -> bool:
-    """Whether a command runs ``base`` behind its last write of it."""
+def _writes_unnamed(step: Step, writers: set[str]) -> bool:
+    """Whether one command of a line may write a file that it does not name: a patch, ``git
+    checkout``, a name that a server picks, an archive, code, or a script in ``writers`` that it
+    runs."""
+    words = _behind_xargs(step.words)
+    if not words:
+        return False
+    if _unpacks(words):
+        return True
+    program = _program(words[0])
+    if program in _PATCHES:
+        return True
+    if program == "git":
+        return bool((_RESTORES | _GIT_TAKES | {"am", "apply"}) & {*words})
+    if program in ("curl", "dd", "wget"):
+        return _saved_by(words)[1]
+    if _run_by(step.words, writers)[0]:
+        return True
+    code = " ".join([*step.words, step.reads])
+    return program not in _HANDLERS and _WRITES_UNSEEN.search(code) is not None
+
+
+def _may_have_written(step: Step, base: str, writers: set[str] | None) -> bool:
+    """Whether one command of a line may write ``base`` and run no line of it. With ``writers`` the
+    line wrote its text: then also where the command may write it without naming it."""
+    if _step_writes(step, base):
+        return True
+    if writers is None or base in _run_by(step.words, {base})[0]:
+        return False
+    return _writes_unnamed(step, writers)
+
+
+def _runs_after_writing(command: str, base: str, writers: set[str] | None = None) -> bool:
+    """Whether a command runs ``base`` behind its last write of it (:func:`_may_have_written`)."""
     ran = False
     for step in steps(command):
-        if base in _run_by(step.words, {base})[0]:
-            ran = True
-        elif _step_writes(step, base):
+        if _may_have_written(step, base, writers):
             ran = False
+        elif base in _run_by(step.words, {base})[0]:
+            ran = True
     return ran
 
 
@@ -2517,49 +2704,93 @@ class RecipeCursor:
         if self.enabled and isinstance(command, str):
             try:
                 found = {place: _digest(place) for place in self._may_write(command)}
-            except ValueError:  # a NUL or a lone surrogate: no file can have the name
-                found = {}
+            except (ValueError, RecursionError):  # no file can have the name, or a wrapper of
+                found = {}  # wrappers thousands deep
             self._unseen_before[call.id] = found
 
     def _may_write(self, command: str) -> set[str]:
         """The scripts that a command may write unseen, by their whole paths. Where it can write so:
         what it names, what a patch that it applies writes, and every script of the turn. Where it
-        runs a script of the turn: what that names, too, and every script of the turn unless it
-        also runs a formatter or a git command that puts a text back."""
-        folders, at = {""}, ""
+        runs a script that writes: what that names, too. Where it runs a script of the turn: every
+        script of the turn. But what runs beside a formatter, or a git command that puts a text
+        back, is not taken to write what those change, unless it downloads."""
+        order, at = {"": None}, ""
         for step in steps(command):
             program = _program(step.words[0])
             if program in ("cd", "pushd") and len(step.words) == 2:
                 at = os.path.join(at, step.words[1])
-                folders.add(at)
+                order[at] = None
             elif program in ("git", "patch"):
-                folders |= {os.path.join(at, folder) for folder in _named_folders(step.words)}
+                order |= dict.fromkeys(os.path.join(at, f) for f in _named_folders(step.words))
+        folders = dict.fromkeys(["", *list(order)[-31:]])  # a line of many a ``cd`` costs a lot
         runs = {base for step in steps(command) for base in _run_by(step.words, self._targets)[0]}
         scripts = {p for p in self._places if _basename_any(p) in runs and not p.startswith("?/")}
-        unseen = _may_write_unseen(command)
-        named: set[str] = set()
+        named, unshown, anywhere = self._brings(command)
+        unshown = unshown or bool(anywhere)
+        unseen = unshown or _may_write_unseen(command) or any(map(_is_runnable_target, named))
         if unseen:
             named |= set(_SCRIPT_NAMED.findall(command))
-            for step in steps(command):
-                named |= set(_stuck_to_the_option(_behind_xargs(step.words)))
             if _applies_patches(command):
                 words = {word for step in steps(command) for word in step.words[1:]}
                 paths = {self._place(os.path.join(f, word)) for f in folders for word in words}
                 read = map(_read_small, paths)
                 for header in _PATCH_WRITES.findall("\n".join([command, *read])):
                     named |= {header, header.partition("/")[2]}
+        ran = self._run_scripts(command)
         for script in scripts:
-            # What it writes beside itself, not itself: a usage line names it.
-            names = set(_SCRIPT_NAMED.findall(_read_small(script))) - {_basename_any(script)}
-            named |= names
-            folders.add(os.path.dirname(script))
+            ran.setdefault(script, _read_small(script))
+        restores = _formats_or_restores(command)
+        for path, text in ran.items():
+            folders[os.path.dirname(path)] = None
+            if not restores and _writes_files(path, text):
+                # What it writes beside itself, not itself: a usage line names it.
+                named |= set(_SCRIPT_NAMED.findall(text)) - {_basename_any(path)}
         named |= {_basename_any(name) for name in named}  # ``wget https://host/get.py``
-        found = {self._place(os.path.join(f, name)) for f in folders for name in named if name}
+        named = set(filter(_is_runnable_target, named))
+        found = {self._place(os.path.join(f, name)) for f in folders for name in named}
         # ``curl … && git apply`` changes what no word names yet, and a script that runs may write
         # under a name that it builds.
-        if unseen or (scripts and not _formats_or_restores(command)):
+        if unseen or (scripts and not restores):
             found |= {p for p in self._places if not p.startswith("?/")}
         return {path for path in found if _is_runnable_target(path)}
+
+    def _run_scripts(self, command: str) -> dict[str, str]:
+        """The scripts that a command runs, the turn's or others (:func:`_run_files`): the text of
+        each that has one, by its whole path."""
+        ran: dict[str, None] = {}  # by place
+        named: set[str] = set()  # by name, for the turn's: after a ``cd "$d"``
+        at = ""
+        try:
+            for step in steps(command) + in_substitutions(command):
+                if _program(step.words[0]) in ("cd", "pushd") and len(step.words) == 2:
+                    at = os.path.join(at, step.words[1])
+                    continue
+                for path in _run_files(step.words):
+                    ran[self._place(os.path.join(at, path))] = None
+                    named.add(_basename_any(path))
+        except RecursionError:  # ``uv run uv run …``, thousands deep
+            return {}
+        for place in self._places:
+            if not place.startswith("?/") and _basename_any(place) in named:
+                ran[place] = None
+        texts = {place: _read_small(place) for place in ran}
+        return {place: text for place, text in texts.items() if text}
+
+    def _brings(self, command: str) -> tuple[set[str], bool, set[str]]:
+        """:func:`_brought`, for a command and for the shell scripts that it runs. And the names of
+        the other scripts that it runs which download and write, or unpack: each may put what it
+        gets into any script but itself, under a name that no word shows."""
+        names, unshown = _brought(command)
+        anywhere: set[str] = set()
+        for path, text in self._run_scripts(command).items():
+            if os.path.splitext(path)[1].lower() in _SHELL_SCRIPTS:
+                more, hidden = _shell_script_brings(text)
+                names, unshown = names | more, unshown or hidden
+            elif _UNPACKS_CODE.search(text) or (
+                _DOWNLOADS.search(text) and _writes_files(path, text)
+            ):
+                anywhere.add(_basename_any(path))
+        return names, unshown, anywhere
 
     def _arm_in_doubt(self, place: str) -> None:
         """Take a script for written whose text nobody can tell to be the turn's. The harness runs
@@ -2580,31 +2811,38 @@ class RecipeCursor:
         self._suite_verified = False
         self._suite_unscoped = False
 
-    def _note_written(self, command: str, was: dict[str, str | None], seen: Iterable[str]) -> None:
-        """Note the scripts that a command wrote unseen (:meth:`before`). Those in ``seen`` are the
-        ones that the reader of shell writes has found, and judged: what it says holds, unless the
-        command may also have put a text there that it does not give (:func:`_brings_text`)."""
+    def _note_written(
+        self, command: str, was: dict[str, str | None], seen: Iterable[str]
+    ) -> set[str]:
+        """Note the scripts that a command wrote unseen (:meth:`before`), and return the names of
+        those that it takes in doubt. Those in ``seen`` are the ones that the reader of shell writes
+        has found, and judged: what it says holds, unless the command may also have put a text
+        there that it does not give (:meth:`_brings`)."""
         found = {self._at(_starts_for(command, path), path) for path in seen}
         unplaced = {_basename_any(path) for path in found if path.startswith("?/")}
-        brings = _brings_text(command)
-        for place, text in was.items():
-            now = _digest(place)
-            if now is None or now == text:
-                continue
+        changed = [place for place, text in was.items() if _digest(place) not in (None, text)]
+        names, unshown, anywhere = self._brings(command) if changed else (set(), False, set())
+        doubted: set[str] = set()
+        for place in changed:
             judged = place in found or _basename_any(place) in unplaced
             # Fetched into a file that is there to be read, and no script of the turn.
             kept = self._texts.get(place) is False and place not in self._places
-            if judged and (kept or not brings or _gives_all_of(command, place)):
+            name = _basename_any(place)
+            brought = unshown or name in names or bool(anywhere - {name})
+            if judged and (kept or not brought or _gives_all_of(command, place)):
                 continue
             self._arm_in_doubt(place)
+            doubted.add(os.path.basename(place))
+        return doubted
 
-    def _note_failed(self, command: str, was: dict[str, str | None]) -> None:
+    def _note_failed(self, command: str, was: dict[str, str | None]) -> set[str]:
         """A command that ended with an error may have written all the same: ``cp older.py a.py &&
         cd old && python x.py``. A script of the turn that holds another text now needs another run,
-        and what the command does not give itself is in doubt."""
+        and what the command does not give itself is in doubt. Returns the names of those that it
+        takes in doubt."""
         targets = [p for p in _shell_write_targets(command) if set("$`").isdisjoint(p)]
         if not (targets or was):
-            return  # it can have written nothing: ``ruff check --fix`` changes and ends with 1
+            return set()  # nothing can be written: ``ruff check --fix`` changes and ends with 1
         try:
             start = _starts_in(command)
             origin = _origins(command, partial(self._whose, start), partial(self._foreign, start))
@@ -2618,9 +2856,10 @@ class RecipeCursor:
                     self._suite_unscoped = False
             named = {self._at(_starts_for(command, path), path) for path in targets}
             held = {place: self._held[place] for place in named if place in self._held}
-            self._note_written(command, {**held, **was}, own)
+            doubted = self._note_written(command, {**held, **was}, own)
         except ValueError:  # a NUL or a lone surrogate in a path, which no file can have
-            return
+            return set()
+        return doubted
 
     def observe(self, calls: list[ToolCall], results: list[ToolResultBlock]) -> None:
         """Update state from tool calls that ended without an error. The loop hands them over one by
@@ -2636,8 +2875,8 @@ class RecipeCursor:
                 command = call.arguments.get("command") if call.name in _RUN_TOOLS else None
                 if isinstance(command, str):
                     self._note_changes(command, well=False)
-                    self._note_failed(command, self._unseen_before.pop(call.id, {}))
-                    self._note_runs(command, result)
+                    wrote = self._note_failed(command, self._unseen_before.pop(call.id, {}))
+                    self._note_runs(command, result, wrote)
                 # A failed run verifies nothing — EXCEPT a usage refusal: an
                 # args-required script run without arguments that prints its
                 # synopsis and exits nonzero has run and refused CORRECTLY.
@@ -2753,7 +2992,7 @@ class RecipeCursor:
                         self._doubtful.add(base)
                     self._suite_verified = False  # ...and a prior green suite did not see it
                     self._suite_unscoped = False  # ADR-0141: scoped or not, it predates this
-                self._note_written(command, self._unseen_before.pop(call.id, {}), origins)
+                wrote = self._note_written(command, self._unseen_before.pop(call.id, {}), origins)
                 if not self.wrote_runnable:
                     continue
                 self._note_changes(command, well=True)
@@ -2767,7 +3006,8 @@ class RecipeCursor:
                 over = not data.get("background")
                 executed = _executed_targets(command, self._targets, output, cut=cut, over=over)
                 ran_before = set(self._ran)
-                executed &= self._note_runs(command, result)
+                wrote |= set(map(_basename_any, origins))
+                executed &= self._note_runs(command, result, wrote)
                 self._count_as_before(command, output, over=over)
                 if not over:
                     # Answered before the command ended: judged when the turn wants to (ADR-0455).
@@ -3057,8 +3297,10 @@ class RecipeCursor:
                 self._changed.discard(base)
         self._verified -= self._changed & self._as_a_copy
 
-    def _note_runs(self, command: str, result: ToolResultBlock) -> set[str]:
-        """Mark the written scripts a command may have run, however it ended; return them.
+    def _note_runs(self, command: str, result: ToolResultBlock, wrote: set[str]) -> set[str]:
+        """Mark the written scripts a command may have run, however it ended; return them. Of those
+        in ``wrote``, which the command wrote, a run of a text in doubt counts only behind each step
+        that may have written it.
 
         A call that was refused ran nothing: it is an error without an exit code. A command
         stopped at its timeout has none either, but it ran, and one that broke off while it was
@@ -3079,12 +3321,24 @@ class RecipeCursor:
         ran: dict[str, tuple[str, str]] = {}
         statements = _statements(command)
         run = _may_have_run(command, set(self._targets))
+        writers: set[str] | None = None
         for base in self._targets:
             left, may = statements, base in run
-            # `perl -pi a.py` changes a.py and runs no line of it. A run behind the write counts.
-            if base in self._doubtful and not _runs_after_writing(command, base):
-                left = [p for p in statements if not any(_step_writes(s, base) for s in steps(p))]
-                may = may and base in _may_have_run("\n".join(left), {base})
+            # ``perl -pi a.py`` changes a.py and runs no line of it. A run behind the write counts.
+            if base in self._doubtful:
+                if base in wrote and writers is None:
+                    writers = {
+                        _basename_any(path)
+                        for path, text in self._run_scripts(command).items()
+                        if _writes_files(path, text)
+                    }
+                also = writers if base in wrote else None
+                if not _runs_after_writing(command, base, also):
+                    writes = [
+                        any(_may_have_written(s, base, also) for s in steps(p)) for p in statements
+                    ]
+                    left = statements[max((i + 1 for i, w in enumerate(writes) if w), default=0) :]
+                    may = may and base in _may_have_run("\n".join(left), {base})
             shown = [statement for statement in left if _may_run(statement, base)]
             if may:
                 shown = shown or left

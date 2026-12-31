@@ -31952,38 +31952,57 @@ Context. The finish gate reads what a shell command writes where the shell shows
 `writeFileSync`), by `dd of=`, by `install` from standard input, by `wget -O` or `curl -o`, or by `git apply` of a
 patch that the command does not spell out. Such a script was neither run nor asked about, and a turn could end with it
 untried. Where such a command changed a script of the turn, the script still counted as the turn's own, and the harness
-ran whatever was there by then, also a patch that the same command had downloaded. A command that ended with an error
-hid what it had written.
+ran whatever was there by then, also a download that the same command, or a script that it ran, had put there. A
+command that ended with an error hid what it had written.
 
 Decision. Before a shell command runs, the gate reads the scripts that the command may write without showing it. After
 it, one that has a new text, and whose write the reader of shell writes did not see, is taken for written: nobody can
 tell its text to be the turn's own, so the harness does not run it (ADR-0470), and the model is asked about it. Where
-that reader did see the write, what it says holds, unless the command may also bring in a text that it does not give (a
-download, `dd`, a patch, code that writes) and does not give the whole file: `curl -oa.py … && sed -i … a.py` leaves
-`a.py` in doubt. A file that is fetched only to be read stays out. A command that ends with an error is judged the same
-way. What `install`, `cp` or `mv` take from `/dev/stdin` is in doubt.
+that reader did see the write, what it says holds, unless the command may also have brought a text into that file that
+it does not give, and does not give the whole file. So `curl -oa.py … && sed -i … a.py` leaves `a.py` in doubt, and
+`curl -o /dev/null … && sed -i … a.py` does not. A command that ends with an error is judged the same way. What
+`install`, `cp` or `mv` take from `/dev/stdin` is in doubt.
+
+What a command may bring in. By its name: what `curl`, `wget` or `dd` save, by the names that their words tell; every
+file that code names, where the code writes a file, or downloads and writes one; what `cp` and `mv` make of those; and
+what `git checkout` or `git restore` puts back, where the same command changes it too. Any file: what a patch writes, or
+`git merge`, `pull`, `rebase` or `cherry-pick`; a name that a server picks (`curl -J`, `wget -r`) or that the shell
+fills in; a name that code builds (`"a" + ".py"`), or no name at all in code that downloads; what is unpacked
+(`tar x`, `unzip`, `extractall`); and what is copied from another host or a store (`scp`, `rsync`, `aws s3`). A script
+that the command runs, the turn's or another, also a test file that a test runner runs, is read too: a shell script by
+its commands. A script of another kind that both downloads and writes, or that unpacks, may put what it gets into any
+script of the turn but itself, under a name that no word shows (`python fetch.py -oa.py`, a name read from a file). A
+file that a redirect saves only to be read, and that is no script of the turn, stays out.
 
 Where the gate looks. A command may write without showing it when code in it writes a file or downloads one, when it
-applies a patch or changes a file in place (`perl -pi`, `sed -i`), and when it is `dd`, `wget` or a `curl` that saves.
-The gate then reads what the command names (also `-oa.py`), what a patch that it applies writes, the folders it goes
-into (`cd`, `pushd`, `git -C`, `--directory`, `patch -d`) and every script of the turn. Where a command runs a script
-of the turn, the gate also reads what that script names, and every script of the turn, because a script that runs may
-write under a name it builds. A formatter, or a git command that puts a text back (`git stash`, `git checkout`), is not
-a reason to read every script. Only regular files are read: a pipe would make the gate wait.
+applies a patch or changes a file in place (`perl -pi`, `sed -i`), unpacks an archive or copies from elsewhere, when
+it is `dd`, `wget` or a `curl` that saves, and when it runs a script that may put what it gets into any script. The
+gate then reads what the command names (also `-oa.py`), what a patch that it applies writes, the folders it goes into
+(`cd`, `pushd`, `git -C`, `--directory`, `patch -d`; the last 31) and every script of the turn. Where a command runs a
+script that writes, the gate also reads what that script names; where it runs a script of the turn, also every script
+of the turn, because a script that runs may write under a name that it builds. A formatter, or a git command that puts
+a text back (`git stash`, `git checkout`), is not a reason for either. Only regular files are read: a pipe would make
+the gate wait.
 
-What follows. A run counts when it comes after the last write of the script in its command, so
-`perl -pi … a.py && python a.py` needs no other run. A new script in doubt is asked about like any that has not run
-(ADR-0470): the model runs it, or says that it needs no run. A change in place or a patch over a script of the turn
-needs another run, also where the command gives the patch itself.
+What follows. For a script in doubt, a run counts only when it comes behind every command of its line that may have
+written it: `perl -pi … a.py && python a.py` needs no other run, and `python a.py && git apply fix.patch` does. A new
+script in doubt is asked about like any that has not run (ADR-0470): the model runs it, or says that it needs no run. A
+change in place or a patch over a script of the turn needs another run, also where the command gives the patch itself.
+So an edit beside a script that fetches is asked about, also where that script saves only data
+(`python fetch_data.py && sed -i … app.py`): its text does not tell where it saves.
 
 The texts decide, not the list. Comparing before and after says whether a script was written, whatever wrote it. The
-list only says where to look.
+lists say where to look, and which visible edits not to trust.
 
 Not seen: a new file under a name that no word of the command shows (code that builds it from parts, a patch from a
-pipe); what a program that is not on the list writes by itself (a code generator of the project, `tar x`, `unzip`,
-`git pull`, PowerShell's `-OutFile`); and a write that a command in the background makes after the call has answered.
-Where such a program or command replaces a script of the turn that has not run, the harness can still run what is there.
+pipe); what another program writes by itself (another downloader, a code generator of the project, a build tool); what
+a script that is piped into a shell or an interpreter writes (`curl … | sh`), or a script that another script runs; a
+text that a script which the command runs takes from a file that an earlier command fetched; code in the command
+itself that takes the name of the file it writes from outside while it names another; and a write that a command in
+the background makes after the call has answered. Where such a thing replaces a script of the turn that has not run,
+the harness can still run what is there. A green test suite still verifies the turn, also where it ran before a write
+in the same command (unchanged).
 
-The proof. `tests/test_what_a_command_runs.py`, both turn loops: 86 of the new cases fail on the code before this
-change, and the others hold the gate back from asking for more than before. 27 faults planted in the change one at a
-time each turned a test red.
+The proof. `tests/test_what_a_command_runs.py`, both turn loops: 176 behaviour cases fail on the code before this
+change. The other new behaviour cases keep what that code already did, such as asking nothing where there is nothing to
+ask. 84 faults planted in the change one at a time each turned a test red.
