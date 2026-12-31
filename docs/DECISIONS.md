@@ -30633,8 +30633,9 @@ of a command from its words, so a text that came in by a way it did not read pas
   where the command failed (`_doubt_unseen`). A whole text that the command gives, or that the turn wrote
   before, is its own. A doubt that the files raise is not lifted by another word of the same command. In a
   folder that cannot be told, the one write that counts as read is an in-place edit by a plain `sed`, on a
-  line that can write by nothing else: its programs only print or change a folder or a mode, its words are
-  plain or quoted, and it has no redirect or pipe (`_edited_unplaced`, `_writes_by_sed_alone`).
+  line that can give no file a text by other means: its programs only print, compare, wait or make folders and
+  empty files, its words are plain or quoted, and no output goes to a file (`_edited_unplaced`,
+  `_writes_by_sed_alone`).
 - A command that failed may not have written. Its words only take from what is known of a text.
 - What `cp`, `mv` or `install` put into a folder is no write that can be read, and a change in place there is
   one of a file from somewhere else, in a later command too where the folder can be told (`_filled_by`,
@@ -30660,8 +30661,8 @@ whole text again or a file tool writes it; one that another text stood in and th
 one line of another shape than the one above; and one written only in a folder that cannot be told, which after
 a `cd` also means a line with a second `cd`, or with a parenthesis outside a here-document. A script that the
 turn had in its folder before such a line is not put in doubt by it where the line gives its whole text, or
-where `sed` edits it in place on a line that can write by nothing else. The gate reads commands: what a program
-does by itself it learns from the files alone.
+where `sed` edits it in place on a line of that shape. The gate reads commands: what a program does by itself
+it learns from the files alone.
 
 ## ADR-0471: the spend gate counts the calls answered before its first push
 

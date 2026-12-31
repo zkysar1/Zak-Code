@@ -1746,24 +1746,30 @@ def _sed_files(words: list[str], plain: re.Pattern[str] = _SED_EDITS) -> list[st
     return positional
 
 
-#: A line that can write no file but by ``sed``: programs that only print, or change a folder or
-#: a mode, each word as the shell takes it (plain, or quoted with nothing to fill in), and no
-#: redirect, pipe or backslash outside quotes.
+#: A line that can give no file a text but by ``sed``: programs that only print, compare, wait or
+#: make folders and empty files, each word as the shell takes it (plain, or quoted with nothing to
+#: fill in), and no output but to ``/dev/null``. No redirect to a file, no substitution and no
+#: backslash outside quotes.
 _WORD = r"""(?:[\w./,+-]|'[^']*'|"[^"$`\\]*")+"""
-_PRINTER = rf"(?:cat|cd|chmod|echo|grep|head|ls|pwd|sed|tail|wc)(?:[ \t]+{_WORD})*"
+_SILENCED = r"(?:2>&1|[12]?>[ \t]*/dev/null(?![\w./,+-]))"
+_PRINTER = (
+    r"(?::|cat|cd|chmod|cmp|diff|echo|exit|false|grep|head|ls|mkdir|pwd|sed|set|sleep|tail"
+    rf"|test|touch|true|wc)(?:[ \t]+(?:{_WORD}|{_SILENCED}))*(?:[ \t]+#[^\n]*)?"
+)
 _PRINTS_OR_EDITS = re.compile(
-    rf"[ \t\n]*(?:\([ \t\n]*)?{_PRINTER}"
-    rf"(?:(?:[ \t]*\))?[ \t]*(?:&&|;|\n)(?:[ \t\n]*\()?[ \t\n]*{_PRINTER})*"
+    rf"[ \t\n]*(?:#[^\n]*\n[ \t\n]*)*(?:\([ \t\n]*)?{_PRINTER}"
+    rf"(?:(?:[ \t]*\))?[ \t]*(?:&&|\|\||\||;|\n)(?:[ \t\n]*\()?[ \t\n]*{_PRINTER})*"
     r"(?:[ \t]*\))?[ \t\n;]*"
 )
 
 
 def _writes_by_sed_alone(command: str) -> bool:
-    """Whether a line can write no file but one that ``sed`` is given by name
+    """Whether a line can give no file a text but one that ``sed`` is given by name
     (:data:`_PRINTS_OR_EDITS`), and no ``sed`` of it reads or writes another one."""
     return bool(_PRINTS_OR_EDITS.fullmatch(command)) and all(
-        _program(step.words[0]) != "sed" or _sed_files(step.words[1:], _SED_SHOWS) is not None
+        _program(stage[0]) != "sed" or _sed_files(stage[1:], _SED_SHOWS) is not None
         for step in steps(command)
+        for stage in [step.words, *map(list, step.into)]
     )
 
 
@@ -2779,8 +2785,9 @@ class RecipeCursor:
         return {
             _basename_any(path)
             for step in steps(command)
-            if _program(step.words[0]) == "sed" and _edits_in_place(step.words)
-            for path in _sed_files(step.words[1:], _SED_SHOWS) or []
+            for stage in [step.words, *map(list, step.into)]
+            if _program(stage[0]) == "sed" and _edits_in_place(stage)
+            for path in _sed_files(stage[1:], _SED_SHOWS) or []
             if self._at(_starts_for(command, path), path).startswith("?/")
         }
 
