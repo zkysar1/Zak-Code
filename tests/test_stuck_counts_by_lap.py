@@ -638,6 +638,16 @@ async def test_a_healthy_loop_of_twelve_rounds_finishes_and_a_new_turn_has_its_o
 
 
 @pytest.mark.asyncio
+async def test_control_the_loop_a_hook_has_named_has_no_such_bound(tmp_path: Path) -> None:
+    provider = _Scripted(_own_loads("cycle", 19))
+    loop = _served(provider, tmp_path, _Hook([]), first_is_a_load=True)
+    loop.session.loop_skill = "cycle loop"
+    assert (await loop.arun_turn("run the loop")).stop_reason == "completed"
+    assert loop._loop_laps == 19
+    assert _stuck_notes(loop) == []
+
+
+@pytest.mark.asyncio
 async def test_a_re_entry_answered_by_the_pointer_is_a_lap_too(tmp_path: Path) -> None:
     """ADR-0430's opt-in answer, before a hook has named the loop."""
     loop = _served(
