@@ -1683,7 +1683,9 @@ def _starts_for(command: str, path: str) -> str | None:
     moved = False
     for step in steps(command):
         moved = moved or _program(step.words[0]) in ("cd", "popd", "pushd")
-        if moved and path in itertools.chain(step.words, step.writes, *step.into):
+        # :func:`_folder_last` spells ``cp -t y a`` as ``cp a y/``, so look for that spelling too.
+        words = [*step.words, *_folder_last(step.words), *step.writes]
+        if moved and path in itertools.chain(words, *step.into):
             return None
     return ""
 
@@ -1711,7 +1713,8 @@ _SED_EDITS = _sed_script(_SED_COMMANDS)
 #: And one that may print as well: it still reads and writes no other file.
 _SED_SHOWS = _sed_script(_SED_COMMANDS + "|[p=]")
 #: What ``sed -i`` may put behind the name of a file for the copy that it keeps: no other script.
-_BACKUP = r"(?:~|\.(?:bak|backup|bk|old|orig|save|tmp))?"
+_BACKUP_NAME = r"(?:~|\.(?:bak|backup|bk|old|orig|save|tmp))"
+_BACKUP = _BACKUP_NAME + "?"
 _SED_LONG = re.compile(
     rf"--(?:in-place(?:={_BACKUP})?|regexp-extended|quiet|silent|posix|null-data|separate|unbuffered)"
 )
@@ -1744,10 +1747,22 @@ def _sed_files(words: list[str], plain: re.Pattern[str] = _SED_EDITS) -> list[st
     return positional
 
 
+def _keeps_a_copy(words: list[str]) -> bool:
+    """Whether a ``cp``, ``install`` or ``mv`` only puts one file under the name of a backup:
+    ``cp a.py a.py.bak``."""
+    given = [word for word in words[1:] if not re.fullmatch(r"-[afinpv]+", word)]
+    return (
+        len(given) == 2
+        and not given[0].startswith("-")
+        and bool(re.search(_BACKUP_NAME + "$", given[1]))
+    )
+
+
 def _reads_all_writes(command: str) -> bool:
     """Whether the words of a command say all that it writes: only programs whose writes the gate
     reads, no substitution, no redirect that :func:`steps` does not give, no name that the shell
-    fills in, and no ``sed`` that reads or writes another file."""
+    fills in, no ``sed`` that reads or writes another file, and no ``cp``, ``install`` or ``mv``
+    but one that keeps a copy (:func:`_keeps_a_copy`)."""
     if in_substitutions(command) or _HIDDEN_WRITE.search(without_texts(command)):
         return False
     for step in steps(command):
@@ -1761,8 +1776,12 @@ def _reads_all_writes(command: str) -> bool:
                 if files is None:
                     return False
                 written += files
+            elif program in ("cp", "install", "mv"):
+                if not _keeps_a_copy(stage):
+                    return False
+                written += stage[1:]
             else:
-                written += stage[1:] if program in ("cp", "install", "mv") else _tees(stage)
+                written += _tees(stage)
         if any(set("$`*?[{") & set(word) or word.startswith("~") for word in written):
             return False
     return True
@@ -2801,7 +2820,15 @@ class RecipeCursor:
             at = self._at(_starts_for(command, target), target)
             folder = None if at.startswith("?/") else os.path.realpath(at)
             one = len(sources) == 1 and not target.endswith(("/", "/."))
-            if one and folder is None and os.path.splitext(target)[1]:
+            # A folder may have a dot in its name: only that of a script or a backup says a file.
+            if (
+                one
+                and folder is None
+                and (
+                    _is_runnable_target(target)
+                    or re.search(rf"(?:{_BACKUP_NAME}|\.(?:txt|log))$", target)
+                )
+            ):
                 continue  # the last word is a file, by its name
             if one and folder is not None and not os.path.isdir(folder):
                 continue  # the last word is a file

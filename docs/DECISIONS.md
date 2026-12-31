@@ -30633,10 +30633,12 @@ of a command from its words, so a text that came in by a way it did not read pas
   where the command failed (`_doubt_unseen`). A whole text that the command gives, or that the turn wrote
   before, is its own. A doubt that the files raise is not lifted by another word of the same command. In a
   folder that cannot be told, the one write that counts as read is an in-place edit by a plain `sed`, where
-  the line says all that it writes and writes that name by no other means (`_edited_unplaced`).
+  the line says all that it writes and writes that name by no other means, and a `cp`, `mv` or `install` in
+  it does no more than keep a copy under the name of a backup (`_edited_unplaced`, `_keeps_a_copy`).
 - A command that failed may not have written. Its words only take from what is known of a text.
 - What `cp`, `mv` or `install` put into a folder is no write that can be read, and a change in place there is
-  one of a file from somewhere else (`_filled_by`, `_lands`).
+  one of a file from somewhere else, in a later command too where the folder can be told (`_filled_by`,
+  `_lands`).
 - Where another text may stand, the words of a command do not make a file the turn's: the shell may not make
   the write that they name, as where a here-document cannot be filled in or does not end where it seems to.
   The file has to hold a text that the command gives in full, or one that the turn wrote before. One shape of

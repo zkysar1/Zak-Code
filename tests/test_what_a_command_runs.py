@@ -5087,6 +5087,10 @@ def test_what_a_substitution_puts_over_a_script_is_not_started(
         "cd y && cat ../kept/run.py 1<> run.py && echo 'done (ok)'",
         "cd y && echo 'print(1)' > run.py && cp --target=. ../kept/run.py && echo '(ok)'",
         "cd y && tee run.py < ../kept/run.py && echo '(ok)'",
+        "cd y && cp -t . ../kept/run.py && sed -i 's/$/ /' run.py && echo '(ok)'",
+        "(cd y && cp -t . ../kept/run.py && sed -i 's/$/ /' run.py)",
+        "cd y && sed -i 's/$/ /' run.py && cp -t . ../kept/run.py && cd ..",
+        "cd y && sed -i 's/$/ /' run.py && cp --target=. ../kept/run.py && cd ..",
     ],
     ids=[
         "a word",
@@ -5099,9 +5103,13 @@ def test_what_a_substitution_puts_over_a_script_is_not_started(
         "by a redirect of another spelling",
         "by an option of cp",
         "by tee",
+        "by a folder that cp names, edited",
+        "by a folder that cp names, in a subshell",
+        "by a folder that cp names, edited before",
+        "by a short folder option, edited before",
     ],
 )
-def test_a_parenthesis_behind_a_cd_hides_the_folder(
+def test_a_folder_that_cannot_be_told_keeps_what_was_put_there(
     command: str, streaming: bool, tmp_path: Path
 ) -> None:
     (y,) = _namesakes(tmp_path, y="")
@@ -5332,3 +5340,18 @@ def test_a_cd_into_the_folder_that_a_command_starts_in_hides_nothing(
     change = _bash(command.replace("{}", shlex.quote(str(tmp_path))))
     assert _turn(tmp_path, streaming, write, change)[0] == "completed"
     assert _marks(tmp_path, "root") == 1
+
+
+@posix
+@BOTH
+def test_a_copy_into_a_folder_with_a_dot_in_its_name_is_not_started(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _kept(tmp_path)
+    (tmp_path / "x" / "app.v2").mkdir(parents=True)
+    write = ToolCall(
+        id="w", name="Write", arguments={"file_path": "x/app.v2/run.py", "content": "X = 1\n"}
+    )
+    change = _bash("cd x && sed -i 's/$/ /' app.v2/run.py && cp ../kept/run.py app.v2 && cd ..")
+    _turn(tmp_path, streaming, write, change)
+    assert _marks(tmp_path, "kept") == 0
