@@ -32,8 +32,8 @@ A LAP. The product learns which skill the loop IS when a turn-end hook refuses a
 it: the harness then delivers that skill itself and keeps its name as the session's loop skill
 (ADR-0187). A lap boundary here is that skill delivered again: by the harness at a refused stop,
 or as the BODY answering the model's own Skill call for it (a pointer is not a delivery). Until
-the first refused stop no skill is known to be the loop, and nothing is a boundary -- which is
-also all a rule in the product could know.
+the first refused stop no skill is known to be the loop, and nothing is a boundary. The product
+counts a skill asked for again as one there since ADR-0503; this replay does not.
 
 THE CONTROL. A replay is believed only if it reproduces what the product itself noted. (1) Each
 `stuck` note on the run's decision trace names its signals, tool and repeat count (ADR-0038
