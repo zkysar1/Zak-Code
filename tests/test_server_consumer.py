@@ -42,7 +42,11 @@ from zakcode.agent.loop import TurnResult
 from zakcode.config import Settings
 from zakcode.events import AgentDone, AgentEvent, AgentTextDelta
 from zakcode.messages import Message
-from zakcode.server.app import IDLE_NUDGE_LINE, NUDGE_FRAME, create_app
+from zakcode.server.app import IDLE_NUDGE_LINE, NUDGE_FRAME, OBSERVATION_FRAME, create_app
+from zakcode.session.observation_inbox import (
+    stage_urgent,
+    urgent_path,
+)
 from zakcode.session.say_inbox import (
     interrupt_path,
     nudge_path,
@@ -1577,3 +1581,134 @@ def test_the_loop_sentinel_without_a_known_loop_skill_fires_as_its_line(tmp_path
     assert asyncio.run(app.state.consume_one_say()) is True
 
     assert _current(store, tmp_path).messages[2].text == fired_line(LOOP_SENTINEL)
+
+
+# ── the urgent queue at the door: the fourth trigger ─────────────────────────────────
+
+
+def _urgent_event(
+    seq: int = 1, kind: str = "spoken-to", log_id: str = "log-a", **extra: object
+) -> dict[str, Any]:
+    """One urgent event, shaped as ``POST /observe``'s route queues it."""
+    event: dict[str, Any] = {
+        "urgentKind": kind,
+        "logId": log_id,
+        "seq": seq,
+        "entry": {"seq": seq, "t": "2026-11-15T10:00:00Z", "kind": "heard", "text": f"hello {seq}"},
+    }
+    event.update(extra)
+    return event
+
+
+def test_an_urgent_event_starts_a_turn_on_an_idle_inbox(tmp_path: Path) -> None:
+    """The urgent queue is the fourth trigger: an event nobody waits on no longer waits out
+    a whole sleep.
+
+    The beat read the say slot, the nudge, a finished background command and the wake-up —
+    never the urgent queue, which the intake route (``POST /observe``, kind ``urgent``)
+    fills. A Mind whose turn had just given up — no say pending, no wake-up held — was
+    deaf to every urgent event until its alarm fired. The event now opens a turn here, and
+    the queue is consumed exactly once.
+    """
+    app, store = _build(tmp_path)
+    assert write_say(say_path(tmp_path), "hello")
+    assert asyncio.run(app.state.consume_one_say()) is True  # boot the chat
+    stage_urgent(
+        urgent_path(tmp_path),
+        OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z"),
+        _urgent_event(),
+        100_000,
+    )
+
+    assert asyncio.run(app.state.consume_one_say()) is True  # no say, no nudge, no wake-up
+    assert not urgent_path(tmp_path).exists()  # consumed exactly once
+
+    session = _current(store, tmp_path)
+    assert [m.role for m in session.messages] == ["user", "assistant", "user", "assistant"]
+    delivered = session.messages[2].blocks[0].text
+    assert OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z") in delivered
+    assert "hello 1" in delivered  # the event's own text survived into the perception
+
+
+def test_an_urgent_event_delivered_after_a_gave_up_turn_hears_the_event(tmp_path: Path) -> None:
+    """The measured shape: a turn that ended gave-up hears the event queued while it slept.
+
+    A give-up (``gave_up``) leaves nothing in flight and, on a served session, nothing
+    else to trigger a beat — so pre-fix the urgent event sat in the queue until the next
+    wake-up fired. Now the beat itself opens the turn that reads it.
+    """
+    app, store = _build(tmp_path)
+    assert write_say(say_path(tmp_path), "hello")
+    assert asyncio.run(app.state.consume_one_say()) is True
+    session = _current(store, tmp_path)
+    session.keep_turn_end("gave_up", degraded=True)
+    store.save(session)
+
+    stage_urgent(
+        urgent_path(tmp_path),
+        OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z"),
+        _urgent_event(seq=2, log_id="log-b"),
+        100_000,
+    )
+
+    assert asyncio.run(app.state.consume_one_say()) is True
+    assert not urgent_path(tmp_path).exists()  # consumed exactly once
+    # The give-up left no user turn after the first; the perception is the next user turn.
+    delivered = _current(store, tmp_path).messages[2].blocks[0].text
+    assert "hello 2" in delivered
+
+
+def test_an_urgent_event_turn_carries_the_queue_as_one_perception(tmp_path: Path) -> None:
+    """The queue drains WHOLE into ONE framed perception — an event is not a reading, so
+    nothing a later event did makes an earlier one stale."""
+    app, store = _build(tmp_path)
+    assert write_say(say_path(tmp_path), "hello")
+    assert asyncio.run(app.state.consume_one_say()) is True
+    frame = OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z")
+    stage_urgent(urgent_path(tmp_path), frame, _urgent_event(seq=1, log_id="log-a"), 100_000)
+    stage_urgent(urgent_path(tmp_path), frame, _urgent_event(seq=2, log_id="log-b"), 100_000)
+
+    assert asyncio.run(app.state.consume_one_say()) is True
+
+    delivered = _current(store, tmp_path).messages[2].blocks[0].text
+    assert "hello 1" in delivered and "hello 2" in delivered
+    assert delivered.count(frame) == 1  # ONE frame for the whole queue
+
+
+def test_an_urgent_queue_drains_once_then_the_beat_is_idle_again(tmp_path: Path) -> None:
+    """Read-then-delete is inherited from ``read_observation``: one queue, one turn, no
+    phantom turns afterwards."""
+    app, store = _build(tmp_path)
+    assert write_say(say_path(tmp_path), "hello")
+    assert asyncio.run(app.state.consume_one_say()) is True
+    stage_urgent(
+        urgent_path(tmp_path),
+        OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z"),
+        _urgent_event(),
+        100_000,
+    )
+
+    assert asyncio.run(app.state.consume_one_say()) is True
+    assert asyncio.run(app.state.consume_one_say()) is False  # slot empty, back to idle
+    assert not urgent_path(tmp_path).exists()
+
+
+def test_a_pending_say_wins_over_the_urgent_queue(tmp_path: Path) -> None:
+    """A person's message is the next turn's MESSAGE; the urgent queue is the perception
+    folded in front of it. The say is read first, so the event cannot displace it."""
+    app, store = _build(tmp_path)
+    assert write_say(say_path(tmp_path), "hello")
+    assert asyncio.run(app.state.consume_one_say()) is True
+    stage_urgent(
+        urgent_path(tmp_path),
+        OBSERVATION_FRAME.format(observed_at="2026-11-15T10:00:00Z"),
+        _urgent_event(),
+        100_000,
+    )
+    assert write_say(say_path(tmp_path), "a person spoke")
+
+    assert asyncio.run(app.state.consume_one_say()) is True
+
+    delivered = _current(store, tmp_path).messages[2].blocks[0].text
+    assert delivered.endswith("a person spoke")  # the say IS the body
+    assert "hello 1" in delivered  # and the urgent event rode the perception in front of it

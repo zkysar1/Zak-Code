@@ -155,10 +155,14 @@ from zakcode.session.observation_inbox import (
     carry_unread,
     envelope_id,
     log_names,
+    observation_pending,
     parse_urgent_event,
     peek_observation,
+    read_observation,
+    render_observation,
     stage_urgent,
     staged_kind,
+    urgent_event_ids,
     urgent_path,
 )
 from zakcode.session.say_inbox import (
@@ -3292,6 +3296,7 @@ def create_app(
         wakeup: bool = False,
         verbatim: bool = False,
         harness_line: bool = False,
+        perception: bool = False,
         session: Session | None = None,
     ) -> None:
         nonlocal restart_carry, say_turn
@@ -3330,6 +3335,12 @@ def create_app(
                 # A harness notification (ADR-0191): delivered as it is — never a slash
                 # line, and no nudge folded in front of it.
                 message = text
+            elif perception:
+                # The urgent perception is the turn's message — the only channel this door
+                # has for it — but it is never a slash line, and no nudge is folded in
+                # front of it: the perception already frames the world as DATA (P1), and a
+                # queued suggestion would compete with the event it must answer.
+                message = text
             else:
                 slash = await dispatch_slash(agent, text)
                 if slash.refusal:
@@ -3355,11 +3366,13 @@ def create_app(
                 from zakcode.events import AgentDone as _AgentDone
 
                 assert agent is not None
-                # A wake-up, a task notification, a line set aside for a restart and the idle
-                # nudge's line are the harness's own turns, not something said (ADR-0432); only
-                # they say so.
+                # A wake-up, a task notification, a line set aside for a restart, the idle
+                # nudge's line and an urgent perception are turns the harness composed, not
+                # something said (ADR-0432); only they say so.
                 turn_kw: dict[str, Any] = (
-                    {"written_by": "harness"} if wakeup or verbatim or harness_line else {}
+                    {"written_by": "harness"}
+                    if wakeup or verbatim or harness_line or perception
+                    else {}
                 )
                 async for event in agent.astream_turn(message, **turn_kw):
                     with contextlib.suppress(Exception):
@@ -3521,6 +3534,43 @@ def create_app(
 
         return BackgroundTasks(session, on_change=_persist).take_notifications()
 
+    def _take_urgent_perception(session: Session) -> str | None:
+        """The urgent events queued for the workspace, drained WHOLE into ONE framed
+        perception — the harness's own line — else ``None``.
+
+        The fourth trigger at this door (the third being the wake-up, ADR-0189). The
+        intake route (``POST /observe``, kind ``urgent``) queues events the vessel wants
+        ANSWERED; the queue is shaped like a staged frame, so the same reader consumes
+        it exactly once (read then delete) and the same renderer frames it as untrusted
+        DATA (P1). A served session has no iteration boundary of its own to fold it in
+        at, so a Mind whose last turn gave up — nothing in flight, no say pending, no
+        wake-up held — was deaf to every urgent event until its alarm fired; this beat
+        opens the turn that reads it. The queue drains WHOLE because an event is not a
+        reading: nothing a later event did makes an earlier one stale. The delivered
+        line is the perception itself, framed; ``perception=True`` marks the turn's
+        ``user_message`` as written by the vessel rather than by a person.
+        """
+        path = urgent_path(resolved_settings.workspace_root)
+        if not observation_pending(path):
+            return None
+        # read_observation takes OBSERVATION_STAGE_LOCK itself (it is not reentrant); do
+        # NOT wrap it here — that deadlocked the beat. The exactly-once read-then-delete
+        # is inherited from that reader, not re-implemented.
+        envelope = read_observation(path)
+        rendered = render_observation(envelope)
+        if envelope is None or rendered is None:
+            return None
+        eid = envelope_id(envelope)
+        session.last_envelope = eid or ""
+        resolved_store.save(session)
+        logger.info(
+            "say consumer: delivering urgent perception %s (%d chars) events=%s",
+            eid or "-",
+            len(rendered),
+            urgent_event_ids(envelope),
+        )
+        return rendered
+
     async def _wakeup_turn_text(agent: AgentLike, session: Session, prompt: str) -> str:
         """The turn a fired wake-up runs, composed as the REPL door composes it (ADR-0187):
         the loop sentinel resolves to the skill the session's last hook-named re-entry ran,
@@ -3584,6 +3634,17 @@ def create_app(
             return True
         text = read_say(inbox)
         harness_line = False
+        if text is not None:
+            # The urgent queue rides as a PREAMBLE in front of a person's say, exactly
+            # as a nudge does: the say stays the turn's message, the perception frames it.
+            # Read-then-delete lives in ``_take_urgent_perception``; a lost read is a
+            # benign no-op, never a blocked turn.
+            if session is None:
+                session = _load_current_session()
+            if session is not None:
+                perception = _take_urgent_perception(session)
+                if perception is not None:
+                    text = perception + text
         if text is None:
             if _nudge_pending():
                 text = IDLE_NUDGE_LINE
@@ -3605,7 +3666,17 @@ def create_app(
                 # starts the turn that reads it.
                 fired = _take_due_wakeup(session)
                 if fired is None:
-                    return False
+                    # The fourth trigger: an urgent event the vessel queued
+                    # (``POST /observe``, kind ``urgent``) opens the turn that reads
+                    # it. A served session has no iteration boundary of its own to
+                    # fold it in at, so a Mind whose last turn gave up — nothing in
+                    # flight, no say pending, no wake-up held — was deaf to every
+                    # urgent event until its alarm fired.
+                    fired = _take_urgent_perception(session)
+                    if fired is None:
+                        return False
+                    await _run_turn_for_say(fired, perception=True, session=session)
+                    return True
                 await _run_turn_for_say(fired, wakeup=True, session=session)
                 return True
         await _run_turn_for_say(text, harness_line=harness_line, session=session)
