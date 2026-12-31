@@ -8526,6 +8526,7 @@ class AgentLoop:
         call = self._harness_shell_call(command, f"recipe_run_{cursor.harness_runs}")
         if call is None:
             return None  # would prompt / no shell available -> fall back to the nudge
+        cursor.before(call)
         block = await self._execute_tool_call(call, ctx)
         cursor.harness_runs += 1
         cursor.observe([call], [block])
@@ -8925,6 +8926,7 @@ class AgentLoop:
         else:
             blocks = []
             for call in calls:
+                cursor.before(call)
                 blocks.append(await self._execute_tool_call(call, ctx, restrict_to=restrict_to))
                 self._hold_result(blocks[-1])
                 cursor.observe([call], [blocks[-1]])
@@ -14572,6 +14574,7 @@ class AgentLoop:
                 refusals = self._refuse_plan_only(tool_calls, stuck) if plan_only_refused else []
                 for index, call in enumerate(tool_calls):
                     yield AgentToolCall(id=call.id, name=call.name, arguments=call.arguments)
+                    cursor.before(call)
                     if plan_only_refused:
                         block = refusals[index]
                     elif call.name in _DELEGATION_TOOLS:

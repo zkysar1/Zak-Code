@@ -31942,3 +31942,39 @@ length is lost again.
 
 The proof. `tests/test_price_step.py`. One case holds litellm's own figure without the step, so that it turns red when
 litellm reads it. 17 faults were planted one at a time, and each turned a test red.
+
+## ADR-0498: a script that a program writes is seen
+
+2026-12-31. Status: accepted. Amends ADR-0470 (a file that a program writes).
+
+Context. The finish gate reads what a shell command writes where the shell shows it: a redirect, `tee`, `cp`, `mv`,
+`sed -i`, a here-document. It did not see a write by code (`open("a.py", "w")` in a Python here-document,
+`writeFileSync`), by `dd of=`, by `install` from standard input, by `wget -O` or `curl -o`, or by `git apply` of a
+patch that the command does not spell out. Such a script was neither run nor asked about, and a turn could end with it
+untried. Where such a command changed a script of the turn, the script still counted as the turn's own, and the harness
+ran whatever was there by then, also a patch that the same command had downloaded. A command that ended with an error
+hid what it had written.
+
+Decision. Before a shell command runs, the gate reads the scripts that the command may write without saying so. After
+it, a script whose text is new is taken for written, and nobody can tell its text to be the turn's own: the harness runs
+none of those (ADR-0470), and the model is asked about them.
+
+A command may write so when code in it writes a file or downloads one, when it applies a patch or changes a file in
+place (`perl -pi`, `sed -i`), and when it is `dd`, `wget` or a `curl` that saves. The gate then reads what the command
+names, what a patch that it names writes, the folders it goes into, and every script of the turn. Where a command runs a
+script of the turn, the gate also reads what that script names, from the command's folders and from the script's own.
+What `install`, `cp` or `mv` take from `/dev/stdin` is in doubt.
+
+A command that ends with an error is judged the same way. A script of the turn that holds another text then needs
+another run, and it counts as the turn's own only where the command gives that text itself.
+
+The texts decide, not the list. Comparing before and after says whether a script was written, whatever wrote it. The
+list only says where to look, so that a formatter or a `git checkout`, which change files for a living, do not put a
+script back into doubt.
+
+Not seen, as before: a program that is not on the list and writes a file by itself (a code generator that came with
+the project), a name that code puts together from parts, a write that a command in the background makes after the call
+has answered, and a patch that reaches `git apply` through a pipe.
+
+The proof. `tests/test_what_a_command_runs.py`, both turn loops: 34 of the new cases fail on the code before this
+change and pass with it. 8 faults were planted in the change one at a time, and each turned a test red.
