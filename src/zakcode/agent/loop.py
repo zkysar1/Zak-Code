@@ -165,7 +165,12 @@ from zakcode.agent.degeneration import (
     self_repetition,
 )
 from zakcode.agent.grounding import build_write_grounding
-from zakcode.agent.open_lines import MIN_ANSWER_CHARS, OpenLines, spoken_by_command
+from zakcode.agent.open_lines import (
+    MIN_ANSWER_CHARS,
+    OpenLines,
+    spoken_by_command,
+    words_in,
+)
 from zakcode.agent.pinned_inputs import change_notice
 from zakcode.agent.prompt import SystemPromptBuilder
 from zakcode.agent.recipe import (
@@ -3500,6 +3505,8 @@ class AgentLoop:
         self._say_held_since = 0.0
         # The lines people sent into a running turn that nobody has answered yet (ADR-0497).
         self._open_lines = OpenLines()
+        # What the model last wrote into short files: a command may say it from there.
+        self._short_files: dict[str, str] = {}
         # Completion-review gate (bounded): when a code-changing turn tries to finish, an
         # INDEPENDENT fresh-context critic (_completion_critic) judges whether the claimed result
         # covers the whole request; only a flagged gap sends the agent back, at most this many
@@ -5393,11 +5400,26 @@ class AgentLoop:
         outcome = {block.tool_use_id: block for block in blocks}
         for call in calls:
             block = outcome.get(call.id)
-            command = call.arguments.get("command")
-            if call.name not in _SHELL_TOOLS or block is None or block.is_error:
+            if block is None or block.is_error:
                 continue
-            if isinstance(command, str) and spoken_by_command(command, block.output):
-                self._open_lines.answered(command)
+            if call.name in _WRITE_TOOLS or call.name in _EDIT_TOOLS:
+                path = str(call.arguments.get("path") or "").removeprefix("./")
+                self._short_files.pop(path, None)
+                content = call.arguments.get("content")
+                if call.name in _WRITE_TOOLS and isinstance(content, str) and len(content) <= 4000:
+                    self._short_files[path] = content
+                    if len(self._short_files) > 8:
+                        del self._short_files[next(iter(self._short_files))]
+                continue
+            command = call.arguments.get("command")
+            if call.name not in _SHELL_TOOLS or not isinstance(command, str):
+                continue
+            if spoken_by_command(command, block.output):
+                words = words_in(command, self._short_files)
+                if words is None:
+                    self._open_lines.answered_unseen()
+                else:
+                    self._open_lines.answered(words)
 
     def _plan_mark(self) -> int:
         """The plan log's last event number. A finished plan keeps it, and the plan going on (a
