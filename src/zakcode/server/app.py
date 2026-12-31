@@ -927,6 +927,7 @@ def create_app(
     on_new_build: Callable[[NewBuild], Awaitable[None]] | None = None,
     resume_turn: str | None = None,
     served_url: str | None = None,
+    exiting: Callable[[], bool] | None = None,
 ) -> FastAPI:
     """Construct the Zak Code HTTP app.
 
@@ -959,6 +960,10 @@ def create_app(
     ``served_url`` is where a process on this machine reaches this server. It goes into the
     workspace's served marker, so a cockpit pane on the workspace can show the chat the server
     has open (ADR-0352). Omitted, the marker names no address and a pane keeps to its own chat.
+
+    ``exiting`` says whether the process was told to exit. The lifespan shutdown comes only once the
+    open connections have closed, and no model call may start in between (ADR-0499). Omitted, the
+    app learns of a stop from the shutdown alone.
     """
     resolved_settings = settings or load_settings()
     resolved_store = store or SessionStore.for_workspace(resolved_settings.workspace_root)
@@ -1685,6 +1690,9 @@ def create_app(
         hold_world_input = getattr(loop, "hold_world_input_while", None)
         if hold_world_input is not None:
             hold_world_input(_run_is_ending)
+        start_no_call = getattr(loop, "start_no_call_once", None)
+        if start_no_call is not None:
+            start_no_call(_calls_over_for(turn_stops.get(session.id)))
         return agent
 
     async def _release_turn_agent(agent: AgentLike | None, session_id: str) -> None:
@@ -3641,6 +3649,11 @@ def create_app(
     effective_reserve = 0.0
     run_stopping = asyncio.Event()
     run_ended = asyncio.Event()
+    # Whether a stop of the process with no ending window open has reached the run's turns. It stays
+    # true once a turn has asked, also if the cap or the idle bound still opens a window before the
+    # shutdown begins: no turn takes the ending line then. It is retracted as the window closes, or
+    # dropped at the next start.
+    hard_stopped = False
     # Whether the run's loop has left and ``on_run_end`` ends the process behind the digest.
     run_exits = False
     # ── the ending (run_stop_message) ───────────────────────────────────────────
@@ -3925,6 +3938,42 @@ def create_app(
             and _ending_grace() > 0
             and time.monotonic() >= run_ending_until
         )
+
+    def _is_hard_stopped() -> bool:
+        """True once the process is being stopped with no ending window open (ADR-0499).
+
+        Not ``run_stopping``: ``/run/stop`` and the spend gate set that too, and theirs is an ending
+        in which the turn in flight still works, with a window or, when none is configured, without.
+        """
+        if hard_stopped:
+            return True
+        told = exiting is not None and exiting()
+        return told and not run_ended.is_set() and not _ending_window_open()
+
+    def _calls_over_for(stop: asyncio.Event | None) -> Callable[[], bool]:
+        """Whether a turn that begins now, with ``stop`` as its Stop, may start no more model calls.
+
+        So it is once its Stop is set, the run is hard-stopped, or the ending's window has closed.
+        The answer then sets the Stop, so the turn ends as any stopped turn does and not later. A
+        turn that begins after the run's end, the digest, is held to its own Stop alone.
+        """
+        after_the_run = run_ended.is_set()
+
+        def calls_over() -> bool:
+            nonlocal hard_stopped
+            if stop is not None and stop.is_set():
+                return True
+            if after_the_run:
+                return False
+            if _is_hard_stopped():
+                hard_stopped = True  # the shutdown to come finds the turn cut already
+            elif not _ending_window_closed():
+                return False
+            if stop is not None:
+                stop.set()
+            return True
+
+        return calls_over
 
     def _begin_run_ending() -> None:
         """Queue the configured line through the say inbox and open the ending window.
@@ -4325,7 +4374,8 @@ def create_app(
                     if not _ending_window_open() or not _keep_beating():
                         break
                 try:
-                    ran = await _consume_one_say()
+                    # Told to exit, the process starts no turn: what waits is the next one's.
+                    ran = not _is_hard_stopped() and await _consume_one_say()
                 except asyncio.CancelledError:
                     raise
                 except Exception:  # noqa: BLE001 — a bad beat must not kill the runner
@@ -4524,9 +4574,13 @@ def create_app(
         say turn. The wait is then capped at
         `_HARD_STOP_WAIT_SECONDS` so the process leaves before SIGKILL. A window already
         open, a run already ended and a server with no ending configured (budget 0, which
-        cancels at once) are left exactly as they were.
+        cancels at once) are left exactly as they were. Whatever the budget, no turn of the run
+        starts another model call after a stop with no window open (ADR-0499).
         """
+        nonlocal hard_stopped
         run_stopping.set()
+        cut_already = hard_stopped  # by its own next call, while the connections closed
+        hard_stopped = cut_already or not (run_ended.is_set() or _ending_window_open())
         budget = _graceful_stop_budget()
         if budget > 0 and inflight and not run_ended.is_set() and not _ending_window_open():
             logger.warning(
@@ -4537,6 +4591,8 @@ def create_app(
             # Fail-open: shutdown must reach the cancel below even if the file cannot be written.
             with contextlib.suppress(OSError):
                 request_interrupt(interrupt_path(resolved_settings.workspace_root))
+            budget = min(budget, _HARD_STOP_WAIT_SECONDS)
+        elif cut_already:
             budget = min(budget, _HARD_STOP_WAIT_SECONDS)
         for task in consumer_tasks:
             if budget > 0 and not task.done():
