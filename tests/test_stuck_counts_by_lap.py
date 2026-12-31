@@ -406,8 +406,13 @@ class _Resolver:
     ``first_is_a_load`` from its second call on, as the real loader does)."""
 
     def __init__(
-        self, pointers: frozenset[str] = frozenset(), *, first_is_a_load: bool = False
+        self,
+        pointers: frozenset[str] = frozenset(),
+        *,
+        first_is_a_load: bool = False,
+        reentry_pointers: frozenset[str] = frozenset(),
     ) -> None:
+        self._reentry_pointers = reentry_pointers
         self._pointers = pointers
         self._to_load = {"cycle", "report"} if first_is_a_load else set()
 
@@ -421,6 +426,9 @@ class _Resolver:
         if name in self._pointers:
             text = f"[already loaded] the instructions for skill {name!r} are in your context."
             return SkillLoad(found=True, name=name, body=text, pointer=True)
+        if name in self._reentry_pointers:
+            text = f"[already loaded] go round with skill {name!r} again."
+            return SkillLoad(found=True, name=name, body=text, pointer=True, reentry=True)
         again = name not in self._to_load
         self._to_load.discard(name)
         return SkillLoad(found=True, name=name, body=self.body(name), reentry=again)
@@ -438,6 +446,7 @@ def _served(
     pointers: frozenset[str] = frozenset(),
     outside: Tool | None = None,
     first_is_a_load: bool = False,
+    reentry_pointers: frozenset[str] = frozenset(),
 ) -> AgentLoop:
     """The ADR-0205 tests' loop (a vetoable turn, an in-process hook, a fake composer) with the
     two tools of a lap and the real Skill tool in front of a scripted resolver. With ``outside``
@@ -457,7 +466,9 @@ def _served(
         max_iterations=60,
         turn_end_vetoable=True,
         compose_skill=_compose,
-        skill_resolver=_Resolver(pointers, first_is_a_load=first_is_a_load),
+        skill_resolver=_Resolver(
+            pointers, first_is_a_load=first_is_a_load, reentry_pointers=reentry_pointers
+        ),
         permission_policy=PermissionPolicy(PermissionMode.ALLOW),
         consume_say_inbox=outside is not None,
         consume_observation_inbox=outside is not None,
@@ -582,6 +593,62 @@ async def test_a_model_that_repeats_a_skill_and_shows_nothing_new_is_still_caugh
     loop = _served(_Scripted(lap * 12), tmp_path, _Hook([]), first_is_a_load=True)
     assert (await loop.arun_turn("run the loop")).stop_reason == "stuck"
     assert [n for tool, n in _stuck_notes(loop) if tool == "probe"] == [3, 4, 5, 6]
+
+
+def _endless(shape: str, rounds: int = 200) -> list[LLMResult]:
+    """Rounds of a model that asks for a skill again, looks at the same thing and always finds
+    something new beside it."""
+    script: list[LLMResult] = []
+    for n in range(rounds):
+        skill = "report" if shape == "two skills" and n % 2 else "cycle"
+        steps = [_call("Skill", n, skill=skill), _call("probe", n), _call("work", n)]
+        if shape == "one call":
+            calls = [c for step in steps for c in step.tool_calls]
+            steps = [LLMResult(text="", tool_calls=calls, usage=Usage(total_tokens=1))]
+        script += steps
+    return script
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize("shape", ["one skill", "two skills", "one call"])
+async def test_rounds_the_model_begins_itself_end_within_sixty_calls(
+    tmp_path: Path, shape: str, streamed: bool
+) -> None:
+    """ADR-0503's bound: each round shows something new, so the bound of ADR-0209 never bites."""
+    provider = _Scripted(_endless(shape))
+    loop = _served(provider, tmp_path, _Hook([]), first_is_a_load=True)
+    loop.max_iterations = 600
+    assert await _run(loop, "run the loop", streamed=streamed) == "stuck"
+    assert provider.calls <= 60
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+async def test_a_healthy_loop_of_twelve_rounds_finishes_and_a_new_turn_has_its_own(
+    tmp_path: Path, streamed: bool
+) -> None:
+    script = _own_loads("cycle", 12)
+    provider = _Scripted(script + script)
+    loop = _served(provider, tmp_path, _Hook([]), first_is_a_load=True)
+    for turn in (1, 2):
+        assert await _run(loop, "run the loop", streamed=streamed) == "completed"
+        assert provider.calls == turn * 37
+    assert _stuck_notes(loop) == []
+
+
+@pytest.mark.asyncio
+async def test_a_re_entry_answered_by_the_pointer_is_a_lap_too(tmp_path: Path) -> None:
+    """ADR-0430's opt-in answer, before a hook has named the loop."""
+    loop = _served(
+        _Scripted(_own_loads("cycle", 5)),
+        tmp_path,
+        _Hook([]),
+        reentry_pointers=frozenset({"cycle"}),
+    )
+    assert (await loop.arun_turn("run the loop")).stop_reason == "completed"
+    assert loop._loop_laps == 5
+    assert _stuck_notes(loop) == []
 
 
 @pytest.mark.asyncio

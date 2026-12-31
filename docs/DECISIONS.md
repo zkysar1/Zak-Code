@@ -32096,7 +32096,13 @@ pointer of ADR-0430. Once a hook has named a skill, only that one counts, as bef
 What still catches a model that circles. The bound of ADR-0209 stays: a round that showed nothing new to the turn does
 not start the counts over. A second call for a skill with nothing run in between is no re-entry, and a first call is none.
 
-Left open. A model that calls one skill again and again and sees something new each time is not caught by these counts.
-ADR-0209 has the same limit for a named loop.
+The bound of its own. Here the model sets the pace of the rounds, and one new result in each was enough to go on: a
+scripted model that asked for its skill, looked at the same thing and read another file was not stopped in 1,000 calls,
+where 17 had ended it before. So a turn counts at most 13 such rounds. After them the counts run on, and that model is
+stopped within 60 calls. A healthy loop of twelve rounds still finishes, in 37. The count belongs to the turn. Once a hook
+has refused the stop and named the skill, the rule for a named loop holds.
+
+Left open. A loop that a hook has named and that shows something new each round is not caught by these counts, as since
+ADR-0209. A healthy loop of more than about 14 rounds in one turn, with no hook to refuse its stop, is still ended.
 
 The proof. `tests/test_stuck_counts_by_lap.py`.
