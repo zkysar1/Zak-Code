@@ -1674,10 +1674,10 @@ def _rewrites(command: str, base: str) -> bool:
     return False
 
 
-def _starts_for(command: str, path: str) -> str | None:
+def _starts_for(command: str, path: str, *, quoted: bool = True) -> str | None:
     """:func:`_starts_in` for one file that a command writes: what it writes before its first
     ``cd`` starts where the command does."""
-    start = _starts_in(command)
+    start = _starts_in(command, quoted=quoted)
     if start is not None:
         return start
     return None if path in _named_behind_a_move(command) else ""
@@ -1820,10 +1820,11 @@ def _origins(
     texts = _HANDS_ON_TEXT | _CHANGES_TEXT
 
     def adds(path: str) -> bool:  # an append to this file, not to any file of the line
-        at = rf"(?:>>|\btee\b[^|;&\n]* -a)[^|;&\n]*{re.escape(path)}"
+        # ``tee`` takes its option before or behind the file.
+        at = rf"(?:>>|\btee\b(?=[^|;&\n]*\s(?:-\w*a|--a)))[^|;&\n]*{re.escape(path)}"
         return bool(re.search(at, command))
 
-    any_append = re.search(r">>|\btee\b[^|;&]* -a", command)
+    any_append = re.search(r">>|\btee\b[^|;&]*\s(?:-\w*a|--a)", command)
 
     def changes(words: list[str]) -> bool:
         return _program(words[0]) in _CHANGES_TEXT and not _only_prints(words)
@@ -1967,9 +1968,11 @@ _GIVES_ONE_TEXT = re.compile(
 
 
 @lru_cache(maxsize=16)
-def _starts_in(command: str) -> str | None:
+def _starts_in(command: str, *, quoted: bool = True) -> str | None:
     """The folder that the relative paths of a command start in, from the one that every command
-    starts in: ``src`` for ``cd src && cp a.py b.py``. None where that is not plain to see."""
+    starts in: ``src`` for ``cd src && cp a.py b.py``. None where that is not plain to see.
+    Without ``quoted`` a parenthesis in quotes hides it as a subshell does
+    (:data:`_GIVES_ONE_TEXT`)."""
     found = steps(command)
     moves = [step for step in found if _program(step.words[0]) in ("cd", "popd", "pushd")]
     if not moves:
@@ -1978,7 +1981,8 @@ def _starts_in(command: str) -> str | None:
     plain = (
         moves == found[:1] and first.proven and not first.into and _program(first.words[0]) == "cd"
     )
-    subshell = "(" in without_texts(command) and not _GIVES_ONE_TEXT.fullmatch(command)
+    subshell = "(" in without_texts(command)
+    subshell = subshell and not (quoted and _GIVES_ONE_TEXT.fullmatch(command))
     if not plain or len(given) != 1 or given[0].startswith("-") or subshell:
         return None
     return given[0] if set("$`~").isdisjoint(given[0]) else None
@@ -2621,7 +2625,12 @@ class RecipeCursor:
                     fetched = self._texts.get(place, True) is False
                     self._texts[self._place(anything)] = True
                     whole = call.name in ("Write", "write_file")
-                    if whole or (not fetched and self._held.get(place) in self._own):
+                    # Beside a script of the same name, an edit of a file that the gate has never
+                    # held does not make its text the turn's: a program may have put it there.
+                    base = _basename_any(place)
+                    namesake = any(p != place and _basename_any(p) == base for p in self._places)
+                    before = self._held.get(place, "" if namesake else None)
+                    if whole or (not fetched and before in self._own):
                         self._own.add(_digest(place))
                 path = _runnable_path(call, result)
                 if path is not None:
@@ -2666,7 +2675,7 @@ class RecipeCursor:
                     there = _starts_for(judged, written)
                     at = None if there is None else self._at(there, written)
                     if turns is not True and at is not None and self._texts.get(at, True) is True:
-                        self._texts[at] = turns
+                        self._texts[at] = None
                 for written, turns in origins.items():
                     if not _is_runnable_target(written):
                         continue
@@ -2861,8 +2870,8 @@ class RecipeCursor:
         """Note whose text a command left in each file that it wrote (:func:`_origins`), and in a
         fetched one that it changed. A name that only the model's shell can tell is left out. What
         the files told (``doubts``, :meth:`_doubt_unseen`) stands. A command that ``failed`` may not
-        have written: its words can only take from what is known, and of a script that holds what
-        it held they say nothing.
+        have written: what its words say is not known, and of a script that holds what it held they
+        say nothing. A parenthesis in quotes hides the folder here (:func:`_starts_in`).
         """
         changed = [
             place.removeprefix("?/")
@@ -2870,7 +2879,7 @@ class RecipeCursor:
             if turns is False and _rewrites(command, _basename_any(place))
         ]
         named = [path for path in written if set("$`").isdisjoint(path)]
-        start = _starts_in(command)
+        start = _starts_in(command, quoted=False)
         edited = self._note_parts(command, start)
         # What a ``w`` of ``sed`` wrote holds a text that nobody can tell.
         targets = {self._at(start, path) for path in _sed_w_targets(command)}
@@ -2893,13 +2902,14 @@ class RecipeCursor:
                 found[path] = None
         found |= dict.fromkeys(changed, None)
         for path, turns in found.items():
-            at = self._at(_starts_for(command, path), path)
+            folder = _starts_for(command, path, quoted=False)
+            at = self._at(folder, path)
             if at in doubts or at in marked or at in targets or _basename_any(path) in anywhere:
                 turns = found[path] = None
             if (
                 turns is True
                 # Also the "?/" entry, which :func:`_origins` was asked about with ``start``.
-                and (self._foreign(_starts_for(command, path), path) or self._foreign(start, path))
+                and (self._foreign(folder, path) or self._foreign(start, path))
                 # Where another text may stand, the words of a command do not make a file the
                 # turn's: the shell may not have made the write that they name. What it holds does.
                 and not (
@@ -2908,10 +2918,9 @@ class RecipeCursor:
                 )
             ):
                 turns = found[path] = None
-            lifts = turns is False and self._whose(_starts_for(command, path), path) is None
-            if failed and (turns is True or lifts or self._is_unchanged(at)):
+            if failed and (turns is True or self._is_unchanged(at)):
                 continue
-            self._texts[at] = turns
+            self._texts[at] = None if failed else turns
             if turns is not True and at.startswith("?/"):  # it may be any file of that name
                 same = [p for p in self._texts if _basename_any(p) == _basename_any(path)]
                 self._texts |= {p: None for p in same if not (failed and self._is_unchanged(p))}
@@ -2946,7 +2955,7 @@ class RecipeCursor:
             if seen and first not in made:
                 continue
             edits = _changes_first(command, path)
-            edits = edits or bool(re.search(r">>|\btee\s+-|\btouch\b", command))
+            edits = edits or bool(re.search(r">>|\btee\b[^|;&\n]*\s-|\btouch\b", command))
             added = first not in made or edits
             # What is appended to, edited or touched held a text of the turn before. A file that the
             # gate has never held may hold any (``""``), and one that was not there held none.

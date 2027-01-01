@@ -30640,8 +30640,10 @@ of a command from its words, so a text that came in by a way it did not read pas
   such a line, every script of a name that the line writes in a folder that cannot be told, or that a
   substitution of it writes, copies or edits, is in doubt (`_WRITES_LATER`).
 - A command that failed may not have written. Its words only take from what is known of a text.
-- What is appended to, edited or touched has to have held a text of the turn before for the result to be kept
-  as one: a file that the gate has never held may hold any.
+- What a command appends to, edits or touches has to have held a text of the turn before for the result to be
+  kept as one: a file that the gate has never held may hold any. A file tool's edit of such a file still makes
+  it the turn's, as an edit of a script of the project has to, save beside a script of the turn with the same
+  name, where a program may have put the file there.
 - What `cp`, `mv` or `install` put into a folder is no write that can be read, and a change in place there is
   one of a file from somewhere else, in a later command too where the folder can be told and the copy is
   followed (`_filled_by`, `_lands`).
@@ -30654,18 +30656,22 @@ of a command from its words, so a text that came in by a way it did not read pas
   path means from the workspace holds a text that the command gives, written in this turn. The model's word
   does not settle it. Which folder a line's paths start in is told as before, so a parenthesis outside a
   here-document hides it, save where all that the line does is to change into a folder and give one file a text
-  in quotes (`_GIVES_ONE_TEXT`). A first `cd` into the folder that every command starts in moves nothing. What
-  that shows only takes trust from the turn, or tells where a script is run from: it hides no folder from what
-  the files tell or from a command that failed, and where the words do not make a file the turn's, that is
-  noted at the place it shows as well. Whose text the words give a file is read by the folder that the whole
-  line tells (`_judged`). Where a substitution copies, it may do so from another folder, so a script that
-  then holds a text nobody gave is in doubt.
+  in quotes (`_GIVES_ONE_TEXT`). That exception does not hold for the record of whose text the words give a
+  file: there such a line is one whose folder cannot be told, so it lends no trust to a file of another folder,
+  and a filter's copy of a script that only such a line wrote is asked about. A first `cd` into the folder that
+  every command starts in moves nothing. What the line shows without it (`_judged`) only takes trust from the
+  turn, or tells where a script is run from: it hides no folder from what the files tell or from a command that
+  failed, and where the words do not make a file the turn's, that is noted, as in doubt, at the place it shows
+  as well. Whose text the words of a command that ran give a file is read by the folder that the whole line
+  tells. Where a substitution copies, it may do so from another folder, so a script that then holds a text
+  nobody gave is in doubt.
 - An empty word names no file.
 
 What it costs. A script that a formatter, a generator, a loop or another program of the turn rewrote may be
 asked about and not run, as may one that `sed -i` changes by a name that the shell fills in, as a glob, a
 substitution or a variable does. So may one that a copy of files or of a folder reaches, until a command gives
-its whole text again or a file tool writes it; one that another text stood in and that is written and changed
+its whole text again or a file tool writes it whole; one that a file tool edits beside a script of the turn with
+the same name and that the gate has never held; one that another text stood in and that is written and changed
 in one line; and one written only in a folder that cannot be told, which after a `cd` into another folder also
 means a `cd` that `&&` does not follow, a second `cd`, or a parenthesis outside a here-document. A script
 that a file tool wrote is still run after such a line where the line gives its whole text, or where `sed` edits

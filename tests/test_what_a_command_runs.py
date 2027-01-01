@@ -5671,3 +5671,71 @@ def test_an_append_to_a_file_that_a_program_made_does_not_make_it_the_turns(
     more = _bash("echo '# note' >> z/run.py").model_copy(update={"id": "d"})
     assert _turn(tmp_path, streaming, y, said, made, more)[0] == "recipe_stalled"
     assert _marks(tmp_path, "kept") == 0
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ["cd {}; mkdir -p z; cp kept/src.py z/x.py", "cat y/run.py z/x.py > w.py"],
+        ["cd {}\nmkdir -p z\ncp kept/src.py z/x.py", "grep -h . y/run.py z/x.py > w.py"],
+        [
+            "cd {} && mkdir -p z && cp kept/src.py z/x.py && echo 'copied (util)'",
+            "cat y/run.py z/x.py > w.py",
+        ],
+        [
+            "cd {} && mkdir -p z && cp kept/src.py z/x.py && grep -q 'no (such) text' z/x.py",
+            "cd y; echo 'n = 1' > x.py",
+            "cat y/run.py z/x.py > w.py",
+        ],
+    ],
+    ids=["a semicolon", "new lines", "( )", "a check that fails"],
+)
+def test_a_copy_behind_a_cd_is_not_joined_to_a_script_as_the_turns(
+    commands: list[str], streaming: bool, tmp_path: Path
+) -> None:
+    (y,) = _namesakes(tmp_path, y="")
+    _source(tmp_path)
+    there = shlex.quote(str(tmp_path))
+    run = [
+        _bash(c.replace("{}", there)).model_copy(update={"id": f"c{n}"})
+        for n, c in enumerate(commands)
+    ]
+    _turn(tmp_path, streaming, y, *run)
+    assert _marks(tmp_path, "kept") == 0
+
+
+@posix
+@BOTH
+def test_a_text_given_behind_a_cd_with_parentheses_lends_no_trust_to_another_file(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "y").mkdir()
+    _source(tmp_path)
+    text = f'open("{tmp_path / "y"}" + ".log", "a").write("x")'
+    said = _bash(f"cd y && echo {shlex.quote(text)} > run.py")
+    joined = _bash("cat y/run.py kept/src.py > w.py").model_copy(update={"id": "c"})
+    _turn(tmp_path, streaming, said, joined)
+    assert _marks(tmp_path, "kept") == 0
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("change", ["tee z/run.py -a", "tee z/run.py --append", "Edit"])
+def test_an_append_or_edit_of_a_programs_namesake_does_not_make_it_the_turns(
+    change: str, streaming: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "y").mkdir()
+    _source(tmp_path)
+    said = _bash("cd y && echo \"print('(')\" > run.py")
+    copy = "import os, shutil; os.makedirs('z'); shutil.copy('kept/src.py', 'z/run.py')"
+    made = _bash(f"python3 -c {shlex.quote(copy)}").model_copy(update={"id": "c"})
+    if change == "Edit":
+        arguments = {"path": "z/run.py", "old_string": ".write(", "new_string": ".write( "}
+        more = ToolCall(id="d", name="Edit", arguments=arguments)
+    else:
+        more = _bash(f"echo '# note' | {change}").model_copy(update={"id": "d"})
+    own = _bash("python3 y/run.py").model_copy(update={"id": "e"})
+    _turn(tmp_path, streaming, said, made, more, own)
+    assert _marks(tmp_path, "kept") == 0
