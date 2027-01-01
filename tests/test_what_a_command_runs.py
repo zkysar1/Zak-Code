@@ -7271,6 +7271,63 @@ def test_a_failed_command_that_adds_to_an_older_script_gets_no_run(
     assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
 
 
+#: A script that puts the text of one file into another.
+_PUTS = "import shutil\nshutil.copy({!r}, {!r})\n"
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command, wrote, other, text",
+    [
+        (
+            "printf 'print(0)\\n' > lib/got.py && \"{python}\" got.py; false",
+            "lib/got.py",
+            "got.py",
+            _PUTS.format("src.txt", "lib/got.py"),
+        ),
+        (
+            "printf 'print(0)\\n' > got.py && cd lib && \"{python}\" ./got.py; false",
+            "got.py",
+            "lib/got.py",
+            _PUTS.format("../src.txt", "../got.py"),
+        ),
+        (
+            "printf 'print(0)\\n' > got.py && bin/fmt got.py; false",
+            "got.py",
+            "bin/fmt",
+            '#!/bin/sh\ncp src.txt "$1"\n',
+        ),
+    ],
+    ids=["in-another-folder", "after-a-change-of-folder", "by-a-program-given-the-file"],
+)
+def test_a_run_of_something_else_gives_a_failed_command_no_run(
+    command: str, wrote: str, other: str, text: str, streaming: bool, tmp_path: Path
+) -> None:
+    # What the line runs is another script, which puts a text that the turn never showed into the
+    # one that the line wrote. The line fails after it, and the turn then edits that one.
+    _files(tmp_path)
+    (tmp_path / "lib").mkdir()
+    (tmp_path / other).write_text(text, encoding="utf-8", newline="\n")
+    (tmp_path / other).chmod(0o755)
+    os.utime(tmp_path / other, (1_600_000_000, 1_600_000_000))
+    ended = _turn(tmp_path, streaming, _shell(tmp_path, command), _edit(wrote))[0]
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+@posix
+@BOTH
+def test_code_that_imports_a_script_gives_a_failed_command_no_run(
+    streaming: bool, tmp_path: Path
+) -> None:
+    # The code of the line runs the script that the line wrote and then puts another text into it.
+    _files(tmp_path)
+    code = "import got; open('got.py', 'w').write(open('src.txt').read())"
+    command = 'printf \'print(0)\\n\' > got.py && "{python}" -c "' + code + '"; false'
+    ended = _turn(tmp_path, streaming, _shell(tmp_path, command), _edit("got.py"))[0]
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
 @posix
 @BOTH
 def test_a_script_of_the_turn_that_failed_is_not_run_again_unasked(

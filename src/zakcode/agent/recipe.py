@@ -2857,17 +2857,25 @@ def _changes_first(command: str, path: str) -> bool:
 _HIDDEN_WRITE = re.compile(r"<>|>&(?![ \t]*(?:\d+-?|-)(?![^\s;&|<>()]))")
 
 
+def _runs_itself(words: list[str], own: str) -> bool:
+    """Whether one command runs the file ``own`` as the script, and no code of its own:
+    ``python a.py -v``, ``bash a.sh``, ``./a.sh``."""
+    script = words[:2] if _program(words[0]) in _INTERPRETERS | SHELLS else words[:1]
+    return own in map(posixpath.normpath, script)
+
+
 def _writes_nothing_else(command: str, path: str, *, runs_it: bool = False) -> bool:
     """Whether no part of a command that writes ``path`` can have put another text there: a program
     that writes what it likes, ``sh put.sh``, or a name that only the shell can tell. With
-    ``runs_it``, a step that only runs the file itself counts for none."""
-    base = _basename_any(path)
+    ``runs_it``, a step that only runs the file itself counts for none (:func:`_runs_itself`),
+    where the line changes the folder at most once, first."""
+    base, own = _basename_any(path), posixpath.normpath(path)
+    runs_it = runs_it and _starts_in(command) is not None  # a ``cd`` may change the folder
     for step in steps(command):
         others = {word for word in [*step.writes, *_tees(step.words)] if word != path}
         if any("$" in word or "`" in word or _basename_any(word) == base for word in others):
             return False
-        run = [*map(_basename_any, _run_files(step.words))]
-        if runs_it and run == [base] and not (step.writes or step.into):
+        if runs_it and not (step.writes or step.into) and _runs_itself(step.words, own):
             continue
         stages = [step.words, *map(list, step.into)]
         if not all(_program(stage[0]) in _LEAVES_FILES for stage in stages):

@@ -32445,10 +32445,10 @@ endings make none), is taken for written by the turn (`_arm_unshown`):
 - A command that failed may have written before it failed: each script that holds a new text after it is taken for
   written, whether the words of the command name that write or not, and asked about. One whose text the command gives
   is the turn's all the same, and the harness may run it: a here-document that gives the whole file, or words that give
-  it where nothing but a run of the script itself can have written beside them (`printf … > a.py && python a.py`), so
-  that write, run, fail and mend ends in a run as before. One left running (`&`, a substitution of a process, the
-  background flag) may write after the files are read: what it may write is not run unless the turn gives it whole, and
-  of what is not there yet nobody is asked.
+  it where nothing but a run of that very file, as the script that an interpreter or a shell is given, can have written
+  beside them (`printf … > a.py && python a.py`), so that write, run, fail and mend ends in a run as before.
+  One left running (`&`, a substitution of a process, the background flag) may write after the files are read: what it
+  may write is not run unless the turn gives it whole, and of what is not there yet nobody is asked.
 - A script that a command writes unseen after a green test run, new or not, leaves the other scripts that the tests
   covered to the model: the harness repeats no run for them.
 
@@ -32468,10 +32468,11 @@ since the line may have written it (`sed -i … app.py && python -c "open('v.txt
 that a program writes on purpose is asked about and not run: the model runs it or says in a sentence that it needs no
 run. So is one that a command names while something else changes it, one that a command edits while it runs a script
 that names it and writes files (a test that starts it, say), and one of the project that a command left running names.
-A command that may write unseen reads, before it runs, each script that it runs (up to 200,000 bytes) and a hash of
-each file that it may write. On ordinary commands that takes no time to speak of; a shell script of 190 KB takes over 2
-s each time it runs, a line of 30 `cd` with 2,000 file names takes 6 s, and a here-document that writes 3,000 scripts
-takes 12 s.
+And so is one that words wrote on a line that then fails, where the line runs it after an option or through another
+program (`python -u a.py`, `timeout 5 python a.py`). A command that may write unseen reads, before it runs, each script
+that it runs (up to 200,000 bytes) and a hash of each file that it may write. On ordinary commands that takes no time
+to speak of; a shell script of 190 KB takes over 2 s each time it runs, a line of 30 `cd` with 2,000 file names takes
+5 s, and a here-document that writes 3,000 scripts takes 11 s.
 
 The proof. The section "the files that a program writes" of `tests/test_what_a_command_runs.py`.
 
