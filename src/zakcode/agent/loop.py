@@ -166,6 +166,12 @@ from zakcode.agent.degeneration import (
 )
 from zakcode.agent.grounding import build_write_grounding
 from zakcode.agent.held_prefix import HeldPrefix, SentCall, held_prefix
+from zakcode.agent.open_lines import (
+    MIN_ANSWER_CHARS,
+    OpenLines,
+    spoken_by_command,
+    words_in,
+)
 from zakcode.agent.pinned_inputs import change_notice
 from zakcode.agent.prompt import SystemPromptBuilder
 from zakcode.agent.recipe import (
@@ -3309,6 +3315,17 @@ def _critic_nudge(issues: str) -> str:
     )
 
 
+#: How many rounds a model can begin in one turn by asking for a skill again, before a hook has
+#: named the loop's skill (ADR-0503). The model sets the pace of these itself, and one new result a
+#: round is enough to start the stuck counts over, so without a bound such a turn never ended. With
+#: it, a round of three calls is stopped within 60, and a healthy loop of twelve rounds still
+#: finishes.
+_UNNAMED_LAPS_PER_TURN = 13
+
+#: The same bound for long rounds: a round begun more than this many model calls after the first
+#: such round of the turn is not counted either. The twelve healthy rounds take 30.
+_UNNAMED_LAPS_CALLS = 40
+
 #: Fresh-eyes plan review (ADR-0117): once per turn, when the plan the model authored has
 #: completed, the same independent critic reads the request against the answer AND the plan
 #: record (steps with their outcomes). A flagged gap is not only nudged — it is SEEDED as a
@@ -3588,6 +3605,9 @@ class AgentLoop:
         #: Told each line that this loop takes from that inbox in the middle of a turn. A server
         #: learns from it which chat's turn has the line that ends its run (ADR-0457).
         self.on_say_taken: Callable[[str], None] | None = None
+        #: Asked about each such line: did a program write it, so that nobody waits for an answer
+        #: (ADR-0497)? With nobody to ask, a person said it.
+        self.program_wrote: Callable[[str], bool] | None = None
         # Perception delivery (Portability P4): when True — the MAIN loop only — every
         # iteration boundary consumes whatever the vessel last staged at
         # <workspace>/.observation and folds it in as framed, untrusted DATA. Separate from
@@ -3638,6 +3658,10 @@ class AgentLoop:
         self._say_waited = 0
         self._say_prev_finished = 0
         self._say_held_since = 0.0
+        # The lines people sent into a running turn that nobody has answered yet (ADR-0497).
+        self._open_lines = OpenLines()
+        # What the model last wrote into short files: a command may say it from there.
+        self._short_files: dict[str, str] = {}
         # Completion-review gate (bounded): when a code-changing turn tries to finish, an
         # INDEPENDENT fresh-context critic (_completion_critic) judges whether the claimed result
         # covers the whole request; only a flagged gap sends the agent back, at most this many
@@ -3862,11 +3886,18 @@ class AgentLoop:
         # tracker keys identical tool outputs on it, so edit → test → edit → test never reads
         # as re-measuring while probe → probe → probe with nothing changed does. Per-turn.
         self._turn_edit_calls = 0
+        # Rounds of this turn begun by a skill asked for again, before a hook named the loop
+        # (ADR-0503).
+        self._unnamed_laps = 0
+        self._unnamed_laps_from = 0  # the model call the first of them began at
+        self._turn_iterations = 0  # the turn's model calls so far
         # Repeated-outcome LAP (ADR-0209): how many times so far the session's loop skill
         # has been delivered AGAIN, by either door: the harness at a refused stop
         # (:meth:`_deliver_veto_skill`), or the BODY answering the model's own Skill call for
         # it (:meth:`_seed_loaded_skill_skeletons`; a pointer is no delivery, another skill's
-        # body is no lap). Or something from outside that wants an answer reached the turn
+        # body is no lap). Before a hook has named one, any skill the model asks for again after
+        # work, up to a bound (ADR-0503). Or something from outside that wants an answer reached
+        # the turn
         # (ADR-0484): a person's message, a viewer's suggestion, an urgent event. A reading of
         # the world is none: readings come by the clock, whatever the model does.
         # A served perpetual loop is ONE turn for the whole run, and the
@@ -4983,6 +5014,7 @@ class AgentLoop:
         if summary is not None:
             # ADR-0488: a picture waits because the last one is in view. A summary takes that one.
             self._heartbeat_delivered_at = None
+            self._open_lines.summarized()  # ADR-0497
         forget = getattr(self._skill_resolver, "forget_loads", None)
         if callable(forget):
             forget()
@@ -5612,6 +5644,11 @@ class AgentLoop:
         if self._answer_already_given:
             tail.append(Message.user(_control_rail(_ALREADY_ANSWERED)))
             self._call_rails.append("already_answered")
+        # ADR-0497: who still waits for an answer, on this call and not kept.
+        open_lines = self._open_lines.take_naming(time.monotonic())
+        if open_lines is not None:
+            tail.append(Message.user(open_lines))
+            self._call_rails.append("open_lines")
         plan_msg = self._plan_reminder()
         if plan_msg is not None:
             tail.append(plan_msg)
@@ -5628,6 +5665,40 @@ class AgentLoop:
             return history
         self._call_has_tail = True
         return [*history, *tail]
+
+    def _hear_reply(self, text: str, has_calls: bool) -> None:
+        """Let a kept completion's words answer the open lines (ADR-0497). A few words beside a
+        tool call are no answer; whatever ends the turn is one."""
+        self._open_lines.call_made()
+        words = text.strip()
+        if words and (not has_calls or len(words) >= MIN_ANSWER_CHARS):
+            self._open_lines.answered(words)
+
+    def _hear_commands(self, calls: list[ToolCall], blocks: list[ToolResultBlock]) -> None:
+        """Let what a shell command said to somebody answer the open lines too (ADR-0497)."""
+        outcome = {block.tool_use_id: block for block in blocks}
+        for call in calls:
+            block = outcome.get(call.id)
+            if block is None or block.is_error:
+                continue
+            if call.name in _WRITE_TOOLS or call.name in _EDIT_TOOLS:
+                path = str(call.arguments.get("path") or "").removeprefix("./")
+                self._short_files.pop(path, None)
+                content = call.arguments.get("content")
+                if call.name in _WRITE_TOOLS and isinstance(content, str) and len(content) <= 4000:
+                    self._short_files[path] = content
+                    if len(self._short_files) > 8:
+                        del self._short_files[next(iter(self._short_files))]
+                continue
+            command = call.arguments.get("command")
+            if call.name not in _SHELL_TOOLS or not isinstance(command, str):
+                continue
+            if spoken_by_command(command, block.output):
+                words = words_in(command, self._short_files)
+                if words is None:
+                    self._open_lines.answered_unseen()
+                else:
+                    self._open_lines.answered(words)
 
     def _plan_mark(self) -> int:
         """The plan log's last event number. A finished plan keeps it, and the plan going on (a
@@ -6424,7 +6495,7 @@ class AgentLoop:
                         kind="skill_reentry_pointer",
                         skill=name,
                     )
-                    self._skill_went_round(name)
+                    self._skill_went_round(name, again=True)
                 else:
                     self._note(
                         "intervention",
@@ -6443,23 +6514,32 @@ class AgentLoop:
                     skill=name,
                 )
             self._register_skill_load(name)  # a paged skill starts over at page 1 (ADR-0067)
-            self._skill_went_round(name)
+            self._skill_went_round(name, again=bool(data.get("reentry")))
             steps = self._seed_skill_skeleton(name, block.output, seeded)
             if steps:
                 out.append((name, steps))
         return out
 
-    def _skill_went_round(self, name: str) -> None:
+    def _skill_went_round(self, name: str, *, again: bool) -> None:
         """The model's own call for a skill ran: the ADR-0187 fence starts over, and a call for
         the skill a hook named as this session's loop is a lap — whether it was answered by the
-        body or, at a re-entry, by the pointer (ADR-0430)."""
+        body or, at a re-entry, by the pointer (ADR-0430). Until a hook has named one, a skill
+        asked for ``again`` in this turn after work is a lap too, a bounded number of times
+        (ADR-0503)."""
         self._vetoes_without_skill = 0  # a skill ran: the ADR-0187 fence starts over
         loop_skill = str(self.session.loop_skill or "").split()
-        if loop_skill and loop_skill[0].lower() == name.lower():
+        if loop_skill:
             # ADR-0209: the skill a hook named as this session's loop, called by the model
-            # itself: the loop went round. Until a hook has named one, no skill is known to be
-            # the loop and nothing is a lap.
-            self._loop_laps += 1
+            # itself: the loop went round.
+            self._loop_laps += loop_skill[0].lower() == name.lower()
+        elif again and self._unnamed_laps < _UNNAMED_LAPS_PER_TURN:
+            # A loop that never stops is never refused, so no hook names its skill: there the
+            # second call for one, with work in between, says that it went round.
+            if not self._unnamed_laps:
+                self._unnamed_laps_from = self._turn_iterations
+            if self._turn_iterations - self._unnamed_laps_from <= _UNNAMED_LAPS_CALLS:
+                self._unnamed_laps += 1
+                self._loop_laps += 1
 
     # ── skill paging: one section at a time, turned by the plan (ADR-0067) ─────────────
 
@@ -10283,6 +10363,8 @@ class AgentLoop:
         finished, _total = network.progress()
         step_seam = finished > self._say_prev_finished
         self._say_prev_finished = finished  # every boundary, so the delta is boundary-local
+        if step_seam:
+            self._open_lines.step_closed()  # ADR-0497
         path = say_path(self.workspace_root)
         # ADR-0320: while another process serves the workspace, a say in the slot was written
         # for the chat that server has open, so a turn here leaves it there.
@@ -10338,6 +10420,7 @@ class AgentLoop:
             return None
         if not typed and self.on_say_taken is not None:
             self.on_say_taken(text)
+        from_program = not typed and self.program_wrote is not None and self.program_wrote(text)
         self._turn_checks.note_message_taken()
         self._loop_floor = False  # a person has spoken (ADR-0421)
         self._turn_stood_down = False  # and is owed an answer (ADR-0464)
@@ -10347,6 +10430,7 @@ class AgentLoop:
         self.session.add_message(
             Message.user(_MIDTURN_SAY_FRAME.format(text=text), written_by="said")
         )
+        self._open_lines.arrived(text, time.monotonic(), from_program=from_program)
         self._persist()
         self._note("intervention", f"user message delivered mid-turn from {source}", kind="say")
         logger.info("%s: delivered a user message mid-turn (%d chars)", source, len(text))
@@ -10825,6 +10909,7 @@ class AgentLoop:
         self._turn_paging = {}  # skill pages delivered this turn (ADR-0067): per-turn
         self._turn_section_restores = {}  # dropped-section restores (ADR-0075): per-turn
         self._turn_edit_calls = 0  # repeated-outcome epoch (ADR-0038): per-turn
+        self._unnamed_laps = 0  # rounds begun by a skill asked for again (ADR-0503): per-turn
         self._turn_search_calls = 0  # missing-conclusion gate (ADR-0040): per-turn
         self._turn_silenced_cmd = None  # silenced-evidence gate (ADR-0144): per-turn
         self._turn_scripts_run = set()
@@ -10876,6 +10961,7 @@ class AgentLoop:
                 stop_reason = "max_iterations"
                 break
             iterations += 1
+            self._turn_iterations = iterations
             # Before every model call, not only at the turn's start (ADR-0079): a hook written
             # to the settings files while the previous batch ran gates this call's tools. No
             # hook is running at this boundary, so replacing the list cannot race a dispatch.
@@ -11239,6 +11325,7 @@ class AgentLoop:
             turn_assistant.append(assistant_msg)
             self._answer_already_given = _answered_then_called_a_tool(assistant_msg)  # ADR-0217
             self._mark_closing_line(bool(result.text or result.has_tool_calls))  # ADR-0193
+            self._hear_reply(result.text, result.has_tool_calls)
             turn_saw_text = turn_saw_text or bool(result.text or _notes(result.thinking_blocks))
             if result.text or result.has_tool_calls:
                 empty_retries = 0  # visible output: the silence, if any, is over
@@ -12291,6 +12378,7 @@ class AgentLoop:
             # reads as a wait on that wake-up at the plan gate.
             last_armed = self._batch_armed_wakeup(result.tool_calls, result_blocks)
             self._note_stood_down(result.tool_calls, result_blocks)
+            self._hear_commands(result.tool_calls, result_blocks)
             self._harvest_skill_invocations(result.tool_calls, result_blocks, skills_invoked)
             # If the whole batch was denied/vetoed, no work happened — refund the unit.
             if self._batch_did_no_work(result_blocks):
@@ -12704,6 +12792,7 @@ class AgentLoop:
             self._turn_paging = {}  # skill pages delivered this turn (ADR-0067): per-turn
             self._turn_section_restores = {}  # dropped-section restores (ADR-0075): per-turn
             self._turn_edit_calls = 0  # repeated-outcome epoch (ADR-0038): per-turn
+            self._unnamed_laps = 0  # rounds begun by a skill asked for again (ADR-0503): per-turn
             self._turn_search_calls = 0  # missing-conclusion gate (ADR-0040): per-turn
             self._turn_silenced_cmd = None  # silenced-evidence gate (ADR-0144): per-turn
             self._turn_scripts_run = set()
@@ -12756,6 +12845,7 @@ class AgentLoop:
                     stop_reason = "max_iterations"
                     break
                 iterations += 1
+                self._turn_iterations = iterations
                 # Settings hooks re-read before every model call (ADR-0079, see _run_turn).
                 if self._refresh_hooks is not None:
                     self._refresh_hooks()
@@ -13529,6 +13619,7 @@ class AgentLoop:
                 turn_assistant.append(assistant_msg)
                 self._answer_already_given = _answered_then_called_a_tool(assistant_msg)  # ADR-0217
                 self._mark_closing_line(bool(assistant_text or tool_calls))  # ADR-0193
+                self._hear_reply(assistant_text, bool(tool_calls))
                 self._persist()
 
                 # Cost/token budget stop (parity #4), streaming twin. Usage was folded into
@@ -14667,6 +14758,7 @@ class AgentLoop:
                 # ADR-0452: a batch that left a wake-up armed, for the finish after it.
                 last_armed = self._batch_armed_wakeup(tool_calls, result_blocks)
                 self._note_stood_down(tool_calls, result_blocks)
+                self._hear_commands(tool_calls, result_blocks)
 
                 self.session.add_message(Message.tool_results(result_blocks))
                 self._persist()

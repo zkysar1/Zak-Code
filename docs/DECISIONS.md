@@ -32035,6 +32035,53 @@ length is lost again.
 The proof. `tests/test_price_step.py`. One case holds litellm's own figure without the step, so that it turns red when
 litellm reads it. 17 faults were planted one at a time, and each turned a test red.
 
+## ADR-0497: a line that nobody has answered is named again on one call
+
+2026-12-30. Status: accepted. Builds on ADR-0051 (a message reaches a running turn) and ADR-0193 (the tail).
+
+Context. Messages reach a running turn one at a time, each as a message of its own. When a second one comes before the
+first was answered, the reply is usually about the second, and nothing says that the first is still open. Measured on
+13 test sessions with `gpt-6-luna`, 14 lines of a visitor in most of them, 174 in all: 37 were never answered, as
+read without knowing which program ran. A first count had found 24, 22 of them overtaken by a newer line. Some had an answer in a note the model wrote for itself, which nobody saw.
+
+Decision. The loop keeps each line that reached a running turn, word for word, until something is said that answers it
+(`agent/open_lines.py`). No model is asked.
+
+- What was said closes the newest line. It closes an older one only when it holds two of that line's own words and at
+  least half of them. When it is about an older line and not the newest, or speaks to another person than the one the
+  newest line names, the newest stays open.
+- Said means the text of a reply (20 characters or more beside a tool call), or a script told to `say`, `whisper` or
+  `shout` in a shell command that did so. A note, a plan or a thought says nothing to anybody.
+- A command that says the words of a file (`say "$(cat draft.txt)"`) is read with the words the model wrote into that
+  file. What stands in front of `say` or `--say`, such as a goal, is said to nobody. When nobody here has seen the
+  words, only the lines just named are taken for answered, and no other line closes.
+- Open lines are named when a newer one arrives, when a step of the plan closes, and after a summary: the newest three,
+  160 characters each, in quotes. Each is named twice at most, summaries not counted, and not later than five minutes
+  after it came. A bare "ok", "nice" or "good night, I'm off" is never named.
+- The naming rides on one call, in the tail, and is not kept. On a call that rests its tail it waits for the next.
+- The naming says where an answer is read: in the plain text of the reply. Its first form said "If you did answer, go
+  on". Tried in two test sessions it was not enough: 4 of 28 lines stayed without an answer. The model had often written
+  one where nobody reads it, in a command that was refused or printed in its own shell, and then took it for given.
+
+When in doubt a line stays open: named once too often it costs a few tokens, closed too early it is a person who gets no
+answer.
+
+What it costs. The same sessions replayed through this code: 151 namings for 174 lines, 62 tokens a line. Kept in the
+conversation they would be read again on every later call, about twenty times that.
+
+- A line that came with `from_program` on `POST /say` was written by a program and nobody waits on it: it is delivered
+  like any other and never named. Without the field a person said it. The mark is kept beside the queued line, not in it,
+  so a person who quotes such a line is still named.
+
+Not done. The message that opens a turn is not tracked, because the turn's end answers it. Lines that arrive inside a
+picture of the world are not either: they belong to whoever sent the picture. The open lines are not stored, so a
+restart forgets them. Languages written without spaces share no words with an answer, so there an older line stays open
+until it has been named twice. Which words want no answer is a short list, English for the most part. A line said to
+somebody else by name ("nice, Tom") is not told from one that wants an answer, so it can be named.
+
+The proof. `tests/test_open_lines.py`. In the replay each of the 24 lines was named before it was closed. A replay
+shows when a line is named, not what a model does with it.
+
 ## ADR-0499: no model call starts after a hard stop
 
 2026-12-31. Status: accepted. Goes on from ADR-0322 (a stop of the process interrupts the turn in flight) and stays
@@ -32171,3 +32218,50 @@ Left open. On the second set 33 of 192 still go on in Chinese. Other models and 
 measured.
 
 The proof. `tests/test_loop_say.py`.
+
+## ADR-0503: a skill asked for again after work is a round, before any hook has named the loop
+
+2026-12-31. Status: accepted. Amends ADR-0209 (the stuck ladder counts per lap of the session's loop).
+
+Context. The ladder starts its counts over when the session's loop goes round, and it knows the loop only by the skill
+a turn-end hook named when it refused a stop. A loop that works well never stops: it closes each round by calling its own
+skill again, no hook refuses anything, and no skill is ever named. All its rounds then count as one, so the same state
+probe once a round climbs the ladder, up to a stop, in a turn where nothing is wrong.
+
+Decision. Until a hook has named the loop's skill, a call for a skill that already ran in this turn, with work done since,
+is a round. The loader says which call that is (its re-entry flag, ADR-0196), and it is answered by the body or by the
+pointer of ADR-0430. Once a hook has named a skill, only that one counts, as before.
+
+What still catches a model that circles. The bound of ADR-0209 stays: a round that showed nothing new to the turn does
+not start the counts over. A second call for a skill with nothing run in between is no re-entry, and a first call is none.
+
+The bound of its own. Here the model sets the pace of the rounds, and one new result in each was enough to go on: a
+scripted model that asked for its skill, looked at the same thing and read another file was not stopped in 1,000 calls,
+where 17 had ended it before. So a turn counts at most 13 such rounds, and none that begins more than 40 model calls
+after the first of them. After that the counts run on. A healthy loop of twelve rounds still finishes, in 37 calls. Both
+counts belong to the turn. Once a hook has refused the stop and named the skill, the rule for a named loop holds.
+
+Endless loops of that kind, in model calls until the ladder ended the turn, with a scripted model:
+
+| a round | no such round counted | 13 rounds, 40 calls |
+|---|---|---|
+| 3 calls | 17 | 56 |
+| 9 calls, 4 of them the same look | 12 | 57 |
+| 11 calls | 57 | 101 |
+| 22 calls | 112 | 156 |
+| 40 calls | 202 | 282 |
+| 62 calls, the longest tried | 312 | 374 |
+
+The table is of equal rounds, where the largest growth was 80 calls. Uneven rounds can grow a turn by more. The worst case
+measured grew by 248 calls, from 73 to 321: a first round with four looks at the same thing, then rounds of 62 calls. One
+counted round clears the looks made so far, and the ladder then needs up to six new ones, however long the rounds are by
+then. The 40 are the turn's own model calls, so a delegate's are not among them: with a delegate of 11 calls in each round
+a turn grew from 72 calls to 254, the delegate's counted. The highest total measured is 374. What always holds: no round
+is counted that begins more than 40 of the turn's own calls after the first counted one, and from there the ladder runs
+as in a fresh turn.
+
+Left open. A loop that a hook has named and that shows something new each round is not caught by these counts, as since
+ADR-0209. A healthy loop of more than about 14 rounds in one turn, or of long rounds that go on for much more
+than 40 calls, with no hook to refuse its stop, is still ended.
+
+The proof. `tests/test_stuck_counts_by_lap.py`.
