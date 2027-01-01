@@ -37,7 +37,7 @@ from zakcode.agent.recipe import (
     _suite_run_is_scoped,
     _uncaught,
 )
-from zakcode.agent.shell import steps, without_texts
+from zakcode.agent.shell import in_substitutions, steps, without_texts
 from zakcode.background import output_tail
 from zakcode.config import Settings
 from zakcode.events import AgentDone
@@ -5101,6 +5101,11 @@ def test_what_a_substitution_puts_over_a_script_is_not_started(
         " && cd ..",
         "cd y && cat ../kept/run.py > r\\un.py && sed -i 's/$/ /' run.py && echo '(x)'",
         "cd y && ln -s run.py run.bak && cp ../kept/run.py run.bak && sed -i s/x/y/ run.py;cd ..",
+        "cd y && sed -i 's/$/ /' run.py && echo \"<(echo \" && sed -n 'w run.py' ../kept/run.py"
+        ' && echo ")" && cd ..',
+        "cd y; sed -i 's/$/ /' run.py; test -v 'a[$(cp -r ../kept/. .)]'; cd ..",
+        "cd y && printf '-v' 'a[$(cp -r ../kept/. .)]' 'x' > run.py",
+        "cd y && sed -i 's/$/ /' run.py && echo x #; echo '\npython3 ../put.py\n: ' #'\ncd ..",
     ],
     ids=[
         "a word",
@@ -5121,6 +5126,10 @@ def test_what_a_substitution_puts_over_a_script_is_not_started(
         "behind a misread quote that is closed again",
         "by a name with a backslash",
         "through a backup that is a link",
+        "behind a quoted process substitution",
+        "by what test runs",
+        "by what printf runs",
+        "behind a quote in a comment",
     ],
 )
 def test_a_folder_that_cannot_be_told_keeps_what_was_put_there(
@@ -5388,3 +5397,25 @@ def test_a_copy_into_a_folder_that_is_named_like_a_file_is_not_started(
     write = ToolCall(id="w", name="Write", arguments={"file_path": script, "content": "X = 1\n"})
     _turn(tmp_path, streaming, write, _bash(command))
     assert _marks(tmp_path, "kept") == 0
+
+
+@posix
+@BOTH
+def test_a_quoted_process_substitution_hides_no_command_behind_a_here_document(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (y,) = _namesakes(tmp_path, y="")
+    _kept(tmp_path)
+    copy = _bash("cp kept/run.py y/run.py").model_copy(update={"id": "c0"})
+    hidden = (
+        'sed -i "a# <(echo " y/run.py; sed -i \'1r kept/run.py\' y/run.py; sed -i "s/x)//" y/run.py'
+    )
+    anew = _bash(f"cat > y/run.py <<'E'\n{y.arguments['content']}E\n{hidden}")
+    assert _turn(tmp_path, streaming, y, copy, anew)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "kept") == 0
+
+
+def test_a_process_substitution_in_double_quotes_is_text() -> None:
+    command = 'echo "<(rm a) >(rm b)" && sed -i s/x/y/ run.py && echo ")" "$(echo c)"'
+    assert [step.words[0] for step in steps(command)] == ["echo", "sed", "echo"]
+    assert [step.words[0] for step in in_substitutions(command)] == ["echo"]

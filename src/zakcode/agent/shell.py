@@ -122,8 +122,9 @@ def _past(text: str, at: int) -> int:
     else:
         return at + 1
     while text[at] != closing:
-        # In single quotes nothing has a meaning; in double ones, quotes and parentheses have none.
-        literal = char == "'" or (char == '"' and text[at] in "'(")
+        # In single quotes nothing has a meaning; in double ones, quotes and parentheses have none,
+        # and ``<(`` and ``>(`` are text too.
+        literal = char == "'" or (char == '"' and text[at] in "'(<>")
         at = at + 1 if literal else _past(text, at)
     return at + 1
 
@@ -250,7 +251,7 @@ def in_substitutions(command: str) -> list[Step]:
             at, quoted = 0, False
             while at < len(word):
                 start, opening = at, word[at : at + 2] if word[at] in "$<>" else word[at]
-                if opening in (*_SUBSTITUTIONS, "`"):
+                if opening in (*_SUBSTITUTIONS, "`") and not (quoted and opening in ("<(", ">(")):
                     at = _past(word, at)
                     inner = word[start + len(opening) : at - 1]
                     fills = re.match(r"(\w+)=", word)

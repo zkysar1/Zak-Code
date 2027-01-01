@@ -30658,10 +30658,10 @@ What it costs. A script that a formatter, a generator, a loop or another program
 asked about and not run. So may one that a copy of files or of a folder reaches, until a command gives its
 whole text again or a file tool writes it; one that another text stood in and that is written and changed in
 one line of another shape than the one above; and one written only in a folder that cannot be told, which after
-a `cd` also means a line with a second `cd`, or with a parenthesis outside a here-document. A script that the
-turn had in its folder before such a line is not put in doubt by it where the line gives its whole text, or
-where `sed` edits it in place on a line of that shape. The gate reads commands: what a program does by itself
-it learns from the files alone.
+a `cd` also means a line with a second `cd`, or with a parenthesis outside a here-document. A script that a
+file tool wrote is still run after such a line where the line gives its whole text, or where `sed` edits it in
+place on a line of that shape. The gate reads commands: what a program does by itself it learns from the files
+alone.
 
 ## ADR-0471: the spend gate counts the calls answered before its first push
 

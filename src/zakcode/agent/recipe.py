@@ -1749,11 +1749,12 @@ def _sed_files(words: list[str], plain: re.Pattern[str] = _SED_EDITS) -> list[st
 #: A line that can give no file a text but by ``sed``: no other program of it changes what a file
 #: holds, each word is as the shell takes it (plain, or quoted with nothing to fill in), and no
 #: output goes to a file but ``/dev/null``. So no substitution and no backslash outside quotes.
+#: A comment reaches the end of its line: cut short, what is left of it would be read as words.
 _WORD = r"""(?:[\w./,+-]|'[^']*'|"[^"$`\\]*")+"""
 _SILENCED = r"(?:2>&1|[12]?>[ \t]*/dev/null(?![\w./,+-]))"
 _PRINTER = (
     r"(?::|cat|cd|chmod|cmp|diff|echo|exit|false|grep|head|ls|mkdir|pwd|sed|set|sleep|tail"
-    rf"|test|touch|true|wc)(?:[ \t]+(?:{_WORD}|{_SILENCED}))*(?:[ \t]+#[^\n]*)?"
+    rf"|touch|true|wc)(?:[ \t]+(?:{_WORD}|{_SILENCED}))*(?:[ \t]+#[^\n]*(?![^\n]))?"
 )
 _PRINTS_OR_EDITS = re.compile(
     rf"[ \t\n]*(?:#[^\n]*\n[ \t\n]*)*(?:\([ \t\n]*)?{_PRINTER}"
@@ -1953,7 +1954,8 @@ class _Copy(NamedTuple):
 #: ``cd`` into a folder and give one file a text that is all in quotes: a parenthesis in it is no
 #: subshell, and nothing else of the line writes anything.
 _GIVES_ONE_TEXT = re.compile(
-    r"""[ \t\n]*cd[ \t]+[\w./-]+[ \t]*&&[ \t]*(?:echo|printf)(?:[ \t]+(?:'[^']*'|"[^"$`\\]*"))+"""
+    r"""[ \t\n]*cd[ \t]+[\w./-]+[ \t]*&&[ \t]*(?:echo|printf(?![ \t]+["']-))"""
+    r"""(?:[ \t]+(?:'[^']*'|"[^"$`\\]*"))+"""
     r"""[ \t]*>[ \t]*[\w./-]+[ \t\n]*"""
 )
 
