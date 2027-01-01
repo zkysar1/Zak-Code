@@ -3568,6 +3568,11 @@ def test_the_harness_does_not_run_a_file_in_doubt(
 
 
 @BOTH
+def test_a_script_that_a_command_only_touched_is_not_run(streaming: bool, tmp_path: Path) -> None:
+    assert _looked_at(tmp_path, streaming, "touch old.py") == ("recipe_stalled", 0)
+
+
+@BOTH
 @pytest.mark.parametrize(
     "change",
     [
@@ -6739,6 +6744,7 @@ _BRINGS = {
     "a-sync-from-a-host-by-xargs": "echo . | xargs rsync -a host:/srv/pkg/",
     "a-bucket-synced-by-xargs": "echo . | xargs aws s3 sync s3://bucket/pkg/",
     "uniq-by-xargs": "echo far.txt a.py | xargs uniq",
+    "uniq-of-names-by-xargs": "ls | xargs uniq",
     "tee-by-xargs": "xargs -a names.txt tee < far.txt",
     "a-variable-through-a-pipe": 'echo "$X" | tee a.py',
     "a-file-read-by-tee": "echo x | tee a.py < far.txt",
@@ -7065,6 +7071,7 @@ def test_what_stands_under_a_folder() -> None:
 _VOUCH = {
     "seen-to-change-its-own": ("sed -i 's/1/2/' a.py", {"own": True}, True),
     "written-anew": ("printf 'x = %s\\n' 2 > a.py", {"own": False}, True),
+    "written-anew-by-tee": ("printf 'x = %s\\n' 2 | tee a.py", {"own": False}, True),
     "formatted-its-own": ("ruff format .", {"own": True}, True),
     "given-whole-by-the-command": (
         "cat <<'E' > a.py\nx = 2\nE",

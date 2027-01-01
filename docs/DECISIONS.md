@@ -32172,8 +32172,9 @@ files, as `cat files.txt | xargs sed -i …` or `ls | grep py | xargs …`. Nor 
 no name that it shows, through `xargs` or `find -exec`, or one that a tool changed which is neither the shell nor a
 write tool (an extension's tool, a sub-agent). The model is asked, unless something else has shown that the script
 works, such as a test suite that ran green. So an edit beside a script that fetches is asked about, also where that
-script saves only data (`python fetch_data.py && sed -i … app.py`). A run that is missing costs a question, and a run
-that nobody wanted cannot be taken back (ADR-0470).
+script saves only data (`python fetch_data.py && sed -i … app.py`). A script that a command only touches
+(`touch old.py`) is asked about too: the harness ran it before, though the turn wrote none of its text. A run
+that is missing costs a question, and a run that nobody wanted cannot be taken back (ADR-0470).
 
 Not covered.
 - Only the script that the harness runs is checked, not what it imports or reads.
