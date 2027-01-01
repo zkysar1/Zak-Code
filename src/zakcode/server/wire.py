@@ -137,6 +137,9 @@ class SayRequest(BaseModel):
     #: a page left on another chat never puts its message into this one. Omitted, the say goes
     #: to the current conversation, as before.
     session_id: str | None = None
+    #: A program wrote this line and nobody waits for an answer to it (ADR-0497). It is delivered
+    #: like any other. Omitted, a person said it.
+    from_program: bool = False
 
 
 class ObserveRequest(BaseModel):

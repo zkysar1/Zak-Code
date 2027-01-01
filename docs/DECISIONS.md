@@ -31943,6 +31943,53 @@ length is lost again.
 The proof. `tests/test_price_step.py`. One case holds litellm's own figure without the step, so that it turns red when
 litellm reads it. 17 faults were planted one at a time, and each turned a test red.
 
+## ADR-0497: a line that nobody has answered is named again on one call
+
+2026-12-30. Status: accepted. Builds on ADR-0051 (a message reaches a running turn) and ADR-0193 (the tail).
+
+Context. Messages reach a running turn one at a time, each as a message of its own. When a second one comes before the
+first was answered, the reply is usually about the second, and nothing says that the first is still open. Measured on
+13 test sessions with `gpt-6-luna`, 14 lines of a visitor in most of them, 174 in all: 37 were never answered, as
+read without knowing which program ran. A first count had found 24, 22 of them overtaken by a newer line. Some had an answer in a note the model wrote for itself, which nobody saw.
+
+Decision. The loop keeps each line that reached a running turn, word for word, until something is said that answers it
+(`agent/open_lines.py`). No model is asked.
+
+- What was said closes the newest line. It closes an older one only when it holds two of that line's own words and at
+  least half of them. When it is about an older line and not the newest, or speaks to another person than the one the
+  newest line names, the newest stays open.
+- Said means the text of a reply (20 characters or more beside a tool call), or a script told to `say`, `whisper` or
+  `shout` in a shell command that did so. A note, a plan or a thought says nothing to anybody.
+- A command that says the words of a file (`say "$(cat draft.txt)"`) is read with the words the model wrote into that
+  file. What stands in front of `say` or `--say`, such as a goal, is said to nobody. When nobody here has seen the
+  words, only the lines just named are taken for answered, and no other line closes.
+- Open lines are named when a newer one arrives, when a step of the plan closes, and after a summary: the newest three,
+  160 characters each, in quotes. Each is named twice at most, summaries not counted, and not later than five minutes
+  after it came. A bare "ok", "nice" or "good night, I'm off" is never named.
+- The naming rides on one call, in the tail, and is not kept. On a call that rests its tail it waits for the next.
+- The naming says where an answer is read: in the plain text of the reply. Its first form said "If you did answer, go
+  on". Tried in two test sessions it was not enough: 4 of 28 lines stayed without an answer. The model had often written
+  one where nobody reads it, in a command that was refused or printed in its own shell, and then took it for given.
+
+When in doubt a line stays open: named once too often it costs a few tokens, closed too early it is a person who gets no
+answer.
+
+What it costs. The same sessions replayed through this code: 151 namings for 174 lines, 62 tokens a line. Kept in the
+conversation they would be read again on every later call, about twenty times that.
+
+- A line that came with `from_program` on `POST /say` was written by a program and nobody waits on it: it is delivered
+  like any other and never named. Without the field a person said it. The mark is kept beside the queued line, not in it,
+  so a person who quotes such a line is still named.
+
+Not done. The message that opens a turn is not tracked, because the turn's end answers it. Lines that arrive inside a
+picture of the world are not either: they belong to whoever sent the picture. The open lines are not stored, so a
+restart forgets them. Languages written without spaces share no words with an answer, so there an older line stays open
+until it has been named twice. Which words want no answer is a short list, English for the most part. A line said to
+somebody else by name ("nice, Tom") is not told from one that wants an answer, so it can be named.
+
+The proof. `tests/test_open_lines.py`. In the replay each of the 24 lines was named before it was closed. A replay
+shows when a line is named, not what a model does with it.
+
 ## ADR-0499: no model call starts after a hard stop
 
 2026-12-31. Status: accepted. Goes on from ADR-0322 (a stop of the process interrupts the turn in flight) and stays

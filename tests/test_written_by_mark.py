@@ -871,7 +871,7 @@ def test_the_transcript_returns_each_user_rows_mark(tmp_path: Path) -> None:
 #: to ride a request only and listed; a changed author fails here until the table says why.
 _NEVER_STORED = {
     "_plan_reminder": 2,  # the plan reminder rides the request's tail
-    "_messages_for_call": 3,  # injected context and the answered-already line: the tail too
+    "_messages_for_call": 4,  # injected context and the answered-already line: the tail too
     "_summarize_for_compaction": 1,  # the summarizer's own request
     "_verbatim_overflow": 1,  # a token count
     "_count_text": 1,  # a token count

@@ -1067,6 +1067,16 @@ def create_app(
     # refuses because a message is queued, or after it, and is refused for naming the
     # conversation the change replaced. A lock and not the event loop: `/say` runs on a thread.
     current_lock = threading.Lock()
+    # The queued line, while it is one a program wrote and nobody waits on (ADR-0497). It is told by
+    # its words, so a line that came into the slot another way is a person's. Not stored: after a
+    # restart the line opens a turn, and such a line is not tracked.
+    program_line: str | None = None
+
+    def _program_wrote(line: str) -> bool:
+        """Whether the line just taken from the say inbox came marked as a program's."""
+        nonlocal program_line
+        ours, program_line = program_line, None
+        return ours is not None and ours == line
 
     # Read-only watch fan-out (P0-3). Every turn tees its AgentEvents into the per-session
     # bus; GET /watch tails that bus, projecting each event to a secret-redacted SafeEvent.
@@ -1681,6 +1691,7 @@ def create_app(
         loop = getattr(agent, "loop", None)
         if loop is not None and hasattr(loop, "on_say_taken"):
             loop.on_say_taken = lambda line: _line_goes_to(session.id, line)
+            loop.program_wrote = _program_wrote
         skip = getattr(loop, "skip_session_start", None)
         if skip is not None and session.id in started_chats:
             skip()
@@ -2728,12 +2739,18 @@ def create_app(
         if not text:
             raise HTTPException(status_code=400, detail="text required")
         text = text[:SAY_MAX_CHARS]
+        nonlocal program_line
         with current_lock:
             if request.session_id is not None and request.session_id != _current_session_id():
                 raise HTTPException(
                     status_code=409, detail="that chat is no longer the current one"
                 )
+            before = program_line
+            # As the inbox gives it back. Set first: a turn may take the line at once.
+            stored = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+            program_line = stored if request.from_program else None
             if not write_say(say_path(resolved_settings.workspace_root), text):
+                program_line = before
                 raise HTTPException(status_code=429, detail="a message is already pending")
         return {"queued": True}
 
@@ -3591,6 +3608,8 @@ def create_app(
             await _run_turn_for_say(line, verbatim=True, session=session)
             return True
         text = read_say(inbox)
+        if text is not None:
+            _program_wrote(text)  # it opens a turn, whose end answers it: the mark is done with
         harness_line = False
         if text is None:
             if _nudge_pending():
