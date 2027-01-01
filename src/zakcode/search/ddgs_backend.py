@@ -8,6 +8,7 @@ synchronous, so the blocking call runs in a worker thread. The import is local t
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from zakcode._http import install_now_fix
 from zakcode.search.base import BackendUnavailable, SearchBackend, SearchError, SearchItem
@@ -24,6 +25,30 @@ _INSTALL_FIX = install_now_fix("ddgs", "httpx")
 #: stays a fault, which is the safe direction: an unrecognised message degrades to today's
 #: behaviour rather than swallowing a real failure as an empty result.
 _NO_RESULTS_SENTINEL = "No results found."
+
+
+def _watch_answers(ddgs: object, answered: list[None]) -> bool:
+    """Count the services that hand back a page; ``False`` when the library offers no way to.
+
+    ``ddgs`` drops a service that refuses (any status but 200) without an error, so a search
+    every service refused raises the same "No results found." as one that found nothing. Each
+    engine object is created once per ``DDGS`` instance, so wrapping its ``request`` here is
+    what ``text()`` then calls.
+    """
+    get_engines = getattr(ddgs, "_get_engines", None)
+    if get_engines is None:
+        return False
+
+    for engine in get_engines("text", "auto"):
+
+        def request(*args: object, _send: Any = engine.request, **kwargs: object) -> Any:
+            page = _send(*args, **kwargs)
+            if page:
+                answered.append(None)
+            return page
+
+        engine.request = request
+    return True
 
 
 class DuckDuckGoBackend(SearchBackend):
@@ -45,8 +70,13 @@ class DuckDuckGoBackend(SearchBackend):
 
         n = max(1, min(max_results, self._cap))
 
+        answered: list[None] = []
+        watched = False
+
         def _run() -> list[dict]:
+            nonlocal watched
             with DDGS() as ddgs:
+                watched = _watch_answers(ddgs, answered)
                 return list(ddgs.text(query, max_results=n))
 
         try:
@@ -59,6 +89,12 @@ class DuckDuckGoBackend(SearchBackend):
             # Returning the empty list hands it to web_search's own no-results branch, whose
             # advice is the right advice: try different or broader keywords.
             if type(exc) is DDGSException and str(exc) == _NO_RESULTS_SENTINEL:
+                if watched and not answered:
+                    raise SearchError(
+                        "The search did not work: every search service refused or did not answer. "
+                        "This does not mean there is nothing to find.",
+                        fix="retry later, or set ZAKCODE_SEARCH_BACKEND",
+                    ) from exc
                 return []
             raise SearchError(
                 f"DuckDuckGo search failed: {exc}",
