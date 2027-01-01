@@ -5631,3 +5631,43 @@ def test_the_places_of_a_long_copy_are_told_in_a_moment(tmp_path: Path) -> None:
     started = time.monotonic()
     cursor.observe([call], [ToolResultBlock(tool_use_id="b", output="", data={"exit_code": 0})])
     assert time.monotonic() - started < 5
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "first",
+    [
+        "cd {}; mkdir -p z; cp kept/src.py z/run.py",
+        "cd {}\nmkdir -p z\ncat kept/src.py > z/run.py",
+        "cd {} && mkdir -p z && cp kept/src.py z/run.py && echo 'copied (a template)'",
+    ],
+    ids=["a semicolon", "new lines", "( )"],
+)
+@pytest.mark.parametrize(
+    "later", ["sed -i 's/$/ /' z/run.py", "touch z/run.py", "echo '# note' >> z/run.py"]
+)
+def test_a_later_change_of_a_copy_behind_a_cd_does_not_make_it_the_turns(
+    first: str, later: str, streaming: bool, tmp_path: Path
+) -> None:
+    (y,) = _namesakes(tmp_path, y="")
+    _source(tmp_path)
+    copy = _bash(first.replace("{}", shlex.quote(str(tmp_path))))
+    change = _bash(later).model_copy(update={"id": "c"})
+    assert _turn(tmp_path, streaming, y, copy, change)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "kept") == 0
+
+
+@posix
+@BOTH
+def test_an_append_to_a_file_that_a_program_made_does_not_make_it_the_turns(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (y,) = _namesakes(tmp_path, y="")
+    _source(tmp_path)
+    said = _bash("cd y && echo \"print('(')\" > run.py")
+    copy = "import os, shutil; os.makedirs('z'); shutil.copy('kept/src.py', 'z/run.py')"
+    made = _bash(f"python3 -c {shlex.quote(copy)}").model_copy(update={"id": "c"})
+    more = _bash("echo '# note' >> z/run.py").model_copy(update={"id": "d"})
+    assert _turn(tmp_path, streaming, y, said, made, more)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "kept") == 0

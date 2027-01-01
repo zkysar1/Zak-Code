@@ -2553,7 +2553,8 @@ class RecipeCursor:
     def _judged(self, command: str) -> str:
         """``command`` without a first ``cd`` into the folder that it starts in anyway, which moves
         nothing: a parenthesis behind it, in a commit message say, then hides no folder from what
-        the files tell (:meth:`_doubt_unseen`) or from where a script is run."""
+        the files tell (:meth:`_doubt_unseen`), from where a script is run, or from what takes a
+        text from the turn. It gives the turn none."""
         found = re.match(
             r"""[ \t\n]*cd[ \t]+(?:'([^'\n]*)'|"([^"$`\\\n]*)"|([^\s;&|<>()'"$`\\~*?\[{]+))"""
             r"""[ \t]*(?:&&|;|\n)""",
@@ -2647,9 +2648,9 @@ class RecipeCursor:
                 # Writes are handled BEFORE the run credit below, so a command that writes AND
                 # runs in one line (`cat > f.py <<EOF … EOF && python f.py`) arms and then
                 # verifies, in that order.
-                # A first cd into the working folder moves nothing: what the files tell, and where
-                # a script is run from, are read without it. Whose text a file holds is read from
-                # the whole line, by the folder that it tells (:func:`_starts_in`).
+                # Whose text the words give a file is read by the folder that the whole line tells
+                # (:func:`_starts_in`). What a first cd into the working folder shows on top of
+                # that (:meth:`_judged`) only takes trust away, save where a script is run from.
                 judged = self._judged(command)
                 targets = _shell_write_targets(command)
                 doubts = self._doubt_unseen(judged, targets)
@@ -2660,9 +2661,16 @@ class RecipeCursor:
                 origins = self._note_texts(command, targets, doubts)
                 self._note_own(command, origins)
                 for written, turns in origins.items():
+                    # Not the turn's by the words: noted also at the place that the cd-less line
+                    # tells, so that no later command takes the file for a new one of the turn.
+                    there = _starts_for(judged, written)
+                    at = None if there is None else self._at(there, written)
+                    if turns is not True and at is not None and self._texts.get(at, True) is True:
+                        self._texts[at] = turns
+                for written, turns in origins.items():
                     if not _is_runnable_target(written):
                         continue
-                    start = _starts_for(judged, written)
+                    start = _starts_for(command, written)
                     # A target that still holds a shell expansion (`"$S/x.sh"`, `$(pwd)/x.py`, a
                     # backtick) names a path only the MODEL's shell resolved. The harness re-runs
                     # a pending target in a fresh shell where `S` is unset, gets `/x.sh`, and
@@ -2671,9 +2679,11 @@ class RecipeCursor:
                     # (:meth:`_note_texts` leaves such a target out.)
                     at = None if start is None else posixpath.join(start, written)
                     if not os.path.isabs(written):
-                        if at == written or (at is None and self._holds_it(judged, written)):
+                        there = _starts_for(judged, written)
+                        seen = None if there is None else posixpath.join(there, written)
+                        if seen == written or (seen is None and self._holds_it(judged, written)):
                             self._lost.discard(written)
-                        elif at is None:
+                        elif seen is None:
                             self._lost.add(written)
                     copy = copies.get(written)
                     if at is not None and (place := self._same(self._place(at))) != self._place(at):
@@ -2935,11 +2945,14 @@ class RecipeCursor:
                 (first,) = made[first][0]
             if seen and first not in made:
                 continue
-            added = first not in made or _changes_first(command, path)
-            added = added or bool(re.search(r">>|\btee\s+-", command))
+            edits = _changes_first(command, path)
+            edits = edits or bool(re.search(r">>|\btee\s+-|\btouch\b", command))
+            added = first not in made or edits
+            # What is appended to, edited or touched held a text of the turn before. A file that the
+            # gate has never held may hold any (``""``), and one that was not there held none.
+            before = self._held.get(at, "" if edits else None)
             if _gives_all_of(command, at) or (
-                _writes_nothing_else(command, path)
-                and (not added or self._held.get(at) in self._own)
+                _writes_nothing_else(command, path) and (not added or before in self._own)
             ):
                 self._own.add(_digest(at))
 
