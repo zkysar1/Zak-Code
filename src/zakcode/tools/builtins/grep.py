@@ -140,9 +140,7 @@ class GrepTool(Tool):
     ) -> ToolResult:
         """The blocking half of :meth:`execute`: resolve ``base``, walk it and scan each file."""
         try:
-            resolved = resolve_path(
-                base, ctx.workspace_root, ctx.extra_workspace_roots, ctx.virtual_roots
-            )
+            resolved = resolve_path(base, ctx.workspace_root, ctx.extra_workspace_roots)
         except PathEscapeError as exc:
             return ToolResult.error(str(exc))
         except Exception as exc:  # noqa: BLE001 - handlers must never raise

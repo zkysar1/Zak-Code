@@ -736,7 +736,7 @@ add(
         (
             "--skill-dir",
             "As a user, I pass --skill-dir, so I add a skills directory.",
-            "Adds a directory scanned for SKILL.md (repeatable); the dir's repo root + local-paths.conf paths become extra roots.",
+            "Adds a directory scanned for SKILL.md (repeatable); the repository that holds it becomes an extra root.",
         ),
         (
             "--extra-root",

@@ -6,13 +6,13 @@ path and rejects anything that escapes the workspace root.
 
 Multi-root support (M-3): :func:`resolve_in_workspace_roots` accepts a list of
 allowed roots. A path is accepted if it resolves under ANY of them; the first
-matching root wins for relative-path interpretation. This enables cross-repo skill
-execution (e.g. a host-framework skill reading files from the framework repo, an external
-world directory, and an external meta directory — all separate filesystem roots).
+matching root wins for relative-path interpretation. This lets one session work in more
+than one directory (e.g. a skill that reads files in the repository it belongs to and in a
+data directory beside it — separate filesystem roots).
 
 The module also holds the checks ``Write`` and ``Edit`` run before any bytes land:
-:func:`check_literal_content`, :func:`diagnose_python_syntax`, :func:`check_skill_format`,
-:func:`check_skill_claims` and :func:`check_tree_note_layout`.
+:func:`check_literal_content`, :func:`diagnose_python_syntax`, :func:`check_skill_format` and
+:func:`check_skill_claims`.
 """
 
 from __future__ import annotations
@@ -21,13 +21,11 @@ import ntpath
 import os
 import re
 import socket
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from pathlib import Path
-
-from zakcode.virtual_paths import expand_virtual_prefix
 
 
 class PathEscapeError(Exception):
@@ -131,27 +129,16 @@ def resolve_in_workspace_roots(path: str, roots: Sequence[Path]) -> Path:
     raise PathEscapeError(f"Path {path!r} resolves outside all workspace roots ({roots_str})")
 
 
-def resolve_path(
-    path: str,
-    workspace_root: Path,
-    extra_roots: Sequence[Path] = (),
-    virtual_roots: Mapping[str, Path] | None = None,
-) -> Path:
+def resolve_path(path: str, workspace_root: Path, extra_roots: Sequence[Path] = ()) -> Path:
     """Resolve ``path`` using the single-root or multi-root resolver as appropriate.
 
     When ``extra_roots`` is empty, delegates to :func:`resolve_in_workspace` (the
     original single-root behavior). When non-empty, delegates to
     :func:`resolve_in_workspace_roots` with ``[workspace_root] + list(extra_roots)``.
 
-    ``virtual_roots`` maps the host framework's ``world``/``meta`` prefixes to the directories
-    its workspace declared (ADR-0282): a path that opens with one is rewritten to that
-    directory first, and the result is then confined like any other path.
-
     This is the convenience entry point tools should prefer — it transparently picks
     the right code path without each tool having to branch on the extra-roots list.
     """
-    if virtual_roots and isinstance(path, str):
-        path = expand_virtual_prefix(path, virtual_roots)
     if extra_roots:
         return resolve_in_workspace_roots(path, [workspace_root, *extra_roots])
     return resolve_in_workspace(path, workspace_root)
@@ -420,35 +407,4 @@ def check_skill_claims(
         f"{'that host does' if len(bad) == 1 else 'those hosts do'} not exist (DNS: no such "
         "name). " + _SKILL_CLAIMS_FIX,
         bad,
-    )
-
-
-def check_tree_note_layout(
-    resolved: Path, virtual_roots: Mapping[str, Path] | None
-) -> tuple[str, str] | None:
-    """Refuse a file filed one directory above the host framework's knowledge tree (ADR-0355).
-
-    The framework keeps its tree at ``<world>/knowledge/tree/``: its scripts register a note as
-    ``world/knowledge/tree/…`` and its tree readers look nowhere else. A path that resolves to
-    ``<world>/tree/…`` is that spelling with the inner ``knowledge/`` dropped: ``world/tree/…``,
-    a bare ``knowledge/tree/…`` where the world is ``<workspace>/knowledge``, or the absolute
-    path of either. ``Write`` creates the missing parents, so such a write lands, the note is
-    registered, and its body sits where nothing reads it. Only a workspace that declared a
-    ``world/`` is judged. Returns ``(message, fix)``, or ``None``.
-    """
-    world = (virtual_roots or {}).get("world")
-    if world is None:
-        return None
-    try:
-        parts = resolved.relative_to(world).parts
-    except ValueError:
-        return None
-    if len(parts) < 2 or parts[0] != "tree":
-        return None
-    rest = "/".join(parts[1:])
-    return (
-        f"Refusing to write world/tree/{rest}: the framework keeps its knowledge tree at "
-        "world/knowledge/tree/ and reads a registered note's body from there, so a body under "
-        "world/tree/ is published without its article. Nothing was written.",
-        f"Write the same content to world/knowledge/tree/{rest}",
     )
