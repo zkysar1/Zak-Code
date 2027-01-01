@@ -58,6 +58,11 @@ def prompts(root: Path) -> list[str]:
     return [] if offer is None else [starter.prompt for starter in offer.starters]
 
 
+def logged(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """What the reader logged. Another logger's lines are not its."""
+    return [r.getMessage() for r in caplog.records if r.name == "zakcode.conversation_starters"]
+
+
 @pytest.mark.parametrize("file", FILES)
 def test_each_settings_file_can_declare_the_offer(tmp_path: Path, file: str) -> None:
     assert conversation_starters(offering(tmp_path, file=file)) == ConversationStarters(
@@ -90,7 +95,7 @@ def test_null_in_a_later_file_declares_nothing_and_an_empty_list_offers_nothing(
     assert prompts(tmp_path) == ["/review-as kim"]
     offering(tmp_path, {"starters": []})
     assert conversation_starters(tmp_path) is None
-    assert caplog.records == []  # neither is a mistake to name
+    assert logged(caplog) == []  # neither is a mistake to name
 
 
 def test_the_title_and_the_text_may_be_left_out(tmp_path: Path) -> None:
@@ -193,7 +198,7 @@ def test_a_path_without_one_star_in_the_workspace_is_skipped_and_named(
     reviewer(tmp_path / "ws", "ada")
     with caplog.at_level(logging.WARNING, logger="zakcode.conversation_starters"):
         assert prompts(tmp_path / "ws") == ["/review-as kim"]
-    assert [record.getMessage() for record in caplog.records] == [
+    assert logged(caplog) == [
         ".zakcode/settings.json:conversationStarters.starters[0].each: needs a path in the "
         "workspace with one `*`; skipped"
     ]
@@ -212,7 +217,7 @@ def test_a_value_without_a_list_of_starters_is_skipped_and_named(
     offering(tmp_path, value)
     with caplog.at_level(logging.WARNING, logger="zakcode.conversation_starters"):
         assert prompts(tmp_path) == ["/review-as kim"]  # what the earlier file declares stands
-    assert [record.getMessage() for record in caplog.records] == [
+    assert logged(caplog) == [
         ".zakcode/settings.json:conversationStarters: expected an object with a "
         "`starters` list; skipped"
     ]
@@ -229,7 +234,7 @@ def test_an_entry_without_a_label_and_a_prompt_is_skipped_and_named(
         "", ("Words.",), (Starter("Review as Kim", "/review-as kim"),)
     )
     where = ".zakcode/settings.json:conversationStarters"
-    assert [record.getMessage() for record in caplog.records] == [
+    assert logged(caplog) == [
         f"{where}.title: not text; left out",
         *(f"{where}.starters[{i}]: needs a label and a prompt; skipped" for i in range(len(bad))),
     ]

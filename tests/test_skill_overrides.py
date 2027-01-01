@@ -175,7 +175,8 @@ def test_a_value_of_the_wrong_shape_is_skipped_and_named(
     _settings(root, {"archive": "off"}, ".zakcode/settings.json")
     registry, errors = discover_skills(root)
     assert sorted(registry.names()) == ["deploy", "look-up", "tidy"]  # the good entry still counts
-    assert [r.getMessage() for r in caplog.records] == [f"{k}: {v}" for k, v in errors.items()]
+    said = [r.getMessage() for r in caplog.records if r.name == "zakcode.skills"]
+    assert said == [f"{k}: {v}" for k, v in errors.items()]
     assert sorted(errors) == [
         ".claude/settings.json:skillOverrides[deploy]",
         ".claude/settings.json:skillOverrides[look-up]",

@@ -118,7 +118,8 @@ def _streamed(stream: _Stream) -> Any:
 
 
 def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    own = [r for r in caplog.records if r.name == "zakcode.providers"]
+    return [r.getMessage() for r in own if r.levelno == logging.WARNING]
 
 
 # ── the buffered path ────────────────────────────────────────────────────────────────────────

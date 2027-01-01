@@ -86,7 +86,7 @@ REFUSALS = [
 
 
 def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    return [r.getMessage() for r in caplog.records if r.name.startswith("zakcode.providers")]
 
 
 async def _quote_in_the_warning(
