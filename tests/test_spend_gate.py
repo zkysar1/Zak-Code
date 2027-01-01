@@ -49,6 +49,7 @@ from zakcode.providers.base import ProviderError, QuotaExhausted
 from zakcode.providers.litellm_provider import LiteLLMProvider
 from zakcode.providers.spend_gate import (
     STOP_REASON,
+    HostCut,
     SpendCapReached,
     SpendGate,
     decide_at_once,
@@ -1017,6 +1018,45 @@ async def test_a_call_that_joins_an_open_window_waits_only_what_is_left_of_it(
     assert joined_for < 0.7, f"a call that joined waited {joined_for:.2f} s of a 0.8 s window"
     with pytest.raises(SpendCapReached):
         await _bounded(first)
+
+
+@pytest.mark.parametrize("armed", [False, True])
+async def test_after_a_cut_no_call_reaches_the_wire(
+    monkeypatch: pytest.MonkeyPatch, armed: bool
+) -> None:
+    """Armed or not, under the cap or not: the host is deleting the machine (ADR-0506)."""
+    wire = _Wire(_response(0.01))
+    monkeypatch.setattr(lp.litellm, "acompletion", wire)
+    if armed:
+        get_gate().set_budget(cap_usd=10.0, reserve_usd=0.0, floor_usd=0.0)
+    get_gate().cut()
+
+    with pytest.raises(HostCut) as refused:
+        await _provider().acomplete(_MSGS)
+    with pytest.raises(HostCut):
+        await _provider().astream(_MSGS).__anext__()
+
+    assert wire.calls == 0
+    assert isinstance(refused.value, QuotaExhausted), "the loop ends the turn on a QuotaExhausted"
+
+
+async def test_a_cut_releases_a_call_held_for_the_first_push(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(sg, "FIRST_PUSH_WAIT_S", 60.0)
+    gate = _ledger_gate(tmp_path)
+
+    call = asyncio.create_task(gate.admit_async())
+    await asyncio.sleep(0.3)
+    assert not call.done(), "the control: the call is held for the push"
+    gate.cut()
+    with pytest.raises(HostCut):
+        await asyncio.wait_for(call, timeout=2.0)
+    assert not [line for line in _spend_log(caplog) if "no first push" in line]
+    entered = _spy_on_the_wait(monkeypatch)
+    with pytest.raises(HostCut):
+        await gate.admit_async()
+    assert entered == [], "a call asked after the cut is not held"
 
 
 async def test_the_event_loop_keeps_running_while_a_call_waits(

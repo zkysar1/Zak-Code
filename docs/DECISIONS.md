@@ -32398,6 +32398,36 @@ itself: whoever adds the key puts the timer back with it.
 
 The proof. `test_the_bench_starts_by_hand_and_on_no_timer` in `tests/test_ci_dev_channel_lane.py`.
 
+## ADR-0506: a host that is about to delete the machine cuts the run first
+
+2027-01-01. Status: accepted. Amends ADR-0499 (no model call starts after a hard stop).
+
+Context. ADR-0499 ends a run's model calls once the process is told to exit with no ending window open. A hard stop that
+deletes the machine tells the process nothing until the machine is shutting down, and the calls in between are made. In an
+open window it tells it nothing at all, by design: that turn is the one that saves. On a served run a member stepped out
+and, 39 s later, before the ending had finished, stopped the machine. The Mind called seven more times after the stop, the
+last of them about two minutes after it, each answered with a connection error while the machine went down.
+
+Decision. `POST /run/cut` says that the machine is about to go. From its answer on no model call starts. The spend gate,
+which every provider call asks, refuses them all, armed or not: a turn's own, a side call such as the difficulty
+classifier or a judge, a sub-agent's and a completion's repair; a call held for the first budget push is released into
+that refusal. A re-send inside the HTTP library, after the other end drops a connection, asks the cut again. Every turn in flight is stopped, `/chat`, `/chat/stream` and `/complete` answer 503, the consumer takes no
+more beats, a digest not yet begun is not begun, our own ending line leaves the inbox, and the run ends without
+`on_run_end`, for a process that left would only be started again before the machine takes it. A marker holding the boot
+id keeps the cut across a restart on the same boot. A host calls it just before it deletes, and deletes whether or not
+it was answered. A marker that cannot be read counts as a cut.
+
+Rejected: ending the retries once the process is told to exit with a window open. It would take the save away from a
+machine that is only being restarted, and it could not stop a call that starts before the signal arrives. Rejected too:
+asking at each place that calls. Side calls and completions have paths of their own, and a new one would start without
+the question.
+
+Left open. A provider that does not ask the spend gate (the local BitNet and Claude Code ones) still calls, and so does
+a process the Mind starts itself. A host whose delete then fails keeps a cut run until the machine is restarted.
+
+The proof. `tests/test_a_hard_stop_starts_no_call.py`, `tests/test_spend_gate.py` and
+`tests/test_a_run_that_is_over_starts_no_turn.py`.
+
 ## ADR-0507: a change of letters is named beside the message that brings it
 
 2027-01-01. Status: accepted. Amends ADR-0502 (a bare word keeps the language the person was writing in).
