@@ -2399,12 +2399,16 @@ _FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 _HIDES_A_FOLDER = re.compile(r"\(|(?<!\S)(?:-C|--chdir|--directory)(?![\w-])")
 
 
-def _digest(path: str) -> str | None:
-    """What stands for the text of a file, or None if it cannot be read."""
+def _digest(path: str, *, lf: bool = False) -> str | None:
+    """What stands for the text of a file, or None if it cannot be read. With ``lf``, of a file that
+    is not large, for its text with ``\\n`` line endings."""
     try:
-        if not stat.S_ISREG(os.stat(path).st_mode):
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode):
             return None  # a pipe or a device: to read one can hang
         with open(path, "rb") as file:
+            if lf and info.st_size <= _READ_AT_MOST:
+                return hashlib.sha256(file.read().replace(b"\r\n", b"\n")).hexdigest()
             return hashlib.file_digest(file, "sha256").hexdigest()
     except (OSError, ValueError):  # it is gone, or no file can have the name
         return None
@@ -2788,9 +2792,10 @@ class RecipeCursor:
         return [place for place in held if place not in places and not place.endswith(loose)]
 
     def _new_text(self, place: str, before: str | None) -> bool:
-        """Whether a script holds a text that it did not hold before, and none of the turn's."""
+        """Whether a script holds a text that it did not hold before, and none of the turn's. Other
+        line endings make none: on Windows code that copies a script writes its own."""
         now = _digest(place)
-        return now not in (before, None) and now not in self._own
+        return now not in (before, None) and self._own.isdisjoint((now, _digest(place, lf=True)))
 
     def _arm_unshown(
         self, command: str, written: list[str], held: dict[str, str | None]

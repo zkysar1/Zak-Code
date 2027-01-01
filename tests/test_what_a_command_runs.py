@@ -6446,18 +6446,13 @@ def test_a_script_that_code_wrote_leaves_a_namesake_s_failed_run_standing(
 
 
 @BOTH
+@pytest.mark.parametrize("ending", ["None", "'\\r\\n'"], ids=["as-read", "crlf"])
 def test_a_copy_that_a_build_step_makes_of_a_script_of_the_turn_is_not_asked_about(
-    streaming: bool, tmp_path: Path
+    ending: str, streaming: bool, tmp_path: Path
 ) -> None:
-    """It holds a text of the turn."""
-    build = ToolCall(
-        id="g",
-        name="Write",
-        arguments={
-            "file_path": "build.py",
-            "content": "open('b.py', 'w').write(open('a.py').read())\n",
-        },
-    )
+    """It holds a text of the turn, whatever its line endings."""
+    copy = f"open('b.py', 'w', newline={ending}).write(open('a.py').read())\n"
+    build = ToolCall(id="g", name="Write", arguments={"file_path": "build.py", "content": copy})
     run = _shell(tmp_path, '"{python}" a.py').model_copy(update={"id": "r"})
     calls = (_wrote_it("a", "a.py"), run, build, _shell(tmp_path, '"{python}" build.py'))
     ended = _turn(tmp_path, streaming, *calls)[0]

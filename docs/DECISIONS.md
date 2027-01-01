@@ -32414,7 +32414,7 @@ that the command names, those that a patch which it applies writes, and those th
 writes files names, in the folders that the line starts in or goes to. It looks only where a command may write unseen:
 it runs code that writes or starts a program, applies a patch, downloads, uses `dd`, edits in place, copies its input,
 writes a script and runs it, or runs a script that writes. A script that holds a new text after the call, none of the
-turn's own, is taken for written by the turn (`_arm_unshown`):
+turn's own (other line endings make none), is taken for written by the turn (`_arm_unshown`):
 
 - The model is asked about it (ADR-0470), and may answer that it needs no run.
 - The harness does not run it. Only a whole text that the turn then gives, by a file tool or a command, makes it the
