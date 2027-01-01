@@ -31970,8 +31970,9 @@ which it runs and which writes; and, where it can write under a name that no wor
 After the command, a script among these that has a new text, and whose write the reader of shell writes did not see,
 is taken for written. Nobody can tell whose text it holds, so the harness does not run it (ADR-0470) and the model is
 asked about it. What only a formatter changes, or a git command that puts a text back, is not taken for written. A
-command that ends with an error is judged the same way. Only regular files are read: to read a pipe would make the
-gate wait.
+command that ends with an error is judged the same way, and a script that it moved or copied to another folder before
+the script ran is followed there; a copy of one that had run without an error is left alone. Only regular files are
+read: to read a pipe would make the gate wait.
 
 Decision: a script is run only while it holds a text of the turn. The gate keeps the hashes of the texts that are the
 turn's (`RecipeCursor._own`), and the harness runs a script only while it holds one of them (`_in_doubt`). A text is
@@ -31994,7 +31995,9 @@ a here-document give; `curl` or `wget` that save nothing that may be a script; a
 and a script of Python, node or a shell whose text shows that it writes no script. A script of Python shows that where
 it imports only a few modules of the standard library, or others like it beside it, and opens for writing only names
 that are no script's. Anything else may bring in a text, also a program that nobody here knows, a `$(…)`, a name that
-the shell fills in, and a `cd` whose folder is not plain to see.
+the shell fills in, and a `cd` whose folder is not plain to see. Where Python or node reads its program from
+standard input (`python - x.py`), what stands behind the `-` are that program's arguments: the command does not run
+`x.py`, and the text that is judged is the one on standard input. `python - < x.py` runs `x.py`.
 
 What it costs. The harness does not run a script where a command changes it and in the same line runs something that
 could bring in a text: a test runner, or a script or `python -c` that imports `os`, `pathlib` or `shutil` or reaches
@@ -32020,11 +32023,11 @@ Not covered.
   into place can pass for one from before the turn.
 - A green test suite still verifies the turn, also where it ran before a write in the same command (unchanged).
 
-The proof. `tests/test_what_a_command_runs.py`, both turn loops. 247 behaviour cases fail on the code before this
+The proof. `tests/test_what_a_command_runs.py`, both turn loops. 274 behaviour cases fail on the code before this
 change, among them each of the write shapes above, and texts from the network that downloads, patches, copies, archives
 and scripts put over a script. The other new cases test the new parts by themselves, or keep what that code already did,
-such as asking nothing where there is nothing to ask. Of 88 faults planted in the change one at a time, 86 turned a test
-red; the two that did not are two conditions of one rule that cover each other.
+such as asking nothing where there is nothing to ask. 59 faults planted in the change one at a time each turned a test
+red.
 
 ## ADR-0499: no model call starts after a hard stop
 

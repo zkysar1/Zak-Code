@@ -990,7 +990,8 @@ def _run_by(words: list[str], targets: set[str]) -> tuple[set[str], bool]:
         named = [] if _runs_no_test(words) else rest
     elif program in _INTERPRETERS or program in _SCRIPT_MODULES:
         options, behind = _behind_options(rest)
-        named = behind[:1]
+        # ``python - a.py``: the program comes from stdin, and what follows is its arguments.
+        named = [] if options[-1:] == ["-"] and program not in SHELLS else behind[:1]
         check = _CHECK_OPTIONS.get(program)
         if check is not None and any(map(check.fullmatch, options)):
             named = []
@@ -2634,7 +2635,7 @@ def _keeps_files(
         if options[-1:] == ["-c"]:
             return _judged_code("".join(rest[:1]), at, place, depth)
         if options[-1:] != ["-m"]:
-            if rest and rest[0] != "-":
+            if rest and options[-1:] != ["-"]:  # a script: behind ``-`` stand arguments
                 return _judged_file(rest[0], at, place, depth, ".py")
             return bool(reads) and _judged_code(reads, at, place, depth)
     elif program == "node":
@@ -2680,9 +2681,9 @@ def _keeps_node(
             return _JS_REACH.search("".join(words[number + 1 : number + 2])) is None
         if match := re.fullmatch(r"--(?:eval|print)=(.*)", word, re.DOTALL):
             return _JS_REACH.search(match[1]) is None
-    script = "".join(_behind_options(words[1:])[1][:1])
-    if script and script != "-":
-        return _judged_file(script, at, place, depth, ".js")
+    options, behind = _behind_options(words[1:])
+    if behind and options[-1:] != ["-"]:  # a script: behind ``-`` stand arguments
+        return _judged_file(behind[0], at, place, depth, ".js")
     return bool(reads) and _JS_REACH.search(reads) is None
 
 
@@ -3411,12 +3412,21 @@ class RecipeCursor:
             origin = _origins(command, partial(self._whose, start), partial(self._foreign, start))
             own = {path for path in targets if origin(path)}
             for place in {self._at(_starts_for(command, path), path) for path in own}:
-                base = os.path.basename(place)
-                if base in self._targets and _digest(place) not in (None, self._held.get(place)):
-                    self._forget_runs(base)
-                    self._open[place] = None
-                    self._suite_verified = False
-                    self._suite_unscoped = False
+                base, text, new = os.path.basename(place), _digest(place), place not in self._places
+                was = before.held.get(place) if new and before else self._held.get(place)
+                # A script of the turn that holds another text now. At a new path, only a text
+                # that no run has shown to work: a copy of one that worked waits for no run, and
+                # noting it would drop what is known about its name.
+                worked = text in self._ran_texts and self._ran_texts[text] is None
+                if text in (None, was) or new and (worked or base not in self._targets):
+                    continue
+                if new:
+                    self._places.add(place)
+                    self._abs_targets.append(place)
+                self._forget_runs(base)
+                self._open[place] = None
+                self._suite_verified = False
+                self._suite_unscoped = False
             named = {self._at(_starts_for(command, path), path) for path in targets}
             held = {place: self._held[place] for place in named if place in self._held}
             mine = {place for place, text in held.items() if text in self._own}

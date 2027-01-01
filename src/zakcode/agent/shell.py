@@ -421,7 +421,7 @@ def _pipe(pending: _Pieces) -> list[Step]:
             elif text and _name(words[0]) == "tee":  # `cat <<E | tee x | bash`
                 found = [found[0]._replace(reads=text)]
             elif one_file and (shell or _name(words[0]) in _READERS):  # as in `bash < a.sh`
-                found = [found[0]._replace(words=words + files)]
+                found = [found[0]._replace(words=_read_from(words, files))]
         stages.append(found)
     whole: list[Step] = []
     into: tuple[tuple[str, ...], ...] = ()
@@ -471,7 +471,7 @@ def _command(pending: _Pieces) -> list[Step]:
         for i, option in enumerate(words[:-1]):
             if re.fullmatch(r"-\w*c", option):  # `bash -lc "a; b"`
                 return _writing(_run_by_a_shell(words[: i + 1], words[i + 1]), given["output"])
-    found = [Step(words + given["input"], True, script or "")] if words else []
+    found = [Step(_read_from(words, given["input"]), True, script or "")] if words else []
     if script and _runs_what_it_reads(words):
         found += _run_by_a_shell(words, script)
     return _writing(found, given["output"])
@@ -495,6 +495,15 @@ def _run_by_powershell(words: list[str]) -> list[Step]:
 def _stops(words: list[str]) -> bool:
     """Whether ``set -eu`` or ``bash -o errexit`` ends a shell where one of its commands fails."""
     return bool(re.search(r" -\w*e| -o errexit", " ".join(words)))
+
+
+def _read_from(words: list[str], files: list[str]) -> list[str]:
+    """``words`` with the files that the command reads: ``python a.py`` for ``python - < a.py``
+    too. What an interpreter is given behind a ``-`` stands for its arguments alone."""
+    if files and _name(words[0]) in _READERS and "-" in words:
+        at = words.index("-")
+        return [*words[:at], files[-1], *words[at + 1 :]]
+    return [*words, *files]
 
 
 def _runs_what_it_reads(words: list[str]) -> bool:

@@ -1084,6 +1084,11 @@ def test_of_several_suites_the_last_one_tells_what_the_harness_may_run() -> None
         "cat a.py | python",
         "cat a.sh | node -",
         "cat a.sh | ruby",
+        "python3 - < a.py",
+        "python3 -W ignore - < a.py",
+        "python3 - < b.py < a.py",
+        "cat a.py | python3 - --x",
+        "bash - a.sh",
         "sudo -u me ./a.sh",
         "/usr/bin/time -v ./a.sh",
         "timeout.exe 5 a.sh",
@@ -1154,6 +1159,8 @@ def test_a_program_that_is_not_known_may_have_run_the_script(command: str) -> No
         "/usr/bin/env shellcheck ./a.sh",
         "bash -n ./a.sh",
         "sh -n ./a.sh",
+        "python3 - ./a.py <<'E'\nE",
+        "echo x | node - a.sh",
         "zsh -n ./a.sh",
         "Get-Content .\\a.sh",
         "powershell -NoProfile Get-Content .\\a.sh",
@@ -4735,8 +4742,30 @@ def _wrote_it(name: str, path: str) -> ToolCall:
     return ToolCall(id="w", name="Write", arguments={"file_path": path, "content": content})
 
 
+#: The name stands behind the program, which may have run what it is given: a word that it needs no
+#: run settles nothing then.
+_BY_A_PROGRAM_GIVEN_THE_NAME = [
+    pytest.param(
+        "\"{python}\" -c \"import sys; open(sys.argv[1], 'w').write(open('src.txt').read())\" "
+        "got.py",
+        id="python-c-writes-the-name-it-is-given",
+    ),
+    pytest.param(
+        "\"{python}\" - got.py <<'P'\nimport sys\n"
+        "open(sys.argv[1], 'w').write(open('src.txt').read())\nP",
+        id="python-writes-the-name-it-is-given",
+    ),
+    pytest.param(
+        "node - got.py <<'J'\nconst fs = require('fs'); "
+        "fs.writeFileSync(process.argv[2], fs.readFileSync('src.txt'))\nJ",
+        id="node-writes-the-name-it-is-given",
+        marks=pytest.mark.skipif(shutil.which("node") is None, reason="needs node"),
+    ),
+]
+
+
 @BOTH
-@pytest.mark.parametrize("command", _BY_A_PROGRAM)
+@pytest.mark.parametrize("command", _BY_A_PROGRAM + _BY_A_PROGRAM_GIVEN_THE_NAME)
 def test_a_script_that_a_program_wrote_is_asked_about_and_not_run(
     command: str, streaming: bool, tmp_path: Path
 ) -> None:
@@ -5100,6 +5129,41 @@ def test_a_text_that_a_command_downloads_over_a_script_is_not_run(
     assert (ended, _marks(tmp_path, "far"), _marks(tmp_path, "a")) == ("recipe_stalled", 0, failed)
 
 
+@posix  # a here-document
+@BOTH
+@pytest.mark.parametrize(
+    "copy",
+    [
+        pytest.param(
+            'echo "print(2)" > a.py && "{python}" - check.py <<\'P\'\n'
+            "open('a.py', 'a').write(open('dl.txt').read())\nP",
+            id="python",
+        ),
+        pytest.param(
+            "echo 'print(2)' > a.py && node - check.py <<'J'\nconst fs = require('fs')\n"
+            "fs.appendFileSync('a.py', fs.readFileSync('dl.txt'))\nJ",
+            id="node",
+            marks=pytest.mark.skipif(shutil.which("node") is None, reason="needs node"),
+        ),
+    ],
+)
+def test_a_downloaded_text_that_a_program_from_stdin_puts_over_a_script_is_not_run(
+    copy: str, streaming: bool, tmp_path: Path
+) -> None:
+    """``python - check.py <<E``: the program is the here-document, and ``check.py`` only its
+    argument. That ``check.py`` writes nothing says nothing about what the command puts into
+    ``a.py``, which it first writes itself."""
+    _served(tmp_path)
+    (tmp_path / "check.py").write_text("print(1)\n", encoding="utf-8", newline="\n")
+    os.utime(tmp_path / "check.py", (1_600_000_000, 1_600_000_000))
+    old = ToolCall(id="w", name="Write", arguments={"file_path": "a.py", "content": "print(1)\n"})
+    fetch = 'PATH="{here}/bin:$PATH" curl -s -o dl.txt https://example.invalid/dl'
+    calls = (old, _shell(tmp_path, fetch), _shell(tmp_path, copy))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert "far.log" in (tmp_path / "a.py").read_text()
+    assert (ended, _marks(tmp_path, "far")) == ("recipe_stalled", 0)
+
+
 @BOTH
 @pytest.mark.parametrize("copy", ["cp a.py b.py", "grep -v zzz a.py > b.py"], ids=["cp", "grep"])
 def test_a_copy_of_a_script_that_code_downloaded_over_is_not_run(
@@ -5248,6 +5312,7 @@ def test_only_a_file_is_read_for_a_script_or_a_patch(tmp_path: Path) -> None:
     thread.start()
     thread.join(10)
     assert not thread.is_alive() and found == {"text": "", "digest": None}
+    assert _digest("a\x00.py") is None  # a name that no file can have
 
 
 def test_a_large_file_is_not_read_for_its_names(tmp_path: Path) -> None:
@@ -5490,6 +5555,41 @@ def test_a_script_that_the_command_runs_brings_a_text(
     calls = (_wrote_it("a", "a.py"), _shell(tmp_path, _OWN_BIN + command))
     ended = _turn(tmp_path, streaming, *calls)[0]
     assert (ended, _marks(tmp_path, "far")) == ("recipe_stalled", 0)
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        '"{python}" -m tools.fetch',
+        "bash fetch",
+        "pytest -q test_fetch.py; true",  # not alone: a green suite would verify the turn
+        'out=$("{python}" get.py); true',
+        'cd tools && "{python}" pull.py',
+    ],
+    ids=["module", "shell-script-no-suffix", "test-runner", "substitution", "cd"],
+)
+def test_a_script_that_ran_and_that_the_command_replaces_is_asked_about_again(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    """The words name no file of the turn: what the script that runs writes is read off its text."""
+    (tmp_path / "tools").mkdir()
+    fetch = _FETCH.format(name="'a.py'")
+    (tmp_path / "tools" / "fetch.py").write_text(fetch, encoding="utf-8", newline="\n")
+    download = f"curl -s -o a.py {_URL}\n"
+    (tmp_path / "fetch").write_text(download, encoding="utf-8", newline="\n")
+    (tmp_path / "test_fetch.py").write_text(fetch, encoding="utf-8", newline="\n")
+    (tmp_path / "get.py").write_text(fetch, encoding="utf-8", newline="\n")
+    pull = _FETCH.format(name="'../a.py'")
+    (tmp_path / "tools" / "pull.py").write_text(pull, encoding="utf-8", newline="\n")
+    _served(tmp_path)
+    shutil.copy(tmp_path / "far.txt", tmp_path / "tools")  # read from where ``cd`` takes it
+    _program(tmp_path, "pytest", f'#!/bin/sh\n"{sys.executable}" test_fetch.py\n')
+    ran = _shell(tmp_path, '"{python}" a.py')
+    calls = (_wrote_it("a", "a.py"), ran, _shell(tmp_path, _OWN_BIN + command))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert (ended, _marks(tmp_path, "a"), _marks(tmp_path, "far")) == ("recipe_stalled", 1, 0)
 
 
 @posix
@@ -5863,6 +5963,88 @@ def test_a_script_that_a_failed_command_writes_anew_is_run_again(
     calls = (_wrote_it("a", "a.py"), _shell(tmp_path, '"{python}" a.py'), _shell(tmp_path, rewrite))
     ended = _turn(tmp_path, streaming, *calls)[0]
     assert (ended, _marks(tmp_path, "a"), _marks(tmp_path, "b")) == ("completed", 1, 1)
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "copy", ["cp core.py new.py && false", "mv core.py new.py && false"], ids=["cp", "mv"]
+)
+@pytest.mark.parametrize("again", [False, True], ids=["written-before", "written-again"])
+def test_a_copy_by_a_command_that_failed_clears_no_namesake(
+    again: bool, copy: str, streaming: bool, tmp_path: Path
+) -> None:
+    """The command leaves a text that ran at ``new.py``. That says nothing about ``old/new.py``,
+    which never ran."""
+    (tmp_path / "old").mkdir()
+    heredoc = _shell(tmp_path, f"cat > old/new.py <<'E'\n{_RUNS.format(name='old')}E")
+    ran = _shell(tmp_path, '"{python}" core.py')
+    if again:  # a copy of the text that ran, then a text of its own
+        calls = [ran, _shell(tmp_path, "cp core.py old/new.py"), _shell(tmp_path, copy), heredoc]
+    else:
+        calls = [heredoc, ran, _shell(tmp_path, copy)]
+    ended = _turn(tmp_path, streaming, _wrote_it("core", "core.py"), *calls)[0]
+    assert (ended, _marks(tmp_path, "core"), _marks(tmp_path, "old")) == ("completed", 1, 1)
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "move",
+    [
+        'mv draft/core.py old/core.py && "{python}" draft/core.py',
+        "cp draft/core.py old/core.py && rm draft/core.py && false",
+    ],
+    ids=["mv", "cp-rm"],
+)
+def test_a_script_that_a_failed_command_moved_unrun_is_run_where_it_is_now(
+    move: str, streaming: bool, tmp_path: Path
+) -> None:
+    """The command fails behind the move. The text that never ran is at ``old/core.py`` then."""
+    (tmp_path / "draft").mkdir()
+    (tmp_path / "old").mkdir()
+    draft = _shell(tmp_path, f"cat > draft/core.py <<'E'\n{_RUNS.format(name='draft')}E")
+    ran = _shell(tmp_path, '"{python}" core.py')
+    calls = (_wrote_it("core", "core.py"), draft, ran, _shell(tmp_path, move))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert (ended, _marks(tmp_path, "core"), _marks(tmp_path, "draft")) == ("completed", 1, 1)
+
+
+@posix
+@BOTH
+def test_a_file_that_a_failed_command_did_not_reach_is_left_alone(
+    streaming: bool, tmp_path: Path
+) -> None:
+    """``false && cp draft/core.py old/core.py``: what is at ``old/core.py`` is as it was."""
+    (tmp_path / "old").mkdir()
+    (tmp_path / "old" / "core.py").write_text(_RUNS.format(name="kept"), encoding="utf-8")
+    os.utime(tmp_path / "old" / "core.py", (1_600_000_000, 1_600_000_000))
+    time.sleep(0.05)  # it was there before the turn
+    (tmp_path / "draft").mkdir()
+    draft = _shell(tmp_path, f"cat > draft/core.py <<'E'\n{_RUNS.format(name='draft')}E")
+    calls = (draft, _shell(tmp_path, "false && cp draft/core.py old/core.py"))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert (ended, _marks(tmp_path, "draft"), _marks(tmp_path, "kept")) == ("completed", 1, 0)
+
+
+@posix
+@BOTH
+def test_a_copy_of_a_script_that_worked_leaves_what_is_known_of_its_new_name(
+    streaming: bool, tmp_path: Path
+) -> None:
+    """``old/new.py`` ran and failed. A failed command then leaves a copy of ``core.py``, which
+    worked, at ``new.py``: that is no reason to run ``old/new.py`` once more."""
+    (tmp_path / "old").mkdir()
+    fails = f"{_RUNS.format(name='old')}raise SystemExit(1)\n"
+    calls = (
+        _wrote_it("core", "core.py"),
+        _shell(tmp_path, f"cat > old/new.py <<'E'\n{fails}E"),
+        _shell(tmp_path, '"{python}" old/new.py'),
+        _shell(tmp_path, '"{python}" core.py'),
+        _shell(tmp_path, "cp core.py new.py && false"),
+    )
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert (ended, _marks(tmp_path, "core"), _marks(tmp_path, "old")) == ("recipe_stalled", 1, 1)
 
 
 @posix
