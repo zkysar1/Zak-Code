@@ -79,15 +79,9 @@ class ConversationStarters:
 
 def conversation_starters(workspace_root: str | os.PathLike[str]) -> ConversationStarters | None:
     """What a new chat in ``workspace_root`` offers, or ``None`` when that is nothing."""
-    # Imported here: that module builds its offer from the types above.
-    from zakcode.session.framework_agents import framework_starters
-
-    root = Path(workspace_root)
-    offer, complaints = _declared(root)
+    offer, complaints = _declared(Path(workspace_root))
     for complaint in complaints:
         logger.warning("%s", complaint)
-    if offer is None:
-        offer = framework_starters(root)
     return offer if offer is not None and offer.starters else None
 
 

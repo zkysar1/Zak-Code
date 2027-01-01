@@ -3591,8 +3591,7 @@ def chat(
         help=(
             "Extra directory to scan for SKILL.md skills (one subdir per skill). "
             "May be repeated. Later directories shadow earlier same-named skills. "
-            "The skill directory's owning repo root (and any external paths from "
-            "its local-paths.conf) are automatically added as extra workspace roots."
+            "The repository that holds the directory is added as an extra workspace root."
         ),
     ),
     extra_root: list[str] | None = typer.Option(  # noqa: B008 — typer convention

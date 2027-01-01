@@ -293,20 +293,15 @@ class ToolContext(BaseModel):
 
     ``extra_workspace_roots`` (M-3 multi-root sandbox) extends the sandbox to
     additional trusted filesystem roots. When non-empty, file tools accept paths
-    under any of ``[workspace_root] + extra_workspace_roots``. This enables
-    cross-repo skill execution where a skill needs to read/write across the primary
-    workspace and one or more external directories (e.g. a host framework's skill
-    accessing the framework's repo and its separate state directories).
+    under any of ``[workspace_root] + extra_workspace_roots``. This lets one session
+    work across the primary workspace and one or more external directories (e.g. a skill
+    that works in the repository it belongs to and in a data directory beside it).
     """
 
     model_config = {"arbitrary_types_allowed": True}
 
     workspace_root: Path
     extra_workspace_roots: list[Path] = Field(default_factory=list)
-    #: The directory each host-framework virtual prefix (``world``, ``meta``) stands for, read
-    #: from the workspace's ``agents/*/local-paths.conf`` (ADR-0282). The file tools rewrite a
-    #: path that opens with one before confining it. Empty for a workspace that declares none.
-    virtual_roots: dict[str, Path] = Field(default_factory=dict)
     spawner: SubAgentSpawner | None = None
     #: The task batches that ran to their end in this turn (ADR-0382), by a digest of what each
     #: one runs: the time it returned, the head of its output and the output's length. The loop

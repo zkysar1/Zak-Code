@@ -14272,7 +14272,9 @@ discovery has instead of assuming the built-ins fill the budget.
 
 ## ADR-0229: a not-found answer searches each workspace root under its own ignore rules
 
-Status: accepted. 2026-09-23.
+Status: accepted. 2026-09-23. Superseded in part by ADR-0474 (2026-12-27): each root is still searched under its own
+ignore rules, but the runtime no longer reads the file named below; the workspace's settings or `--extra-root` name
+such a directory.
 
 Context. A host framework keeps its world and meta under `.agent-data/`, a directory the checkout's
 .gitignore excludes, and zakcode adds both as extra workspace roots from the framework's
@@ -14311,7 +14313,8 @@ root by the checkout's rules, dropping the suffix tier, and turning soft ignore 
 
 ## ADR-0230: a host framework's product repositories are workspace roots
 
-Status: accepted. 2026-09-23.
+Status: superseded by ADR-0474 (2026-12-27): the workspace's settings (ADR-0375) or `--extra-root` name these
+directories. Accepted 2026-09-23.
 
 Context. A host framework's `agents/<name>/local-paths.conf` names the directories its agent works in:
 `WORLD_PATH`, `META_PATH`, and `AGENT_WRITE_PATH`, the product repositories the agent changes,
@@ -17442,7 +17445,8 @@ is 5245 passed, 16 skipped.
 
 ## ADR-0282: the file tools open the host framework's `world/` and `meta/` prefixes where the workspace declares them
 
-**Status:** Accepted (2026-10-11)
+**Status:** Superseded by ADR-0474 (2026-12-27): what a path name of the workspace's own stands for is its hook's to
+say. Accepted 2026-10-11
 
 **Context.** A host framework names its files with two virtual prefixes. Its own file hook rewrites `world/…` to
 the `WORLD_PATH` and `meta/…` to the `META_PATH` of `agents/<name>/local-paths.conf` before its tools run, and
@@ -22360,7 +22364,8 @@ the file alone was read from the update's code, not run.
 
 ## ADR-0351: a new chat in a workspace with framework agents offers to start one, and says what is lost without it
 
-Status: accepted. 2026-11-01.
+Status: superseded by ADR-0473 (2026-12-26), which has the workspace's settings say what a new chat offers, and by
+ADR-0474 (2026-12-27), which took out the offer that ADR-0473 had kept. Accepted 2026-11-01.
 
 Context. A workspace that runs the framework keeps its agents under `agents/<name>/`. Its rules and
 skills reach every chat, but an agent's identity and what it has learned (its knowledge, its
@@ -22680,7 +22685,7 @@ the REPL's keyboard seam against a scripted agent and a scripted provider.
 
 ## ADR-0355: a note filed one directory above the host framework's knowledge tree is refused, and the refusal names the path that is read
 
-**Status:** Accepted (2026-10-31)
+**Status:** Superseded by ADR-0474 (2026-12-27): the framework's own hook refuses such a write. Accepted 2026-10-31
 
 **Context.** A host framework keeps its knowledge tree at `<world>/knowledge/tree/`: its scripts register a
 note's `file` as `world/knowledge/tree/…`, and its tree readers, the export that builds the member-facing
@@ -24463,7 +24468,7 @@ there is allowed under `acceptEdits` and asked about under `ask`.
 
 ## ADR-0377: Glob, Grep and LS open the `world/` and `meta/` prefixes too
 
-**Status:** Accepted (2026-11-10)
+**Status:** Superseded by ADR-0474 (2026-12-27), as ADR-0282 is. Accepted 2026-11-10
 
 **Context.** ADR-0282 made `Read`, `Edit` and `Write` rewrite a leading `world/` or `meta/` to the directory the
 workspace's `agents/*/local-paths.conf` declares for it, and listed `Glob`, `Grep` and `LS` under "Not covered".
@@ -24494,6 +24499,9 @@ the other 61 of the file's 63 tests stayed green; with the rewrite applied to ev
 prefixes, the three pass-through pins went red.
 
 ## ADR-0378: the shell's not-found answer names the script the model meant
+
+**Amended by ADR-0474 (2026-12-27):** the lead for shape 4 below reads no declared prefix any more. It finds the
+directory by its name, or by the parts of the path that come after it.
 
 **Context.** Measured 2026-11-10 on ten worker sessions of a host framework over a week: about 150
 commands named a script or command that does not exist, in five shapes. (1) A name spelled almost
@@ -30713,7 +30721,8 @@ Decision.
    answering the page with it, raised.
 6. The offer of ADR-0351 stays for a workspace whose settings declare no starters
    (`session/framework_agents.py`). It goes once the workspaces that rely on it declare their own. The page keeps
-   its buttons; the terminal prints a line to type for each agent, where one sentence named them all.
+   its buttons; the terminal prints a line to type for each agent, where one sentence named them all. (ADR-0474
+   took it out.)
 
 What was considered and not done.
 - A command that prints the offer, as the status line has one. It would start a process for every new chat and
@@ -30728,8 +30737,8 @@ What was considered and not done.
 - Every line written out on the page. The first stands under the buttons as the example, and each shows when the
   pointer rests on its button. On a touch screen the others are first seen as the message they send. The terminal
   prints them all.
-- A limit on the number of lines or on their length. The page sends at most 2,000 characters of any message, so a
-  longer line arrives cut there; a line to start with is short.
+- A limit on the number of lines or on their length. The server keeps the first 2,000 characters of any message, so
+  a longer line arrives cut there; a line to start with is short.
 
 The proof. The new tests read the settings files, the `each` lines, the endpoint, the page and the terminal.
 50 faults planted in the code one at a time each turned one of them red, and the code without a fault stays
@@ -30740,6 +30749,89 @@ title, the paragraphs and the buttons stand in the window without a sideways scr
 console, and a button sends its line. Where nothing is offered, the page's own line and suggestions show.
 
 Not verified: a deployed server, and a workspace that declares its own lines in daily use.
+
+## ADR-0474: the runtime holds nothing of one framework's layout
+
+Status: accepted. 2026-12-27. Supersedes ADR-0230, ADR-0282, ADR-0355 and ADR-0377, the fourth lead of ADR-0378, and
+the offer of ADR-0351 that ADR-0473 (6) had kept.
+
+Context. Zak Code stands where Claude Code stands: under any workspace, knowing none of them. Four places in the code
+knew one framework all the same. They read that framework's own path file and made the directories in it workspace
+roots (ADR-0230). The file tools, the permission policy and the shell's missing-file hint turned two of its path names
+into directories (ADR-0282, ADR-0377, ADR-0378). `Write` refused a note that was filed one directory above its tree
+(ADR-0355). A new chat offered to start the agents in its folders (ADR-0351). Each had repaired a failure that was
+measured. Each was also a second copy of a rule that the framework keeps itself, in the hooks and settings that Claude
+Code runs. Two copies can differ, and a workspace that uses the same names for something else got that framework's
+rules.
+
+By now a workspace can declare each of these for itself:
+- a directory outside the workspace: `permissions.additionalDirectories` in a settings file (ADR-0375), or
+  `--extra-root` on `zakcode cli` (`zakcode webapp` has no such flag);
+- a path that stands for another: a PreToolUse hook that answers with `updatedInput`;
+- a file that must not go where it was sent: the same hook, which denies the write and says where it belongs;
+- the first lines of a new chat: `conversationStarters` (ADR-0473).
+
+Decision.
+1. The four places are gone, with the modules `virtual_paths` and `session/framework_agents`. A path means what the
+   file system says, a workspace has the roots that its settings and its flags name, and a new chat offers what the
+   settings declare.
+2. `--skill-dir` still makes the repository that holds the directory a root, because a skill's own files are there. It
+   no longer adds the directories that a file in that repository names.
+3. A test holds what such a hook needs from the runtime, through a whole `Agent`. The rewrite reaches `Read`, `Grep`,
+   `Glob` and `LS`, inside the workspace and in an added directory, and a `Write` lands where it was moved. The roots,
+   the protected paths and the next hook judge the rewritten path like any other. A write that the hook refuses writes
+   nothing, and the model reads the hook's words.
+4. The shell's hint for a missing file reads the directories, where it read a table of names. It takes the path from
+   its first missing part on, and looks each of these parts up as a directory, the workspace roots themselves
+   included. One walk of each root answers for all of them, however long the path is. The directory meant is the one
+   that has the most of the path below it, part after part; between two of those, the one with the earlier name. So a
+   directory that goes by another name is found by the parts after it.
+   - A file that has the whole rest of the path is named by its exact path, and so is a directory that has it under
+     the name of the first missing part. The others of that name that the walk meets come after it. The directory it
+     starts from must lie where the walk goes, four levels down and 800 directories at the most. What is below that
+     one is found at any depth.
+   - Without one of these, a file of that name that the walk meets is the lead, as before.
+   - Everything else is one of the closest names, and no more: a directory that has only the last name, one that has
+     the rest of the path under another first part, and what is like the last name in the directory that the path
+     leads to. What has the most of the path comes first. After `rm -r tmp/old/build`, a model that is told to use
+     `web/build` removes the wrong one.
+   - A path that starts outside every root leads to no directory here: `../web` is not the workspace's `web`. It gets
+     a file of that name, the closest names of the second search, and the note.
+   - The note that says where the missing directory is stands beside every lead but an exact path, as before. The
+     first missing part is looked up by its name alone, and a later one counts with the part after it.
+   All this is for a path whose directory is missing. Where the directory is there and only the last name is not, the
+   answer is the one it was. Two things the hint said were not true, and are put right: that nothing has a name which
+   its second, deeper search had just found, and the path of a hit in another root, which was given from that root.
+
+What it costs. A workspace that relied on the old code and declares nothing loses it. Its files outside the workspace
+are refused, and a new chat offers nothing. Its path names are plain paths: a `Read` under one finds no file, a
+`Write` under one succeeds and makes a directory of that name, and a note that is filed too high is written. So the
+change waits for those workspaces to declare theirs. The hint has lost one case: a directory outside the workspace
+that goes by another name, typed with too little after it that exists there (`ls shared/` for `~/notes`, or a new file
+in `shared/plans/` for `~/notes/plans`). Nothing on the disk ties the two names together, so there is no hint, or it
+names another directory called `shared`. And the hint takes longer, because it reads directories where it read a
+table. On a checkout of 1,100 directories with 18,000 more beside them it took up to 0.7 s where the file exists. For
+a name that no file has it took 1.5 to 2.7 s, because the second search then runs to its own limits, two seconds or
+40,000 files, as it does for any other path that is nowhere.
+
+What was considered and not done.
+- A setting that maps a path name to a directory. Claude Code has none, so a workspace that runs under both needs the
+  hook as well, and the two could differ.
+- Reading the path file for one more release, with a warning. The warning would stand in a log that nobody reads, and
+  the change can wait instead.
+- A similar name given as the file that was meant, where the path leads to its directory. Every workspace has a
+  `scripts` or a `config` somewhere, and a model that follows such a lead runs another script.
+
+The proof. `tests/test_a_hook_says_what_a_path_stands_for.py` runs a real hook script in a workspace of its own, with
+the same calls without the hook as the control. The framework that the four places were made for was run on this code
+with its own hooks, on a copy, in the two layouts it is used in, by a scripted model: 13 calls that read, list, search
+and write under its path names and under the real paths. They ended as on the code before, one by one, and the note
+that was filed one directory too high was refused by the framework's hook. The one difference is the hint's words. 35
+more shell commands were answered by both codes in these two layouts. Every file the hint named before it names now,
+and in four it names the file where it named none, or another. 77 faults planted one at a time in the code that is
+left, from the roots a flag or a settings file names to the words of the hint, each turned a test red.
+
+Not verified: a deployed server, and that framework's hooks on Windows.
 
 ## ADR-0475: a workspace's settings say how far each skill shows
 
@@ -31942,6 +32034,53 @@ length is lost again.
 
 The proof. `tests/test_price_step.py`. One case holds litellm's own figure without the step, so that it turns red when
 litellm reads it. 17 faults were planted one at a time, and each turned a test red.
+
+## ADR-0497: a line that nobody has answered is named again on one call
+
+2026-12-30. Status: accepted. Builds on ADR-0051 (a message reaches a running turn) and ADR-0193 (the tail).
+
+Context. Messages reach a running turn one at a time, each as a message of its own. When a second one comes before the
+first was answered, the reply is usually about the second, and nothing says that the first is still open. Measured on
+13 test sessions with `gpt-6-luna`, 14 lines of a visitor in most of them, 174 in all: 37 were never answered, as
+read without knowing which program ran. A first count had found 24, 22 of them overtaken by a newer line. Some had an answer in a note the model wrote for itself, which nobody saw.
+
+Decision. The loop keeps each line that reached a running turn, word for word, until something is said that answers it
+(`agent/open_lines.py`). No model is asked.
+
+- What was said closes the newest line. It closes an older one only when it holds two of that line's own words and at
+  least half of them. When it is about an older line and not the newest, or speaks to another person than the one the
+  newest line names, the newest stays open.
+- Said means the text of a reply (20 characters or more beside a tool call), or a script told to `say`, `whisper` or
+  `shout` in a shell command that did so. A note, a plan or a thought says nothing to anybody.
+- A command that says the words of a file (`say "$(cat draft.txt)"`) is read with the words the model wrote into that
+  file. What stands in front of `say` or `--say`, such as a goal, is said to nobody. When nobody here has seen the
+  words, only the lines just named are taken for answered, and no other line closes.
+- Open lines are named when a newer one arrives, when a step of the plan closes, and after a summary: the newest three,
+  160 characters each, in quotes. Each is named twice at most, summaries not counted, and not later than five minutes
+  after it came. A bare "ok", "nice" or "good night, I'm off" is never named.
+- The naming rides on one call, in the tail, and is not kept. On a call that rests its tail it waits for the next.
+- The naming says where an answer is read: in the plain text of the reply. Its first form said "If you did answer, go
+  on". Tried in two test sessions it was not enough: 4 of 28 lines stayed without an answer. The model had often written
+  one where nobody reads it, in a command that was refused or printed in its own shell, and then took it for given.
+
+When in doubt a line stays open: named once too often it costs a few tokens, closed too early it is a person who gets no
+answer.
+
+What it costs. The same sessions replayed through this code: 151 namings for 174 lines, 62 tokens a line. Kept in the
+conversation they would be read again on every later call, about twenty times that.
+
+- A line that came with `from_program` on `POST /say` was written by a program and nobody waits on it: it is delivered
+  like any other and never named. Without the field a person said it. The mark is kept beside the queued line, not in it,
+  so a person who quotes such a line is still named.
+
+Not done. The message that opens a turn is not tracked, because the turn's end answers it. Lines that arrive inside a
+picture of the world are not either: they belong to whoever sent the picture. The open lines are not stored, so a
+restart forgets them. Languages written without spaces share no words with an answer, so there an older line stays open
+until it has been named twice. Which words want no answer is a short list, English for the most part. A line said to
+somebody else by name ("nice, Tom") is not told from one that wants an answer, so it can be named.
+
+The proof. `tests/test_open_lines.py`. In the replay each of the 24 lines was named before it was closed. A replay
+shows when a line is named, not what a model does with it.
 
 ## ADR-0498: a script that a program writes is seen, and is run only while it holds a text of the turn
 

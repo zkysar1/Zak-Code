@@ -12,9 +12,8 @@ Nothing here triggers network activity at import time — only an actual
 
 Where things are in this file:
 
-* module helpers: the directories a host framework's ``local-paths.conf`` names
-  (``_read_local_paths_conf``, ``_mind_virtual_roots``, ``_mind_external_roots``,
-  ``_infer_roots_from_skill_dir``), and ``_SkillToolResolver``, which answers ``use_skill``;
+* module helpers: ``_infer_roots_from_skill_dir``, the repository a ``--skill-dir`` path belongs to,
+  and ``_SkillToolResolver``, which answers ``use_skill``;
 * ``Agent.__init__``: settings and model, permissions, hooks, skills, rules, identity, prompt,
   sub-agents, MCP, plugins, then the loop, in that order;
 * start-up checks: ``_assert_local_only``, ``_assert_hipaa_models``,
@@ -69,7 +68,6 @@ from zakcode.tools.builtins.default_registry import (
     default_registry,
     hide_on_request_tools,
 )
-from zakcode.virtual_paths import VIRTUAL_PREFIX_KEYS
 
 __version__: str = _pkg_version("zakcode")
 
@@ -138,129 +136,14 @@ def _find_repo_root(start: Path) -> Path | None:
     return None
 
 
-def _read_local_paths_conf(conf_path: Path) -> list[tuple[str, Path]]:
-    """The ``(KEY, directory)`` pairs a ``local-paths.conf`` grants, in file order.
-
-    The file is ``KEY=VALUE``, one per line. A value may be quoted, since the file is also
-    sourced by a shell; the quotes are stripped. The framework grants its agent three kinds
-    of root here, and its own write hook allows all three (ADR-0230): ``WORLD_PATH``,
-    ``META_PATH``, and
-    ``AGENT_WRITE_PATH``, the product repositories the agent works on, several separated by
-    ``;``. Only existing absolute directories are returned.
-
-    Cross-repo: the framework's ``core/scripts/_paths.sh`` and ``_paths.py`` read the same file. On
-    a served machine the env-server's ``ops/mind-sidecar/scripts/bootstrap.sh`` writes it.
-    """
-    paths: list[tuple[str, Path]] = []
-    if not conf_path.is_file():
-        return paths
-    try:
-        for raw_line in conf_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            if key in ("WORLD_PATH", "META_PATH"):
-                values = [value]
-            elif key == "AGENT_WRITE_PATH":
-                values = [part.strip() for part in value.split(";")]
-            else:
-                continue
-            for v in values:
-                p = Path(v)
-                if v and p.is_absolute() and p.is_dir():
-                    paths.append((key, p))
-    except OSError:
-        pass
-    return paths
-
-
-def _parse_local_paths_conf(conf_path: Path) -> list[Path]:
-    """The directories a ``local-paths.conf`` grants (see :func:`_read_local_paths_conf`)."""
-    return [p for _key, p in _read_local_paths_conf(conf_path)]
-
-
-def _mind_virtual_roots(repo_root: Path) -> dict[str, Path]:
-    """The directory each virtual prefix (``world``, ``meta``) stands for in a framework repo.
-
-    Read from ``agents/*/local-paths.conf`` (ADR-0282). A prefix is present only when every
-    agent that declares an existing directory for it names the SAME one: ``world/x`` is a
-    write target too, and with two worlds on offer, picking one would put the file in a
-    world its author did not mean. An ambiguous prefix is left out and logged, and a path
-    spelled with it is refused as it was before.
-    """
-    declared: dict[str, set[Path]] = {}
-    agents_dir = repo_root / "agents"
-    if agents_dir.is_dir():
-        for child in sorted(agents_dir.iterdir()):
-            for key, p in _read_local_paths_conf(child / "local-paths.conf"):
-                for prefix, conf_key in VIRTUAL_PREFIX_KEYS.items():
-                    if key == conf_key:
-                        declared.setdefault(prefix, set()).add(p.resolve())
-    roots: dict[str, Path] = {}
-    for prefix, dirs in declared.items():
-        if len(dirs) == 1:
-            roots[prefix] = next(iter(dirs))
-        else:
-            logger.warning(
-                "%s/ is declared as %d different directories by agents/*/local-paths.conf "
-                "under %s; paths spelled %s/… are not rewritten",
-                prefix,
-                len(dirs),
-                repo_root,
-                prefix,
-            )
-    return roots
-
-
-def _mind_external_roots(repo_root: Path) -> list[Path]:
-    """The world, meta and product roots a framework repo declares via ``local-paths.conf``.
-
-    Returns a deduplicated list of existing absolute directories.
-    """
-    roots: list[Path] = []
-    seen: set[Path] = set()
-    agents_dir = repo_root / "agents"
-    if agents_dir.is_dir():
-        for child in sorted(agents_dir.iterdir()):
-            conf = child / "local-paths.conf"
-            for p in _parse_local_paths_conf(conf):
-                rp = p.resolve()
-                if rp not in seen:
-                    roots.append(rp)
-                    seen.add(rp)
-    return roots
-
-
 def _infer_roots_from_skill_dir(skill_dir: Path) -> list[Path]:
-    """Infer extra workspace roots from a ``--skill-dir`` path.
+    """The git repository that holds a ``--skill-dir`` path, as an extra workspace root.
 
-    1. Find the skill directory's owning git repo root (if any) and add it.
-    2. Look for ``agents/*/local-paths.conf`` under that repo root and add the world,
-       meta and product directories each one names (:func:`_mind_external_roots`).
-
-    Returns a deduplicated list of existing directories.
+    Empty when the directory belongs to no repository. What else that repository needs the file
+    tools to reach is named by ``--extra-root`` (ADR-0474).
     """
-    roots: list[Path] = []
-    seen: set[Path] = set()
-
     repo_root = _find_repo_root(skill_dir)
-    if repo_root is not None:
-        resolved = repo_root.resolve()
-        if resolved not in seen:
-            roots.append(resolved)
-            seen.add(resolved)
-
-        for rp in _mind_external_roots(repo_root):
-            if rp not in seen:
-                roots.append(rp)
-                seen.add(rp)
-
-    return roots
+    return [repo_root] if repo_root is not None else []
 
 
 @dataclass(frozen=True)
@@ -665,10 +548,6 @@ class Agent:
         # remedy for a missing optional dep — which pip_install_hint aims at zakcode's own
         # interpreter — is not refused by the very gate that guards the workspace.
         workspace_root = self.settings.workspace_root
-        # What the host framework's ``world/`` and ``meta/`` prefixes stand for in this
-        # workspace (ADR-0282): the file tools rewrite them, and the permission floor below
-        # scans the rewritten spelling too. Read once, so both see the same directories.
-        virtual_roots = _mind_virtual_roots(Path(workspace_root))
         declared_packages = (
             (lambda: read_declared_packages(workspace_root) | harness_declared_packages())
             if self.settings.dependency_gate
@@ -745,7 +624,6 @@ class Agent:
             # Relative path arguments resolve against the workspace before the protected-path
             # scan (ADR-0031) so a ``*/``-prefixed deny glob binds a relative spelling too.
             workspace_root=workspace_root,
-            virtual_roots=virtual_roots,
         )
         # Rehydrate operator grants persisted with the session (audit P0-2d / D12 / Q5).
         # Honored only when the active mode is at least as loose as the grant-time mode;
@@ -1038,13 +916,6 @@ class Agent:
         if extra_skill_dirs:
             for sd in extra_skill_dirs:
                 computed_extra_roots.extend(_infer_roots_from_skill_dir(Path(sd)))
-        # A host workspace declares its EXTERNAL world/meta homes in
-        # agents/*/local-paths.conf — the same inference --skill-dir repos already
-        # get. Without this, file tools refuse the real world ("resolves outside
-        # the workspace root") and a relative Write("world/…") lands in a stray
-        # world/ INSIDE the repo (measured in the field, 2026-08-25: scripts written
-        # to a divergent copy the framework never reads). Structural, no config.
-        computed_extra_roots.extend(_mind_external_roots(Path(self.settings.workspace_root)))
         # Claude Code's permissions.additionalDirectories (ADR-0375): the workspace's own settings
         # files name directories the file tools may reach, the grant --extra-root makes by flag.
         _added_dirs, _added_errs = load_additional_directories(Path(self.settings.workspace_root))
@@ -1137,7 +1008,6 @@ class Agent:
                 hook_manager=self.hook_manager,
                 workspace_root=self.settings.workspace_root,
                 extra_workspace_roots=computed_extra_roots,  # same sandbox as the parent
-                virtual_roots=virtual_roots,  # and the same world/ + meta/ spelling
                 rules=rules_text or None,  # sub-agents inherit the parent's always-on rules
                 provider_for=self._provider_for,  # per-role model routing (model_roles)
                 # zakpick: a definition that names a CATEGORY but no model routes by task. Only
@@ -1335,7 +1205,6 @@ class Agent:
             store=self.store,
             workspace_root=self.settings.workspace_root,
             extra_workspace_roots=computed_extra_roots,
-            virtual_roots=virtual_roots,
             permission_policy=self.permission_policy,
             hook_manager=self.hook_manager,
             budget=shared_budget,
