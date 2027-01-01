@@ -1752,9 +1752,12 @@ def _sed_files(words: list[str], plain: re.Pattern[str] = _SED_EDITS) -> list[st
 #: A comment reaches the end of its line: cut short, what is left of it would be read as words.
 _WORD = r"""(?:[\w./,+-]|'[^']*'|"[^"$`\\]*")+"""
 _SILENCED = r"(?:2>&1|[12]?>[ \t]*/dev/null(?![\w./,+-]))"
+#: ``set`` only with options that change no reading of a later line: ``set -o history`` turns on
+#: history expansion, which can put a command into a quoted word.
+_SET = r"set(?:[ \t]+(?:-[euxo]+|errexit|nounset|pipefail|xtrace))*(?![\w./,+'\"-])"
 _PRINTER = (
-    r"(?::|cat|cd|chmod|cmp|diff|echo|exit|false|grep|head|ls|mkdir|pwd|sed|set|sleep|tail"
-    rf"|touch|true|wc)(?:[ \t]+(?:{_WORD}|{_SILENCED}))*(?:[ \t]+#[^\n]*(?![^\n]))?"
+    rf"(?:{_SET}|(?::|cat|cd|chmod|cmp|diff|echo|exit|false|grep|head|ls|mkdir|pwd|sed|sleep|tail"
+    rf"|touch|true|wc)(?:[ \t]+(?:{_WORD}|{_SILENCED}))*)(?:[ \t]+#[^\n]*(?![^\n]))?"
 )
 _PRINTS_OR_EDITS = re.compile(
     rf"[ \t\n]*(?:#[^\n]*\n[ \t\n]*)*(?:\([ \t\n]*)?{_PRINTER}"
@@ -1773,6 +1776,9 @@ def _writes_by_sed_alone(command: str) -> bool:
     )
 
 
+#: What may leave something running, which writes after the files are read: ``&``, ``<(``, ``>(``
+#: and ``coproc``. One in quotes counts as well, which only adds doubt.
+_WRITES_LATER = re.compile(r"(?<![&<>|])&(?![&>])|[<>]\(|\bcoproc\b")
 #: A script that ``cat`` writes whole from a quoted here-document, which the shell takes as it is,
 #: and that only ``sed -i`` changes behind its text.
 _END = r"""(?:'\w+'|"\w+"|\\\w+)"""
@@ -1853,6 +1859,7 @@ def _origins(
                 # :meth:`RecipeCursor._note_texts` checks. A file that a later command of the line
                 # copies is checked by nobody.
                 anew = upto == len(line) and found == {True}
+                anew = anew and _sed_files(words[1:], _SED_SHOWS) is not None  # reads no other file
                 found.add(True if anew or not foreign(path) else None)
                 continue
             given = [word for word in words[1:] if word and word[:1] != "-" and word != path]
@@ -2740,7 +2747,8 @@ class RecipeCursor:
         """Before the writes of a command are judged: a script of the turn whose text it changed,
         with no write of it that can be read, holds a text that nobody can tell. One that the
         command gives in full, or that the turn wrote before, is its own. What ``cp``, ``mv`` or
-        ``install`` put into a folder is no write that can be read. Return the paths in doubt, of
+        ``install`` put into a folder is no write that can be read. What a command leaves running
+        (:data:`_WRITES_LATER`) may write after the files are read. Return the paths in doubt, of
         which the words of the command may say nothing else (:meth:`_note_texts`).
         """
         doubts: set[str] = set()
@@ -2760,16 +2768,29 @@ class RecipeCursor:
         copied = _inner_redirects(command) or any(
             _program(step.words[0]) in ("cp", "install", "mv") for step in inner
         )
+        # The names that may be written later: in a folder that cannot be told, or in a
+        # substitution.
+        later: set[str] = set()
+        if _WRITES_LATER.search(without_texts(command)):
+            later = {
+                _basename_any(path)
+                for path in written
+                if self._at(_starts_for(command, path), path).startswith("?/")
+            }
+            later |= {_basename_any(path) for step in inner for path in step.writes}
         for path in self._places & self._held.keys():
-            now = _digest(path)
-            if now in (self._held[path], None) or now in self._own or _gives_all_of(command, path):
-                continue
             name = os.path.basename(path)
-            put = any(_lands(folder, given, path) for folder, given, _ in filled)
-            if put or copied or not (path in read or name in unplaced):
-                doubts.add(path)
-                self._texts[path] = None
-                self._owed.add(name)  # a command whose doing nobody knows wrote over it
+            if name not in later:
+                now = _digest(path)
+                own = now in self._own or _gives_all_of(command, path)
+                if now in (self._held[path], None) or own:
+                    continue
+                put = any(_lands(folder, given, path) for folder, given, _ in filled)
+                if not (put or copied) and (path in read or path in unplaced):
+                    continue
+            doubts.add(path)
+            self._texts[path] = None
+            self._owed.add(name)  # a command whose doing nobody knows wrote over it
         self._filled |= {
             (folder, given)
             for folder, given, source in filled
@@ -2778,13 +2799,13 @@ class RecipeCursor:
         return doubts
 
     def _edited_unplaced(self, command: str) -> set[str]:
-        """The names of the files that ``sed -i`` edits in a folder that cannot be told, which may
-        be scripts of the turn by those names: an edit leaves a text its own. Only on a line that
-        can write by nothing else (:func:`_writes_by_sed_alone`)."""
+        """The scripts that ``sed -i`` edits in a folder that cannot be told, by a path that names
+        them from the folder that every command starts in: an edit leaves a text its own. Only on
+        a line that can write by nothing else (:func:`_writes_by_sed_alone`)."""
         if not _writes_by_sed_alone(command):
             return set()
         return {
-            _basename_any(path)
+            self._same(self._place(path))
             for step in steps(command)
             for stage in [step.words, *map(list, step.into)]
             if _program(stage[0]) == "sed" and _edits_in_place(stage)
@@ -2844,7 +2865,8 @@ class RecipeCursor:
                 turns = found[path] = None
             if (
                 turns is True
-                and self._foreign(_starts_for(command, path), path)
+                # Also the "?/" entry, which :func:`_origins` was asked about with ``start``.
+                and (self._foreign(_starts_for(command, path), path) or self._foreign(start, path))
                 # Where another text may stand, the words of a command do not make a file the
                 # turn's: the shell may not have made the write that they name. What it holds does,
                 # and the one shape of line whose write cannot go unmade (:func:`_writes_anew`).

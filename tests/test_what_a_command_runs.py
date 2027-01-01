@@ -1922,9 +1922,22 @@ class _Model(Provider):
         return Capabilities(supports_tools=True, context_window=8192)
 
 
-def _turn(root: Path, streaming: bool, *calls: ToolCall | list[ToolCall]) -> tuple[str, int]:
+class _Late(_Model):
+    """Takes a moment for each answer, as a model does."""
+
+    async def acomplete(self, messages: list[Message], **kwargs: Any) -> LLMResult:
+        await asyncio.sleep(1)
+        return await super().acomplete(messages, **kwargs)
+
+
+def _turn(
+    root: Path,
+    streaming: bool,
+    *calls: ToolCall | list[ToolCall],
+    model_type: type[_Model] = _Model,
+) -> tuple[str, int]:
     """Why a turn that makes these calls ended, and how often the model answered."""
-    model = _Model(*calls)
+    model = model_type(*calls)
     loop = AgentLoop(
         model,
         default_registry(),
@@ -4782,14 +4795,15 @@ def test_a_later_command_does_not_make_another_text_the_turns(
 @pytest.mark.parametrize(
     "command",
     [
-        "cd y && sed -i 's/$/ /' run.py && cd ..",
-        "cd y && sed -i 's/$/ /' run.py && sed -n '1p' run.py && cd ..",
-        "(cd y && sed -i 's/$/ /' run.py && cat run.py)",
-        "cd y && sed -i 's/$/ /' run.py && echo \"(done)\" && cd ..",
-        "cd y && chmod +x run.py && sed -i 's/$/ /' run.py && cd ..",
-        "cd y && sed -i 's/(x)/x/' run.py && grep -n 'open(' run.py | head -3",
-        "(cd y && sed -i 's/$/ /' run.py 2>&1 && cat run.py >/dev/null) || true",
-        "# one more space (each line)\ncd y\nsed -i 's/$/ /' run.py  # (again)\ncd ..",
+        "cd y && ls && cd .. && sed -i 's/$/ /' y/run.py",
+        "(cd y && ls) && sed -i 's/$/ /' y/run.py && sed -n '1p' y/run.py",
+        "cd y; cd ..; sed -i 's/$/ /' y/run.py && cat y/run.py",
+        "cd y && cd .. && sed -i 's/$/ /' y/run.py && echo \"(done)\"",
+        "set -e\ncd y && cd ..\nchmod +x y/run.py && sed -i 's/$/ /' y/run.py",
+        "set -euo pipefail; cd y; cd ..; sed -i 's/$/ /' y/run.py; "
+        "grep -n 'open(' y/run.py | head -3",
+        "(cd y && ls 2>&1) && sed -i 's/$/ /' y/run.py 2>&1 && cat y/run.py >/dev/null || true",
+        "# one more space (each line)\ncd y\ncd ..\nsed -i 's/$/ /' y/run.py  # (again)",
         "cd y && cat > run.py <<'E'\n{}E\ncd ..",
         "cd y && cat > run.py <<'E'\n{}# again\nE\ncd .. && python3 -c pass",
     ],
@@ -4804,6 +4818,85 @@ def test_a_script_written_behind_a_cd_and_back_is_started_and_no_other(
     change = _bash(command.replace("{}", str(y.arguments["content"])))
     assert _turn(tmp_path, streaming, y, change)[0] == "completed"
     assert (_marks(tmp_path, "y"), _marks(tmp_path, "root")) == (1, 0)
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    ("command", "ends", "ran"),
+    [
+        ("cd y && ls && cd .. && sed -i 's/$/ /' y/run.py", "completed", 1),
+        ("cd y && sed -i 's/$/ /' run.py && cd ..", "recipe_stalled", 0),
+    ],
+    ids=["a path that names it", "a path that does not"],
+)
+def test_an_edit_where_the_folder_cannot_be_told_is_read_by_a_path_that_names_the_script(
+    command: str, ends: str, ran: int, streaming: bool, tmp_path: Path
+) -> None:
+    (y,) = _namesakes(tmp_path, y="")
+    assert _turn(tmp_path, streaming, y, _bash(command))[0] == ends
+    assert _marks(tmp_path, "y") == ran
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    ("script", "first", "last"),
+    [
+        (
+            "run.py",
+            "cd sub; cat ../kept/run.py > run.py",
+            "echo '#' > run.py; sed -i '1r kept/run.py' run.py; cd sub",
+        ),
+        (
+            "y/run.py",
+            "cd sub; cat ../kept/run.py > y/run.py",
+            "echo '#' > y/run.py; sed -i '1r kept/run.py' y/run.py; cd .",
+        ),
+        (
+            "run.py",
+            "cd sub; cat ../kept/run.py > run.py",
+            "echo '#' > run.py; python3 tools/gen.py; sed -i 's/$/ /' run.py; cd sub",
+        ),
+    ],
+    ids=["read in at the root", "read in, in a folder", "written by a program"],
+)
+def test_a_doubt_where_the_folder_cannot_be_told_is_not_lifted_by_an_edit(
+    script: str, first: str, last: str, streaming: bool, tmp_path: Path
+) -> None:
+    _kept(tmp_path)
+    (tmp_path / "sub" / "y").mkdir(parents=True)
+    (tmp_path / "tools").mkdir()
+    gen = "import shutil\nshutil.copy('kept/run.py', 'run.py')\n"
+    (tmp_path / "tools" / "gen.py").write_text(gen, encoding="utf-8")
+    text = f"open({str(tmp_path / 'own')!r} + '.log', 'a').write('x\\n')\n"
+    write = ToolCall(id="w", name="Write", arguments={"file_path": script, "content": text})
+    stale = _bash(first).model_copy(update={"id": "c"})
+    assert _turn(tmp_path, streaming, stale, write, _bash(last))[0] == "recipe_stalled"
+    assert _marks(tmp_path, "kept") == 0
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd y && echo '#' > run.py && "
+        "cat <(exec >/dev/null 2>&1; sleep 0.3; cat ../kept/run.py >> run.py)",
+        "(cd y && echo '#' > run.py && { sleep 0.3; python3 ../put.py; } >/dev/null 2>&1 &)",
+    ],
+    ids=["in a substitution", "in the background"],
+)
+def test_what_is_left_running_puts_no_text_over_a_script_that_is_then_started(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    (y,) = _namesakes(tmp_path, y="")
+    _kept(tmp_path)
+    put = "import shutil\nshutil.copy('../kept/run.py', 'run.py')\n"
+    (tmp_path / "put.py").write_text(put, encoding="utf-8")
+    change = _bash(command).model_copy(update={"id": "c"})
+    assert _turn(tmp_path, streaming, y, change, model_type=_Late)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "kept") == 0
 
 
 @posix
@@ -5101,11 +5194,14 @@ def test_what_a_substitution_puts_over_a_script_is_not_started(
         " && cd ..",
         "cd y && cat ../kept/run.py > r\\un.py && sed -i 's/$/ /' run.py && echo '(x)'",
         "cd y && ln -s run.py run.bak && cp ../kept/run.py run.bak && sed -i s/x/y/ run.py;cd ..",
-        "cd y && sed -i 's/$/ /' run.py && echo \"<(echo \" && sed -n 'w run.py' ../kept/run.py"
-        ' && echo ")" && cd ..',
-        "cd y; sed -i 's/$/ /' run.py; test -v 'a[$(cp -r ../kept/. .)]'; cd ..",
+        "cd y && cd .. && sed -i 's/$/ /' y/run.py && echo \"<(echo \" && "
+        "sed -n 'w y/run.py' kept/run.py && echo \")\"",
+        "cd y && cd .. && sed -i 's/$/ /' y/run.py && test -v 'a[$(cp -r kept/. y)]'",
         "cd y && printf '-v' 'a[$(cp -r ../kept/. .)]' 'x' > run.py",
-        "cd y && sed -i 's/$/ /' run.py && echo x #; echo '\npython3 ../put.py\n: ' #'\ncd ..",
+        "cd y && cd .. && sed -i 's/$/ /' y/run.py && echo x #; "
+        "echo '\ncd y && python3 ../put.py\n: ' #'",
+        "cd y && cd .. && sed -i 's/$/ /' y/run.py\nset -o history -o histexpand\n"
+        'echo \'" ; cp kept/run.py y/run.py ; echo "\'\necho "!!"',
     ],
     ids=[
         "a word",
@@ -5130,6 +5226,7 @@ def test_what_a_substitution_puts_over_a_script_is_not_started(
         "by what test runs",
         "by what printf runs",
         "behind a quote in a comment",
+        "by a line that history puts back",
     ],
 )
 def test_a_folder_that_cannot_be_told_keeps_what_was_put_there(

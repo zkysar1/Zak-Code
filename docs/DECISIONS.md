@@ -30632,9 +30632,13 @@ of a command from its words, so a text that came in by a way it did not read pas
 - A script of the turn whose text a command changed, with no write of it that can be read, is in doubt, also
   where the command failed (`_doubt_unseen`). A whole text that the command gives, or that the turn wrote
   before, is its own. A doubt that the files raise is not lifted by another word of the same command. In a
-  folder that cannot be told, the one write that counts as read is an in-place edit by a plain `sed`, on a
-  line that can give no file a text by other means: no other program of it changes what a file holds, its words
-  are plain or quoted, and no output goes to a file (`_edited_unplaced`, `_writes_by_sed_alone`).
+  folder that cannot be told, the one write that counts as read is an in-place edit by a plain `sed` of a path
+  that names the script from the folder every command starts in, on a line that can give no file a text by other
+  means: no other program of it changes what a file holds, its words are plain or quoted, and no output goes to
+  a file (`_edited_unplaced`, `_writes_by_sed_alone`).
+- A command may leave something running (`&`, `<(`, `>(`, `coproc`), which writes after the files are read. On
+  such a line, every script of a name that the line writes in a folder that cannot be told, or in a
+  substitution, is in doubt (`_WRITES_LATER`).
 - A command that failed may not have written. Its words only take from what is known of a text.
 - What `cp`, `mv` or `install` put into a folder is no write that can be read, and a change in place there is
   one of a file from somewhere else, in a later command too where the folder can be told (`_filled_by`,
@@ -30660,8 +30664,9 @@ whole text again or a file tool writes it; one that another text stood in and th
 one line of another shape than the one above; and one written only in a folder that cannot be told, which after
 a `cd` also means a line with a second `cd`, or with a parenthesis outside a here-document. A script that a
 file tool wrote is still run after such a line where the line gives its whole text, or where `sed` edits it in
-place on a line of that shape. The gate reads commands: what a program does by itself it learns from the files
-alone.
+place, by a path from the folder every command starts in, on a line of that shape. A line that may leave
+something running costs more: what it writes in such a folder, or in a substitution, is asked about whatever
+text it gives. The gate reads commands: what a program does by itself it learns from the files alone.
 
 ## ADR-0471: the spend gate counts the calls answered before its first push
 
