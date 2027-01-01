@@ -28,6 +28,7 @@ from zakcode._subprocess import (
     find_bash,
     terminate_process_tree,
 )
+from zakcode.file_questions import is_file
 from zakcode.workspace_env import settings_env
 
 __all__ = ["CommandTimeout", "run_capturing"]
@@ -102,7 +103,7 @@ def child_environment(
     if venv_bin:
         child_env["PATH"] = venv_bin + os.pathsep + child_env.get("PATH", "")
     env_hook = Path(cwd) / ".zakcode" / "env"
-    if env_hook.is_file():
+    if is_file(env_hook):
         child_env["BASH_ENV"] = env_hook.as_posix()
     pin_grant(child_env)
     return child_env

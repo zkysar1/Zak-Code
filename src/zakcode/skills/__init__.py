@@ -37,6 +37,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from zakcode.file_questions import is_dir
 from zakcode.skills.overrides import NAME_ONLY, OFF, ON, USER_ONLY, load_skill_overrides
 
 logger = logging.getLogger("zakcode.skills")
@@ -549,10 +550,10 @@ def discover_skill_dir(skills_dir: str | Path) -> tuple[list[Skill], dict[str, s
     skills: list[Skill] = []
     errors: dict[str, str] = {}
     root = Path(skills_dir)
-    if not root.is_dir():
+    if not is_dir(root):
         return skills, errors
     for entry in sorted(root.iterdir()):
-        if not entry.is_dir():
+        if not is_dir(entry):
             continue
         md = entry / SKILL_FILENAME
         try:

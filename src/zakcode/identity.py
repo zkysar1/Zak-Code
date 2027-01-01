@@ -3,8 +3,8 @@
 A "mind" running on Zak Code is *skills + rules + memory*; its IDENTITY — who the agent is,
 in a sentence or three — is the operator-authored ``self.md``. This module discovers that
 file and hands its text to the system-prompt builder's identity slot, where it **replaces**
-the default identity line. It mirrors rule discovery: pure I/O, defensive (never raises),
-and bounded so a small-model context is never crowded.
+the default identity line. It mirrors rule discovery: pure I/O, defensive (a bad
+file is reported, not raised), and bounded so a small-model context is never crowded.
 
 Resolution order (first hit wins; project beats user):
 
@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from zakcode.file_questions import is_file
 from zakcode.rules import _split_frontmatter
 
 #: Hard cap on identity length (~3 sentences + slack). Small-model discipline: the identity
@@ -72,11 +73,12 @@ def load_identity(
     Returns ``(identity_text, error)``: the first existing ``self.md`` (frontmatter stripped,
     truncated to :data:`MAX_IDENTITY_CHARS`) with ``error=None``; ``(None, None)`` when no file
     exists at all; or ``(None, error)`` when a file exists but is unreadable or empty after
-    stripping frontmatter. Never raises, and never returns an empty-string identity (which
-    would blank the default identity line) — an empty file is reported as an error instead.
+    stripping frontmatter. Raises only the ``OSError`` of a path that cannot be looked at, and
+    never returns an empty-string identity (which would blank the default identity line) — an
+    empty file is reported as an error instead.
     """
     for path in identity_paths(workspace_root, agent_identity_dir=agent_identity_dir):
-        if not path.is_file():
+        if not is_file(path):
             continue
         try:
             raw = path.read_text(encoding="utf-8")

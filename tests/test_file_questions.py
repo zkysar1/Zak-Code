@@ -21,11 +21,14 @@ from zakcode.agent.best_of_attempts import _unchanged_since_snapshot
 from zakcode.agent.prompt import _project_chain
 from zakcode.config import load_settings
 from zakcode.file_questions import exists, is_dir, is_file
+from zakcode.identity import load_identity
 from zakcode.permissions_settings import load_settings_permissions
 from zakcode.plugins.discovery import discover_dir_plugins
 from zakcode.providers.spend_gate import SpendGate
 from zakcode.rules import discover_rule_dir
 from zakcode.session.store import Session, SessionStore
+from zakcode.skills import discover_skill_dir
+from zakcode.tools.builtins._proc import child_environment
 from zakcode.workspace_env import settings_env
 
 QUESTIONS = pytest.mark.parametrize(
@@ -144,6 +147,11 @@ def env_file(root: Path) -> Place:
     return root, load_settings  # reads the working directory's
 
 
+def shell_env_file(root: Path) -> Place:
+    _put(root / ".zakcode" / "env")
+    return root / ".zakcode", lambda: child_environment(str(root))
+
+
 def ledger(root: Path) -> Place:
     SpendGate(root / "ledger.json").set_budget(1.0, 0.1, 0.0)
     return root, lambda: SpendGate(root / "ledger.json")
@@ -157,6 +165,21 @@ def rules_folder(root: Path) -> Place:
 def rule_file(root: Path) -> Place:
     _put(root / "rules" / "one.md", "text")
     return root / "rules", lambda: discover_rule_dir(root / "rules")
+
+
+def identity(root: Path) -> Place:
+    _put(root / ".zakcode" / "self.md", "text")
+    return root / ".zakcode", lambda: load_identity(root)
+
+
+def skills_folder(root: Path) -> Place:
+    (root / "skills" / "one").mkdir(parents=True)
+    return root, lambda: discover_skill_dir(root / "skills")
+
+
+def skill_folder(root: Path) -> Place:
+    (root / "skills" / "one").mkdir(parents=True)
+    return root / "skills", lambda: discover_skill_dir(root / "skills")
 
 
 def plugins_folder(root: Path) -> Place:
@@ -202,9 +225,13 @@ def transcript(root: Path) -> Place:
         permission_settings,
         env_block,
         env_file,
+        shell_env_file,
         ledger,
         rules_folder,
         rule_file,
+        identity,
+        skills_folder,
+        skill_folder,
         plugins_folder,
         plugin_folder,
         repository,
