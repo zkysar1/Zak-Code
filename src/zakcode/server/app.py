@@ -34,6 +34,7 @@ Endpoints (see ``docs/ARCHITECTURE.md`` — Server API surface):
 * ``GET  /workspace/summary``, ``/workspace/starters``, ``/sidecar/health`` — workspace state
 * ``GET  /knowledge/*``       — the workspace's projected knowledge bundle
 * ``POST /run/stop``, ``/budget``   — end the run gracefully; set its spend limit
+* ``POST /run/cut``           — the machine is about to be deleted: start no more model calls
 * ``GET  /schema/events``     — the event JSON Schema (``GET /`` is the bundled web page)
 
 A session runs one turn at a time: ``/chat`` and ``/chat/stream`` refuse a second one (HTTP 409)
@@ -46,13 +47,13 @@ routes; the sidecar surface with the ``.current-session`` and ``.run-stop-reason
 ``/nudge``, ``/say``, ``/observe``; the knowledge routes; the web page; the say consumer
 (``_run_turn_for_say``, ``_consume_one_say``); bounded runs and their ending
 (``_consolidate_run``, ``_watch_turn_deadline``, ``_consume_say_loop``); start and stop
-(``_start_consumer``, ``_stop_consumer``); ``/run/stop`` and ``/budget``.
+(``_start_consumer``, ``_stop_consumer``); ``/run/stop``, ``/run/cut`` and ``/budget``.
 
 Cross-repo: the env-server (the Java server that runs the world a Mind lives in) calls this
 server on the same machine, through its ``SidecarProxyVerticle`` (sessions, chat, watch, say,
-nudge, knowledge, summary, health, ``/run/stop``), ``BudgetMeterVerticle`` (``/sidecar/health``,
-``/sessions/{id}``, ``/run/stop``, ``/budget``) and ``PerceptionBridgeVerticle`` (``/observe``).
-Change a path, a field or a status code there too.
+nudge, knowledge, summary, health, ``/run/stop``, ``/run/cut``), ``BudgetMeterVerticle``
+(``/sidecar/health``, ``/sessions/{id}``, ``/run/stop``, ``/budget``) and
+``PerceptionBridgeVerticle`` (``/observe``). Change a path, a field or a status code there too.
 """
 
 from __future__ import annotations
@@ -3673,6 +3674,9 @@ def create_app(
     # shutdown begins: no turn takes the ending line then. It is retracted as the window closes, or
     # dropped at the next start.
     hard_stopped = False
+    # Whether the host said it is about to delete the machine (``POST /run/cut``, ADR-0506). No
+    # model call starts from then on, whatever the run was doing, and no digest follows.
+    run_cut = False
     # Whether the run's loop has left and ``on_run_end`` ends the process behind the digest.
     run_exits = False
     # ── the ending (run_stop_message) ───────────────────────────────────────────
@@ -3758,7 +3762,7 @@ def create_app(
         and turn a bad ending into an unbounded host bill.
         """
         message = resolved_settings.run_consolidation_message
-        if not message:
+        if not message or run_cut:
             return ""
         started = time.monotonic()
         reserve = effective_reserve
@@ -3900,7 +3904,9 @@ def create_app(
         if run_ended.is_set():
             return
         run_ended.set()
-        run_exits = on_run_end is not None
+        # A cut run keeps its process: the machine is going, and a process that left would only be
+        # started again.
+        run_exits = on_run_end is not None and not run_cut
         try:
             digest = await _consolidate_run()
             await _run_run_end_command(run_stop_reason or "stopped", digest)
@@ -3910,7 +3916,7 @@ def create_app(
         # may end the environment, and a terminate landing mid-digest would cost the
         # receipt — the one part of the bounded run that already works.
         _record_run_stop_reason(run_stop_reason or "stopped")
-        if on_run_end is not None:
+        if on_run_end is not None and not run_cut:
             try:
                 await on_run_end(run_stop_reason or "stopped")
             # A caller's shutdown hook must not take the run down with it.
@@ -3973,9 +3979,10 @@ def create_app(
     def _calls_over_for(stop: asyncio.Event | None) -> Callable[[], bool]:
         """Whether a turn that begins now, with ``stop`` as its Stop, may start no more model calls.
 
-        So it is once its Stop is set, the run is hard-stopped, or the ending's window has closed.
-        The answer then sets the Stop, so the turn ends as any stopped turn does and not later. A
-        turn that begins after the run's end, the digest, is held to its own Stop alone.
+        So it is once its Stop is set, the host has cut the run, the run is hard-stopped, or the
+        ending's window has closed. The answer then sets the Stop, so the turn ends as any stopped
+        turn does and not later. A turn that begins after the run's end, the digest, is held to its
+        own Stop and to a cut alone.
         """
         after_the_run = run_ended.is_set()
 
@@ -3983,12 +3990,13 @@ def create_app(
             nonlocal hard_stopped
             if stop is not None and stop.is_set():
                 return True
-            if after_the_run:
-                return False
-            if _is_hard_stopped():
-                hard_stopped = True  # the shutdown to come finds the turn cut already
-            elif not _ending_window_closed():
-                return False
+            if not run_cut:
+                if after_the_run:
+                    return False
+                if _is_hard_stopped():
+                    hard_stopped = True  # the shutdown to come finds the turn cut already
+                elif not _ending_window_closed():
+                    return False
             if stop is not None:
                 stop.set()
             return True
@@ -4224,8 +4232,10 @@ def create_app(
         once nothing is in flight, and the window ends it at all. A chat turn can start in the beat
         behind the DONE check, so ``inflight`` is read here too (ADR-0465). A wedged mind can never
         hold a paid vessel open, which is why the window is checked FIRST. With no window open the
-        consumer beats until a stop is requested.
+        consumer beats until a stop is requested. A cut run gets no more beats.
         """
+        if run_cut:
+            return False
         if run_ending_until is not None:
             if time.monotonic() >= run_ending_until:
                 return False
@@ -4683,6 +4693,24 @@ def create_app(
             _begin_graceful_ending()
             run_stopping.set()
         return {"stopping": True, "reason": run_stop_reason}
+
+    @app.post("/run/cut")
+    async def cut_run() -> dict[str, Any]:
+        """The host is about to delete this machine: no model call starts from here on (ADR-0506).
+
+        A signal reaches this process only once the machine is shutting down, and a turn in an open
+        ending window keeps calling through it (ADR-0499). So a host that knows its stop is a hard
+        one says so first. Every turn in flight is stopped, the consumer takes nothing more, and the
+        run ends without its digest, leaving the process up for the machine to take. Idempotent,
+        and bearer-gated by the server middleware like every other route.
+        """
+        nonlocal run_cut
+        run_cut = True
+        run_stopping.set()
+        if run_ending_until is not None:
+            _abandon_run_ending()
+        _set_every_turn_stop()
+        return {"cut": True}
 
     # When this Mind's spend first reaches its cap less the reserve, the spend gate
     # starts the same ending a vessel's POST /run/stop would, with reason mind_budget_cap. The

@@ -32397,3 +32397,26 @@ What this takes away is a green line a day that said nothing. If a key is ever p
 itself: whoever adds the key puts the timer back with it.
 
 The proof. `test_the_bench_starts_by_hand_and_on_no_timer` in `tests/test_ci_dev_channel_lane.py`.
+
+## ADR-0506: a host that is about to delete the machine cuts the run first
+
+2027-01-01. Status: accepted. Amends ADR-0499 (no model call starts after a hard stop).
+
+Context. ADR-0499 ends a run's model calls once the process is told to exit with no ending window open. A hard stop that
+deletes the machine tells the process nothing until the machine is shutting down, and the calls in between are made. In an
+open window it tells it nothing at all, by design: that turn is the one that saves. On a served run a member stepped out
+and, 39 s later, before the ending had finished, stopped the machine. The Mind called seven more times after the stop, the
+last of them about two minutes after it, each answered with a connection error while the machine went down.
+
+Decision. `POST /run/cut` says that the machine is about to go. From its answer on no model call starts: every turn's
+Stop is set, and the loops' question of ADR-0499 answers yes for every turn that begins afterwards, the digest's and a
+chat's too. The consumer takes no more beats, our own ending line leaves the inbox, and the run ends: no digest and
+no `on_run_end`, for a process that left would only be started again before the machine takes it. A host calls it just
+before it deletes, and deletes whether or not it was answered.
+
+Rejected: ending the retries once the process is told to exit with a window open. It would take the save away from a
+machine that is only being restarted, and it could not stop a call that starts before the signal arrives.
+
+Left open. `POST /complete` makes its one call for its client and does not ask.
+
+The proof. `tests/test_a_hard_stop_starts_no_call.py`.

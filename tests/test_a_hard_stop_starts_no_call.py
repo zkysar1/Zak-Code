@@ -1,5 +1,7 @@
 """No model call starts after a hard stop, and a run that ends in its own time retries (ADR-0499).
 
+A host about to delete the machine cuts the run, and no model call starts then (ADR-0506).
+
 A stop cuts the call in flight, which reads as an outage, and the loop used to call again after the
 backoff. The real loop and the real server signals are driven here, with a model whose calls fail
 when the test says so.
@@ -442,5 +444,80 @@ def test_a_sub_agent_of_the_digest_retries(tmp_path: Path, monkeypatch: pytest.M
         await run.app.state.stop_consumer()
         assert run.delegating.levels == [0, 1, 0, 1, 1, 0]
         assert run.ended == ["stopped"]
+
+    asyncio.run(scenario())
+
+
+# ── the host cuts the run ────────────────────────────────────────────────────
+
+
+async def _ended_with(run: _Run, reason: str, timeout: float = 5.0) -> None:
+    """Until the health payload carries the run's ending, which comes after any digest."""
+    transport = httpx.ASGITransport(app=run.app)
+    deadline = time.monotonic() + timeout
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        while (await client.get("/sidecar/health")).json()["last_run_stop_reason"] != reason:
+            assert time.monotonic() < deadline, "the run never ended"
+            await asyncio.sleep(0.02)
+
+
+def test_a_cut_ends_a_turn_in_an_open_ending_window(tmp_path: Path) -> None:
+    """A signal changes nothing there: that turn is the one that saves (ADR-0499). A cut does."""
+
+    async def scenario() -> None:
+        run = _Run(
+            tmp_path,
+            run_stop_message=STOP_LINE,
+            run_consolidation_message=DIGEST,
+            run_consolidation_reserve=20.0,
+        )
+        await run.say()
+        await run.post("/run/stop", {})
+        assert say_path(tmp_path).exists()  # our line waits for the turn
+        assert (await run.post("/run/cut", {})).json() == {"cut": True}
+        run.model.cut.set()
+        await _until(lambda: run.ends() == ["interrupted"], timeout=3.0)
+        assert not say_path(tmp_path).exists(), "the ending line stayed for the next run"
+        await _ended_with(run, "stopped")  # at once, not when the window closes
+        assert run.model.asked == ["turn"]
+        assert len(run.sessions) == 1, "a digest turn was begun"
+        assert run.ended == [], "the process was told to leave"
+        await run.app.state.stop_consumer()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("path", ["/chat", "/chat/stream"])
+def test_a_cut_stops_a_chat_turn_whose_call_hangs(tmp_path: Path, path: str) -> None:
+    async def scenario() -> None:
+        run = _Run(tmp_path)
+        await run.app.state.start_consumer()
+        chat = asyncio.create_task(run.post(path, {"message": "hello"}))
+        await _until(lambda: run.model.asked == ["turn"])
+        await run.post("/run/cut", {})
+        response = await asyncio.wait_for(chat, 5.0)
+        assert "interrupted" in response.text
+        assert run.model.asked == ["turn"]
+        await run.app.state.stop_consumer()
+
+    asyncio.run(scenario())
+
+
+def test_behind_a_cut_nothing_calls_the_model_or_queues_the_ending(tmp_path: Path) -> None:
+    """A chat turn begins behind the run's end, where it is held to its own Stop without a cut."""
+
+    async def scenario() -> None:
+        run = _Run(tmp_path, cuts=0, run_stop_message=STOP_LINE, run_consolidation_reserve=20.0)
+        await run.app.state.start_consumer()
+        await run.post("/run/cut", {})
+        await run.post("/run/stop", {})
+        assert not say_path(tmp_path).exists()
+        assert write_say(say_path(tmp_path), "one more thing")
+        await _ended_with(run, "stopped")
+        response = await run.post("/chat", {"message": "hello"})
+        assert response.json()["stop_reason"] == "interrupted"
+        assert run.model.asked == []
+        assert say_path(tmp_path).exists()  # the message stays for the next run
+        await run.app.state.stop_consumer()
 
     asyncio.run(scenario())
