@@ -2562,6 +2562,13 @@ _GREP_LISTS = re.compile(
 _RG_LISTS = re.compile(
     r"-[FHILNPSUabchinopqsuvwxz.0]*l[a-zA-Z]*|--files(?:-with(?:out)?-match(?:es)?)?"
 )
+#: Flags of grep and rg that take no word of their own.
+_GREP_FLAGS = re.compile(r"-[EFGHIPRTUZabchinoqrsuvwxyz]+|--[a-z-]+=.*")
+_RG_FLAGS = re.compile(r"-[FHILNPSUabchinopqsuvwxz.0]+|--[a-z-]+=.*")
+#: What may stand before ``--name-only`` of git diff and leave it that option.
+_DIFF_FLAGS = re.compile(
+    r"[^-].*|--(?:cached|merge-base|no-color|no-renames|staged)|--[a-z-]+=.*|-[Rz]"
+)
 #: An option that says where a checker or a formatter writes.
 _OUTPUT_OPTION = re.compile(r"-o.*|--output(?:-file)?(?:=.*)?|--newfile(?:=.*)?")
 #: The options of git before its command that take the next word.
@@ -2704,6 +2711,20 @@ def _keeps_own(
         return False
 
 
+def _marks_a_script(front: list[str], command: list[str]) -> bool:
+    """Whether ``xargs`` of ``front`` puts each word of the pipe into a script of the ``sed`` that
+    ``command`` is: ``xargs -I{} sed -i {} a.py`` runs each name as a script."""
+    parts = _sed_parts(command) if _program(command[0]) == "sed" else None
+    if not parts:
+        return False
+    marks = []
+    for option, value in itertools.zip_longest(front, front[1:], fillvalue=""):
+        if match := re.fullmatch(r"-[0oprtx]*([Ii])(.*)|--replace(?:=(.*))?", option):
+            given = match[2] or match[3]
+            marks.append(given or (value if match[1] == "I" else "{}"))
+    return any(mark in script for mark in marks for script in parts[0])
+
+
 def _copy_operands(words: list[str]) -> list[str]:
     """The files that a ``cp``, ``mv`` or ``install`` is given, those it writes among them."""
     words = _behind_xargs(words)
@@ -2732,7 +2753,9 @@ def _keeps_files(
             return False  # the script, its words or where it writes come through the pipe
         front = words[: -len(behind)]
         if "xargs" in map(_program, front) and (
-            not named or any(map(_ARGS_FROM_FILE.fullmatch, front))
+            not named
+            or any(map(_ARGS_FROM_FILE.fullmatch, front))
+            or _marks_a_script(front, behind)
         ):
             return False  # it may be given an option, as ``-e`` for ``sed``
     words = behind
@@ -2783,22 +2806,32 @@ def _keeps_files(
 def _names_files(words: list[str]) -> bool:
     """Whether what a command prints is made of names of files, and of what is told about them,
     never of what they hold: ``ls``, ``find`` that runs nothing and prints no format of its own,
-    ``grep -l``, ``rg -l``, ``git ls-files`` and ``git diff --name-only``."""
+    ``grep -l``, ``rg -l``, ``git ls-files`` and ``git diff --name-only``. The word that makes it
+    so must be read as that option: in ``grep -e -l`` and ``git diff -S --name-only`` it is a text
+    to look for."""
     program = words[0] if words else ""  # a path or a wrapper may stand for anything
     if program == "ls":
         return True
     if program == "find":
         return not {*words} & (_FIND_RUNS | {"-ls", "-printf"})
     if program in ("egrep", "fgrep", "grep", "rg"):
-        lists = _RG_LISTS if program == "rg" else _GREP_LISTS
-        return any(map(lists.fullmatch, words[1:]))
+        lists, flags = (_RG_LISTS, _RG_FLAGS) if program == "rg" else (_GREP_LISTS, _GREP_FLAGS)
+        for word in words[1:]:
+            if lists.fullmatch(word):
+                return True
+            if not flags.fullmatch(word):
+                break  # from here on, ``-l`` may be a pattern, or stand behind ``--``
+        return False
     if program != "git":
         return False
     at = _git_command(words)
     command, given = "".join(words[at : at + 1]), words[at + 1 :]
     if any(word.startswith("--format") for word in given):
         return False
-    return command == "ls-files" or (command == "diff" and "--name-only" in given)
+    if command != "diff" or "--name-only" not in given:
+        return command == "ls-files"
+    before = given[: given.index("--name-only")]
+    return "--" not in before and (not before or _DIFF_FLAGS.fullmatch(before[-1]) is not None)
 
 
 def _finds_only(words: list[str]) -> bool:
@@ -3005,9 +3038,10 @@ def _changes_only_its_own(words: list[str]) -> bool:
 
 
 def _names_code_to_run(words: list[str]) -> bool:
-    """Whether an option of eslint names a file of code, which it runs: ``--format ./fmt.js``."""
+    """Whether an option of eslint names a file of code, which it runs: ``--format ./fmt.js``.
+    Behind ``xargs``, the value of a last one comes through the pipe."""
     stuck = ((word.partition("=")[0], word.partition("=")[2]) for word in words)
-    return any(
+    return words[-1] in _ESLINT_LOADS or any(
         name in _ESLINT_LOADS and (_is_runnable_target(value) or "/" in value or "\\" in value)
         for name, value in (*itertools.pairwise(words), *stuck)
     )
@@ -3060,7 +3094,9 @@ def _sed_parts(words: list[str]) -> tuple[list[str], list[str]] | None:
     given = iter(words[1:])
     for word in given:
         if word in ("-e", "--expression") or re.fullmatch(r"-[Enrsz]*e", word):
-            scripts.append(next(given, ""))
+            if (script := next(given, None)) is None:
+                return None  # behind ``xargs``, the next word comes through the pipe
+            scripts.append(script)
         elif word.startswith("--expression="):
             scripts.append(word.partition("=")[2])
         elif word == "-" or not word.startswith("-"):

@@ -32151,8 +32151,10 @@ before the command runs and after it (`_keeps_own`):
   on the command line or on standard input that names none of node's modules;
 - behind `xargs`, only what reads, removes, checks or formats, and `sed` and `git` as above, and only where what
   comes through the pipe names files: it comes from `ls`, `find` that runs and formats nothing, `grep -l`,
-  `rg -l`, `git ls-files` or `git diff --name-only`, with nothing between. What `xargs` is given can be an option as well as
-  a name (`cat options.txt | xargs sed -i a.py` with `-e 'r far.txt'` in the file).
+  `rg -l`, `git ls-files` or `git diff --name-only`, with nothing between, and no name becomes a part of a script of
+  `sed` (`xargs -I{} sed -i {}`). What `xargs` is given can be an option as well as a name
+  (`cat options.txt | xargs sed -i a.py` with `-e 'r far.txt'` in the file), and a word such as `-l` can be a text to
+  look for (`grep -e -l`).
 
 A script of Python shows that where it imports only a few modules of the standard library, or others like it beside
 it, and opens for writing only names that are no script's. Anything else may bring in a text: a program that nobody
@@ -32196,7 +32198,7 @@ Not covered.
   into place can pass for one from before the turn.
 - A green test suite still verifies the turn, also where it ran before a write in the same command (unchanged).
 
-The proof. `tests/test_what_a_command_runs.py`, both turn loops. PROOF_N behaviour cases fail on the code before this
+The proof. `tests/test_what_a_command_runs.py`, both turn loops. 364 behaviour cases fail on the code before this
 change, among them each of the write shapes above, and texts from the network that downloads, patches, copies, archives
 and scripts put over a script. The other new cases test the new parts by themselves, or keep what that code already did,
 such as asking nothing where there is nothing to ask. PROOF_M faults planted in the change one at a time each turned a
