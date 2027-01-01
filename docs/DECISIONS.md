@@ -24835,6 +24835,8 @@ then held no urgent event. Two events were sent and neither reached the loop. `u
    by then. Skipping would leave an event queued behind a wake already spent on the frame that is
    waiting. The bound runs across turns and is not reset by a new one, so the ceiling is six turns a
    minute started by urgent events, whatever arrives.
+   **Amended by ADR-0498 (2026-12-31):** on a served chat a loop is built for each turn, so this bound does not reach
+   across turns there. The consumer holds a bound of its own for the turns an event opens.
 5. The narration names kinds and counts only, never an `entry`. A lone event reads `an urgent event
    reached you: <kind> (entry <seq> of log <logId>)`. Several read `N urgent events reached you, oldest
    first: <kind> (count), ...`. A loss reads `N earlier urgent events did not fit and could not be
@@ -32198,6 +32200,61 @@ somebody else by name ("nice, Tom") is not told from one that wants an answer, s
 
 The proof. `tests/test_open_lines.py`. In the replay each of the 24 lines was named before it was closed. A replay
 shows when a line is named, not what a model does with it.
+
+## ADR-0498: an urgent event on an idle served chat opens a turn, and the consumer bounds it
+
+2026-12-31. Status: accepted. Completes ADR-0384 on a served chat.
+
+Context. A served chat runs no loop between turns. The loop takes the queue of urgent events at an iteration boundary
+(ADR-0384), so on an idle chat nothing read it: after a turn that had given up, an event waited for the next message or
+wake-up. The consumer's beat started a turn for a say, a suggestion, a finished background command and a due wake-up,
+and never for the queue.
+
+Decision.
+
+1. A waiting urgent event is one more reason for the beat to start a turn, after the wake-up. The turn's line is the
+   harness's own ("An urgent event has arrived."). The consumer reads nothing: the loop takes the queue in that turn as
+   it does in any other, as its own `perception` message, saved in the step that takes it, so a turn that fails
+   afterwards does not lose it. A say that waits still goes alone, and the loop hands the event over in that turn too.
+2. Not while the run is ending: the queue waits for the next run (ADR-0463).
+3. An event opens at most one turn in ten minutes, so six an hour. The loop's ten seconds (ADR-0384) do not reach across
+   turns on a served chat, so the consumer holds this bound. What arrives in between stays queued for the next turn of
+   any kind.
+4. No such turn follows one that ended `provider_error`, `budget_exhausted`, `budget_unpriced`, `context_full` or
+   `mind_budget_cap`, or a turn of the consumer's that raised: the next would end the same way. A later turn that ends
+   otherwise lifts it (after a raise, a later turn of the consumer's).
+5. A turn that only an event opened does not count for the idle bound (`run_idle_timeout`). A say folded into such a
+   turn does.
+
+What it costs. A chat whose events keep coming now runs up to six turns an hour that nobody asked for, each at the price
+of any turn of that chat. The bound counts turns, not the calls inside one. Before, it ran none. In a made-up hour with
+an event every 3 seconds and a scripted model: 6 turns, 12 calls. With a provider that refuses: 1 turn.
+
+Not done. A workspace that declares an `ObservationReceived` hook hears each urgent event too; if its host starts a
+turn of its own as well, both run. No real provider or producer was run.
+
+The proof. The cases at the end of `tests/test_server_consumer.py`, and the two cases of
+`tests/test_run_ending_holds_world_input.py` that a first version of this change turned red. 11 faults were planted one
+at a time, and each turned a test red.
+
+### Amendment (2027-01-01): the setting is off by default, and a person's Stop holds the wait
+
+1. `urgent_event_turns` is a setting, off by default. A deployment opts in; a chat that never opts in keeps exactly
+   the behaviour before this decision. The fourth trigger is the only one the setting reaches: wake-ups, says,
+   suggestions and background-command reports are unaffected.
+2. When a person presses Stop on a chat — through the page's own door (`POST /interrupt` naming the chat) or through
+   the `.interrupt` file — no event opens a turn of its own on that chat until the person speaks again or the run
+   starts anew. The mark is in memory only, so a restarted run is a new start and the wait ends with it.
+3. The wait ends when the person's own line opens a turn (a say, `POST /chat`, `POST /chat/stream`) or arrives
+   mid-turn. A harness line — a wake-up, a line set aside for a restart, a task notification, an urgent event —
+   never lifts the mark: only a person's Stop holds a wait, and only a person's own line lifts it.
+4. The proof: `test_after_a_person_pressed_stop_no_event_opens_a_turn` (named Stop, and the file route), and
+   `test_after_a_real_stop_the_person_speaking_again_lifts_the_wait` (say, chat and mid-turn paths, with the
+   no-speech control). Two faults planted one at a time turned a test red: the say-route clear site, and the
+   file-route mark.
+5. A line a program wrote (`from_program`, ADR-0497) — a notice for example — opens its turn as a person's line
+   does, and it must NOT lift the mark, whether it opens the turn or arrives mid-turn: somebody presses Stop, mail
+   arrives, and events must not open paid turns again although nobody spoke. Only a person's own line lifts it.
 
 ## ADR-0499: no model call starts after a hard stop
 

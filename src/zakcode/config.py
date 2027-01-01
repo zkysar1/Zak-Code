@@ -548,6 +548,18 @@ class Settings(BaseSettings):
         default=False,
         description="Answer a skill's re-entry with a pointer while its body is in context.",
     )
+    # Open a turn of its own on an idle served chat when an urgent event is queued for it
+    # (ADR-0498, the say consumer's fourth trigger). OFF by default: the turn is a paid one
+    # the person did not ask for, so it opens only where the owner has asked for it. Off
+    # means the behaviour before the trigger existed to the letter — events wait for the
+    # person, a nudge or the loop's own wake-up.
+    urgent_event_turns: bool = Field(
+        default=False,
+        description=(
+            "Let a queued urgent event open a turn on an idle served chat, within the "
+            "consumer's bounds (ADR-0498). Off by default."
+        ),
+    )
     # Fold the workspace README.md into the agent's project-context block (alongside the discovered
     # AGENTS.md / CLAUDE.md / ZAK.md guides). The guides are always loaded; this toggles ONLY the
     # README, which is human-facing and can be large — content/total caps still bound it. Default
