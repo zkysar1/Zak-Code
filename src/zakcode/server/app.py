@@ -156,6 +156,7 @@ from zakcode.session.observation_inbox import (
     carry_unread,
     envelope_id,
     log_names,
+    observation_pending,
     parse_urgent_event,
     peek_observation,
     stage_urgent,
@@ -767,6 +768,20 @@ NUDGE_FRAME = (
 #: launder it into one.
 IDLE_NUDGE_LINE = "Continue with your current goals."
 
+#: The turn body an urgent event opens on an idle chat (ADR-0498). The harness's own line: the
+#: loop hands the event over in that turn, as the perception message it always uses.
+IDLE_URGENT_LINE = "An urgent event has arrived."
+
+#: How long after a turn an urgent event opened the next one may open (ADR-0498): at most one
+#: every ten minutes, so six an hour. Events that arrive in between stay queued.
+_URGENT_TURN_GAP_S = 600.0
+
+#: How a turn ends when the model was refused or a limit was reached (ADR-0498). No urgent event
+#: opens a turn behind one of these: the next would end the same way, and be paid for.
+_REFUSED_ENDS = frozenset(
+    {"provider_error", "budget_exhausted", "budget_unpriced", "context_full", SPEND_STOP_REASON}
+)
+
 #: Defense-in-depth length cap on a queued user say (the watch/talk unification).
 #: Larger than a nudge — a say is a real conversational message, not a suggestion —
 #: but still bounded; the gateway is the real sanitization + ownership boundary.
@@ -1032,6 +1047,16 @@ def create_app(
     # it says. One that ends without saying (a crash, a refused command, a client that went away)
     # leaves None, never the reason of the turn before it (ADR-0457).
     turn_ends: dict[str, str | None] = {}
+    # The chats whose newest turn here raised, when a queued urgent event last opened a turn, and
+    # whether the beat just run opened one for nothing else (ADR-0498).
+    raised_chats: set[str] = set()
+    # The chats a person pressed Stop on: no urgent event opens a paid turn of its own on them
+    # until the person speaks again or the run starts anew (ADR-0498 amendment). A Stop means
+    # "not now": the person asked for quiet, and an unasked-for paid turn would answer the
+    # wrong question. In memory: a new process is a new start, and the mark dies with it.
+    stop_pressed_chats: set[str] = set()
+    urgent_turn_at: float | None = None
+    urgent_only_beat = False
     # The chat whose turn took the line that ends the run. While no turn says that it did (another
     # process on this workspace read it, or an agent that keeps no account), the current chat stands
     # in. The ending's DONE check reads how that chat's newest turn ended (ADR-0457).
@@ -1691,7 +1716,16 @@ def create_app(
         agent = resolved_factory(session, model, prompter)
         loop = getattr(agent, "loop", None)
         if loop is not None and hasattr(loop, "on_say_taken"):
-            loop.on_say_taken = lambda line: _line_goes_to(session.id, line)
+
+            def _say_taken(line: str) -> None:
+                nonlocal urgent_only_beat
+                urgent_only_beat = False  # somebody spoke in this turn, so it is activity
+                # Somebody spoke on this chat: the "only a person's Stop holds it" mark is
+                # cleared (ADR-0498 amendment) — the wait is over.
+                stop_pressed_chats.discard(session.id)
+                _line_goes_to(session.id, line)
+
+            loop.on_say_taken = _say_taken
             loop.program_wrote = _program_wrote
         skip = getattr(loop, "skip_session_start", None)
         if skip is not None and session.id in started_chats:
@@ -1753,6 +1787,9 @@ def create_app(
         _check_model(request.model)
         session = _get_or_create_session(request.session_id, request.model)
         stop = _claim_session(session)
+        # A typed line is the person's own, so a Stop's wait on this chat is over (ADR-0498
+        # amendment): the mark comes off where the turn starts, not only from inside it.
+        stop_pressed_chats.discard(session.id)
         agent: AgentLike | None = None
 
         def tee(event: Any) -> None:
@@ -1860,6 +1897,9 @@ def create_app(
         _check_model(request.model)
         session = _get_or_create_session(request.session_id, request.model)
         stop = _claim_session(session)
+        # A typed line is the person's own, so a Stop's wait on this chat is over (ADR-0498
+        # amendment): the mark comes off where the turn starts, not only from inside it.
+        stop_pressed_chats.discard(session.id)
         # Build the agent INSIDE a guard: the factory can raise (e.g. a bad request.model
         # → provider/deny-pattern construction fails) before the stream generator exists,
         # and its finally would then never run — permanently stranding the reservation and
@@ -2083,6 +2123,10 @@ def create_app(
             stop = turn_stops.get(target)
             if stop is not None:
                 stop.set()
+                # A person pressed Stop on this chat: no urgent event opens a paid turn of its
+                # own on it until the person speaks again or the run starts anew (ADR-0498
+                # amendment).
+                stop_pressed_chats.add(target)
                 return {"requested": True}
             if target not in inflight:
                 return {"requested": False}
@@ -3004,7 +3048,8 @@ def create_app(
         # frame is the only place the body's account of it exists. An urgent event wakes because
         # it is the one frame its producer wants ANSWERED: left to wait out a sleep it is a
         # late answer to an event that has already happened. How often one may start a turn is
-        # the delivering loop's bound, not this route's. Membership is the
+        # the delivering loop's bound, and on a served chat the consumer's (ADR-0498), not this
+        # route's. Membership is the
         # fail-safe direction: a missed wake costs latency (the mind perceives this frame on
         # its next round anyway), a spurious one costs the sleep itself.
         #
@@ -3363,6 +3408,14 @@ def create_app(
             )
         inflight[session.id] = session
         turn_ends[session.id] = None
+        raised_chats.discard(session.id)
+        # A person's own line opens this turn, so the wait a Stop on this chat holds is over
+        # (ADR-0498 amendment): the mark comes off here, at the turn's start, not only from
+        # inside a running turn. The harness's own lines — a wake-up, a line set aside for a
+        # restart, a task notification, the urgent event's line, the digest — do NOT lift it:
+        # they are not the person speaking.
+        if not (wakeup or verbatim or harness_line):
+            stop_pressed_chats.discard(session.id)
         _line_goes_to(session.id, text)
         # The turn's own Stop, which `POST /interrupt` naming this chat sets, as it sets a
         # `POST /chat` turn's (ADR-0336). The `.interrupt` file stays the workspace's unaddressed
@@ -3445,6 +3498,10 @@ def create_app(
                     # drawn on the page as a second end, a footer of nothing.
                     if not finished:
                         turn_ends[session.id] = "interrupted"
+                        # A person pressed Stop on this chat: no urgent event opens a paid turn
+                        # of its own on it until the person speaks again or the run starts anew
+                        # (ADR-0498 amendment).
+                        stop_pressed_chats.add(session.id)
                         from zakcode.events import AgentStatus
 
                         with contextlib.suppress(Exception):
@@ -3457,6 +3514,7 @@ def create_app(
                 await _cancel_and_wait(turn, watcher)
         except Exception as exc:  # noqa: BLE001 — the consumer loop must survive a failed turn
             logger.exception("say consumer: turn failed for session %s", session.id)
+            raised_chats.add(session.id)
             # A user_message was already published; without a terminal frame every
             # watcher sticks on "thinking…" until its next reconnect (fresh-eyes F-3).
             from zakcode.events import AgentDone
@@ -3576,6 +3634,27 @@ def create_app(
 
         return BackgroundTasks(session, on_change=_persist).take_notifications()
 
+    def _urgent_turn_due(session: Session) -> bool:
+        """Whether a queued urgent event may open a turn of ``session`` now (ADR-0498).
+
+        Not while the run is ending, which leaves the queue for the next run (ADR-0463); not within
+        :data:`_URGENT_TURN_GAP_S` of the last turn an event opened; and not behind a turn that was
+        refused or reached a limit, until some other turn ends otherwise, nor behind a turn of the
+        consumer's that raised, until its next one. The queue is only looked at: the loop takes it,
+        in the turn this opens or in any other.
+        """
+        if _run_is_ending():
+            return False
+        if session.id in stop_pressed_chats:
+            # A person pressed Stop on this chat: no event opens a paid turn of its own until
+            # the person speaks again or the run starts anew (ADR-0498 amendment).
+            return False
+        if not observation_pending(urgent_path(resolved_settings.workspace_root)):
+            return False
+        if urgent_turn_at is not None and time.monotonic() - urgent_turn_at < _URGENT_TURN_GAP_S:
+            return False
+        return session.id not in raised_chats and session.last_stop_reason not in _REFUSED_ENDS
+
     async def _wakeup_turn_text(agent: AgentLike, session: Session, prompt: str) -> str:
         """The turn a fired wake-up runs, composed as the REPL door composes it (ADR-0187):
         the loop sentinel resolves to the skill the session's last hook-named re-entry ran,
@@ -3621,7 +3700,7 @@ def create_app(
         real say — so the nudge never becomes the turn's message, and never becomes the
         ``user_message`` watch marker viewers see.
         """
-        nonlocal pending_resume, unreadable_for
+        nonlocal pending_resume, unreadable_for, urgent_turn_at, urgent_only_beat
         if inflight or busy_elsewhere(busy_path(resolved_settings.workspace_root)):
             return False
         inbox = say_path(resolved_settings.workspace_root)
@@ -3662,7 +3741,16 @@ def create_app(
                 # starts the turn that reads it.
                 fired = _take_due_wakeup(session)
                 if fired is None:
-                    return False
+                    # ADR-0498: the fourth trigger. An urgent event on an idle chat opens a turn
+                    # of the harness's own, and the loop hands the event over in it — but only
+                    # where the owner has asked for it (urgent_event_turns, off by default): the
+                    # turn is paid, and off means the behaviour before the trigger existed.
+                    if not resolved_settings.urgent_event_turns or not _urgent_turn_due(session):
+                        return False
+                    urgent_turn_at = time.monotonic()
+                    urgent_only_beat = True
+                    await _run_turn_for_say(IDLE_URGENT_LINE, harness_line=True, session=session)
+                    return True
                 await _run_turn_for_say(fired, wakeup=True, session=session)
                 return True
         await _run_turn_for_say(text, harness_line=harness_line, session=session)
@@ -4389,7 +4477,7 @@ def create_app(
         request_interrupt(interrupt_path(resolved_settings.workspace_root))
 
     async def _consume_say_loop() -> None:
-        nonlocal run_stop_reason, last_say_at
+        nonlocal run_stop_reason, last_say_at, urgent_only_beat
         _arm_run_deadlines()
         deadline_watcher = asyncio.create_task(_watch_turn_deadline())
         # Exposed so a test can assert the cancellation ORDERING directly — that the
@@ -4456,6 +4544,10 @@ def create_app(
                     _begin_graceful_ending()
                     if not _ending_window_open() or not _keep_beating():
                         break
+                urgent_only_beat = False
+                # Test seam: the mark the loop carries between beats (ADR-0498). Published
+                # BEFORE the beat consumes, so a test can see it set back.
+                app.state.urgent_only_beat = urgent_only_beat
                 try:
                     # Told to exit, the process starts no turn: what waits is the next one's.
                     ran = not _is_hard_stopped() and await _consume_one_say()
@@ -4464,10 +4556,12 @@ def create_app(
                 except Exception:  # noqa: BLE001 — a bad beat must not kill the runner
                     logger.exception("say consumer: beat failed")
                     ran = False
-                if ran:
+                # Published again after the beat, so a mark an event set mid-beat is visible.
+                app.state.urgent_only_beat = urgent_only_beat
+                if ran and not urgent_only_beat:
                     # A CONSUMED say, never an arriving one: this is the same signal the
-                    # beat interval already keys on, so the idle window and the beat
-                    # cadence can never disagree about what counts as activity.
+                    # beat interval already keys on. A turn only an urgent event opened is
+                    # not one (ADR-0498), or the world's reports would keep an abandoned run.
                     last_say_at = time.monotonic()
                 # The ending: retry the say write if the slot was busy, and
                 # check SEEN/DONE after each beat whether a turn ran or not.
@@ -4795,6 +4889,10 @@ def create_app(
     app.state.consume_say_loop = _consume_say_loop
     app.state.start_consumer = _start_consumer
     app.state.stop_consumer = _stop_consumer
+    # A test seam for the Stop mark (ADR-0498's amendment): the set of chats a person
+    # pressed Stop on. Tests read the gate it drives; the production sites add and clear
+    # it (the ``/interrupt`` route, an interrupted watcher, a person's own say).
+    app.state.stop_pressed_chats = stop_pressed_chats
     # The budget is a seam too: it decides whether an armed graceful stop is given
     # time to finish, and a wrong 0 there is invisible from the outside — the run
     # still ends, just without the ending.
