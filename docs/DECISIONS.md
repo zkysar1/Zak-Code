@@ -21469,6 +21469,9 @@ InternalServerError: OpenAIException - Connection error." `uv run poe check` gre
 Status: accepted. 2026-10-30. Amends ADR-0076 and ADR-0224 (what `_map_error` files as an outage)
 and the install hint for the optional `google` extra.
 
+**Amended by ADR-0508 (2027-01-01):** litellm is one exact release, without that extra, and the `mcp` SDK is asked for by
+name.
+
 Context. A served deployment reported every turn spending its 900 s budget on "provider unavailable;
 retrying in …" from its first call. The cause there is not confirmed; one that produces exactly that
 was measured locally. A current litellm (1.106.6) loads its MCP handler
@@ -32462,3 +32465,50 @@ letters before are those of a message sent into a running turn: one that opens a
 starts without any. Other models were not measured.
 
 The proof. `tests/test_letters_changed.py`.
+
+## ADR-0508: litellm is one exact release, the one the tests run with
+
+2027-01-01. Status: accepted. Amends ADR-0338 (litellm comes with its mcp extra).
+
+Context. Only a checkout reads `uv.lock`. An install by the README, and `zakcode update` of one, read `pyproject.toml`, and
+that asked for `litellm[mcp]>=1.66`: the newest litellm of the day. Every test runs with the locked 1.86.2. Three times in
+two weeks this code did not work with what such an install got:
+
+- litellm 1.106.6 (28 October 2026) imports the `mcp` SDK on every call with tools, and an install did not have it
+  (ADR-0338).
+- litellm 1.108.0 (4 November) lets in the openai SDK 3, whose releases from 3.38.0 on leave a server's own reason out of
+  the error. The user reads `Error code: 400` and no more, and a prompt that is too long is not compacted.
+- litellm 1.109.0 (11 November) hands options to a private function that ADR-0249 replaces with one that takes none. From
+  then on a new install could not send a model call. No check made one there, so nothing was red for seven weeks.
+
+Decision. `pyproject.toml` asks for `litellm==1.86.2`, the release in `uv.lock`, so a new install, an update and the tests
+have the same one. The `mcp` SDK is asked for by name. An install has it for its MCP servers as before, and 1.86.2 has no
+`mcp` extra that would bring it.
+
+Python stays below 3.15. litellm 1.86.2 needs `fastuuid`, and its newest release, 0.14.0, has no build for 3.15. Where a
+machine has no Python, uv takes the newest; with the limit it fetches 3.14. An update keeps the Python it runs on and does
+not ask the limit, so `fastuuid` 0.14.0 is also excluded by name on 3.15. uv then stops while it resolves. Without that line
+it stops when the build fails, and by then it has deleted the old install (measured with uv 0.13.6 and 0.14.0).
+
+litellm 1.86.2 itself names Python 3.13 as its highest. uv does not look at that. The whole suite ran on 3.14 as well, and
+the one test that is red there is red without this change too. pip does look: on 3.14 it refuses an install or an update,
+and the old install stays.
+
+The end to end test of the update makes one streamed and one buffered call with the installed program before it updates,
+to a stand-in on loopback. That program is what a new install gets. With what it got before this change the test fails.
+
+Who moves the number. Whoever needs a newer litellm, for a model, a provider or a fix, in one change: the number here,
+`uv lock`, and what the code needs for that release. Before it goes in, the whole suite is green with the new lock, with no
+test left out or rewritten only to pass, and the end to end test is green on both systems. The limit for Python goes when
+`fastuuid` has a build for 3.15 or the release no longer needs it there; 1.109.0 and later do not.
+
+Consequences. A new provider, or a fix in litellm, reaches an install only when the number moves. 1.86.2 has two known
+advisories, CVE-2026-84377 and CVE-2026-145673. Both are about litellm's proxy server, which this program neither imports
+nor starts. What litellm itself needs still floats within its ranges, the openai SDK below 3 among it. An install on 3.15
+is not updated in place: `docs/DEPLOY.md` has the command that moves it to 3.14.
+
+Rejected: a range such as `<1.109`. It still takes a release that no test ran with, and the second of the three breaks lies
+inside it. Constraints exported from the lock, which an update of a checkout has (ADR-0291): the README's line would have to
+name them, and an install would have them only after the update that brings them.
+
+The proof. `tests/test_litellm_pin.py` and `tests/test_update_e2e.py`.

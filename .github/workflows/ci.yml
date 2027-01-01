@@ -104,6 +104,9 @@ jobs:
   # running program, which is how one user's update deleted its own dependencies and left an
   # environment with nothing in it (ADR-0291). The unit tests fake uv and git and cannot see
   # that, so this drives the real thing: a real uv, a real git remote, a real tool environment.
+  # It is also the one job that runs on what a new install gets: the newest releases that pyproject.toml
+  # allows, not the lock's. There the installed program makes one streamed and one buffered model call,
+  # to a stand-in on loopback, so it needs no key (ADR-0508).
   # It is its own job because it needs the network and takes minutes, which keeps `verify`
   # offline and fast; neither publish-sidecar nor the failure alert waits on it.
   update-e2e:
