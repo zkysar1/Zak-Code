@@ -6611,13 +6611,13 @@ _BROUGHT_AND_EDITED = [
         id="download-in-a-python-here-document",
     ),
     pytest.param(
-        'bash -c "PATH={here}/bin:$PATH curl -s -ogot.py https://example.invalid/dl"'
+        "bash -c 'PATH=\"{here}/bin:$PATH\" curl -s -ogot.py https://example.invalid/dl'"
         ' && echo "# u" >> got.py',
         id="download-in-a-shell-string",
         marks=posix,
     ),
     pytest.param(
-        "bash <<'E'\nPATH={here}/bin:$PATH curl -s -ogot.py https://example.invalid/dl\nE\n"
+        "bash <<'E'\nPATH=\"{here}/bin:$PATH\" curl -s -ogot.py https://example.invalid/dl\nE\n"
         "echo '# u' >> got.py",
         id="download-in-a-here-document",
         marks=posix,
@@ -6632,7 +6632,7 @@ def test_an_edit_on_the_line_that_brought_a_text_does_not_make_it_the_turns(
 ) -> None:
     _files(tmp_path)
     ended = _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
-    assert (tmp_path / "got.py").exists()
+    assert "got.log" in (tmp_path / "got.py").read_text()  # what the line brought arrived
     assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
 
 
