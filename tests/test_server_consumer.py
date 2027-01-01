@@ -83,11 +83,20 @@ class _FakeAgent:
         yield AgentDone(stop_reason="completed", iterations=1, usage=Usage())
 
 
-def _build(tmp_path: Path, gate: asyncio.Event | None = None) -> tuple[Any, SessionStore]:
-    settings = Settings(default_model="scripted/test", context_window=8192, workspace_root=tmp_path)
+def _build(
+    tmp_path: Path,
+    gate: asyncio.Event | None = None,
+    **settings: Any,
+) -> tuple[Any, SessionStore]:
+    app_settings = Settings(
+        default_model="scripted/test",
+        context_window=8192,
+        workspace_root=tmp_path,
+        **settings,
+    )
     store = SessionStore(base_dir=tmp_path / "sessions")
     app = create_app(
-        settings=settings,
+        settings=app_settings,
         store=store,
         agent_factory=lambda session, model, prompter: _FakeAgent(session, gate),
     )
@@ -1606,9 +1615,13 @@ def _queue_event(root: Path, seq: int, text: str = "") -> None:
     stage_urgent(urgent_path(root), frame, event, 100_000)
 
 
-def _booted(tmp_path: Path) -> tuple[Any, SessionStore]:
-    """An app whose chat has had one turn."""
-    app, store = _build(tmp_path)
+def _booted(tmp_path: Path, **settings: Any) -> tuple[Any, SessionStore]:
+    """An app whose chat has had one turn. The urgent-event tests build with the
+    setting ON (``urgent_event_turns=True``) — the door's trigger is opt-in since
+    ADR-0498's amendment, and the default-off behaviour has its own test below."""
+    app, store = _build(
+        tmp_path, **({"urgent_event_turns": True} | settings)
+    )
     assert write_say(say_path(tmp_path), "hello")
     assert asyncio.run(app.state.consume_one_say()) is True
     return app, store
@@ -1631,7 +1644,7 @@ def _end_turn(store: SessionStore, root: Path, stop_reason: str) -> None:
 
 def test_an_urgent_event_opens_a_turn_on_a_chat_that_gave_up(tmp_path: Path) -> None:
     """A served chat whose turn gave up heard no urgent event until its alarm fired."""
-    app, store = _booted(tmp_path)
+    app, store = _booted(tmp_path)  # the setting ON, as this section's apps build
     _end_turn(store, tmp_path, "gave_up")
     _queue_event(tmp_path, 1)
 
@@ -1641,9 +1654,26 @@ def test_an_urgent_event_opens_a_turn_on_a_chat_that_gave_up(tmp_path: Path) -> 
     assert urgent_path(tmp_path).exists()  # the door reads nothing: the queue is the loop's
 
 
+def test_with_the_setting_off_an_event_opens_no_turn(tmp_path: Path) -> None:
+    """Off by default: the door's fourth trigger does not exist, and the event waits.
+
+    The setting is ``urgent_event_turns`` (ADR-0498's amendment): off means the behaviour
+    before the trigger existed to the letter — the event is kept in its queue, and no paid
+    turn opens on an idle chat of its own.
+    """
+    app, store = _booted(tmp_path, urgent_event_turns=False)
+    _queue_event(tmp_path, 1)
+
+    assert _beat(app) is False
+
+    session = _current(store, tmp_path)
+    assert _user_lines(session) == ["hello"]  # no turn the event opened of its own
+    assert urgent_path(tmp_path).exists()  # and the event is kept for the person's next turn
+
+
 def test_the_loop_hands_the_event_over_as_a_perception(tmp_path: Path) -> None:
     """The line that opens the turn is the harness's, and the event is the loop's own perception."""
-    home = _Home(tmp_path / "one", brief=True)
+    home = _Home(tmp_path / "one", brief=True, urgent_event_turns=True)
 
     async def scenario() -> None:
         assert write_say(say_path(home.root), "hello")
@@ -1667,7 +1697,7 @@ def test_a_refused_turn_keeps_the_event_and_no_other_is_opened(
 ) -> None:
     """The loop saves the event as it takes it, so a refused call loses nothing."""
     monkeypatch.setattr(_SERVER, "_URGENT_TURN_GAP_S", 0.0)
-    home = _Home(tmp_path / "one", brief=True)
+    home = _Home(tmp_path / "one", brief=True, urgent_event_turns=True)
 
     async def refuse(self: Any, messages: list[Any], **kwargs: Any) -> Any:
         raise QuotaExhausted("no credit left")
@@ -1719,7 +1749,10 @@ def test_no_event_turn_behind_a_turn_that_raised(
 
     app = create_app(
         settings=Settings(
-            default_model="scripted/test", context_window=8192, workspace_root=tmp_path
+            default_model="scripted/test",
+            context_window=8192,
+            workspace_root=tmp_path,
+            urgent_event_turns=True,
         ),
         store=SessionStore(base_dir=tmp_path / "sessions"),
         agent_factory=lambda session, model, prompter: _Breaking(session),
@@ -1769,6 +1802,174 @@ def test_a_due_wakeup_goes_before_an_urgent_event(tmp_path: Path) -> None:
     assert _beat(app) is True
 
     assert _user_lines(_current(store, tmp_path))[-1] == fired_line("check the build")
+
+
+def test_after_a_person_pressed_stop_no_event_opens_a_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-0498's amendment: after a person pressed Stop on the chat, no event opens a paid
+    turn of its own — it waits for the person or the next start. The mark is in memory only,
+    so a restarted run is a new start and the wait ends with it (coordinator, 2026-12-31).
+    The Stop here goes through the page's own door (``POST /interrupt`` naming the chat), and
+    the wait ends the way the clear site ends it — the person speaks again."""
+    monkeypatch.setattr(_SERVER, "_URGENT_TURN_GAP_S", 0.0)
+    started = asyncio.Event()
+    turns: list[str] = []
+
+    class _Waits(_FakeAgent):
+        def __init__(self, session: Session) -> None:
+            super().__init__(session)
+
+        async def astream_turn(
+            self, user_text: str, *, written_by: str = "said"
+        ) -> AsyncIterator[AgentEvent]:
+            turns.append(user_text)
+            self.session.add_message(Message.user(user_text))
+            started.set()
+            await asyncio.sleep(3600)
+            yield AgentDone(stop_reason="completed", iterations=1, usage=Usage())
+
+    settings = Settings(
+        default_model="scripted/test",
+        context_window=8192,
+        workspace_root=tmp_path,
+        urgent_event_turns=True,
+    )
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    app = create_app(
+        settings=settings,
+        store=store,
+        agent_factory=lambda session, model, prompter: _Waits(session),
+    )
+    assert write_say(say_path(tmp_path), "hello")
+
+    async def go() -> None:
+        turn = asyncio.create_task(app.state.consume_one_say())
+        await asyncio.wait_for(started.wait(), timeout=5)
+        sid = (tmp_path / ".current-session").read_text(encoding="utf-8").strip()
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            stop = (await client.post("/interrupt", json={"session_id": sid})).json()
+        assert stop == {"requested": True}  # the page's Stop landed on the chat
+        turn.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await turn
+
+    asyncio.run(go())
+
+    _queue_event(tmp_path, 1)
+    assert _beat(app) is False  # the event waits: a person pressed Stop on this chat
+
+    assert _user_lines(_current(store, tmp_path)) == ["hello"]
+    assert turns == ["hello"]  # no paid turn the event opened of its own
+    assert urgent_path(tmp_path).exists()  # kept for the person's next turn
+
+
+def test_a_person_speaking_again_lifts_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The wait ends when the person speaks again: their say runs a turn, and the turn's
+    say-hook clears the mark — the next event then opens its turn after all (the clear site)."""
+    monkeypatch.setattr(_SERVER, "_URGENT_TURN_GAP_S", 0.0)
+    turns: list[str] = []
+
+    class _Says(_FakeAgent):
+        def __init__(self, session: Session) -> None:
+            super().__init__(session)
+            self.loop = SimpleNamespace(on_say_taken=None)
+
+        async def astream_turn(
+            self, user_text: str, *, written_by: str = "said"
+        ) -> AsyncIterator[AgentEvent]:
+            turns.append(user_text)
+            if self.loop.on_say_taken is not None:
+                self.loop.on_say_taken("again")  # the loop's say-hook: the person spoke
+            async for event in super().astream_turn(user_text, written_by=written_by):
+                yield event
+
+    settings = Settings(
+        default_model="scripted/test",
+        context_window=8192,
+        workspace_root=tmp_path,
+        urgent_event_turns=True,
+    )
+    store = SessionStore(base_dir=tmp_path / "sessions")
+    app = create_app(
+        settings=settings,
+        store=store,
+        agent_factory=lambda session, model, prompter: _Says(session),
+    )
+    assert write_say(say_path(tmp_path), "hello")
+    assert _beat(app) is True  # the person's say ran its turn
+
+    session = _current(store, tmp_path)
+    sid = session.id
+    app.state.stop_pressed_chats.add(sid)  # as a Stop on this chat would have left it
+    _queue_event(tmp_path, 1)
+    assert _beat(app) is False  # the event waits behind the mark
+
+    write_say(say_path(tmp_path), "again")
+    assert _beat(app) is True  # the person's say runs, and the turn clears the mark
+
+    _queue_event(tmp_path, 2)
+    assert _beat(app) is True  # and the event's turn opens after all
+
+
+def test_an_event_only_beat_is_set_back_before_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """bravo's missing test (PR 1140 note 2): the mark "only an event opened this turn"
+    (``urgent_only_beat``) is set back between turns. The loop's reset (``app.py``'s
+    ``urgent_only_beat = False`` before each beat) is what guarantees it; without the reset the
+    mark carries forward from the event turn into every later beat. The mark is published on
+    ``app.state`` each beat, so the pin reads it directly: after an event-only turn it goes True
+    (the event set it mid-beat), and the next beat's reset sets it back to False. It goes red if
+    the between-beats reset is removed — the mark would stay True."""
+    clock = _Clock()
+    monkeypatch.setattr(_SERVER, "time", clock)
+    turns: list[str] = []
+
+    class _Recording(_FakeAgent):
+        async def astream_turn(
+            self, user_text: str, *, written_by: str = "said"
+        ) -> AsyncIterator[AgentEvent]:
+            turns.append(user_text)
+            async for event in super().astream_turn(user_text, written_by=written_by):
+                yield event
+
+    app = create_app(
+        settings=Settings(
+            default_model="scripted/test",
+            context_window=8192,
+            workspace_root=tmp_path,
+            urgent_event_turns=True,
+        ),
+        store=SessionStore(base_dir=tmp_path / "sessions"),
+        agent_factory=lambda session, model, prompter: _Recording(session),
+    )
+
+    async def scenario() -> None:
+        assert write_say(say_path(tmp_path), "hello")
+        task = asyncio.create_task(app.state.consume_say_loop())
+        try:
+            await _until(lambda: turns == ["hello"])
+            await asyncio.sleep(0.5)
+            # An event-only turn: the mark rides through the beat.
+            clock.now += 60
+            _queue_event(tmp_path, 1)
+            await _until(lambda: turns == ["hello", IDLE_URGENT_LINE])
+            # The event's mark was set mid-beat and published after the beat: True.
+            await _until(lambda: app.state.urgent_only_beat is True)
+            # The next beat's between-beats reset sets it back — without the reset it would
+            # carry forward and stay True.
+            await _until(lambda: app.state.urgent_only_beat is False)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    asyncio.run(scenario())
 
 
 class _Clock:
@@ -1821,6 +2022,7 @@ def _run_with_an_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, speak
             context_window=8192,
             workspace_root=tmp_path,
             run_idle_timeout=100.0,
+            urgent_event_turns=True,
         ),
         store=SessionStore(base_dir=tmp_path / "sessions"),
         agent_factory=lambda session, model, prompter: _HearingAgent(session, turns, speaks),
