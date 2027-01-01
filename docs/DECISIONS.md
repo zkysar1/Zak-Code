@@ -32414,28 +32414,37 @@ that the command names, those that a patch which it applies writes, and those th
 writes files names, in the folders that the line starts in or goes to. A script that it runs may be one that a shell
 script runs for it. It looks only where a command may write unseen:
 it runs code that writes or starts a program, applies a patch, downloads, uses `dd`, edits in place, copies its input,
-writes a script and runs it, or runs a script that writes. A script that holds a new text after the call, none of the
-turn's own (other line endings make none), is taken for written by the turn (`_arm_unshown`):
+writes a script and runs it, or runs a script that writes. A script of the turn that a Python script imports is read as
+one that it runs, a patch that the command itself brings is read after it, and a name in the form of a network path
+(`//host/…`) is never looked at. A script that holds a new text after the call, none of the turn's own (other line
+endings make none), is taken for written by the turn (`_arm_unshown`):
 
-- The model is asked about it (ADR-0470), and may answer that it needs no run.
+- The model is asked about it (ADR-0470), and may answer that it needs no run. One question names up to 20 of them.
 - The harness does not run it. Only a whole text that the turn then gives, by a file tool or a command, makes it the
   turn's. An edit does not: most of the text is still what a program put there.
-- A write that the command shows does not tell what stands in a file that a script which it runs names, if that script
-  writes files: `python gen.py && echo '# done' >> out.py` leaves what `gen.py` wrote under the line.
-- A run on the same line counts only where a status speaks for it and nothing that may write comes after it.
-  `python - a.py` runs no `a.py`.
+- A write that the command shows does not tell what stands in a file where the line may bring a text from elsewhere (a
+  download that saves, a patch, `dd`, a copy of its input, code that writes), or where a script that the line runs may
+  have written it: `curl -o a.py … && echo >> a.py` and `python gen.py && echo '# done' >> out.py` leave what came
+  first under the line.
+- A run on the same line counts only where a status speaks for it and nothing that may write comes after it, a script
+  that the line runs and that writes files included. `python - a.py` runs no `a.py`.
 - A command that failed may have written before it failed, and one left running (`&`, a substitution of a process, the
   background flag) may write after the files are read. What either may write is not run unless the turn gives it whole,
   and of what is not there yet nobody is asked.
 
 Not seen: a name that the shell or the program builds (`-o "$F"`, a path joined from parts that are not in the text),
 a file taken out of an archive, a patch that comes through a pipe, what a program writes after its call has ended, a
-download left running over a script of the turn that the turn then edits, and a download that saves under names that
-only the server tells (`wget -r`, `wget -m`) over a file that the same line also edits.
+download left running over a script of the turn that the turn then edits, a download that saves under names that only
+the server tells (`wget -r`, `wget -m`) over a file that the same line also edits, a download behind a `cd` to a folder
+that only the shell knows, and a file that `scp`, `rsync`, a cloud command or `git` brings and the turn then edits.
+A downloaded `__init__.py` or `conftest.py` still runs with the tests, and after a hook has made the gate stand down,
+a downloaded script that the turn edits can be run.
 
 What it costs. A script that a program writes on purpose is asked about and not run: the model runs it or says in a
-sentence that it needs no run. So is one that a command names while something else changes it, and one that a command
-edits while it runs a script that names it and writes files, a test that starts it say. A command that may write
-unseen reads, before it runs, each script that it runs (up to 200,000 bytes) and a hash of each file that it may write.
+sentence that it needs no run. So is one that a command names while something else changes it, one that a command
+edits while it runs a script that names it and writes files (a test that starts it, say), and one of the project that a
+command left running names. A command that may write unseen reads, before it runs, each script that it runs (up to
+200,000 bytes) and a hash of each file that it may write. On ordinary commands that takes no time to speak of; a shell
+script of 190 KB takes over 2 s each time it runs, and a line of 30 `cd` with 2,000 file names takes 6 s.
 
 The proof. The section "the files that a program writes" of `tests/test_what_a_command_runs.py`.

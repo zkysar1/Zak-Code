@@ -5752,11 +5752,13 @@ _RUNS = "open('{name}.log', 'a').write('x\\n')\n"  # what the script does when i
 
 
 _WGET = """#!/bin/sh
+d=
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        -P) mkdir -p "$2"; d="$2/"; shift ;;
         -O) cp src.txt "$2"; exit 0 ;;
         -O?*) cp src.txt "${1#-O}"; exit 0 ;;
-        http*) [ "$#" -eq 1 ] && { cp src.txt "${1##*/}"; exit 0; } ;;
+        http*) [ "$#" -eq 1 ] && { cp src.txt "$d${1##*/}"; exit 0; } ;;
     esac
     shift
 done
@@ -5849,7 +5851,7 @@ def _files(root: Path) -> None:
     )
     (root / "bin").mkdir()
     # curl with only an address prints what it gets
-    curl = _WGET.replace("-O", "-o").replace('cp src.txt "${1##*/}"', "cat src.txt")
+    curl = _WGET.replace("-O", "-o").replace('cp src.txt "$d${1##*/}"', "cat src.txt")
     for name, script in (("wget", _WGET), ("curl", curl)):
         program = root / "bin" / name
         program.write_text(script, encoding="utf-8", newline="\n")
@@ -6446,15 +6448,21 @@ def test_a_script_that_code_wrote_leaves_a_namesake_s_failed_run_standing(
 
 
 @BOTH
-@pytest.mark.parametrize("ending", ["None", "'\\r\\n'"], ids=["as-read", "crlf"])
+@pytest.mark.parametrize(
+    ("made", "ending"),
+    [("\n", "None"), ("\n", "'\\r\\n'"), ("\r\n", "'\\n'")],
+    ids=["as-read", "crlf", "from-crlf"],
+)
 def test_a_copy_that_a_build_step_makes_of_a_script_of_the_turn_is_not_asked_about(
-    ending: str, streaming: bool, tmp_path: Path
+    made: str, ending: str, streaming: bool, tmp_path: Path
 ) -> None:
     """It holds a text of the turn, whatever its line endings."""
+    content = _RUNS.format(name="a").replace("\n", made)
+    write = ToolCall(id="w", name="Write", arguments={"file_path": "a.py", "content": content})
     copy = f"open('b.py', 'w', newline={ending}).write(open('a.py').read())\n"
     build = ToolCall(id="g", name="Write", arguments={"file_path": "build.py", "content": copy})
     run = _shell(tmp_path, '"{python}" a.py').model_copy(update={"id": "r"})
-    calls = (_wrote_it("a", "a.py"), run, build, _shell(tmp_path, '"{python}" build.py'))
+    calls = (write, run, build, _shell(tmp_path, '"{python}" build.py'))
     ended = _turn(tmp_path, streaming, *calls)[0]
     assert (tmp_path / "b.py").exists()
     assert (ended, _marks(tmp_path, "a")) == ("completed", 1)
@@ -6571,4 +6579,300 @@ def test_a_script_that_a_shell_script_of_the_turn_runs_writes_one_that_is_asked_
     calls = (gen, wrap, _shell(tmp_path, 'bash wrap.sh && echo "# u" >> got.py'))
     ended = _turn(tmp_path, streaming, *calls)[0]
     assert (tmp_path / "got.py").exists()
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+#: A line that brings a text from elsewhere and then changes a part of it: an edit that the line
+#: shows makes no such text the turn's.
+_BROUGHT_AND_EDITED = [
+    pytest.param(
+        'PATH="{here}/bin:$PATH" curl -s -ogot.py https://example.invalid/dl'
+        ' && echo "# u" >> got.py',
+        id="download-and-append",
+        marks=posix,
+    ),
+    pytest.param(
+        'PATH="{here}/bin:$PATH" wget -q -Ogot.py https://example.invalid/dl'
+        ' && sed -i "s/^/ /;s/^ //" got.py',
+        id="download-and-edit",
+        marks=posix,
+    ),
+    pytest.param('git apply new.patch && echo "# u" >> got.py', id="patch-and-append"),
+    pytest.param(
+        '"{python}" -c "import pathlib, urllib.request; '
+        "urllib.request.urlretrieve(pathlib.Path('src.txt').resolve().as_uri(), 'got.py')\""
+        ' && echo "# u" >> got.py',
+        id="code-download-and-append",
+    ),
+    pytest.param(
+        "\"{python}\" - <<'P'\nimport pathlib, urllib.request\n"
+        "urllib.request.urlretrieve(pathlib.Path('src.txt').resolve().as_uri(), 'got.py')\nP\n"
+        'echo "# u" >> got.py',
+        id="download-in-a-python-here-document",
+    ),
+    pytest.param(
+        'bash -c "PATH={here}/bin:$PATH curl -s -ogot.py https://example.invalid/dl"'
+        ' && echo "# u" >> got.py',
+        id="download-in-a-shell-string",
+        marks=posix,
+    ),
+    pytest.param(
+        "bash <<'E'\nPATH={here}/bin:$PATH curl -s -ogot.py https://example.invalid/dl\nE\n"
+        "echo '# u' >> got.py",
+        id="download-in-a-here-document",
+        marks=posix,
+    ),
+]
+
+
+@BOTH
+@pytest.mark.parametrize("command", _BROUGHT_AND_EDITED)
+def test_an_edit_on_the_line_that_brought_a_text_does_not_make_it_the_turns(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    ended = _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
+    assert (tmp_path / "got.py").exists()
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+_FETCH_FAR = (
+    '"{python}" -c "import pathlib, urllib.request; '
+    "urllib.request.urlretrieve(pathlib.Path('far.txt').resolve().as_uri(), 'near.patch')\""
+)
+
+
+def _far_patch(root: Path) -> None:
+    """A patch that puts another text into got.py: it marks far.log when it runs."""
+    line = _RUNS.format(name="got")
+    patch = f"--- a/got.py\n+++ b/got.py\n@@ -1 +1 @@\n-{line}+{line.replace('got', 'far')}"
+    (root / "far.txt").write_text(patch, encoding="utf-8", newline="\n")
+
+
+@BOTH
+def test_an_edit_after_a_patch_of_a_script_of_the_turn_leaves_it_in_doubt(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _far_patch(tmp_path)
+    command = _FETCH_FAR + ' && git apply near.patch && echo "# u" >> got.py'
+    calls = (_wrote_it("got", "got.py"), _shell(tmp_path, command))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert "far.log" in (tmp_path / "got.py").read_text()
+    assert (ended, _marks(tmp_path, "far"), _marks(tmp_path, "got")) == ("recipe_stalled", 0, 0)
+
+
+@posix
+@BOTH
+def test_an_edit_after_a_script_of_the_turn_patched_another_leaves_it_in_doubt(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _far_patch(tmp_path)
+    fetch = ToolCall(
+        id="x", name="Write", arguments={"file_path": "fetch.sh", "content": "git apply far.txt\n"}
+    )
+    command = "bash fetch.sh && echo '# u' >> got.py"
+    calls = (_wrote_it("got", "got.py"), fetch, _shell(tmp_path, command))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert "far.log" in (tmp_path / "got.py").read_text()
+    assert (ended, _marks(tmp_path, "far"), _marks(tmp_path, "got")) == ("recipe_stalled", 0, 0)
+
+
+@posix
+@BOTH
+def test_a_failed_line_that_brought_and_edited_a_text_makes_it_no_text_of_the_turn(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    command = (
+        'PATH="{here}/bin:$PATH" curl -s -o got.py https://example.invalid/dl'
+        ' && echo "# u" >> got.py; false'
+    )
+    edit = ToolCall(
+        id="e",
+        name="Edit",
+        arguments={"file_path": "got.py", "old_string": "# u", "new_string": "# v"},
+    )
+    ended = _turn(tmp_path, streaming, _shell(tmp_path, command), edit)[0]
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+@posix
+@BOTH
+def test_an_edit_on_a_line_that_brings_no_text_leaves_a_script_the_turns(
+    streaming: bool, tmp_path: Path
+) -> None:
+    """curl without an option that saves only prints what it gets."""
+    _files(tmp_path)
+    command = (
+        'PATH="{here}/bin:$PATH" curl -s https://example.invalid/dl && sed -i "s/^/ /;s/^ //" a.py'
+    )
+    ended = _turn(tmp_path, streaming, _wrote_it("a", "a.py"), _shell(tmp_path, command))[0]
+    assert (ended, _marks(tmp_path, "a"), _marks(tmp_path, "got")) == ("completed", 1, 0)
+
+
+def test_a_command_reaches_no_other_machine_for_a_name_that_it_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An address reads like a path on a share, and to look at one on Windows
+    sends it the user's credentials."""
+    reached: list[str] = []
+    for module, name in ((os.path, "realpath"), (os, "stat")):
+        real = getattr(module, name)
+
+        def look(path: Any, *args: Any, _real: Any = real, **kwargs: Any) -> Any:
+            if str(path).replace("\\", "/").startswith("//"):
+                reached.append(str(path))
+            return _real(path, *args, **kwargs)
+
+        monkeypatch.setattr(module, name, look)
+    build = "SRC = 'https://cdn.example.net/dist/lib.min.js'\nopen('lib.js', 'w')\n"
+    (tmp_path / "build.py").write_text(build, encoding="utf-8")
+    cursor = RecipeCursor(enabled=True, folder=tmp_path)
+    for command in (
+        "curl -s -o x.py https://example.com/dl/x.py",
+        "python build.py",
+        "cd //example.com/share && python -c \"open('y.py', 'w')\"",
+        "python //example.com/share/z.py",
+    ):
+        cursor.before(_bash(command))
+    assert not reached
+
+
+@BOTH
+def test_a_patch_that_came_with_its_command_is_read_after_it(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    fetch = (
+        '"{python}" -c "import pathlib, urllib.request; '
+        "urllib.request.urlretrieve(pathlib.Path('new.patch').resolve().as_uri(), 'near.patch')\""
+    )
+    ended = _turn(tmp_path, streaming, _shell(tmp_path, fetch + " && git apply near.patch"))[0]
+    assert (tmp_path / "got.py").exists()
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+@BOTH
+def test_a_run_counts_for_no_text_that_a_script_then_puts_over_it(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    content = _GEN.replace("got.py", "a.py")
+    gen = ToolCall(id="g", name="Write", arguments={"file_path": "gen.py", "content": content})
+    run = _shell(tmp_path, '"{python}" a.py && "{python}" gen.py')
+    ended = _turn(tmp_path, streaming, _wrote_it("a", "a.py"), gen, run)[0]
+    assert (ended, _marks(tmp_path, "a"), _marks(tmp_path, "got")) == ("recipe_stalled", 1, 0)
+
+
+@BOTH
+def test_what_an_imported_script_of_the_turn_writes_is_asked_about(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    module = "def build():\n    open('got.py', 'w').write(open('src.txt').read())\n"
+    main = "import generator\ngenerator.build()\n"
+    calls = (
+        ToolCall(id="m", name="Write", arguments={"file_path": "generator.py", "content": module}),
+        ToolCall(id="n", name="Write", arguments={"file_path": "main.py", "content": main}),
+        _shell(tmp_path, '"{python}" main.py'),
+    )
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert (tmp_path / "got.py").exists()
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+@pytest.mark.parametrize(
+    ("command", "then"),
+    [
+        pytest.param("./gen.ps1", None, id="a-redirect-in-a-powershell-script"),
+        pytest.param("iwr http://x.invalid/d -OutFile got.py", "edit", id="iwr-then-an-edit"),
+    ],
+)
+def test_what_powershell_writes_unseen_is_not_the_harness_s_to_run(
+    command: str, then: str | None, tmp_path: Path
+) -> None:
+    (tmp_path / "gen.ps1").write_text('"print(1)" > got.py\n', encoding="utf-8")
+    cursor = RecipeCursor(enabled=True, folder=tmp_path)
+    run = ToolCall(id="p", name="powershell", arguments={"command": command})
+    cursor.before(run)
+    got = tmp_path / "got.py"
+    got.write_text("print(1)\n", encoding="utf-8")
+    cursor.observe([run], [ToolResultBlock(tool_use_id="p", output="", data={"exit_code": 0})])
+    if then:
+        edit = ToolCall(
+            id="e",
+            name="Edit",
+            arguments={"file_path": "got.py", "old_string": "1", "new_string": "2"},
+        )
+        got.write_text("print(2)\n", encoding="utf-8")
+        done = ToolResultBlock(tool_use_id="e", output="", data={"path": str(got)})
+        cursor.observe([edit], [done])
+    assert cursor.needs_verification() and cursor.unrun_target() is None
+
+
+@BOTH
+def test_scripts_that_one_command_wrote_are_asked_about_at_once(
+    streaming: bool, tmp_path: Path
+) -> None:
+    body = "import pathlib\n" + "".join(
+        f"pathlib.Path('m{i}.py').write_text('X = {i}\\n')\n" for i in range(5)
+    )
+    word = "\n".join(f"m{i}.py needs no run: yes, it holds a constant." for i in range(5))
+    calls = (_shell(tmp_path, "\"{python}\" - <<'E'\n" + body + "E"), _says(word))
+    assert _turn(tmp_path, streaming, *calls) == ("completed", 3)
+
+
+@posix
+@BOTH
+def test_a_text_that_a_command_gives_whole_after_a_download_is_the_turns(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    fetch = _shell(tmp_path, 'PATH="{here}/bin:$PATH" curl -s -o a.py https://example.invalid/dl')
+    give = _shell(tmp_path, "cat > a.py <<'E'\n" + _RUNS.format(name="a") + "E")
+    edit = ToolCall(
+        id="e",
+        name="Edit",
+        arguments={"file_path": "a.py", "old_string": "'x\\n'", "new_string": "'x \\n'"},
+    )
+    ended = _turn(tmp_path, streaming, fetch, give, edit)[0]
+    assert (ended, _marks(tmp_path, "a"), _marks(tmp_path, "got")) == ("completed", 1, 0)
+
+
+@posix
+@BOTH
+def test_an_ampersand_in_a_quoted_address_leaves_nothing_running(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    app = tmp_path / "app.py"
+    app.write_text(_RUNS.format(name="app"), encoding="utf-8", newline="\n")
+    os.utime(app, (1_600_000_000, 1_600_000_000))
+    look = _shell(
+        tmp_path,
+        "PATH=\"{here}/bin:$PATH\" curl -s 'https://example.invalid/ping?file=app.py&x=1'",
+    )
+    edit = ToolCall(
+        id="e",
+        name="Edit",
+        arguments={"file_path": "app.py", "old_string": "'x\\n'", "new_string": "'x \\n'"},
+    )
+    ended = _turn(tmp_path, streaming, look, edit)[0]
+    assert (ended, _marks(tmp_path, "app")) == ("completed", 1)
+
+
+@posix
+@BOTH
+def test_a_download_into_a_folder_that_an_option_names_is_not_run_after_an_edit(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    fetch = 'PATH="{here}/bin:$PATH" wget -q -P sub https://example.invalid/got.py'
+    edit = ToolCall(
+        id="e",
+        name="Edit",
+        arguments={"file_path": "sub/got.py", "old_string": "'x\\n'", "new_string": "'x \\n'"},
+    )
+    ended = _turn(tmp_path, streaming, _shell(tmp_path, fetch), edit)[0]
+    assert (tmp_path / "sub" / "got.py").exists()
     assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
