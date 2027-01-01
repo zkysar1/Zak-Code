@@ -419,15 +419,19 @@ class VerificationGate:
         asks."""
         return code_snapshot(self.root) if self.enabled else None
 
-    def note_changes(self, call: ToolCall, before: _Code | None) -> None:
-        """``call`` has run. Note the code as it was right ``before`` and as it is now.
+    def note_changes(self, call: ToolCall, before: _Code | None) -> _Code | None:
+        """``call`` has run. Note the code as it was right ``before`` and as it is now, and return
+        the latter (``None`` if it was not read).
 
         Two readings around each call leave out what somebody else saves while the model thinks:
         that is not the turn's own work (ADR-0458). A tree that is too large to read only now has
         changed.
         """
-        if before is not None:
-            self._read[call.id] = before, self.read_code()
+        if before is None:
+            return None
+        now = self.read_code()
+        self._read[call.id] = before, now
+        return now
 
     def observe(self, calls: list[ToolCall], results: list[ToolResultBlock]) -> None:
         """Update state from one iteration's tool calls (model-issued or harness-issued)."""

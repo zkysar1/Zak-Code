@@ -15,6 +15,8 @@ Hermetic: scripted providers, an in-memory tool registry, a fake composer, ``tmp
 from __future__ import annotations
 
 import itertools
+import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +33,9 @@ from zakcode.messages import Message
 from zakcode.providers.base import Capabilities, LLMResult, Provider, ToolCall
 from zakcode.session.store import Session
 from zakcode.tools.base import Tool, ToolContext, ToolRegistry, ToolResult, ToolSpec
+from zakcode.tools.builtins.bash import BashTool
+from zakcode.tools.builtins.edit import EditFileTool
+from zakcode.tools.builtins.write_file import WriteFileTool
 
 REASON = (
     "Turn ended without a Skill(orchestrate) re-entry. Your FIRST action MUST be: "
@@ -91,6 +96,16 @@ class _Fail(Tool):
         return ToolResult.error(f"connection refused: {args.get('host')}")
 
 
+class _Skill(Tool):
+    """The model's own call for a skill, answered with a body."""
+
+    spec = ToolSpec(name="Skill", description="Load a skill by name.")
+
+    async def execute(self, args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        name = str(args.get("skill") or args.get("name") or "").strip()
+        return ToolResult.ok(output=f"[skill body of {name}]", data={"skill": name})
+
+
 class _Hook:
     def __init__(self, results: list[TurnEndResult | None]) -> None:
         self._results = list(results)
@@ -142,7 +157,7 @@ def _veto() -> TurnEndResult:
 
 def _loop(provider: Provider, tmp_path: Path) -> AgentLoop:
     registry = ToolRegistry()
-    for tool in (_Echo(), _Tick(), _Fail()):
+    for tool in (_Echo(), _Tick(), _Fail(), _Skill(), WriteFileTool(), EditFileTool(), BashTool()):
         registry.register(tool)
     return AgentLoop(
         provider,
@@ -486,3 +501,165 @@ async def test_a_turn_starts_with_a_clean_lap_and_a_full_ceiling(
 
     assert second == "veto_stall"
     assert len(hook.payloads) - 3 == 1 + 2 + _VETO_STALL_THRESHOLD  # words, two resets, the fence
+
+
+# ── the ceiling starts over for a loop that changes files ─────────────────────────
+
+
+def _write(text: str, path: str = "notes.txt") -> ToolCall:
+    return _call("Write", path=path, content=text)
+
+
+def _rounds(work: Callable[[int], list[ToolCall]], every: int, laps: int) -> list[LLMResult]:
+    """``laps`` laps of ``work``, the loop skill run at the start of each ``every``-th one."""
+    script: list[LLMResult] = []
+    for i in range(1, laps + 1):
+        if i % every == 0:
+            script.append(_batch(_call("Skill", skill="orchestrate")))
+        script += _lap(i, *work(i))
+    return script
+
+
+async def _refused(
+    tmp_path: Path, script: list[LLMResult], laps: int, runner: str, check: str | None = None
+) -> tuple[str, int]:
+    """The turn under a hook that refuses each of ``laps`` stops: (stop_reason, stops)."""
+    hook = _Hook([_veto()] * (laps - 1) + [None])
+    loop = _loop(_Scripted(script), tmp_path)
+    loop.max_iterations = 0
+    loop.settings.verify_command = check
+    loop.hook_manager.register_turn_end(hook)
+    ended, _ = await _run(loop, runner)
+    return ended, len(hook.payloads)
+
+
+@pytest.mark.parametrize("runner", ["buffered", "streaming"])
+@pytest.mark.parametrize("every", [4, 14])
+@pytest.mark.asyncio
+async def test_a_loop_that_changes_a_file_each_lap_goes_on(
+    tmp_path: Path, runner: str, every: int
+) -> None:
+    script = _rounds(lambda i: [_write(f"entry {i}")], every, 60)
+    assert await _refused(tmp_path, script, 60, runner) == ("completed", 60)
+
+
+#: Laps with nothing to show for them, each with a call the turn had not made.
+EMPTY: dict[str, Callable[[int], list[ToolCall]]] = {
+    "a new call": lambda i: [_call("echo", text=f"step {i}")],
+    "the same content": lambda i: [_write("as it was"), _call("echo", text=f"step {i}")],
+    "two contents in turn": lambda i: [
+        _write(("as it was", "other")[i % 2]),
+        _call("echo", text=f"step {i}"),
+    ],
+    "an edit and its reverse": lambda i: [
+        _call("Edit", path="notes.txt", old_string="it was", new_string="it is"),
+        _call("Edit", path="notes.txt", old_string="it is", new_string="it was"),
+        _call("echo", text=f"step {i}"),
+    ],
+}
+
+
+@pytest.mark.parametrize("runner", ["buffered", "streaming"])
+@pytest.mark.parametrize(
+    ("work", "stops"),
+    [
+        ("a new call", 15),
+        ("the same content", 15),
+        # The first change is one: the skill's next run starts the ceiling over, once.
+        ("two contents in turn", 19),
+        ("an edit and its reverse", 19),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_loop_that_goes_round_and_changes_no_file_is_ended(
+    tmp_path: Path, runner: str, work: str, stops: int
+) -> None:
+    """The loop skill on every fourth lap, which without a change leaves the ceiling as it is."""
+    (tmp_path / "notes.txt").write_text("as it was")
+    script = _rounds(EMPTY[work], 4, 60)
+    assert await _refused(tmp_path, script, 60, runner) == ("veto_stall", stops)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell command")
+@pytest.mark.parametrize("runner", ["buffered", "streaming"])
+@pytest.mark.parametrize(
+    ("command", "check", "ended"),
+    [
+        ("echo 'int x{i};' >> a.c && true", "true", "completed"),
+        ("echo {i} && touch a.c && true", "true", "veto_stall"),  # a new time is no change
+        ("echo 'int x{i};' >> a.c && true", None, "veto_stall"),  # no check: nobody reads the code
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_shell_command_counts_where_a_project_check_has_the_code_read(
+    tmp_path: Path, runner: str, command: str, check: str | None, ended: str
+) -> None:
+    (tmp_path / "a.c").write_text("int x;\n")
+    script = _rounds(lambda i: [_call("Bash", command=command.format(i=i))], 4, 40)
+    assert (await _refused(tmp_path, script, 40, runner, check))[0] == ended
+
+
+@pytest.mark.parametrize("runner", ["buffered", "streaming"])
+@pytest.mark.parametrize(
+    ("skill", "second", "stop_reason", "stops"),
+    [
+        # The loop's own skill after a change: the ceiling starts over, the hook ends the turn.
+        ("orchestrate", _write("one"), "completed", 7),
+        # Another skill starts the count over but not the ceiling, so the fence ends the turn.
+        ("report", _write("one"), "veto_stall", 6),
+        ("orchestrate", _call("echo", text="one"), "veto_stall", 6),
+    ],
+)
+@pytest.mark.asyncio
+async def test_only_the_loop_skill_after_a_change_starts_the_ceiling_over(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: str,
+    skill: str,
+    second: ToolCall,
+    stop_reason: str,
+    stops: int,
+) -> None:
+    """Two laps of work use the ceiling up (two, here). The model then runs a skill, and two more
+    laps of work and a lap of words follow. If the ceiling started over, both laps of work start
+    the count over again. If not, the skill's lap and the two laps of work are the three refusals
+    the fence allows, and the lap of words meets it."""
+    import zakcode.agent.loop as _mod
+
+    monkeypatch.setattr(_mod, "_VETO_LAP_RESET_CEILING", 2)
+    script = _lap(0, _call("echo", text="zero")) + _lap(1, second)
+    script += _lap(2, _call("Skill", skill=skill))
+    for i in range(3, 5):
+        script += _lap(i, _call("echo", text=f"work {i}"))
+    script += _lap(5) + _lap(6)
+    assert await _refused(tmp_path, script, 7, runner) == (stop_reason, stops)
+
+
+@pytest.mark.parametrize("runner", ["buffered", "streaming"])
+@pytest.mark.parametrize(
+    ("first", "second", "stops"),
+    [
+        # A change of the turn before is none of this turn's.
+        (["one"], [], 15),
+        # A content that the turn before had seen is new to this one.
+        (["one", "two"], ["one"], 19),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_turn_starts_with_no_change_and_no_content_seen(
+    tmp_path: Path, runner: str, first: list[str], second: list[str], stops: int
+) -> None:
+    script = _lap(0, *map(_write, first))
+    script += _rounds(
+        lambda i: [_call("echo", text=f"step {i}"), *(map(_write, second) if i == 1 else ())],
+        4,
+        60,
+    )
+    hook = _Hook([None] + [_veto()] * 60)
+    loop = _loop(_Scripted(script), tmp_path)
+    loop.max_iterations = 0
+    loop.hook_manager.register_turn_end(hook)
+
+    assert (await _run(loop, runner))[0] == "completed"
+    assert (await _run(loop, runner))[0] == "veto_stall"
+    assert len(hook.payloads) - 1 == stops

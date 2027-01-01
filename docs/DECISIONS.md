@@ -28360,6 +28360,8 @@ suite would then agree with CI while every dev install kept the third file.
 
 Status: accepted. 2026-12-08. Amends ADR-0187's reset, and ADR-0196's rejection of starting the fence
 over on work. Builds on ADR-0209 (a lap that showed nothing new is no lap of work).
+Amended 2027-01-01: a run of the loop skill starts the ceiling on resets over, if a file changed since its
+last run (Consequences).
 
 Context. The ADR-0187 fence counts the stops a turn-end hook refused while naming a skill re-entry, and
 the fourth ends the turn `veto_stall`. Only the model's own skill call, or a new turn, starts the count
@@ -28420,18 +28422,64 @@ a changing output (`date`) would make a lap new by itself. A longer threshold, o
 is what stops a model that only talks.
 
 Consequences. A model that works between its stops is no longer ended at the fourth refusal: a lap of
-work starts the count over, up to twelve resets per turn (`_VETO_LAP_RESET_CEILING`). After the twelfth
-reset a lap of work no longer does, so under a hook that keeps naming a skill, a turn whose model runs
-none ends `veto_stall` three refusals later. That is the fifteenth refusal when every lap held work. It
-bounds a model that varies a trivial call every lap (an `echo` with a counter in it), and it ends a turn
-of real work at the same point. The model's own skill call still starts the count over. A veto that names
+work starts the count over, up to twelve resets (`_VETO_LAP_RESET_CEILING`). After the twelfth reset a lap
+of work no longer does, so under a hook that keeps naming a skill, a turn whose model runs none ends
+`veto_stall` three refusals later. That is the fifteenth refusal when every lap held work. It bounds a
+model that varies a trivial call every lap (an `echo` with a counter in it), and it ends a turn of real
+work at the same point. The model's own skill call still starts the count over.
+
+Where the ceiling starts over (amended 2027-01-01). Nothing did that within a turn, so a loop that had used
+the twelve up was ended three refusals after the last run of its own skill, whatever work it did in them.
+Now the model's run of the loop skill, the one the hook named and the harness delivered, gives it all
+twelve again, if a file changed since that skill last ran or the turn began. Otherwise the run leaves the
+count of resets as it is. Another skill never starts the ceiling over.
+
+A file changed when a write or an edit left it with a content it did not have before the call and that the
+turn had not seen in it. The same text written again is no change, and a file put back and forth between
+two contents is one only the first time. A shell command counts where a project check is configured, since
+the code files are then read around it (ADR-0458): the set of their names and sizes must be a new one, so
+`touch` is no change. Without a check nobody reads them, and what a shell command, a sub-agent or an
+external tool writes is not seen.
+
+A finished plan step does not count. The model writes the plan itself, so it could add a step and tick it
+off in every lap, and nothing there tells such a step from work. No other call counts either: the first
+form of this amendment let any run of the loop skill start the ceiling over, and a turn of one trivial new
+call a lap, ended within 46 model calls before, then had no end (1,500 calls, where the script stopped).
+
+Scripted turns under a hook that refuses every stop, one call and then words a lap, the loop skill on every
+n-th lap, in model calls when the turn ended. "No end" is 650 calls, more than 200 laps, where the script
+stopped:
+
+| loop skill on every | no file changes, before and now | a file changes each lap, before | now |
+|---|---|---|---|
+| no lap | 32 | 32 | 32 |
+| 1st lap | no end | no end | no end |
+| 2nd or 3rd lap | no end | not run | not run |
+| 4th lap | 42 | 42 | no end |
+| 8th lap | 40 | 40 | no end |
+| 14th lap | 35 | 35 | no end |
+| 15th lap | 37 | not run | not run |
+| 16th lap | 39 | not run | not run |
+| 17th lap | 32 | not run | not run |
+
+The second column reads the same for one new call with a new answer, for one that always answers `ok`, for
+the same three calls answered `ok`, and for the same text written to the same file. A turn that changes one
+file once, or flips it between two contents, gets one ceiling more: 64 calls and not 35 with the skill on
+every 14th lap, 46 and not 40 on every 8th, and the same 42 on every 4th.
+
+Left open. A model that runs its loop skill on every 3rd lap or more often is not ended by this fence,
+changes or none, as before: its skill call starts the count of refusals over before the fence can trip.
+Taking that away from a round without a change would also end a loop whose work is no file (messages, a
+search, a shell command that nobody reads around). And a model that writes a counter into a file each
+round changes that file, so for this fence it works. The bounds of ADR-0503 do not reach these turns: they
+hold only before a hook has named the loop's skill. A veto that names
 no skill is never fenced: the hook's refusals go on until it stands down, and the cost budget is a hard
 bound only where one is set (`max_cost_usd` is off by default). Not measured: a game character's run of
 fifteen minutes on this build; a live run is the check. Open PRs #937 and #971 add a second fence beside
 this one for rule-lookup loops (ADR-0422); the two count different stops and touch different state. #971
 replaces #937 (https://github.com/zkysar1/Zak-Code/pull/971).
 
-Tests. `tests/test_veto_stall_work_lap.py`, twenty-two cases. Fourteen cover the reset, on the buffered and
+Tests. `tests/test_veto_stall_work_lap.py`, fifty cases. Fourteen cover the reset, on the buffered and
 the streaming path: a lap of
 three calls all made before, and a lap of one new call, never end a turn that is refused seven times;
 one repeated call a lap ends it at the fourth refusal with the lap's size in the note; two empty laps,
@@ -28454,6 +28502,14 @@ sabotages are caught by these six and by none of the first sixteen: the size mad
 of the three lines that clear the lap's work mark, its new-call mark and the count of resets when a turn
 starts, on the buffered path and on the streaming path. The two that clear the turn's calls when a turn
 starts are caught by the first sixteen and by none of these six.
+Twenty-eight cases cover where the ceiling starts over, each on both paths: a loop that changes a file each
+lap goes on for 60 laps; one that makes a new call, writes the same text, flips a file or edits it and
+back is ended; a shell command counts where the code is read around it, and `touch` does not; the loop
+skill after a change starts the ceiling over, and another skill, or the loop skill after none, does not; a
+turn starts with no change and no content seen. Eleven sabotages are each caught: no run starts the ceiling
+over, every run does, the change not used up by the run, the content before the call not compared, the
+contents seen not kept, each of the two lines that clear these when a turn starts on either path, file
+times counted, shell commands not counted.
 
 ## ADR-0439: a ledger directory named for sharing vouches only while it holds the ledger's marker file
 
