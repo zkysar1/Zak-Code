@@ -13,14 +13,18 @@ from collections import Counter
 #: Fewer words than this tell nothing: "ok thanks" is no change of language.
 MIN_WORDS = 3
 #: Scripts that put no space between words. Each letter counts as a word there.
-_UNSPACED = frozenset({"CJK", "HIRAGANA", "KATAKANA", "THAI", "LAO", "KHMER", "MYANMAR"})
+_UNSPACED = frozenset({"CJK", "KANA", "HIRAGANA", "KATAKANA", "THAI", "LAO", "KHMER", "MYANMAR"})
 #: A path, an address, a number or a name from code, which any language writes in Latin letters.
 _CODE = re.compile(r"[/\\_@=<>`\d]|\w[.:]\w")
 _NAMES = {"CJK": "Chinese characters", "KANA": "Japanese", "LATIN": "Latin letters"}
 
 
 def letters_of(text: str) -> str | None:
-    """The letters most words of *text* are in, as words for a sentence. None: too few words."""
+    """The letters that *text* is in, as words for a sentence. None: too few words, or two scripts.
+
+    "Translate this: ..." is written in one and holds the other, and which of them the person
+    speaks cannot be told from the letters.
+    """
     words: Counter[str] = Counter()
     before = ""
     for ch in re.sub(r"[!-~]+", lambda run: " " if _CODE.search(run[0]) else run[0], text):
@@ -33,5 +37,7 @@ def letters_of(text: str) -> str | None:
         words["KANA"] = kana + words.pop("CJK", 0)
     if not words:
         return None
-    script, count = words.most_common(1)[0]
-    return _NAMES.get(script, f"{script.capitalize()} letters") if count >= MIN_WORDS else None
+    (script, count), *others = words.most_common()
+    if count < MIN_WORDS or any(n >= (MIN_WORDS if s in _UNSPACED else 2) for s, n in others):
+        return None
+    return _NAMES.get(script, f"{script.capitalize()} letters")

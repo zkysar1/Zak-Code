@@ -29,6 +29,9 @@ from zakcode.tools.base import Tool, ToolContext, ToolRegistry, ToolResult, Tool
         ("请把 README.md 里的 installation 一节改短一点", "Chinese characters"),
         ("看看 /home/me/notes/today/list.txt 里写了什么", "Chinese characters"),
         ("Please put 你好 into the title", "Latin letters"),
+        ("Translate this: 今天我们去公园玩了很久", None),
+        ("请翻译这句话: The weather is nice today", None),
+        ("帮我写一个 hello 程序好吗", "Chinese characters"),
         ("I don't", None),
         ("ok thanks", None),
         ("好的", None),
@@ -146,6 +149,17 @@ async def test_who_asks_in_english_for_chinese_answers_is_not_told_otherwise(
     tmp_path: Path,
 ) -> None:
     framed = await _framed(tmp_path, ["Please always answer in Chinese.", "What is outside now?"])
+    assert not any("The person wrote" in text for text in framed)
+
+
+@pytest.mark.asyncio
+async def test_a_text_to_translate_is_no_change(tmp_path: Path) -> None:
+    lines = [
+        "Which room is the best?",
+        "Translate this: 今天我们去公园玩了很久",
+        "And what is outside?",
+    ]
+    framed = await _framed(tmp_path, lines)
     assert not any("The person wrote" in text for text in framed)
 
 

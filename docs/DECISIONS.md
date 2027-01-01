@@ -32411,8 +32411,9 @@ further back, is not enough.
 Decision. When a person's message is in other letters than their own message before it, one more sentence stands behind
 the frame and names both: "(The person wrote in Chinese characters before and writes in Latin letters now: answer in the
 language they write in now.)" Code tells the letters, no model is asked. A message with fewer than three words in the
-letters most of it is in tells nothing, and neither do paths, addresses and names from code. Most talks never change
-letters and never see the sentence. Lines of a program are not compared.
+letters most of it is in tells nothing, and neither do paths, addresses and names from code. Nor does one with
+words in two scripts, such as "translate this:" with a Chinese text behind it. Most talks never change letters and never
+see the sentence. Lines of a program are not compared.
 
 Measured on 2027-01-01 with gpt-6-luna, on the situations of that run, with the recorded steps up to the answer.
 
