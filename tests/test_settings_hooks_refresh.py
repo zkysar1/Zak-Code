@@ -127,7 +127,7 @@ def test_a_file_that_can_no_longer_be_looked_at_keeps_the_previous_hooks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Its directory can no longer be entered: every stat of the file is refused, so the
-    # signature drops it and the refresh re-reads, and there Path.is_file() raises
+    # signature drops it and the refresh re-reads, and there the look at the file raises
     # PermissionError. That must be reported like a broken edit, never raised, because the
     # refresh runs before every model call of a turn that may have run for hours.
     p = _write(tmp_path, _settings("bash a.sh"))

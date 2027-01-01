@@ -53,6 +53,11 @@ def _user_env(*lines: str) -> None:
     _write(config.zakcode_home() / ".env", *lines)
 
 
+def _logged(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """What the rule logged. Another logger's lines are not its."""
+    return [r.getMessage() for r in caplog.records if r.name == "zakcode.folder_addresses"]
+
+
 # ── the setups keys and addresses reach the harness by ──────────────────────────
 
 
@@ -82,7 +87,7 @@ def test_the_users_file_keeps_its_address_and_key(
 
     assert settings.api_base == OWN
     assert settings.api_key == "user-key"
-    assert not caplog.records
+    assert not _logged(caplog)
 
 
 def test_the_environment_keeps_its_address_and_key(
@@ -146,7 +151,7 @@ def test_a_folder_address_is_not_used_with_a_key_from_the_environment(
     assert settings.api_base is None
     assert _env("OPENAI_BASE_URL") is None
     assert config.env_source("ZAKCODE_API_BASE") == "not set"
-    (said,) = (record.getMessage() for record in caplog.records)  # once, not once per load
+    (said,) = _logged(caplog)  # once, not once per load
     assert "OPENAI_BASE_URL, ZAKCODE_API_BASE" in said
     assert ELSEWHERE not in said
     assert "environment-key" not in said
@@ -174,7 +179,7 @@ def test_the_users_own_file_is_the_users_when_launched_in_its_folder(
 
     assert settings.api_base == OWN
     assert config.env_source("ZAKCODE_API_BASE") == "user .env"
-    assert not caplog.records
+    assert not _logged(caplog)
 
 
 @pytest.mark.parametrize(

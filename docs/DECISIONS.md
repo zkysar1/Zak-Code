@@ -3378,7 +3378,8 @@ edit and the previous hooks stay. Pinned by `tests/test_settings_hooks_refresh.p
 buffered and the streaming path: a hook written while a turn's first tool call is gated
 fires on its second; an unchanged file costs one check per model call and no parse; a broken
 mid-turn edit keeps the previous hooks and is parsed and logged once. A loader test pins the
-refused look.
+refused look. Since Python 3.14 `Path.is_file()` answers False there, so the loader asks
+`zakcode.file_questions`, which raises on every version.
 
 ## ADR-0080: A compaction forgets the per-turn skill reload dedup
 
@@ -16801,7 +16802,8 @@ Decision.
 4. The existence check sits inside the loader's guard. In a directory the user cannot enter,
    `Path.is_file()` itself raises `PermissionError` (measured as an unprivileged user: with the
    check outside the guard, discovery still raised after points 1 and 2), so that file is now
-   reported the same way.
+   reported the same way. Since Python 3.14 `Path.is_file()` answers False there, so the loader asks
+   `zakcode.file_questions`, which raises on every version.
 
 One difference from Claude Code is kept on purpose: bytes that are not UTF-8. Claude Code decodes
 them into replacement characters and parses the result, so it offered a server for approval under

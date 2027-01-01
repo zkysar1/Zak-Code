@@ -160,7 +160,7 @@ async def test_a_failed_taskkill_is_reported_and_the_child_is_still_killed(
     )
     proc = await _terminate_through_a_fake_taskkill(monkeypatch, 1, stderr)
     assert proc.returncode is not None  # killed by the fallback and reaped, not left running
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    warnings = [r.getMessage() for r in caplog.records if r.name == "zakcode._subprocess"]
     assert warnings == [f"taskkill /T on pid {proc.pid} exited 1: Reason: Access is denied."]
 
 
@@ -172,7 +172,7 @@ async def test_a_clean_taskkill_says_nothing(
     caplog.set_level(logging.WARNING, logger="zakcode._subprocess")
     proc = await _terminate_through_a_fake_taskkill(monkeypatch, 0, b"")
     assert proc.returncode is not None
-    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert [r for r in caplog.records if r.name == "zakcode._subprocess"] == []
 
 
 @pytest.mark.skipif(shutil.which("setsid") is None, reason="needs setsid (util-linux)")

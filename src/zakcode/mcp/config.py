@@ -36,6 +36,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from zakcode._launch_env import child_environ
+from zakcode.file_questions import is_file
 from zakcode.mcp.transport import StdioTransport, Transport
 
 #: ``${VAR}`` reference in an env value, expanded from the host environment.
@@ -155,7 +156,7 @@ def load_mcp_config(path: str | Path) -> list[McpServerConfig]:
     try:
         # Inside the guard: in a directory the user cannot enter, is_file() itself raises
         # PermissionError, and outside the guard that escaped discovery unreported.
-        if not p.is_file():
+        if not is_file(p):
             return []
         raw = p.read_text(encoding="utf-8")
     # Bytes that are not UTF-8 make the file unreadable too. Raised bare, the error named no

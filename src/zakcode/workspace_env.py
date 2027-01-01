@@ -41,6 +41,8 @@ import sys
 import threading
 from pathlib import Path
 
+from zakcode.file_questions import is_file
+
 logger = logging.getLogger("zakcode.workspace_env")
 
 #: A portable environment variable name. Anything else in the block is reported and skipped:
@@ -70,7 +72,7 @@ def _read_blocks(workspace_root: Path) -> tuple[dict[str, str], list[str], bool]
     complaints: list[str] = []
     parse_failed = False
     for path in _settings_candidates(workspace_root):
-        if not path.is_file():
+        if not is_file(path):
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))

@@ -55,6 +55,7 @@ from pydantic import BaseModel, Field, ValidationError
 from zakcode.artifacts import ArtifactRef
 from zakcode.background import BackgroundTask
 from zakcode.config import zakcode_home
+from zakcode.file_questions import exists
 from zakcode.messages import Message, ToolResultBlock
 from zakcode.session.atomic_write import read_text_retrying, replace_retrying
 from zakcode.tasks import TaskNetwork
@@ -735,7 +736,7 @@ class SessionStore:
         left: dict[str, str] = {}
         transcript = self.transcript_path(session_id)
         for name, source in {transcript.name: transcript, **(also or {})}.items():
-            if not source.exists():
+            if not exists(source):
                 continue
             try:
                 shutil.move(source, folder / name)

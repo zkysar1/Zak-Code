@@ -47,6 +47,8 @@ import logging
 import re
 from pathlib import Path
 
+from zakcode.file_questions import is_dir, is_file
+
 logger = logging.getLogger("zakcode.rules")
 
 #: Largest slice of any single rule file folded into the prompt (~8 KB).
@@ -370,10 +372,10 @@ def discover_rule_dir(rules_dir: str | Path) -> tuple[list[Rule], dict[str, str]
     rules: list[Rule] = []
     errors: dict[str, str] = {}
     root = Path(rules_dir)
-    if not root.is_dir():
+    if not is_dir(root):
         return rules, errors
     for entry in sorted(root.iterdir()):
-        if not entry.is_file() or entry.suffix.lower() != ".md":
+        if not is_file(entry) or entry.suffix.lower() != ".md":
             continue
         try:
             # Containment first: a symlink/junction entry whose realpath escapes the

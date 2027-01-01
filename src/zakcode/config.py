@@ -28,6 +28,7 @@ from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from zakcode._launch_env import FOLDER_ONLY
+from zakcode.file_questions import exists
 from zakcode.folder_addresses import (
     BORROWED,
     FOLDER,
@@ -1219,7 +1220,7 @@ def load_settings(**overrides: object) -> Settings:
     here, user_env, real = Path(".env"), zakcode_home() / ".env", _real_environment()
     user_vals = read_user_file(user_env, real)
     folder = FolderFile({}, set(), {})
-    if here.exists() and here.resolve() != user_env.resolve():  # else it is the user's own
+    if exists(here) and here.resolve() != user_env.resolve():  # else it is the user's own
         folder = read_folder_file(here, real)
     values = {name: (value, "user .env") for name, value in user_vals.items()}
     for name, value in folder.values.items():

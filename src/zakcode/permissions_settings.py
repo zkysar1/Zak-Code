@@ -59,6 +59,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from zakcode.file_questions import is_file
 from zakcode.hooks import _CLAUDE_CODE_TOOL_NAMES
 
 logger = logging.getLogger("zakcode.permissions_settings")
@@ -399,7 +400,7 @@ def load_settings_permissions(
         workspace_root / ".claude" / "settings.local.json",
     ]
     for settings_path in candidates:
-        if not settings_path.is_file():
+        if not is_file(settings_path):
             continue
         try:
             data = json.loads(settings_path.read_text(encoding="utf-8"))

@@ -52,6 +52,7 @@ from zakcode.agent.loop import (
 from zakcode.agent.prompt import SystemPromptBuilder
 from zakcode.config import Settings, load_settings
 from zakcode.events import AgentEvent
+from zakcode.file_questions import exists
 from zakcode.hooks import HookEvent, HookManager, LifecyclePayload
 from zakcode.messages import Message, WrittenBy
 from zakcode.permissions import PermissionPolicy, PermissionPrompter
@@ -131,7 +132,7 @@ def _find_repo_root(start: Path) -> Path | None:
     """Walk up from ``start`` to find the nearest directory containing ``.git``."""
     current = start.resolve()
     for parent in [current, *current.parents]:
-        if (parent / ".git").exists():
+        if exists(parent / ".git"):
             return parent
     return None
 
