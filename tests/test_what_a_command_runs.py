@@ -5895,6 +5895,7 @@ def test_a_text_that_git_pull_brings_and_an_edit_changes_is_not_run(
         ("wget -q --spider https://h/a.py", (set(), False)),
         ("wget -q -r https://h/", ({"h"}, True)),
         ("wget -q -i list.txt", (set(), True)),
+        ("wget -q --config=rc https://h/a.py", ({"a.py"}, True)),
         ("dd if=a of=b.py", ({"b.py"}, False)),
     ],
 )
@@ -6818,6 +6819,24 @@ _BRINGS = {
     ),
     "a-script-copied-over-run-and-put-back": "cp fetch.sh gen.sh && sh gen.sh && cp data.sh gen.sh",
     "a-module-written-and-imported": "echo 'import x' > ok_local.py; python -c 'import ok_local'",
+    "a-search-that-asks-a-program-for-the-host-name": "rg --hostname-bin=./x.sh foo .",
+    "a-download-with-a-settings-file": "wget --config=rc https://example.invalid/x.txt",
+    "a-copy-to-a-name-with-a-backslash": "cp kept.py a\\.py",
+    "a-redirect-to-a-name-with-a-backslash": "echo x > a\\.py",
+    "an-option-file-at-a-later-stage-of-the-pipe": "ls | cat options.txt | xargs sed -i a.py",
+    "xargs-that-reads-a-file-behind-other-letters": "ls | xargs -0aoptions.txt sed -i a.py",
+    "xargs-that-reads-a-file-by-the-long-option": "ls | xargs --arg-file=options.txt sed -i a.py",
+    "a-program-of-the-folder-named-like-a-lister": "./bin/ls | xargs sed -i a.py",
+    "a-git-diff-of-contents-by-xargs": "git diff | xargs sed -i a.py",
+    "a-git-path-behind-dashes-that-looks-like-name-only": (
+        "git diff -- sub --name-only | xargs sed -i a.py"
+    ),
+    "a-sed-script-that-xargs-fills-in-by-a-bare-i": "ls | xargs -i -t sed -i {} a.py",
+    "xargs-whose-end-word-passes-for-a-harmless-program": "ls | xargs -E echo ./fetch.sh",
+    "xargs-whose-word-behind-other-letters-passes-for-one": "ls | xargs -0I echo ./fetch.sh",
+    "xargs-whose-long-option-word-passes-for-one": (
+        "ls | xargs --process-slot-var echo ./fetch.sh"
+    ),
 }
 _KEEPS = {
     "a-find-that-reads": "find . -name '*.py' -exec grep -l x {} ';'",
@@ -6869,6 +6888,16 @@ _KEEPS = {
         "aws --ca-bundle ca.pem s3 cp a.py s3://bucket/a.py"
     ),
     "git-in-another-folder": "git -C sub status",
+    "names-through-a-runner-of-xargs": "ls | uv run xargs -0 black",
+    "names-from-a-git-diff-of-a-revision": "git diff HEAD~1 --name-only | xargs sed -i 's/x/y/'",
+    "names-from-a-git-diff-that-ends-names-with-nul": (
+        "git diff -z --name-only | xargs -0 sed -i 's/x/y/'"
+    ),
+    "names-from-a-filtered-git-diff": (
+        "git diff --diff-filter=M --name-only | xargs sed -i 's/x/y/'"
+    ),
+    "files-given-to-a-formatter-where-xargs-marks": "ls | xargs -I{} black {}",
+    "a-formatter-that-xargs-gives-one-name-at-a-time": "ls | xargs -0 -n 1 black",
 }
 
 
@@ -7095,6 +7124,7 @@ _VOUCH = {
         {"own": False, "keeps": False},
         True,
     ),
+    "added-within-by-a-redirect-that-does-not-cut": ("echo '#' 1<> a.py", {"own": False}, False),
     "nothing-seen-to-change-it": ("ls", {"own": True}, False),
     "edited-a-text-from-elsewhere": ("sed -i 's/1/2/' a.py", {"own": False}, False),
     "something-fetched-before": ("sed -i 's/1/2/' a.py", {"own": True, "keeps": False}, False),

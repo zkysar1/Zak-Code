@@ -32191,7 +32191,8 @@ Not covered.
 - The scripts that a command runs are read as ordinary code, and a setting that points a program at other programs or
   modules (`PATH`, `PYTHONPATH`, `NODE_PATH`) is not read: the check is no sandbox against a command or a script that
   is written to get past it. Nor is read what a listed program runs by itself: a git hook at `commit`, a plugin or a
-  configuration file that a checker or formatter loads, the code of `pylint --init-hook`.
+  configuration file that a checker or formatter loads, the code of `pylint --init-hook`, or a program that an option
+  of `mypy`, `pyright`, `rsync` or `scp` names (`rsync -e ./x.sh`).
 - A job that a command leaves behind with `&` or `nohup`, or a background command that started before the turn had
   written a script, is not known to be running.
 - On Windows a file carries the time when it was made, not when it got its name, so there a file that a script moved
@@ -32201,7 +32202,7 @@ Not covered.
 The proof. `tests/test_what_a_command_runs.py`, both turn loops. 364 behaviour cases fail on the code before this
 change, among them each of the write shapes above, and texts from the network that downloads, patches, copies, archives
 and scripts put over a script. The other new cases test the new parts by themselves, or keep what that code already did,
-such as asking nothing where there is nothing to ask. PROOF_M faults planted in the change one at a time each turned a
+such as asking nothing where there is nothing to ask. 363 faults planted in the change one at a time each turned a
 test red.
 
 ## ADR-0499: no model call starts after a hard stop

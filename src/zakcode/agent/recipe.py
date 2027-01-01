@@ -1791,7 +1791,7 @@ def _saved_by(words: list[str]) -> tuple[set[str], bool]:
                 names, untold = addresses, not addresses  # `wget -i -`, `wget "$url"`
             by_server = (
                 r"-[a-zA-Z]*[ir]|--(?:recursive|mirror|content-disposition|trust-server-names"
-                r"|input-file(?:=.*)?)"
+                r"|config(?:=.*)?|input-file(?:=.*)?)"
             )
         untold = untold or any(re.fullmatch(by_server, word) for word in words)
     return names, untold or any(set("$`{") & set(name) for name in names)
@@ -2554,6 +2554,11 @@ _ONLY_READS = (_LEAVES_THE_TEXT - {"less", "more"}) | {
 _FED_BY_PIPE = (_ONLY_READS - {"uniq"}) | _FORMATTERS | {"git", "sed"}
 #: An option of ``xargs`` that takes the words from a file in place of the pipe.
 _ARGS_FROM_FILE = re.compile(r"-[0oprtx]*a.*|--arg-file(?:=.*)?")
+#: An option of ``xargs`` whose value :func:`_behind_xargs` may take for the program: in
+#: ``xargs -E echo ./fetch.sh`` the program is ``./fetch.sh``.
+_MISREAD_VALUE = re.compile(
+    r"-[0oprtx]*[EJRS]|-[0oprtx]+[ILPadns]|--(?:delimiter|max-args|max-chars|max-procs|process-slot-var)"
+)
 #: Options of grep and rg that print only the names of files. A letter that takes a word (``-e``,
 #: ``-f``, and ``-r`` of rg) may not stand before the ``l``. ``rg -L`` follows links instead.
 _GREP_LISTS = re.compile(
@@ -2755,6 +2760,7 @@ def _keeps_files(
         if "xargs" in map(_program, front) and (
             not named
             or any(map(_ARGS_FROM_FILE.fullmatch, front))
+            or any(map(_MISREAD_VALUE.fullmatch, front))
             or _marks_a_script(front, behind)
         ):
             return False  # it may be given an option, as ``-e`` for ``sed``
@@ -2994,7 +3000,7 @@ def _changes_only_its_own(words: list[str]) -> bool:
     give: it reads, prints, checks, formats, copies what is here or sends something away."""
     program = _tool(words)
     if program == "rg":
-        return not any(word == "--pre" or word.startswith("--pre=") for word in words)
+        return not any(word.partition("=")[0] in ("--hostname-bin", "--pre") for word in words)
     if program == "uniq":  # the second file that it is given is written
         return len([word for word in words[1:] if word == "-" or word[:1] != "-"]) < 2
     if program in ("bandit", "flake8", "pylint") and any(map(_OUTPUT_OPTION.fullmatch, words)):
