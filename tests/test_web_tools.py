@@ -322,6 +322,40 @@ async def test_ddgs_backend_is_empty_when_a_service_answered_with_nothing(
     assert await DuckDuckGoBackend().search("python") == []
 
 
+class _FrozenEngine:
+    __slots__ = ()
+
+    def request(self, *args: object, **kwargs: object) -> str:
+        return "<html></html>"
+
+
+@pytest.mark.parametrize(
+    "get_engines",
+    [
+        lambda self: [],  # other arguments
+        lambda self, category, backend: None,  # no list
+        lambda self, category, backend: [object()],  # engines without a request
+        lambda self, category, backend: [_FrozenEngine()],  # engines that take no attribute
+    ],
+)
+async def test_ddgs_backend_still_searches_when_the_library_changed_inside(
+    monkeypatch: pytest.MonkeyPatch, get_engines: object
+) -> None:
+    import sys
+
+    from zakcode.search.ddgs_backend import DuckDuckGoBackend
+
+    _stub_ddgs_services(monkeypatch, [])
+    ddgs_class = sys.modules["ddgs"].DDGS
+    monkeypatch.setattr(ddgs_class, "_get_engines", get_engines)
+    # Nothing was counted, so nothing says that every service refused.
+    assert await DuckDuckGoBackend().search("python") == []
+
+    row = {"title": "t", "href": "https://example.invalid", "body": "b"}
+    monkeypatch.setattr(ddgs_class, "text", lambda self, query, max_results=5: [row])
+    assert [item.title for item in await DuckDuckGoBackend().search("python")] == ["t"]
+
+
 def test_installed_ddgs_still_offers_what_the_refusal_check_reads() -> None:
     ddgs = pytest.importorskip("ddgs")
     engines = ddgs.DDGS()._get_engines("text", "auto")

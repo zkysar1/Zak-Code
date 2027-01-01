@@ -33,21 +33,21 @@ def _watch_answers(ddgs: object, answered: list[None]) -> bool:
     ``ddgs`` drops a service that refuses (any status but 200) without an error, so a search
     every service refused raises the same "No results found." as one that found nothing. Each
     engine object is created once per ``DDGS`` instance, so wrapping its ``request`` here is
-    what ``text()`` then calls.
+    what ``text()`` then calls. ``_get_engines`` is private, so a later ``ddgs`` may change it in
+    any way; that must cost this count only, never the search.
     """
-    get_engines = getattr(ddgs, "_get_engines", None)
-    if get_engines is None:
+    try:
+        for engine in ddgs._get_engines("text", "auto"):  # type: ignore[attr-defined]
+
+            def request(*args: object, _send: Any = engine.request, **kwargs: object) -> Any:
+                page = _send(*args, **kwargs)
+                if page:
+                    answered.append(None)
+                return page
+
+            engine.request = request
+    except Exception:  # noqa: BLE001 - the look inside is a nicety; the search goes on without it
         return False
-
-    for engine in get_engines("text", "auto"):
-
-        def request(*args: object, _send: Any = engine.request, **kwargs: object) -> Any:
-            page = _send(*args, **kwargs)
-            if page:
-                answered.append(None)
-            return page
-
-        engine.request = request
     return True
 
 
