@@ -29,6 +29,7 @@ from zakcode.agent.recipe import (
     _LEFT_OUT,
     RecipeCursor,
     _executed_targets,
+    _inner_redirects,
     _runs_test_suite,
     _sed_files,
     _shell_write_targets,
@@ -3031,11 +3032,17 @@ def test_a_text_that_has_not_run_still_gets_its_run(
     assert _played(tmp_path, streaming, True, commands) == ("completed", len(commands))
 
 
-def _seen(*commands: str) -> RecipeCursor:
-    """What the gate knows after ``a.py`` was written in ``/w`` and these commands ended well."""
-    cursor = RecipeCursor(enabled=True, folder="/w")
-    write = ToolCall(id="w", name="Write", arguments={"file_path": "/w/a.py", "content": ""})
-    done = ToolResultBlock(tool_use_id="w", output="", data={"path": "/w/a.py"})
+def _seen(
+    *commands: str, folder: Path | str = "/w", holds: dict[str, str] | None = None
+) -> RecipeCursor:
+    """What the gate knows after ``a.py`` was written in ``folder`` and these commands ended well.
+    No command runs: ``holds`` are the texts that stand there, for a command that writes one."""
+    for name, text in (holds or {}).items():
+        (Path(folder) / name).write_text(text, encoding="utf-8")
+    cursor = RecipeCursor(enabled=True, folder=str(folder))
+    path = f"{folder}/a.py"
+    write = ToolCall(id="w", name="Write", arguments={"file_path": path, "content": ""})
+    done = ToolResultBlock(tool_use_id="w", output="", data={"path": path})
     cursor.observe([write], [done])
     for command in commands:
         ended = ToolResultBlock(tool_use_id="b", output="", data={"exit_code": 0})
@@ -3611,13 +3618,16 @@ def test_a_script_that_the_turn_wrote_in_the_shell_gets_its_run(command: str) ->
         assert cursor.unrun_target() == "b.py"
 
 
-def test_a_fetched_text_in_a_folder_nobody_knows_may_be_in_each_file_of_that_name() -> None:
+def test_a_fetched_text_in_a_folder_nobody_knows_may_be_in_each_file_of_that_name(
+    tmp_path: Path,
+) -> None:
     fetch = "cp old.py a.py && cd x && ls"
     for look in ((), ("echo 1 > x/a.py",)):
         cursor = _seen("python a.py", fetch, *look, "cp a.py b.py")
         assert "b.py" not in (cursor.unrun_target() or "")
     # What the turn writes there after that is its own.
-    cursor = _seen("python a.py", fetch, "echo 1 > a.py", "cp a.py b.py")
+    commands = ("python a.py", fetch, "echo 1 > a.py", "cp a.py b.py")
+    cursor = _seen(*commands, folder=tmp_path, holds={"a.py": "1\n"})
     assert cursor.unrun_target() is not None
 
 
@@ -3684,7 +3694,7 @@ def test_an_edit_of_the_turn_s_own_script_by_way_of_another_file_wants_its_run()
     assert cursor.unrun_target() == "a.py"
 
 
-def test_the_model_may_say_that_a_file_needs_no_run() -> None:
+def test_the_model_may_say_that_a_file_needs_no_run(tmp_path: Path) -> None:
     for answer, ends in (
         ("got.py needs no run: yes, I only read it.", True),
         ("- `got.py` needs no run: yes, it is the text of main.", True),
@@ -3704,7 +3714,8 @@ def test_the_model_may_say_that_a_file_needs_no_run() -> None:
         assert cursor.needs_verification() is not ends
     # What has run is judged by its run, and a new text is the turn's work.
     for then in ("python got.py | tail -1; false || true", "echo 1 > got.py"):
-        cursor = _seen("python a.py", "sed s/x/y/ old.py > got.py", then)
+        commands = ("python a.py", "sed s/x/y/ old.py > got.py", then)
+        cursor = _seen(*commands, folder=tmp_path, holds={"got.py": "1\n"})
         cursor.nudge()
         cursor.take_answer("got.py needs no run: yes, I only read it.")
         assert cursor.needs_verification()
@@ -3885,9 +3896,10 @@ def test_a_script_that_was_written_under_another_name_gets_its_run(
     ],
 )
 def test_a_file_holds_the_text_that_was_put_into_it(
-    commands: tuple[str, ...], runs: str | None, asks: str
+    commands: tuple[str, ...], runs: str | None, asks: str, tmp_path: Path
 ) -> None:
-    cursor = _seen("python a.py", *commands)
+    holds = {"b.py": "1\n"} if "echo 1 > b.py" in commands else {}
+    cursor = _seen("python a.py", *commands, folder=tmp_path, holds=holds)
     assert cursor.needs_verification() is (runs != "")
     assert (cursor.unrun_target() or "") == (runs or "")
     if asks:
@@ -4579,17 +4591,48 @@ def test_a_change_in_place_does_not_make_a_replaced_namesake_the_turns(
 
 @posix
 @BOTH
-def test_a_replaced_namesake_that_is_written_anew_and_changed_gets_its_run(
-    streaming: bool, tmp_path: Path
+@pytest.mark.parametrize(
+    "commands",
+    [
+        [
+            "cp kept/run.py y/run.py",
+            "echo x > y/run.py && echo z >> log.txt && rm y/run.py",
+            "sed -n 'w y/run.py' kept/run.py && touch y/run.py",
+        ],
+        [
+            "cp kept/run.py y/run.py",
+            "cp y/run.py y/held && echo x > y/run.py && echo z >> log.txt && rm y/run.py",
+            "python3 restore.py && touch y/run.py",
+        ],
+    ],
+    ids=["written back by sed", "written back by a program"],
+)
+def test_a_file_that_is_gone_is_not_taken_for_the_turns_text(
+    commands: list[str], streaming: bool, tmp_path: Path
 ) -> None:
-    x, y = _namesakes(tmp_path, x="", y="")
-    (tmp_path / "kept").mkdir()
-    (tmp_path / "kept" / "run.py").write_text(
-        "open('kept.log', 'a').write('x\\n')\n", encoding="utf-8"
-    )
-    anew = _bash(_here(y) + "sed -i 's/^$/# end/' y/run.py").model_copy(update={"id": "c"})
-    assert _turn(tmp_path, streaming, x, y, _bash("cp -r kept/. y"), anew)[0] == "completed"
-    assert (_marks(tmp_path, "y"), _marks(tmp_path, "kept")) == (1, 0)
+    (y,) = _namesakes(tmp_path, y="")
+    _kept(tmp_path)
+    back = "import os\nos.replace('y/held', 'y/run.py')\n"
+    (tmp_path / "restore.py").write_text(back, encoding="utf-8")
+    calls = [_bash(text).model_copy(update={"id": str(at)}) for at, text in enumerate(commands)]
+    assert _turn(tmp_path, streaming, y, *calls)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "kept") == 0
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("look", ["", "ls; "])
+@pytest.mark.parametrize("script", ["w n.txt", "1,$w n.txt", "s/x/x/w n.txt", "/o/{p;w n.txt\n}"])
+def test_a_file_that_sed_may_write_holds_no_text_that_is_known(
+    script: str, look: str, streaming: bool, tmp_path: Path
+) -> None:
+    (y,) = _namesakes(tmp_path, y="")
+    _kept(tmp_path)
+    write = f"sed -n '{script}' kept/run.py"
+    commands = ["echo a > n.txt", write, look + 'grep "" n.txt > y/run.py']
+    calls = [_bash(text).model_copy(update={"id": str(at)}) for at, text in enumerate(commands)]
+    assert _turn(tmp_path, streaming, y, *calls)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "kept") == 0
 
 
 @posix
@@ -4884,8 +4927,13 @@ def test_a_doubt_where_the_folder_cannot_be_told_is_not_lifted_by_an_edit(
         "cd y && echo '#' > run.py && "
         "cat <(exec >/dev/null 2>&1; sleep 0.3; cat ../kept/run.py >> run.py)",
         "(cd y && echo '#' > run.py && { sleep 0.3; python3 ../put.py; } >/dev/null 2>&1 &)",
+        "{ x=$(sleep 0.3; cp kept/run.py y/run.py); } >/dev/null 2>&1 &",
+        ": <(exec >/dev/null 2>&1; sleep 0.3; cp kept/run.py y/run.py)",
+        "{ x=$(sleep 0.3; cat kept/run.py | tee y/run.py); } >/dev/null 2>&1 &",
+        "{ x=$(sleep 0.3; sed -i '1r kept/run.py' y/run.py); } >/dev/null 2>&1 &",
+        "{ x=$(sleep 0.3; ln -sf ../kept/run.py y/run.py); } >/dev/null 2>&1 &",
     ],
-    ids=["in a substitution", "in the background"],
+    ids=["appended", "in the background", "copied", "copied to a sink", "teed", "edited", "linked"],
 )
 def test_what_is_left_running_puts_no_text_over_a_script_that_is_then_started(
     command: str, streaming: bool, tmp_path: Path
@@ -5077,6 +5125,7 @@ def test_a_write_that_may_not_have_happened_brings_no_run_of_another_text(
 
 @posix
 @BOTH
+@pytest.mark.parametrize("env", ["", "set -o noclobber\n"], ids=["clobber", "noclobber"])
 @pytest.mark.parametrize(
     "command",
     [
@@ -5085,15 +5134,21 @@ def test_a_write_that_may_not_have_happened_brings_no_run_of_another_text(
     ],
     ids=["the text first", "joined"],
 )
-def test_a_replaced_namesake_that_is_written_whole_and_edited_gets_its_run(
-    command: str, streaming: bool, tmp_path: Path
+def test_the_words_of_a_write_and_an_edit_do_not_make_a_replaced_namesake_the_turns(
+    command: str, env: str, streaming: bool, tmp_path: Path
 ) -> None:
+    """Such a line may leave the other text where it was, as where ``noclobber`` keeps ``cat``
+    from writing: what the file holds decides, and an edited text is not one the command gives."""
     x, y = _namesakes(tmp_path, x="", y="")
     _kept(tmp_path)
+    if env:
+        (tmp_path / ".zakcode").mkdir()
+        (tmp_path / ".zakcode" / "env").write_text(env, encoding="utf-8")
     anew = _bash(command.replace("{text}", str(y.arguments["content"])))
     anew = anew.model_copy(update={"id": "c"})
-    assert _turn(tmp_path, streaming, x, y, _bash("cp -r kept/. y"), anew)[0] == "completed"
-    assert (_marks(tmp_path, "y"), _marks(tmp_path, "kept")) == (1, 0)
+    copy = _bash("cp kept/run.py y/run.py")
+    assert _turn(tmp_path, streaming, x, y, copy, anew)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "kept") == 0
 
 
 @posix
@@ -5516,3 +5571,10 @@ def test_a_process_substitution_in_double_quotes_is_text() -> None:
     command = 'echo "<(rm a) >(rm b)" && sed -i s/x/y/ run.py && echo ")" "$(echo c)"'
     assert [step.words[0] for step in steps(command)] == ["echo", "sed", "echo"]
     assert [step.words[0] for step in in_substitutions(command)] == ["echo"]
+
+
+def test_a_long_word_is_searched_for_a_substitution_in_a_moment() -> None:
+    for command in ("cat <<'E' > f.txt\n" + "a" * 60_000 + "\nE", "echo " + "a=" * 30_000):
+        started = time.monotonic()
+        _inner_redirects(command)
+        assert time.monotonic() - started < 10

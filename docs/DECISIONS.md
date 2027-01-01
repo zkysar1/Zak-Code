@@ -30637,18 +30637,17 @@ of a command from its words, so a text that came in by a way it did not read pas
   means: no other program of it changes what a file holds, its words are plain or quoted, and no output goes to
   a file (`_edited_unplaced`, `_writes_by_sed_alone`).
 - A command may leave something running (`&`, `<(`, `>(`, `coproc`), which writes after the files are read. On
-  such a line, every script of a name that the line writes in a folder that cannot be told, or in a
-  substitution, is in doubt (`_WRITES_LATER`).
+  such a line, every script of a name that the line writes in a folder that cannot be told, or that a
+  substitution of it writes, copies or edits, is in doubt (`_WRITES_LATER`).
 - A command that failed may not have written. Its words only take from what is known of a text.
 - What `cp`, `mv` or `install` put into a folder is no write that can be read, and a change in place there is
   one of a file from somewhere else, in a later command too where the folder can be told (`_filled_by`,
   `_lands`).
 - Where another text may stand, the words of a command do not make a file the turn's: the shell may not make
-  the write that they name, as where a here-document cannot be filled in or does not end where it seems to.
-  The file has to hold a text that the command gives in full, or one that the turn wrote before. One shape of
-  line counts besides (`_writes_anew`): `cat > file <<'END'`, or the two the other way round, and behind the
-  text only `sed -i` of that file. The shell takes a quoted here-document as it is, so that `cat` fails only
-  where the file cannot be written, and that is checked before the command and after it.
+  the write that they name, as where a here-document cannot be filled in or does not end where it seems to, or
+  where it overwrites no file. The file has to be there and hold a text that the command gives in full, or one
+  that the turn wrote before.
+- What a `sed` may write with `w` holds a text that nobody can tell (`_sed_w_targets`).
 - A relative path written in a folder that cannot be told is not run by the harness, unless the file that the
   path means from the workspace holds a text that the command gives, written in this turn. The model's word
   does not settle it. Which folder a line's paths start in is told as before, so a parenthesis outside a
@@ -30659,14 +30658,15 @@ of a command from its words, so a text that came in by a way it did not read pas
 - An empty word names no file.
 
 What it costs. A script that a formatter, a generator, a loop or another program of the turn rewrote may be
-asked about and not run. So may one that a copy of files or of a folder reaches, until a command gives its
-whole text again or a file tool writes it; one that another text stood in and that is written and changed in
-one line of another shape than the one above; and one written only in a folder that cannot be told, which after
-a `cd` also means a line with a second `cd`, or with a parenthesis outside a here-document. A script that a
-file tool wrote is still run after such a line where the line gives its whole text, or where `sed` edits it in
-place, by a path from the folder every command starts in, on a line of that shape. A line that may leave
-something running costs more: what it writes in such a folder, or in a substitution, is asked about whatever
-text it gives. The gate reads commands: what a program does by itself it learns from the files alone.
+asked about and not run, as may one that `sed -i` changes among files that a glob or a substitution names. So
+may one that a copy of files or of a folder reaches, until a command gives its whole text again or a file tool
+writes it; one that another text stood in and that is written and changed in one line; and one written only in
+a folder that cannot be told, which after a `cd` also means a line with a second `cd`, or with a parenthesis
+outside a here-document. A script that a file tool wrote is still run after such a line where the line gives
+its whole text, or where `sed` edits it in place, by a path from the folder every command starts in, on a line
+of that shape. A line that may leave something running costs more: what it writes in such a folder, or a
+substitution of it writes, copies or edits, is asked about whatever text it gives. The gate reads commands:
+what a program does by itself it learns from the files alone.
 
 ## ADR-0471: the spend gate counts the calls answered before its first push
 
