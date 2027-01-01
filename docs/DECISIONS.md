@@ -32397,3 +32397,37 @@ What this takes away is a green line a day that said nothing. If a key is ever p
 itself: whoever adds the key puts the timer back with it.
 
 The proof. `test_the_bench_starts_by_hand_and_on_no_timer` in `tests/test_ci_dev_channel_lane.py`.
+
+## ADR-0507: a change of letters is named beside the message that brings it
+
+2027-01-01. Status: accepted. Amends ADR-0502 (a bare word keeps the language the person was writing in).
+
+Context. The frame of ADR-0502 was tried in a live run on gpt-6-luna with one person who wrote by turns in English and
+Chinese. Every Chinese line was answered in Chinese. Of the first six English lines after Chinese, three were answered in
+Chinese. Short replays of the same lines did not show it. Replayed with the steps the model had taken between
+the line and its answer, they did: after a few tool calls it goes on in the language it last used, and the frame, by then
+further back, is not enough.
+
+Decision. When a person's message is in other letters than their own message before it, one more sentence stands behind
+the frame and names both: "(The person wrote in Chinese characters before and writes in Latin letters now: answer in the
+language they write in now.)" Code tells the letters, no model is asked. A message with fewer than three words in the
+letters most of it is in tells nothing, and neither do paths, addresses and names from code. Most talks never change
+letters and never see the sentence. Lines of a program are not compared.
+
+Measured on 2027-01-01 with gpt-6-luna, on the situations of that run, with the recorded steps up to the answer.
+
+| Wording | English after Chinese | Chinese after English |
+|---|---|---|
+| ADR-0502 alone | 44 of 76 | 48 of 48 |
+| with the sentence, as decided | 74 of 74 | 54 of 54 |
+
+Rejected: comparing the message with the model's last answer. It mends the change as well, but somebody who asks in
+English to be answered in Chinese then gets English: in the plain form 2 of 34 kept the language they had asked for, where
+ADR-0502 alone keeps 27 of 34. Eight wordings with an exception for that were tried and none kept it as often as having no
+sentence. Compared with the person's own message, such a talk has no change and no sentence.
+
+Left open. Two languages in the same letters, such as English and Spanish, look alike here and have the frame alone. The
+letters before are those of a message sent into a running turn: one that opens a turn is not read, and a new process
+starts without any. Other models were not measured.
+
+The proof. `tests/test_letters_changed.py`.

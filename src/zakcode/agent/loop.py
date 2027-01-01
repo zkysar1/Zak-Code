@@ -166,6 +166,7 @@ from zakcode.agent.degeneration import (
 )
 from zakcode.agent.grounding import build_write_grounding
 from zakcode.agent.held_prefix import HeldPrefix, SentCall, held_prefix
+from zakcode.agent.letters import letters_of
 from zakcode.agent.open_lines import (
     MIN_ANSWER_CHARS,
     OpenLines,
@@ -2116,6 +2117,14 @@ _MIDTURN_SAY_FRAME = (
     "for a bare word such as ok, of the person's messages before it; "
     "abandon or reorder the task only if the message says to.)"
 )
+#: Said behind that frame when the person has gone over to other letters (ADR-0507). Told only to
+#: answer in the language of the message, a model that had just worked and answered in the one
+#: before went on in that. Compared with the person's own message before it and not with the last
+#: answer, so somebody who asks in English for answers in Chinese keeps them.
+_LETTERS_CHANGED = (
+    "(The person wrote in {before} before and writes in {now} now: answer in the language they "
+    "write in now.)"
+)
 
 #: Framing for a viewer nudge delivered mid-turn. The nudge slot is
 #: otherwise consumed only at turn start, so a suggestion left while a run is under way
@@ -3664,6 +3673,8 @@ class AgentLoop:
         self._say_held_since = 0.0
         # The lines people sent into a running turn that nobody has answered yet (ADR-0497).
         self._open_lines = OpenLines()
+        # The letters of the person's newest message that says which (ADR-0507).
+        self._person_letters: str | None = None
         # What the model last wrote into short files: a command may say it from there.
         self._short_files: dict[str, str] = {}
         # Completion-review gate (bounded): when a code-changing turn tries to finish, an
@@ -10475,9 +10486,12 @@ class AgentLoop:
         self._begin_outside_lap()
         if text.startswith("/") and self._compose_skill is not None:
             return await self._deliver_midturn_skill(text, source=source)
-        self.session.add_message(
-            Message.user(_MIDTURN_SAY_FRAME.format(text=text), written_by="said")
-        )
+        framed = _MIDTURN_SAY_FRAME.format(text=text)
+        if not from_program and (now := letters_of(text)):
+            before, self._person_letters = self._person_letters, now
+            if before and before != now:
+                framed += "\n" + _LETTERS_CHANGED.format(before=before, now=now)
+        self.session.add_message(Message.user(framed, written_by="said"))
         self._open_lines.arrived(text, time.monotonic(), from_program=from_program)
         self._persist()
         self._note("intervention", f"user message delivered mid-turn from {source}", kind="say")
