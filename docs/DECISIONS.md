@@ -31758,8 +31758,10 @@ Consequences. A query can go to every service that the installed library ships: 
 Yandex. A deployment that must know where its queries go sets `ZAKCODE_SEARCH_BACKEND` to `tavily` or
 `searxng`. Naming the services is right only with enough of them that answer from where the program runs.
 
-Not done. A search that every service refused is still told as one that found nothing. The library reports both
-in the same words.
+Not done. A search that every service refused was still told as one that found nothing, because the library reports
+both in the same words. Since 2026-12-30 the backend counts the services that hand back a page, and says that the
+search did not work when there was none. That count reads a private part of the library; when a later release changes
+it, the search goes on without the count.
 
 ## ADR-0493: a circle that lines from outside keep alive is told so, and then ended
 
