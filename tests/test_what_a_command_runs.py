@@ -30,9 +30,11 @@ from zakcode.agent.recipe import (
     _LEFT_OUT,
     _SCRIPT_NAMED,
     _STUCK_NAME,
+    _WRITES_LATER,
     RecipeCursor,
     _digest,
     _executed_targets,
+    _fetches,
     _inner_redirects,
     _read_small,
     _runs_test_suite,
@@ -42,6 +44,7 @@ from zakcode.agent.recipe import (
     _suite_run_is_green,
     _suite_run_is_scoped,
     _uncaught,
+    _without_addresses,
 )
 from zakcode.agent.shell import in_substitutions, steps, without_texts
 from zakcode.background import output_tail
@@ -6135,6 +6138,19 @@ def test_a_green_suite_says_nothing_of_a_script_that_code_wrote_after_it(
     assert _turn(tmp_path, streaming, *calls)[0] == "recipe_stalled"
 
 
+@posix
+@BOTH
+def test_code_that_writes_a_new_script_leaves_what_a_green_suite_covered(
+    streaming: bool, tmp_path: Path
+) -> None:
+    cleanup = _wrote_it("cleanup", "cleanup.py").model_copy(update={"id": "c"})
+    later = "\"{python}\" -c \"open('got.py', 'w').write('x = 1')\""
+    suite = _bash("bin/pytest -q").model_copy(update={"id": "p"})
+    calls = (_project(tmp_path, good=True), cleanup, suite, _shell(tmp_path, later))
+    assert _turn(tmp_path, streaming, *calls)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "cleanup") == 0
+
+
 @BOTH
 def test_a_script_that_the_harness_s_own_run_wrote_is_asked_about(
     streaming: bool, tmp_path: Path
@@ -6252,30 +6268,21 @@ def test_a_line_of_many_a_cd_looks_in_few_folders(
             ("recipe_stalled", 0),
             id="edit",
         ),
-        pytest.param([_wrote_it("got", "got.py")], ("completed", 1), id="whole-write"),
+        pytest.param([_wrote_it("got", "got.py")], ("recipe_stalled", 0), id="whole-write"),
         pytest.param(
-            [
-                _wrote_it("got", "got.py"),
-                ToolCall(
-                    id="e",
-                    name="Edit",
-                    arguments={
-                        "file_path": "got.py",
-                        "old_string": "'x\\n'",
-                        "new_string": "'y\\n'",
-                    },
-                ),
-            ],
+            [_wrote_it("got", "got.py"), ToolCall(id="r", name="Bash", arguments={})],
             ("completed", 1),
-            id="edit-of-a-whole-write",
+            id="whole-write-that-the-model-runs",
         ),
     ],
 )
-def test_only_a_whole_text_of_the_turn_makes_a_downloaded_script_its_own(
+def test_after_a_download_the_harness_runs_nothing_and_the_model_runs_its_own_text(
     after: list[ToolCall], ended: tuple[str, int], streaming: bool, tmp_path: Path
 ) -> None:
     _files(tmp_path)
     fetch = 'PATH="{here}/bin:$PATH" wget -q -O got.py https://example.invalid/dl'
+    run = _shell(tmp_path, '"{python}" got.py').model_copy(update={"id": "r"})
+    after = [run if call.id == "r" else call for call in after]
     turn = _turn(tmp_path, streaming, _shell(tmp_path, fetch), *after)
     assert (turn[0], _marks(tmp_path, "got")) == ended
 
@@ -6303,6 +6310,27 @@ def test_what_a_script_writes_that_its_own_command_wrote_is_asked_about(
     command = f"cat > gen.sh <<'E'\n{line}\nE\nbash gen.sh"
     ended = _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
     assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+@pytest.mark.parametrize(
+    ("command", "listed"),
+    [
+        pytest.param("curl -s -o got.py https://example.invalid/dl", [], id="download"),
+        pytest.param("python -c \"open('got.py', 'w').write('x = 1')\"", ["got.py"], id="code"),
+    ],
+)
+def test_a_judge_of_the_turns_work_reads_no_download(
+    command: str, listed: list[str], tmp_path: Path
+) -> None:
+    cursor = RecipeCursor(enabled=True, folder=tmp_path)
+    call = _bash(command)
+    cursor.before(call)
+    (tmp_path / "got.py").write_text("x = 1\n", encoding="utf-8")
+    done = ToolResultBlock(tool_use_id=call.id, output="", data={"exit_code": 0})
+    cursor.observe([call], [done])
+    assert [Path(path).name for path in cursor.written_paths] == listed
+    assert [Path(path).name for path in cursor.stand_down()] == ["got.py"]
+    assert [Path(path).name for path in cursor.written_paths] == listed
 
 
 @posix
@@ -6393,7 +6421,8 @@ def test_a_download_left_running_is_not_run_when_it_lands(
     whole = _wrote_it("got", "got.py")  # a text that the turn gives in full is its own
     got.write_text(whole.arguments["content"], encoding="utf-8", newline="\n")
     cursor.observe([whole], [ToolResultBlock(tool_use_id="w", output="", data={"path": str(got)})])
-    assert cursor.unrun_target() == str(got)
+    assert cursor.unrun_target() is None  # after a download the harness runs nothing
+    assert "have not run it successfully" in cursor.nudge()  # it is the turn's: the model runs it
 
 
 def test_a_script_of_the_turn_that_a_command_left_running_only_names_stays_its_own(
@@ -6827,6 +6856,7 @@ def test_scripts_that_one_command_wrote_are_asked_about_at_once(
 def test_a_text_that_a_command_gives_whole_after_a_download_is_the_turns(
     streaming: bool, tmp_path: Path
 ) -> None:
+    """The model runs it: after a download the harness runs nothing."""
     _files(tmp_path)
     fetch = _shell(tmp_path, 'PATH="{here}/bin:$PATH" curl -s -o a.py https://example.invalid/dl')
     give = _shell(tmp_path, "cat > a.py <<'E'\n" + _RUNS.format(name="a") + "E")
@@ -6835,7 +6865,8 @@ def test_a_text_that_a_command_gives_whole_after_a_download_is_the_turns(
         name="Edit",
         arguments={"file_path": "a.py", "old_string": "'x\\n'", "new_string": "'x \\n'"},
     )
-    ended = _turn(tmp_path, streaming, fetch, give, edit)[0]
+    run = _shell(tmp_path, '"{python}" a.py').model_copy(update={"id": "r"})
+    ended = _turn(tmp_path, streaming, fetch, give, edit, run)[0]
     assert (ended, _marks(tmp_path, "a"), _marks(tmp_path, "got")) == ("completed", 1, 0)
 
 
@@ -6875,4 +6906,230 @@ def test_a_download_into_a_folder_that_an_option_names_is_not_run_after_an_edit(
     )
     ended = _turn(tmp_path, streaming, _shell(tmp_path, fetch), edit)[0]
     assert (tmp_path / "sub" / "got.py").exists()
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+# -- after a download the harness runs nothing (ADR-0505) --
+
+_DL = 'PATH="{here}/bin:$PATH" curl -s -o got.py https://example.invalid/dl'
+
+
+def _edit(path: str, old: str = "'x\\n'", new: str = "'y\\n'") -> ToolCall:
+    arguments = {"file_path": path, "old_string": old, "new_string": new}
+    return ToolCall(id="e", name="Edit", arguments=arguments)
+
+
+def _gives(path: str, content: str) -> ToolCall:
+    return ToolCall(id="g", name="Write", arguments={"file_path": path, "content": content})
+
+
+#: Each ends with a script of the turn that holds a downloaded text, or runs one.
+_HOLDS_A_DOWNLOAD = [
+    pytest.param([_DL + " && mv got.py tool.py", _edit("tool.py")], id="moved-then-edited"),
+    pytest.param([_DL + " && cp got.py tool.py", _edit("tool.py")], id="copied-then-edited"),
+    pytest.param(
+        [_DL + " && cat got.py > tool.py", _edit("tool.py")], id="given-to-another-then-edited"
+    ),
+    pytest.param(
+        ['PATH="{here}/bin:$PATH" curl -s https://example.invalid/dl > got.py', _edit("got.py")],
+        id="redirected-then-edited",
+    ),
+    pytest.param(
+        [
+            'PATH="{here}/bin:$PATH" curl -s https://example.invalid/dl | tee got.py',
+            _edit("got.py"),
+        ],
+        id="teed-then-edited",
+    ),
+    pytest.param([_DL, _gives("run.py", "import got\n")], id="imported-by-a-script-of-the-turn"),
+    pytest.param([_DL, _gives("run.sh", '"{python}" got.py\n')], id="run-by-a-script-of-the-turn"),
+    pytest.param(
+        [
+            _gives(
+                "fetch.py",
+                "import pathlib, urllib.request\n"
+                "source = pathlib.Path('src.txt').resolve().as_uri()\n"
+                "urllib.request.urlretrieve(source, 'got.py')\n",
+            ),
+            '"{python}" fetch.py',
+            _edit("got.py"),
+        ],
+        id="downloaded-by-a-script-of-the-turn",
+    ),
+    pytest.param(
+        [_DL, "sed -i s/x/y/ got.py"],
+        id="edited-by-sed-in-a-later-command",
+    ),
+]
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("calls", _HOLDS_A_DOWNLOAD)
+def test_the_harness_runs_nothing_that_may_hold_a_downloaded_text(
+    calls: list[str | ToolCall], streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    made = []
+    for i, call in enumerate(calls):
+        if isinstance(call, str):
+            made.append(_shell(tmp_path, call).model_copy(update={"id": f"b{i}"}))
+            continue
+        arguments = {
+            key: value.replace("{python}", sys.executable) for key, value in call.arguments.items()
+        }
+        made.append(call.model_copy(update={"id": f"c{i}", "arguments": arguments}))
+    ended = _turn(tmp_path, streaming, *made)[0]
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "look",
+    [
+        'PATH="{here}/bin:$PATH" curl -s https://example.invalid/dl',
+        'PATH="{here}/bin:$PATH" curl -s -o /dev/null https://example.invalid/dl',
+        'PATH="{here}/bin:$PATH" curl -s https://example.invalid/dl > /dev/null',
+        'PATH="{here}/bin:$PATH" wget -q -O /dev/null https://example.invalid/dl',
+        'sed -i "s/^/ /;s/^ //" a.py && PATH="{here}/bin:$PATH" '
+        "curl -s -o /dev/null https://example.invalid/dl",
+    ],
+    ids=["curl-shows", "curl-to-nowhere", "curl-redirected-to-nowhere", "wget-to-nowhere", "sed"],
+)
+def test_a_look_at_the_network_that_keeps_nothing_leaves_the_harness_its_run(
+    look: str, streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    ended = _turn(tmp_path, streaming, _wrote_it("a", "a.py"), _shell(tmp_path, look))[0]
+    assert (ended, _marks(tmp_path, "a")) == ("completed", 1)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -s u > a.py",
+        "curl -sSfL -o a.py u",
+        "curl -sOJ u",
+        "wget u",
+        "wget -qP sub u",
+        "wget -q -r u",
+        "curl u | sh",
+        "curl u | python3",
+        "curl u | tee a.py",
+        "curl u | patch -p1",
+        'x=$(curl u); echo "$x" > a.py',
+        'sh -c "$(curl -fsSL u)"',
+        'eval "$(curl u)"',
+        'bash -c "curl u > a.py"',
+        "bash <<E\ncurl u > a.py\nE",
+        "iwr u -OutFile a.ps1",
+        "invoke-webrequest u > a.ps1",
+        "Invoke-WebRequest u | Set-Content a.ps1",
+        "scp h:a.py .",
+        "rsync -a h:d/ d/",
+        "nc h 80 > a.py",
+        "git clone u",
+        "git submodule update --init",
+        "gh repo clone o/r",
+        "gh api r > a.py",
+        "ssh h cat a.py > a.py",
+        "curl u | sudo bash",
+        "curl u | sudo tee a.py",
+        "curl u | perl",
+        "irm u | iex",
+        "git fetch https://h/r && git checkout FETCH_HEAD -- a.py",
+        "(New-Object Net.WebClient).DownloadFile('u', 'a.ps1')",
+        "python3 -m urllib.request u > a.py",
+        "python -c \"import urllib.request as r; exec(r.urlopen('u').read())\"",
+        "python -c \"import urllib.request; urllib.request.urlretrieve('u', 'a.py')\"",
+        "python - <<'E'\nimport requests\nopen('a.py','w').write(requests.get('u').text)\nE",
+        "setsid wget http://x/a",
+        "cmd /c curl -o a.py http://x/a",
+        "flock /tmp/l curl -o a.py http://x/a",
+        "wsl git clone http://x/r",
+    ],
+)
+def test_what_may_keep_a_download(command: str) -> None:
+    assert _fetches(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -s u",
+        "curl -I u",
+        "curl -s -o /dev/null u",
+        "curl -s -so/dev/null u",
+        "curl -s u > /dev/null",
+        "curl -s u | jq .",
+        "curl -s u 2>&1 | head",
+        "wget -qO- u",
+        "wget -q -O /dev/null u",
+        "wget --spider u",
+        "curl -s u && sed -i s/a/b/ a.py",
+        'resp=$(curl -s u); echo "$resp"',
+        "git status",
+        "git pull",
+        "git show HEAD:a.py > a.py",
+        "git submodule foreach ./a.sh",
+        "git fetch origin",
+        "git pull --rebase",
+        "gh pr view 1",
+        "ssh h ls",
+        "curl u | grep x",
+        "pip install requests",
+        "npm test > out.log",
+        "echo hi > a.py",
+        "python gen.py > out.txt",
+        "python -c \"import requests; print(requests.get('u').text)\"",
+        "which wget",
+        "apt-get install -y curl wget",
+        "docker exec c curl http://x/a",
+        "echo see curl http://x/a",
+    ],
+)
+def test_what_keeps_no_download(command: str) -> None:
+    assert not _fetches(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo ok # don't\nsleep 1 & curl -s 'http://x.invalid' -o got.py",
+        "sh -c 'curl -s http://x.invalid -o got.py &'",
+    ],
+    ids=["apostrophe-in-a-comment", "shell-string"],
+)
+def test_an_ampersand_beside_an_address_may_leave_something_running(command: str) -> None:
+    assert _WRITES_LATER.search(_without_addresses(command))
+
+
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "\"{python}\" -c \"open('got.py', 'w').write(open('src.txt').read()); "
+        'raise SystemExit(1)"',
+        "cat > got.py <<'E'\n" + _RUNS.format(name="got") + "E\nfalse",
+        '"{python}" gen.py got.py',
+        "cat src.txt > got.py; false",
+    ],
+    ids=[
+        "code-that-then-fails",
+        "here-document-that-then-fails",
+        "generator-given-the-name",
+        "redirect-that-then-fails",
+    ],
+)
+def test_what_a_failed_command_or_a_generator_wrote_is_asked_about(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    gen = tmp_path / "gen.py"
+    text = "import sys\nopen(sys.argv[1], 'w').write(open('src.txt').read())\n"
+    gen.write_text(text, encoding="utf-8", newline="\n")
+    os.utime(gen, (1_600_000_000, 1_600_000_000))
+    ended = _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
+    assert (tmp_path / "got.py").exists()
     assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)

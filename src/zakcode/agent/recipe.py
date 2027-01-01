@@ -1684,8 +1684,8 @@ _WRITES_UNSEEN = re.compile(
     + r"|\burlretrieve\b|\bwriteTextFile\b|\bappendFile|\bcreateWriteStream\b|\bcopyFile"
     + r"|\brenameSync\b|\bextractall\(|\bopen\(.{0,200}?,\s*(?:mode\s*=\s*)?['\"][rb]*[wax+]"
     + r"|\bsubprocess\b|\bos\.(?:system|popen)\b|\bchild_process\b|\bexecSync\b|\bspawn"
-    + r"|\b(?:Set-Content|Add-Content|Out-File|Invoke-(?:WebRequest|RestMethod))\b"
-    + r"|\b(?:DownloadFile|iwr|irm)\b"
+    + r"|(?i:\b(?:Set-Content|Add-Content|Out-File|Invoke-(?:WebRequest|RestMethod))\b)"
+    + r"|(?i:\b(?:DownloadFile|iwr|irm)\b)"
 )
 #: A script with one of these extensions, or with none, is read as commands.
 _SHELL_SCRIPTS = frozenset({"", ".bash", ".sh"})
@@ -1705,9 +1705,90 @@ _CURL_SAVES = re.compile(
     r"|--(?:output|remote-name|remote-header-name|config|dump-header|cookie-jar|trace)\S*"
 )
 #: The programs that get a file from somewhere else, as a word names them.
-_DOWNLOADS = re.compile(r"\b(?:curl|wget|iwr|irm|Invoke-(?:WebRequest|RestMethod))\b")
-#: ``wget`` that saves nothing: ``-qO-``, ``-O -``, ``--spider``.
-_WGET_SHOWS = re.compile(r"(?<!\S)(?:-[a-zA-Z]*O ?-|--output-document[= ]-|--spider)(?!\S)")
+_DOWNLOADS = re.compile(
+    r"\b(?:curl|wget|iwr|irm|Invoke-(?:WebRequest|RestMethod))\b", re.IGNORECASE
+)
+#: ``wget`` that saves nothing: ``-qO-``, ``-O /dev/null``, ``--spider``.
+_WGET_SHOWS = re.compile(
+    r"(?<!\S)(?:-[a-zA-Z]*O ?(?:-|/dev/null)|--output-document[= ](?:-|/dev/null)|--spider)(?!\S)"
+)
+#: An option of ``curl`` that saves to nowhere: ``-o /dev/null``, ``-so/dev/null``.
+_TO_NOWHERE = re.compile(r"(?<!\S)(?:-[#a-zA-Z0-9]*o|--output)[ =]?/dev/null(?!\S)")
+#: Where a redirect keeps nothing.
+_NOWHERE = frozenset({"/dev/null", "$null", "NUL", "nul", "-"})
+#: The programs that get a text from another machine (:func:`_fetches`).
+_FETCHERS = frozenset(
+    [
+        "aria2c",
+        "certutil",
+        "curl",
+        "ftp",
+        "gh",
+        "http",
+        "https",
+        "invoke-restmethod",
+        "invoke-webrequest",
+        "irm",
+        "iwr",
+        "lynx",
+        "nc",
+        "ncat",
+        "rsync",
+        "scp",
+        "sftp",
+        "socat",
+        "ssh",
+        "start-bitstransfer",
+        "wget",
+        "xh",
+    ]
+)
+#: Of them, those that keep what they get though no redirect says so.
+_KEEPERS = frozenset(["aria2c", "certutil", "ftp", "rsync", "scp", "sftp", "start-bitstransfer"])
+#: The programs that may run or keep what a pipe gives them.
+_TAKERS = (
+    SHELLS
+    | _INTERPRETERS
+    | frozenset(
+        [
+            "add-content",
+            "bsdtar",
+            "cp",
+            "cpio",
+            "dd",
+            "eval",
+            "git",
+            "iex",
+            "install",
+            "invoke-expression",
+            "out-file",
+            "patch",
+            "perl",
+            "set-content",
+            "source",
+            "sponge",
+            "tar",
+            "tee",
+            "unzip",
+            "xargs",
+            ".",
+        ]
+    )
+)
+#: Calls that save what they get, or hand it on, whatever the words around them.
+_SAVES_BY_NAME = re.compile(
+    r"\b(?:DownloadFile|DownloadString|Start-BitsTransfer)\b", re.IGNORECASE
+)
+#: Code that runs a text, which may be one it got.
+_RUNS_TEXT = re.compile(r"\b(?:exec|eval)\b")
+#: An address of another machine, as ``git`` takes it: ``https://…``, ``git@host:path``.
+_ADDRESS = re.compile(r"://|^[\w.-]+@[\w.-]+:")
+#: Code that gets a text from another machine.
+_NET_CODE = re.compile(
+    r"\b(?:urlretrieve|urlopen|urllib\.request|httpx|aiohttp|http\.client|ftplib|DownloadFile"
+    r"|DownloadString|WebClient)\b|\brequests\.|\b(?:import|from)\s+requests\b"
+    r"|\bfrom\s+(?:urllib|http)\b|\bfetch\(|\bhttps?\.get\("
+)
 #: What may stand for a script in a command or in a text: ``open("src/a.py", "w")``, ``of=a.sh``.
 #: It starts where a word starts: to try every place in a long word takes too long.
 _SCRIPT_NAMED = re.compile(
@@ -1783,7 +1864,7 @@ def _brings_text(command: str) -> bool:
     for step in steps(command) + in_substitutions(command):
         words = _behind_xargs(step.words)
         program = _program(words[0]) if words else ""
-        if program == "dd" or (program == "curl" and any(map(_CURL_SAVES.fullmatch, words[1:]))):
+        if program == "dd" or (program == "curl" and _curl_saves(words)):
             return True
         if program == "wget" and not _WGET_SHOWS.search(shlex.join(words)):
             return True
@@ -1805,6 +1886,102 @@ def _script_brings(script: str, text: str) -> bool:
     if os.path.splitext(script)[1].lower() in _REDIRECTING:
         return _brings_text(text)
     return _FETCHING_CODE.search(text) is not None
+
+
+def _curl_saves(words: list[str]) -> bool:
+    """Whether ``curl`` writes a file: ``-o /dev/null`` writes none."""
+    options = _TO_NOWHERE.sub(" ", " ".join(words[1:])).split()
+    return any(map(_CURL_SAVES.fullmatch, options))
+
+
+def _keeps_a_fetch(words: list[str]) -> bool:
+    """Whether a program that fetches saves what it gets though no redirect says so."""
+    program = _program(words[0]).lower()
+    if program in _KEEPERS:
+        return True
+    if program == "wget":
+        return not _WGET_SHOWS.search(shlex.join(words))
+    if program == "curl":
+        return _curl_saves(words)
+    if program in ("http", "https", "xh"):
+        return not {"-d", "--download"}.isdisjoint(words)
+    return any(word.lower().startswith("-outf") for word in words)  # ``iwr … -OutFile``
+
+
+def _keeps_output(command: str) -> bool:
+    """Whether a redirect or ``tee`` of a command keeps what it is given. A variable that a
+    substitution fills keeps nothing on disk by itself."""
+    for step in steps(command):
+        stages = [_behind_xargs(step.words), *(_behind_xargs(list(s)) for s in step.into)]
+        teed = [path for stage in stages if stage for path in _tees(stage)]
+        if any(path not in _NOWHERE for path in [*step.writes, *teed]):
+            return True
+    return any(
+        path not in _NOWHERE and not path.startswith("$")
+        for step in in_substitutions(command)
+        for path in step.writes
+    )
+
+
+def _fetches(command: str) -> bool:
+    """Whether a command may keep, or run, what it gets from another machine. A name in a text
+    counts as well, which only keeps the harness from a run."""
+    kept = _keeps_output(command)
+    if _SAVES_BY_NAME.search(command) or (kept and _DOWNLOADS.search(command)):
+        return True
+    steps_of = steps(command)
+    for at, step in enumerate(steps_of + in_substitutions(command)):
+        words = _behind_xargs(step.words)
+        if not words:
+            continue
+        if words[0].startswith(("$(", "`", "<(")) and _DOWNLOADS.search(words[0]):
+            return True  # ``sh -c "$(curl …)"``: what it gets is run
+        program = _program(words[0])
+        if program not in _FETCHERS | SHELLS | _INTERPRETERS | {"eval", "git"}:
+            # It may be one that this reader does not know, in front of the fetch: ``cmd /c
+            # curl -o a.py URL``. An address after the name keeps ``which wget`` out.
+            words = next(
+                (
+                    words[i:]
+                    for i in range(1, len(words))
+                    if _program(words[i]) in ("curl", "git", "wget")
+                    and any(map(_ADDRESS.search, words[i + 1 :]))
+                ),
+                words,
+            )
+            program = _program(words[0])
+        if program in _FETCHERS and (
+            _keeps_a_fetch(words)
+            or any(
+                path not in _NOWHERE and not (at >= len(steps_of) and path.startswith("$"))
+                for path in step.writes
+            )
+            or any(
+                stage and _program(stage[0]) in _TAKERS
+                for stage in (_behind_xargs(list(s)) for s in step.into)
+            )
+        ):
+            return True
+        if program == "git" and (
+            "clone" in words
+            or ("submodule" in words and {"add", "update"} & {*words})
+            or ({"fetch", "pull"} & {*words} and any(map(_ADDRESS.search, words)))
+        ):
+            return True
+        if program in ("gh", "hg", "svn") and {"checkout", "clone", "co", "download"} & {*words}:
+            return True
+        if program in SHELLS | _INTERPRETERS | {"eval"}:
+            if any(map(_DOWNLOADS.search, words[1:])):  # ``sh -c "$(curl …)"``
+                return True
+            code = " ".join([step.reads, *words[1:]])
+            if _NET_CODE.search(code) and (
+                kept or _WRITES_UNSEEN.search(code) or _RUNS_TEXT.search(code)
+            ):
+                return True
+            pairs = itertools.pairwise(words)
+            if any(_fetches(word) for flag, word in pairs if re.fullmatch(r"-[a-z]*c", flag)):
+                return True
+    return False
 
 
 def _on_network(path: str) -> bool:
@@ -2000,8 +2177,12 @@ _QUOTED = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*\"""")
 
 
 def _without_addresses(command: str) -> str:
-    """``command`` without its quoted addresses: an ``&`` in one is part of it."""
-    return _QUOTED.sub(lambda found: "''" if "://" in found[0] else found[0], command)
+    """``command`` without its quoted addresses: an ``&`` in one is part of it. A quoted text
+    with a space in it is no address: it may run one, and an apostrophe in a comment may open it."""
+    return _QUOTED.sub(
+        lambda found: "''" if "://" in found[0] and len(found[0].split()) == 1 else found[0],
+        command,
+    )
 
 
 #: What stands behind any ``w``, which may be the command or the flag of a ``sed`` script: GNU
@@ -2759,6 +2940,9 @@ class RecipeCursor:
         #: The scripts that a command wrote without showing it (:meth:`_arm_unshown`). Only a text
         #: that the turn wrote itself makes one of them a text of the turn again.
         self._unshown: set[str] = set()
+        #: Whether a command of the turn may have kept, or run, what it got from another machine
+        #: (:meth:`_fetches_from_afar`). The harness runs nothing then.
+        self._from_afar = False
         # A green run of a recognized test runner (pytest/unittest/jest/...) verifies the
         # written code THROUGH its tests — the modules are imported, never named as execution
         # tokens — so it satisfies the gate as a whole (see :func:`_runs_test_suite`). This is
@@ -2792,8 +2976,14 @@ class RecipeCursor:
         """
         seen: dict[str, None] = {}
         for path in [*self._released, *self._abs_targets]:
-            seen.setdefault(path, None)
+            if not self._of_afar(path):
+                seen.setdefault(path, None)
         return list(seen)
+
+    def _of_afar(self, path: str) -> bool:
+        """Whether ``path`` may hold what a command got from another machine and did not show: no
+        part of the turn's work (ADR-0505)."""
+        return self._from_afar and path in self._unshown
 
     def before(self, call: ToolCall) -> None:
         """Read what the scripts that a command may write unseen hold before it runs. A text that is
@@ -2806,7 +2996,7 @@ class RecipeCursor:
         # RecursionError: then nothing is watched.
         with contextlib.suppress(ValueError, RecursionError):
             places, untold = self._may_write(command)
-            held = {place: _digest(place) for place in places}
+            held = {place: _digest(place) for place in sorted(places)}  # one order of asks
             self._before[call.id] = (held, untold, time.time())
 
     def _may_write(self, command: str) -> tuple[set[str], set[str]]:
@@ -2830,7 +3020,8 @@ class RecipeCursor:
         folders = dict.fromkeys(["", *(f for f in list(order)[-31:] if not _on_network(f))])
         named: set[str] = set()
         run = {_basename_any(f) for step in steps(command) for f in _run_files(step.words)}
-        written = set(map(_basename_any, _shell_write_targets(command)))
+        targets = _shell_write_targets(command)
+        written = set(map(_basename_any, targets))
         brings = _brings_text(command)
         scripts = self._run_scripts(command)
         # A script that the line writes and runs has no text yet to read: the line holds it.
@@ -2842,7 +3033,8 @@ class RecipeCursor:
         }
         writers = [script for script, text in scripts.items() if _writes_files(script, text)]
         bringers = {script for script in writers if _script_brings(script, scripts[script])}
-        if brings or bringers or run & written or _may_write_unseen(command):
+        # A script that writes may write a name that the line gives it: ``python gen.py out.py``.
+        if brings or writers or run & written or _may_write_unseen(command):
             named |= set(_SCRIPT_NAMED.findall(command))
             given = {word for step in steps(command) for word in step.words[1:]}
             named |= {match[1] for word in given if (match := _STUCK_NAME.fullmatch(word))}
@@ -2864,6 +3056,7 @@ class RecipeCursor:
             named |= beside
             scripted |= set(map(_basename_any, beside))
         named |= {_basename_any(name) for name in named}  # ``wget https://host/get.py``
+        named |= set(targets)  # a command that fails may have written these, whatever it says
         places = {
             self._place(os.path.join(f, name))
             for f in folders
@@ -2940,6 +3133,21 @@ class RecipeCursor:
                     if os.stat(place).st_mtime > began - 2:  # a coarse clock may be behind
                         held[place] = None
 
+    def _fetches_from_afar(self, command: str) -> bool:
+        """Whether a command, or a script that it runs, may keep what it gets from another machine
+        (:func:`_fetches`). Where nobody can tell, it may."""
+        try:
+            kept = _keeps_output(command)
+            return _fetches(command) or any(
+                _fetches(text)
+                if os.path.splitext(script)[1].lower() in _REDIRECTING
+                else bool(_NET_CODE.search(text))
+                and (kept or _WRITES_UNSEEN.search(text) is not None)
+                for script, text in self._run_scripts(command).items()
+            )
+        except (ValueError, RecursionError):
+            return True
+
     def _may_overwrite(self, base: str, command: str) -> bool:
         """Whether a step may write ``base`` unseen: by itself, or by a script that it runs."""
         return _may_write_unseen(command) or any(
@@ -3002,8 +3210,13 @@ class RecipeCursor:
             self._abs_targets.append(place)
             # Where the name stands for this script alone, what ran of it ran an older text. A
             # namesake keeps what is known of it: this one has its own entry in ``_open``.
+            covered = self._suite_counted_before - {base}
             if not self._apart(base):
                 self._forget_runs(base)
+            if held[place] is None:
+                # A file that was not there is no part of what a suite ran: the harness repeats
+                # no run for it.
+                self._suite_counted_before = covered
             self._suite_verified = False
             self._suite_unscoped = False
             armed.add(place)
@@ -3049,8 +3262,10 @@ class RecipeCursor:
             if result is None:
                 continue
             command = call.arguments.get("command") if call.name in _RUN_TOOLS else None
-            if isinstance(command, str) and _applies_patches(command) and not _refused(result):
-                self._see_patched(command, held, untold, began)
+            if isinstance(command, str) and not _refused(result):
+                self._from_afar = self._from_afar or self._fetches_from_afar(command)
+                if _applies_patches(command):
+                    self._see_patched(command, held, untold, began)
             if result.is_error:
                 if isinstance(command, str):
                     if not _refused(result):
@@ -3065,14 +3280,12 @@ class RecipeCursor:
                         # The words of a command that failed only take from what is known, so
                         # they are read as the files are.
                         self._note_texts(judged, targets, doubts, failed=True)
-                        # What it may have written unseen before it failed is never run.
-                        self._unshown.update(
-                            place
-                            for place in self._unshown_of(command, targets, held, untold)
-                            if self._new_text(place, held[place])
-                        )
                     self._note_changes(command, well=False)
                     self._note_runs(command, result)
+                    if not _refused(result):
+                        # What it may have written before it failed is asked about and never
+                        # run: its words tell of no write, so each new text counts.
+                        self._arm_unshown(command, [], held, untold)
                 # A failed run verifies nothing — EXCEPT a usage refusal: an
                 # args-required script run without arguments that prints its
                 # synopsis and exits nonzero has run and refused CORRECTLY.
@@ -3999,7 +4212,12 @@ class RecipeCursor:
         One that the gate counted before ADR-0455 is passed over, and so is what a suite may have
         run that was green to it (:meth:`_count_as_before`). So whatever way a command has of
         starting a script, the harness repeats no run that it did not repeat then.
+
+        None at all once a command may have kept what it got from another machine (ADR-0505): such
+        a text can reach a run by more ways than can be followed, a copy, an edit, an import.
         """
+        if self._from_afar:
+            return None
         counted = self._counted_before | self._suite_counted_before
         for path in reversed(self._abs_targets):
             if self._in_doubt(path):
@@ -4112,7 +4330,7 @@ class RecipeCursor:
         released files alone until a new runnable is written.
         """
         released = list(dict.fromkeys(self._abs_targets))  # write order, each path once
-        self._released.extend(self._abs_targets)
+        self._released.extend(p for p in self._abs_targets if not self._of_afar(p))
         self.wrote_runnable = False
         self._targets.clear()
         self._abs_targets.clear()

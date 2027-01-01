@@ -32422,29 +32422,42 @@ endings make none), is taken for written by the turn (`_arm_unshown`):
 - The model is asked about it (ADR-0470), and may answer that it needs no run. One question names up to 20 of them.
 - The harness does not run it. Only a whole text that the turn then gives, by a file tool or a command, makes it the
   turn's. An edit does not: most of the text is still what a program put there.
+- After a command that may have kept, or run, what it got from another machine, the harness runs nothing on its own for
+  the rest of the turn (`_fetches`): a download that is saved, piped into a shell or an interpreter or captured by a
+  redirect, `git clone`, `scp`, `rsync` and the like, code that fetches and writes, and a script that the command runs
+  and that does one of these. A `curl`, `git` or `wget` behind a program that the reader does not know counts where an
+  address follows it (`cmd /c curl …`). Such a text can reach a run by more ways than can be followed: a copy, a move, an
+  edit, an import. A look that keeps nothing (`curl URL`, `curl -o /dev/null`, `wget -qO-`) does not count, and neither
+  does `git pull` or `git fetch` from a remote that the repository has, whose text is the project's. The model is asked
+  to run its scripts, and its own runs pass the permission rules.
 - A write that the command shows does not tell what stands in a file where the line may bring a text from elsewhere (a
   download that saves, a patch, `dd`, a copy of its input, code that writes), or where a script that the line runs may
   have written it: `curl -o a.py … && echo >> a.py` and `python gen.py && echo '# done' >> out.py` leave what came
   first under the line.
 - A run on the same line counts only where a status speaks for it and nothing that may write comes after it, a script
   that the line runs and that writes files included. `python - a.py` runs no `a.py`.
-- A command that failed may have written before it failed, and one left running (`&`, a substitution of a process, the
-  background flag) may write after the files are read. What either may write is not run unless the turn gives it whole,
+- A command that failed may have written before it failed: each script that holds a new text after it is taken for
+  written, whether the words of the command name that write or not. One left running (`&`, a substitution of a process,
+  the background flag) may write after the files are read: what it may write is not run unless the turn gives it whole,
   and of what is not there yet nobody is asked.
+- A new script that a command writes unseen after a green test run leaves the scripts that the tests covered to the
+  model: the harness repeats no run for them.
 
 Not seen: a name that the shell or the program builds (`-o "$F"`, a path joined from parts that are not in the text),
-a file taken out of an archive, a patch that comes through a pipe, what a program writes after its call has ended, a
-download left running over a script of the turn that the turn then edits, a download that saves under names that only
-the server tells (`wget -r`, `wget -m`) over a file that the same line also edits, a download behind a `cd` to a folder
-that only the shell knows, and a file that `scp`, `rsync`, a cloud command or `git` brings and the turn then edits.
-A downloaded `__init__.py` or `conftest.py` still runs with the tests, and after a hook has made the gate stand down,
-a downloaded script that the turn edits can be run.
+a name that only the server tells (`curl -OJ`, `wget -r`), a file taken out of an archive, a patch that comes through a
+pipe, what a module of a package writes when a script imports it (`from pkg import gen`), and what a program writes
+after its call has ended: of such a script nobody is asked. Not seen as a download: one that a program makes which the command only starts
+(`make`, `npm run`, a binary), one by a package manager (`pip download`, `npm create`), a cloud command (`aws s3 cp`)
+or a subagent, and one of an earlier turn. A script that holds such a text and that the turn then edits runs as an edit of any file does. A project's configured
+verify command runs as before, and its tests import what is there.
 
-What it costs. A script that a program writes on purpose is asked about and not run: the model runs it or says in a
-sentence that it needs no run. So is one that a command names while something else changes it, one that a command
-edits while it runs a script that names it and writes files (a test that starts it, say), and one of the project that a
-command left running names. A command that may write unseen reads, before it runs, each script that it runs (up to
+What it costs. After a download that is kept, the model is asked to run what it wrote, also a script that the turn gave
+whole, and a command that only may have kept one counts (`curl` named beside a redirect, say). A script that a program
+writes on purpose is asked about and not run: the model runs it or says in a sentence that it needs no run. So is one
+that a command names while something else changes it, one that a command edits while it runs a script that names it and
+writes files (a test that starts it, say), and one of the project that a command left running names. A command that may write unseen reads, before it runs, each script that it runs (up to
 200,000 bytes) and a hash of each file that it may write. On ordinary commands that takes no time to speak of; a shell
-script of 190 KB takes over 2 s each time it runs, and a line of 30 `cd` with 2,000 file names takes 6 s.
+script of 190 KB takes over 2 s each time it runs, a line of 30 `cd` with 2,000 file names takes 6 s, and a
+here-document that writes 3,000 scripts takes 12 s.
 
 The proof. The section "the files that a program writes" of `tests/test_what_a_command_runs.py`.
