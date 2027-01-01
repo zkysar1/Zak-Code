@@ -682,3 +682,27 @@ def test_a_dropped_connection_is_not_sent_again_after_a_cut(
     with pytest.raises(HostCut if cut_lands else httpx.ConnectError):
         asyncio.run(scenario())
     assert len(sends) == (1 if cut_lands else 2)  # the control: uncut, it is sent twice
+
+
+def test_the_re_send_of_a_later_litellm_release_is_gated_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Releases name the method that sends again differently, and one with neither still loads."""
+    sent: list[str] = []
+
+    async def single_connection_request(self: Any, url: str) -> None:
+        sent.append(url)
+
+    handler = lp.AsyncHTTPHandler
+    monkeypatch.delattr(handler, "single_connection_post_request", raising=False)
+    monkeypatch.delattr(handler, "single_connection_request", raising=False)
+    lp._gate_resends_after_a_cut()  # neither name: nothing to wrap, and no error
+
+    monkeypatch.setattr(handler, "single_connection_request", single_connection_request, False)
+    lp._gate_resends_after_a_cut()
+    asyncio.run(handler.single_connection_request(None, "uncut"))
+    get_gate().cut()
+    with pytest.raises(HostCut):
+        asyncio.run(handler.single_connection_request(None, "cut"))
+
+    assert sent == ["uncut"]

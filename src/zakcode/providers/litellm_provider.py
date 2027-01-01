@@ -45,7 +45,7 @@ import socket
 import time
 import urllib.request
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from typing import Any
 
 import httpx
@@ -390,15 +390,32 @@ def _watch_request_bodies() -> None:
 _watch_request_bodies()
 
 
-def _gate_resends_after_a_cut() -> None:
-    """Ask the host's cut before litellm posts a request a second time (ADR-0506).
+#: What litellm has named the method that sends a request again; releases differ.
+_RESEND_METHODS = ("single_connection_post_request", "single_connection_request")
 
-    On a dropped connection ``AsyncHTTPHandler.post`` sends the request again through
-    ``single_connection_post_request``, below the point where the spend gate was asked.
+
+def _gate_resends_after_a_cut() -> None:
+    """Ask the host's cut before litellm sends a request a second time (ADR-0506).
+
+    On a dropped connection ``AsyncHTTPHandler.post`` sends the request again, below the point
+    where the spend gate was asked.
     """
-    resend = AsyncHTTPHandler.single_connection_post_request
-    if getattr(resend, "_zakcode_gated", False):
-        return
+    found = False
+    for name in _RESEND_METHODS:
+        resend = getattr(AsyncHTTPHandler, name, None)
+        if resend is None:
+            continue
+        found = True
+        if not getattr(resend, "_zakcode_gated", False):
+            setattr(AsyncHTTPHandler, name, _asking_the_cut(resend))
+    if not found:
+        logger.warning(
+            "a cut run cannot stop litellm re-sending a dropped request: no known method"
+        )
+
+
+def _asking_the_cut(resend: Callable[..., Any]) -> Callable[..., Any]:
+    """``resend``, refused once the run is cut."""
 
     @functools.wraps(resend)
     async def gated(self: Any, *args: Any, **kwargs: Any) -> Any:
@@ -406,7 +423,7 @@ def _gate_resends_after_a_cut() -> None:
         return await resend(self, *args, **kwargs)
 
     gated._zakcode_gated = True  # type: ignore[attr-defined]
-    setattr(AsyncHTTPHandler, "single_connection_post_request", gated)  # noqa: B010
+    return gated
 
 
 _gate_resends_after_a_cut()
