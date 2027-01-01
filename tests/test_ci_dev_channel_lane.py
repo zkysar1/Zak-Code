@@ -397,6 +397,10 @@ def test_the_dev_workflow_is_dispatch_only_and_ci_has_no_dispatch() -> None:
     assert "workflow_dispatch" not in _triggers(CI)
 
 
+def test_the_bench_starts_by_hand_and_on_no_timer() -> None:
+    assert set(_triggers(WORKFLOWS / "bench.yml")) == {"workflow_dispatch"}
+
+
 def test_the_dev_workflow_shares_no_job_name_with_ci() -> None:
     """A skipped job posts a check run under its name on the ref a dispatch targets."""
 

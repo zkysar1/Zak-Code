@@ -1,6 +1,6 @@
 name: agent-bench
 
-# A scheduled, key-gated AGENT-QUALITY benchmark. It MEASURES the agent against REAL models
+# A key-gated AGENT-QUALITY benchmark, started by hand. It MEASURES the agent against REAL models
 # (pass-rate, $/task, tokens, convergence) and records the numbers as a job summary + an artifact;
 # it never gates a PR (quality is tracked, not enforced — a noisy model regression must not block
 # merges). Normal CI (ci.yml) is untouched. It runs ONLY on the canonical repo (forks never get
@@ -9,23 +9,20 @@ name: agent-bench
 # The no-op is a SEPARATE JOB (`gate`) on purpose (ADR-0142). When the keys are absent the `bench`
 # job is `skipped` — GitHub's own word for "did not run" — instead of reporting `success` for a
 # measurement that never happened. A quality bench that is green because it did nothing is worse
-# than no bench: "the bench is green" then reads identically to "the bench has never run", and it
-# read that way here for the workflow's whole life (measured 2026-09-11: five consecutive nightly
-# runs, conclusion=success, `Run the suite` skipped every time, no provider keys on the repo).
+# than no bench: "the bench is green" then reads identically to "the bench has never run".
 # Gating in its own job also makes the dark path genuinely free — the old single-job form paid for
-# a checkout and a full `uv sync --extra dev --extra server` every night before discovering it had
-# nothing to do.
+# a checkout and a full `uv sync --extra dev --extra server` before discovering it had nothing to do.
 #
-# NOTE: a real-model run costs money. The schedule is nightly per the project owner's request — to
-# spend less, change the cron to weekly ("0 7 * * 1") or simply remove the OPENAI_API_KEY repo
-# secret (the gate step then skips every run). Trigger ad-hoc any time via the "Run workflow"
-# button (workflow_dispatch), optionally narrowing the task set. The `model` input does not pick
-# the model: it sets ZAKCODE_DEFAULT_MODEL, and bench/run_task.py always routes with zakpick
-# (ZBENCH_DEEP_MODEL is what swaps the coding model there).
+# It has NO TIMER (ADR-0504). The run as a whole still shows `success` when the bench job is
+# skipped, and none of the 195 nightly runs up to 2026-12-31 had a key, so none measured anything.
+# The daily reading comes from a machine that has one (bench/README.md, "In CI").
+#
+# NOTE: a real-model run costs money. Start it with the "Run workflow" button (workflow_dispatch),
+# optionally narrowing the task set. The `model` input does not pick the model: it sets
+# ZAKCODE_DEFAULT_MODEL, and bench/run_task.py always routes with zakpick (ZBENCH_DEEP_MODEL is
+# what swaps the coding model there).
 
 on:
-  schedule:
-    - cron: "0 7 * * *" # nightly ~07:00 UTC
   workflow_dispatch:
     inputs:
       filters:
