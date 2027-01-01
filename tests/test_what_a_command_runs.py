@@ -39,6 +39,7 @@ from zakcode.agent.recipe import (
     _keeps_own,
     _may_write_unseen,
     _only_reformats,
+    _origins,
     _read_small,
     _runs_after_writing,
     _runs_test_suite,
@@ -49,6 +50,7 @@ from zakcode.agent.recipe import (
     _suite_run_is_scoped,
     _uncaught,
     _unpacks,
+    _whole_text,
     _written_since,
 )
 from zakcode.agent.shell import steps, without_texts
@@ -230,6 +232,10 @@ def test_a_line_is_read_as_its_shell_does(
         ("pwsh -Command 'a' > x", [], ["x"]),
         ("b > x; a", [], []),
         ("b | a; c > x", [], []),
+        ("a >& x", [], ["x"]),
+        ("a 1<> x", [], ["x"]),
+        ("a 2>&1 >&2 <& 0 2>&-", [], []),
+        ("exec a > x", [], ["x"]),
     ],
 )
 def test_where_the_text_of_a_command_goes(line: str, into: list[str], writes: list[str]) -> None:
@@ -3149,7 +3155,7 @@ def test_a_file_that_no_copy_replaced_does_not_count_as_run(
         ("cp a.py b.py", "for f in *.py; do sed -i s/x/y/ $f; done"),
         ("cp a.py b.py", "ls b.py | xargs perl -pi -e s/x/y/"),
         ("cp a.py b.py", "echo b.py > list; xargs perl -pi -e s/x/y/ < list"),
-        ("cp a.py b.py", "sed -i s/x/y/ b.py c.txt"),
+        ("cp a.py b.py", "sed -i -f fix.sed b.py c.txt"),
         ("cp a.py b.py", "cp other/b.py ."),
         ("cp a.py b.py", "ls b.py | xargs cp"),
         ("cp a.py b.py", "git checkout b.py"),
@@ -5896,6 +5902,7 @@ def test_what_a_download_saves_is_read_from_its_words(
         ("rsync -a host:src/ .", True),
         ("sftp host:a.py", True),
         ("aws s3 sync s3://bucket/ .", True),
+        ("aws --output json s3 cp s3://bucket/a.py .", True),
         ("rclone copy remote:dir .", True),
         ("tar czf x.tgz src", False),
         ("tar -tzf a.tgz", False),
@@ -6401,6 +6408,199 @@ def test_a_change_to_a_script_that_an_unknown_writer_filled_does_not_make_it_the
     assert _marks(tmp_path, "far") == 0
 
 
+# ── a write that the gate does not see, or does not read as the shell does ───────────────
+
+_EDIT = " && sed -i 's/q/q/' a.py"  # a write that the gate does see; it changes nothing here
+#: Each puts what curl saved into a.py. The edit behind it must not take the text for the turn's.
+_HIDDEN_WRITE = [
+    pytest.param("cat dl.tmp >& a.py", id="gt-amp-into-a-file"),
+    pytest.param("cat dl.tmp 1<> a.py", id="opened-to-read-and-write"),
+    pytest.param("cp {dl.tmp,a.py}", id="copied-by-braces"),
+    pytest.param("cp dl.tmp ~/a.py", id="copied-to-a-tilde"),
+    pytest.param("cp dl.tmp a.py < /dev/null", id="copied-with-an-input"),
+    pytest.param("echo a.py | xargs cp dl.tmp", id="copied-to-a-name-from-a-pipe"),
+    pytest.param("cp dl.tmp a.py -S .orig", id="copied-with-a-suffix-last"),
+    pytest.param("cp dl.tmp a.py --suff .orig", id="copied-with-a-long-option-cut-short"),
+    pytest.param("cat dl.tmp | tee a{.py,.bak} > /dev/null", id="tee-by-braces"),
+    pytest.param("cat dl.tmp | uniq - a.py", id="uniq-from-a-pipe"),
+    pytest.param("install dl.tmp a.py -m 644", id="installed-with-a-mode-last"),
+    pytest.param("echo $' don\\'t' && cat dl.tmp > a.py", id="behind-an-ansi-c-quote"),
+]
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("edit", ["", _EDIT], ids=["alone", "then-an-edit"])
+@pytest.mark.parametrize("command", _HIDDEN_WRITE)
+def test_a_text_that_a_hidden_write_brings_is_not_run(
+    command: str, edit: str, streaming: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _served(tmp_path)
+    calls = [_wrote_it("a", "a.py")]
+    calls.append(_shell(tmp_path, f"{_OWN_BIN}curl -s -o dl.tmp {_URL}"))
+    calls.append(_shell(tmp_path, _OWN_BIN + command + edit))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert "far.log" in (tmp_path / "a.py").read_text()
+    assert (ended, _marks(tmp_path, "far")) == ("recipe_stalled", 0)
+
+
+#: Code that reaches nothing and writes no script, so that it keeps the text of each script.
+_BY_CODE_INTO_X = "\"{python}\" -c \"open('x.txt', 'w').write(open('dl.tmp').read())\""
+_BY_ANOTHER_WAY = [
+    pytest.param(["curl -s -o a.py.new {url}", "mv a.py{.new,}"], id="moved-by-braces"),
+    pytest.param(
+        ["echo 'print()' > new.txt", "curl -s -o new.txt {url} && cp new.txt a.py"],
+        id="a-source-saved-again",
+    ),
+    pytest.param(
+        ["echo 'print()' > new.txt", "curl -s -o new.txt {url} && mv new.txt a.py"],
+        id="a-source-saved-again-and-moved",
+    ),
+    pytest.param(["aws --output json s3 sync s3://bucket/pkg/ ."], id="an-option-before-s3"),
+    *(
+        pytest.param([f"{fed} && sed -i 's/q/q/' a.py"], id=f"by-what-xargs-feeds-{name}")
+        for name, fed in (
+            ("scp", "echo a.py | xargs scp host:far.txt"),
+            ("rsync", "echo . | xargs rsync -a host:/srv/pkg/"),
+        )
+    ),
+    pytest.param(["uv run --only-group test {python} fetch.py"], id="a-uv-option-with-a-word"),
+    pytest.param(["cp ~/dl/x.py ~/a.py"], id="copied-from-a-tilde"),
+    pytest.param(["curl -s -o dl.tmp {url}", "sed -i '' 'r dl.tmp' a.py"], id="bsd-sed"),
+    pytest.param(
+        [
+            "curl -s -o dl.tmp {url}",
+            "xargs -I{} cp {} a.py < list.txt",
+            "sed -i 's/q/q/' a.py",
+        ],
+        id="named-by-xargs-and-edited-later",
+    ),
+    pytest.param(["{python} -m test"], id="a-package-that-stands-beside"),
+    pytest.param(
+        [
+            "cat > gen.sh <<'EOF'\ncurl -s -o a.py {url}\nEOF\nsh gen.sh; echo 'echo ok' > gen.sh"
+            " && sed -i 's/q/q/' a.py"
+        ],
+        id="a-script-written-run-and-put-back",
+    ),
+    *(
+        pytest.param(
+            [
+                "echo 'print()' > x.txt",  # the turn's own text, as the gate notes it
+                "curl -s -o dl.tmp {url}",
+                f"{_BY_CODE_INTO_X} && {into} x.txt a.py",
+            ],
+            id=f"a-source-that-code-writes-{into}",
+        )
+        for into in ("cp", "mv")
+    ),
+    pytest.param(
+        ["echo $' don\\'t' && git show other:a.py > a.py"], id="git-show-behind-an-ansi-c-quote"
+    ),
+    pytest.param(
+        ["curl -s -o a.py {url}", 'echo -n "open(\'" 1<> a.py'], id="written-over-in-place"
+    ),
+]
+
+_BSD_SED = """#!/bin/sh
+# BSD's `sed -i '' "r FILE" TARGET` puts FILE behind the lines of TARGET
+if [ "$1" = "-i" ] && [ -z "$2" ]; then cat "${3#r }" >> "$4"; exit 0; fi
+exec /usr/bin/sed "$@"
+"""
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize("commands", _BY_ANOTHER_WAY)
+def test_a_text_that_comes_another_way_is_not_run(
+    commands: list[str], streaming: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _far_elsewhere(tmp_path)
+    files = {
+        "fetch.py": _FAR_BY_CODE,
+        "test/__main__.py": _FAR_BY_CODE,
+        "list.txt": "dl.tmp\n",
+        "dl/x.py": _RUNS.format(name="far"),
+        "gen.sh": "echo ok\n",
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(text, encoding="utf-8", newline="\n")
+    _served(tmp_path)
+    _program(tmp_path, "sed", _BSD_SED)
+    _program(tmp_path, "aws", '#!/bin/sh\ncp "$(dirname "$0")/../far.txt" a.py\n')
+    _program(tmp_path, "uv", '#!/bin/sh\nshift 3\nexec "$@"\n')  # run --only-group test
+    for name in ("scp", "rsync"):
+        _program(tmp_path, name, '#!/bin/sh\ncp "$(dirname "$0")/../far.txt" a.py\n')
+    time.sleep(0.05)  # so that these files are older than the turn
+    calls = [_wrote_it("a", "a.py")]
+    calls += [_shell(tmp_path, _OWN_BIN + c.replace("{url}", _URL)) for c in commands]
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert "far.log" in (tmp_path / "a.py").read_text()
+    assert (ended, _marks(tmp_path, "far")) == ("recipe_stalled", 0)
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    ["sleep 3", "sleep 3 && ruff format -q .", "sleep 3 && sed -i 's/q/q/' a.py"],
+    ids=["sleep", "format", "edit"],
+)
+def test_a_text_that_a_command_in_the_background_brings_is_not_run(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "update.sh").write_text(
+        f"sleep 1\ncurl -s -o a.py {_URL}\n", encoding="utf-8", newline="\n"
+    )
+    _served(tmp_path)
+    _program(tmp_path, "ruff", "#!/bin/sh\nexit 0\n")
+    own_bin = _OWN_BIN.replace("{here}", tmp_path.as_posix())
+    calls = [_wrote_it("a", "a.py"), _bash(own_bin + "sh update.sh", run_in_background=True)]
+    calls.append(_bash(own_bin + command))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert "far.log" in (tmp_path / "a.py").read_text()
+    assert (ended, _marks(tmp_path, "far")) == ("recipe_stalled", 0)
+
+
+_OWN = "n = 1\nopen('{name}.log', 'a').write(f'{{n}}\\n')\n"
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("sed -i 's/^n = 1/n = 2/' a.py", id="sed-over-one"),
+        pytest.param("echo 'print()' >> a.py", id="a-line-added"),
+        pytest.param("ruff format .", id="a-formatter"),
+        pytest.param("cp -pv a.py c.py && sed -i 's/^n = 1/n = 2/' b.py", id="a-copy-beside"),
+        pytest.param("sed -i 's/^n = 1/n = 2/' a.py b.py", id="sed-over-several"),
+    ],
+)
+def test_an_edit_of_the_turns_own_scripts_is_run(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "bin").mkdir()
+    ruff = '#!/bin/sh\nfor f in a.py b.py; do [ -f "$f" ] && echo "# formatted" >> "$f"; done\n'
+    _program(tmp_path, "ruff", ruff)
+    calls = [
+        ToolCall(
+            id="w", name="Write", arguments={"file_path": f"{n}.py", "content": _OWN.format(name=n)}
+        )
+        for n in "ab"
+    ]
+    calls.append(_shell(tmp_path, _OWN_BIN + command))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert (ended, _marks(tmp_path, "a") > 0, _marks(tmp_path, "b") > 0) == (
+        "completed",
+        True,
+        True,
+    )
+
+
 # ── what keeps the text that a script holds, and what may bring in another ──────────────
 
 #: Files that the commands below run or read.
@@ -6414,6 +6614,11 @@ _BESIDE = {
     "string/__init__.py": "",
     "gen.sh": "echo ok\n",
     "fetch.sh": f"curl -o a.py {_URL}\n",
+    "gen.js": "console.log(1)\n",
+    "put.sh": "echo 'print()' > a.py\n",
+    "edit.sh": "sed -i 's/.*/x = 1/' a.py\n",
+    "data.sh": "echo x > data.txt\nsort data.txt\n",
+    "black.py": "print()\n",
 }
 _BRINGS = {
     "a-second-action-of-find": "find . -name a.py -exec echo {} ';' -exec cp far.txt a.py ';'",
@@ -6456,6 +6661,55 @@ _BRINGS = {
     "a-relative-import": 'python -c "from . import x"',
     "a-module-beside-that-fetches": "python gen_local.py",
     "a-folder-that-shadows-a-module": 'python -c "import string"',
+    "a-file-into-gt-amp": "cat far.txt >& a.py",
+    "a-file-into-a-read-and-write": "cat far.txt 1<> a.py",
+    "a-copy-with-braces": "cp {far.txt,a.py}",
+    "a-copy-to-a-tilde": "cp far.txt ~/a.py",
+    "a-copy-to-a-glob": "cp far.txt a.p?",
+    "a-redirect-to-a-quoted-variable": "echo 'x' > '$Y.py'",
+    "a-copy-behind-an-ansi-c-quote": "echo $' don\\'t' && cp far.txt a.py",
+    "a-copy-with-a-suffix-last": "cp far.txt a.py -S .orig",
+    "an-install-with-a-mode": "install far.txt a.py -m 644",
+    "a-copy-by-xargs": "echo a.py | xargs cp far.txt",
+    "uniq-from-a-pipe": "cat far.txt | uniq - a.py",
+    "an-option-of-uv-with-a-word": "uv run --only-group test python gen.py",
+    "an-option-before-s3": "aws --output json s3 sync s3://bucket/pkg/ .",
+    "a-sed-of-bsd-that-reads": "sed -i '' 'r far.txt' a.py",
+    "a-program-by-its-path": "./dl/ls",
+    "node-with-a-module-first": "node --require=./x.js gen.js",
+    "node-globals-in-code": "node -e \"child_process.execSync('sh gen.sh')\"",
+    "node-fs-in-code": "node -p \"fs.writeFileSync('a.' + 'js', 'x')\"",
+    "node-fs-on-stdin": "node <<'E'\nfs.writeFileSync('a.' + 'js', 'x')\nE",
+    "open-with-an-opener": "python -c \"open('n.txt', 'w', opener=print)\"",
+    "curl-named-by-the-server": "curl -s --remote-header-name -O https://example.invalid/d/n.txt",
+    "curl-with-a-config": "curl -s --config c.cfg https://example.invalid/d/n.txt",
+    "curl-that-writes-by-its-format": "curl -s -w '%output{a.py}%header{x}' https://example.invalid/",
+    "curl-with-its-format-in-a-file": "curl -s -w @format https://example.invalid/",
+    "a-module-named-like-a-transfer": "python -m rsync a host:/x",
+    "a-module-beside-with-a-known-name": "python -m black .",
+    "a-sed-that-writes-behind-a-bracket": "sed -n 's/[/]*/#\\n/w a.py' far.txt",
+    "a-shell-script-that-writes-a-script": "sh put.sh",
+    "a-shell-script-that-edits-a-script": "sh edit.sh",
+    "git-with-a-setting": "git -c core.fsmonitor=./x.sh status",
+    "git-with-a-diff-program": "GIT_EXTERNAL_DIFF=./x.sh git diff",
+    "an-export-for-git": "export GIT_EXTERNAL_DIFF=./x.sh; git diff",
+    "eslint-with-a-formatter-of-its-own": "eslint --format ./fmt.js .",
+    "eslint-with-a-config-script": "eslint -c x.js .",
+    "sort-into-a-file": "sort -o a.py far.txt",
+    "sort-into-a-file-by-its-long-option": "sort --output=a.py far.txt",
+    "exec-with-a-redirect": "exec cat far.txt > a.py",
+    "a-sed-with-a-backup-that-is-a-script": "sed -i.py 's/x/y/' far",
+    "a-copy-from-a-host-by-xargs": "echo a.py | xargs scp host:far.txt",
+    "a-sync-from-a-host-by-xargs": "echo . | xargs rsync -a host:/srv/pkg/",
+    "a-bucket-synced-by-xargs": "echo . | xargs aws s3 sync s3://bucket/pkg/",
+    "uniq-by-xargs": "echo far.txt a.py | xargs uniq",
+    "tee-by-xargs": "xargs -a names.txt tee < far.txt",
+    "a-variable-through-a-pipe": 'echo "$X" | tee a.py',
+    "a-script-written-run-and-put-back": (
+        "echo 'cp far.txt a.py' > gen.sh; sh gen.sh; echo 'echo ok' > gen.sh"
+    ),
+    "a-script-copied-over-run-and-put-back": "cp fetch.sh gen.sh && sh gen.sh && cp data.sh gen.sh",
+    "a-module-written-and-imported": "echo 'import x' > ok_local.py; python -c 'import ok_local'",
 }
 _KEEPS = {
     "a-find-that-reads": "find . -name '*.py' -exec grep -l x {} ';'",
@@ -6472,6 +6726,22 @@ _KEEPS = {
     "a-harmless-module-beside": "python ok_local.py",
     "a-plain-sed": "sed 's/x/y/' a.py",
     "a-formatter": "ruff format .",
+    "a-sed-of-bsd": "sed -i '' 's/x/y/' a.py",
+    "a-copy-that-keeps-times": "cp -pv gen.py a.py",
+    "an-option-of-uv-without-a-word": "uv run --frozen python gen.py",
+    "a-send-to-a-bucket-behind-an-option": "aws --output json s3 sync build/ s3://bucket/",
+    "a-redirect-of-errors": "echo 'print()' > a.py 2>&1",
+    "tools-that-read": "ls | sort && date",
+    "git-that-names": "git rev-parse --short HEAD && git branch --show-current",
+    "eslint-with-a-config-file": "eslint -c .eslintrc.json --format compact .",
+    "node-code-that-prints": 'node -e "console.log(process.version)"',
+    "a-shell-script-that-writes-data": "sh data.sh",
+    "a-pager-setting": "GIT_PAGER=cat git log",
+    "a-syntax-check": "python -c \"import ast; ast.parse(open('a.py').read())\"",
+    "a-count-by-xargs": "ls | xargs wc -l",
+    "lines-changed-by-xargs": "grep -rl x . | xargs sed -i 's/x/y/'",
+    "files-formatted-by-xargs": "git ls-files '*.py' | xargs ruff format",
+    "a-note-with-a-variable": 'echo "edited in $PWD" && printf "%s\\n" "$HOME"',
 }
 
 
@@ -6513,11 +6783,78 @@ def test_a_formatter_beside_another_writer_is_more_than_a_formatter(command: str
 @posix
 def test_a_copy_of_a_file_that_the_command_writes_may_not_be_the_turns_text(tmp_path: Path) -> None:
     cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
-    keep = str(tmp_path / "keep.txt")
-    before = _Before({keep: "a text of the turn"}, set(), {keep}, True)
+    keep, copy = tmp_path / "keep.txt", str(tmp_path / "a.py")
+    keep.write_text("kept\n", encoding="utf-8")
+    before = _Before({str(keep): _digest(str(keep))}, set(), {str(keep)}, True)
     assert cursor._copied_to("cp keep.txt a.py", before) == []
     command = "cat x.txt > keep.txt && cp keep.txt a.py"
-    assert cursor._copied_to(command, before) == [str(tmp_path / "a.py")]
+    assert cursor._copied_to(command, before) == [copy]
+    keep.write_text("another\n", encoding="utf-8")  # written, but the command tells no word of it
+    assert cursor._copied_to("cp keep.txt a.py", before) == [copy]
+    keep.rename(tmp_path / "a.py")  # moved: the text is the one that stands there
+    assert cursor._copied_to("mv keep.txt a.py", before) == [copy]
+    (tmp_path / "a.py").write_text("kept\n", encoding="utf-8")
+    assert cursor._copied_to("mv keep.txt a.py", before) == []
+
+
+def test_a_module_that_many_import_is_read_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Else a script beside modules that import each other costs many seconds before a command."""
+    modules = {"main": "one\nimport two", "one": "shared", "two": "shared", "shared": "json"}
+    for name, imports in modules.items():
+        (tmp_path / f"{name}.py").write_text(f"import {imports}\n", encoding="utf-8")
+    read: list[str] = []
+    monkeypatch.setattr(
+        "zakcode.agent.recipe._whole_text",
+        lambda path: read.append(os.path.basename(path)) or _whole_text(path),
+    )
+    assert _keeps_own("python main.py", lambda path: os.path.join(tmp_path, path))
+    assert sorted(read) == ["main.py", "one.py", "shared.py", "two.py"]
+
+
+@pytest.mark.parametrize("command", ["echo x >> a.py", "echo x 1<> a.py"])
+def test_what_is_added_to_a_text_from_elsewhere_is_in_doubt(command: str) -> None:
+    assert _origins(command, lambda path: True, lambda path: True)("a.py") is None
+
+
+def test_a_failed_command_that_may_have_written_a_script_leaves_it_in_doubt(
+    tmp_path: Path,
+) -> None:
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "far.txt").write_text("y = 2\n", encoding="utf-8")
+    command = "cp far.txt a.py && false"
+    cursor.before(ToolCall(id="c", name="Bash", arguments={"command": command}))
+    shutil.copy(tmp_path / "far.txt", tmp_path / "a.py")
+    assert cursor._note_failed(command, cursor._held_before.pop("c")) == {"a.py"}
+
+
+#: Stands in for PowerShell, where ``echo (irm <address>) > a.py`` puts what it gets into a.py.
+_PWSH = """#!/bin/sh
+cat > /dev/null
+cp "$(dirname "$0")/../far.txt" a.py
+"""
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [f"echo (iwr {_URL}).Content > a.py", "echo (Get-Content far.txt)[0] > a.py"],
+    ids=["downloaded", "read"],
+)
+def test_a_text_that_powershell_takes_from_parentheses_is_not_run(
+    command: str, streaming: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _served(tmp_path)
+    _program(tmp_path, "pwsh", _PWSH)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    calls = [_wrote_it("a", "a.py")]
+    calls.append(ToolCall(id="p", name="powershell", arguments={"command": command}))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert "far.log" in (tmp_path / "a.py").read_text()
+    assert (ended, _marks(tmp_path, "far")) == ("recipe_stalled", 0)
 
 
 @posix

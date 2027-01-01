@@ -90,7 +90,7 @@ _REDIRECT = re.compile(r"(?:\d*|\*)(?:<<<|<<-?|<>|<&|<|>>|>&|>\||>)|&>>?")
 _GIVES = {
     "": "word",
     **dict.fromkeys(("<<", "<<-"), "opened"),
-    **dict.fromkeys((">", ">>", ">|", "&>", "&>>"), "output"),
+    **dict.fromkeys((">", ">>", ">|", "<>", "&>", "&>>"), "output"),
     "<": "input",
     "<<<": "string",
 }
@@ -178,6 +178,8 @@ def _pieces(command: str) -> Iterator[tuple[str, int, int]]:
             ):
                 at = _past(command, at)
             given = _GIVES.get(redirect.lstrip("0123456789"))
+            if redirect.endswith(">&") and not re.fullmatch(r"\d*-?", command[start:at]):
+                given = "output"  # ``>& a.py``: both streams go to the file
             if given == "opened":
                 ending = _bare(command[start:at]).replace("\\", "")
                 endings.append((ending, redirect.endswith("-")))
@@ -227,7 +229,7 @@ def steps(command: str) -> list[Step]:
         exits = step.words[0] in _EXITS and step.words != ["exec"] and not _fails(step)
         if exits and not step.never:
             if step.words[0] == "exec":
-                step = Step(behind_the_front(step.words[1:]) or step.words, step.proven)
+                step = step._replace(words=behind_the_front(step.words[1:]) or step.words)
             return [*found[:i], step, *_unproven(found[i + 1 :])]  # `exit 0; pytest`
     return found
 
@@ -499,7 +501,10 @@ def _stops(words: list[str]) -> bool:
 
 def _read_from(words: list[str], files: list[str]) -> list[str]:
     """``words`` with the files that the command reads: ``python a.py`` for ``python - < a.py``
-    too. What an interpreter is given behind a ``-`` stands for its arguments alone."""
+    too. What an interpreter is given behind a ``-`` stands for its arguments alone. ``cp``,
+    ``install``, ``ln`` and ``mv`` read nothing from there: ``cp a b < /dev/null`` writes b."""
+    if files and _name(words[0]) in ("cp", "install", "ln", "mv"):
+        return words
     if files and _name(words[0]) in _READERS and "-" in words:
         at = words.index("-")
         return [*words[:at], files[-1], *words[at + 1 :]]

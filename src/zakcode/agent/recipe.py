@@ -1531,9 +1531,9 @@ def _shell_write_targets(command: str) -> list[str]:
 
     Recognized shapes, chosen because they are the ones models actually emit: a ``>``/``>>``
     redirect (which also covers every heredoc form, since ``cat > f << 'EOF'`` carries the
-    redirect), ``tee``, and the verb tables above. Everything else is ignored -- a write hidden
-    inside ``python -c`` or a ``patch`` stream is not detected, and the gate then behaves exactly
-    as it did before, which is the safe direction.
+    redirect), ``tee``, and the verb tables above. Everything else is ignored here, a write hidden
+    inside ``python -c`` or a ``patch`` stream among it: the cursor finds such a write by what the
+    files hold before and after the command (:meth:`RecipeCursor.before`, ADR-0498).
 
     Returns raw tokens; the caller applies the SAME runnable test as :func:`_runnable_path`, so
     ``pytest > out.log`` and ``echo x >> notes.md`` arm nothing. Nor does the ``cp a.py b.py`` in a
@@ -1590,9 +1590,17 @@ def _written_by_steps(command: str) -> list[str]:
     for step in steps(command):
         if place := _destination(step.words):
             found[place] = None
-        for path in [*step.writes, *_tees(step.words)]:
+        for path in [*step.writes, *_tees(step.words), *_sed_edits(step.words)]:
             found[path] = None
     return [path for path in found if path[:1] != "$"]
+
+
+def _sed_edits(words: list[str]) -> list[str]:
+    """The files that an in-place ``sed`` is given: it writes each one, not the last one only."""
+    if _program(words[0]) != "sed" or not _edits_in_place(words):
+        return []
+    parts = _sed_parts(words)
+    return [path for path in parts[1] if path] if parts else []
 
 
 def _destination(words: list[str]) -> str:
@@ -1823,7 +1831,7 @@ def _unpacks(words: list[str]) -> bool:
     if program not in _TRANSFER_VALUES:
         return False
     operands = _operands(words)
-    if program == "aws" and operands[:1] != ["s3"]:
+    if program == "aws" and "s3" not in operands:  # an option may stand before it
         return False  # `aws lambda update-function-code --zip-file fileb://f.zip`
     far = next((at for at, word in enumerate(operands) if _FAR_PLACE.match(word)), None)
     if far is None:
@@ -2023,7 +2031,7 @@ def _origins(
     command changes a text that is ``foreign``: fetched, or in doubt itself.
     """
     line = [step._replace(words=_folder_last(step.words)) for step in steps(command)]
-    adds = re.search(r">>|\btee\b[^|;&]* -a", command)
+    adds = re.search(r">>|<>|\btee\b[^|;&]* -a", command)
     texts = _HANDS_ON_TEXT | _CHANGES_TEXT
 
     def changes(words: list[str]) -> bool:
@@ -2459,6 +2467,19 @@ def _written_since(path: str, when: float) -> bool:
     return max(info.st_mtime, info.st_ctime) > when - 0.01
 
 
+def _brought(text: str | None, source: str, target: str) -> bool:
+    """Whether a copy of ``source`` to ``target`` brought the ``text`` that the source held before
+    the command. A command that keeps texts (:func:`_keeps_own`) can write no script, so a script
+    did. Another file may have been written before it was copied: it must hold that text still,
+    or the file where it was moved to."""
+    if text is None:
+        return False
+    if _is_runnable_target(source):
+        return True
+    moved = os.path.join(target, os.path.basename(source)) if os.path.isdir(target) else target
+    return (_digest(source) or _digest(moved)) == text
+
+
 class _Before(NamedTuple):
     """What the scripts held before a call ran (:meth:`RecipeCursor.before`)."""
 
@@ -2481,9 +2502,57 @@ _SHELL_C = re.compile(r"\b(?:ba|da|k|z)?sh\s+-\w*c\b")
 _FOLDER_OPTIONS = re.compile(r"(?<!\S)(?:-C|--chdir|--directory)(?![\w-])")
 #: A script that sets a shell up for a virtual environment, and a folder of programs.
 _ACTIVATES = re.compile(r"(?:^|[/\\])(?:bin|Scripts)[/\\]activate(?:\.\w+)?$")
+#: What the shell may put another path for: ``~``, ``{a,b}``, ``*.py``, ``$x``, and outside
+#: Windows ``a\.py``.
+_SHELL_FILLS = re.compile(
+    r"^~|[*?\[$`]|\{[^{}]*(?:,|\.\.)[^{}]*\}" + ("" if os.sep == "\\" else r"|\\")
+)
+#: Options of cp, mv and install that take the next word, which may then pass for the target:
+#: ``-S``, ``-m`` and the like, and a long option that is not known to take none.
+_TAKES_A_WORD = re.compile(
+    r"-[a-zA-Z]*[Sgmo]|--(?![^=]*=)(?!(?:archive|attributes-only|backup|compare|copy-contents"
+    r"|debug|dereference|directory|exchange|force|interactive|link|no-clobber|no-copy"
+    r"|no-dereference|no-target-directory|one-file-system|parents|preserve|preserve-context"
+    r"|preserve-timestamps|recursive|reflink|remove-destination|strip|strip-trailing-slashes"
+    r"|symbolic-link|target-directory|update|verbose|context)$)[\w-]+"
+)
+#: A setting that makes a command run another program, or code of its own.
+_RUNS_OTHER = re.compile(
+    r"(?<![\w-])(?:LD_\w+|BASH_ENV|NODE_OPTIONS|PYTHONHOME|PYTHONSTARTUP|PERL5OPT|RUBYOPT"
+    r"|GIT_(?:ASKPASS|CONFIG\w*|DIR|EXEC_PATH|EXTERNAL_DIFF|INDEX_FILE|SSH\w*|TEMPLATE_DIR"
+    r"|WORK_TREE))="
+)
+#: Options of sort that write a file, or run a program.
+_SORT_WRITES = re.compile(r"-[a-zA-Z]*o.*|--o.*|--comp.*")
+#: Options of eslint whose value may be code that it runs.
+_ESLINT_LOADS = frozenset(
+    {"-c", "--config", "-f", "--format", "--parser", "--resolve-plugins-relative-to", "--rulesdir"}
+)
+#: Modules that code given to node itself reaches by their names, with no ``require``.
+_JS_GLOBALS = re.compile(
+    r"\b(?:child_process|cluster|dgram|dns|fs|http2?|https|inspector|module|net|repl|tls|vm"
+    r"|worker_threads)\b"
+)
+#: The options of ``uv run`` and the like that are known, so that no value of one passes for the
+#: program: :data:`_VALUE_OPTIONS` and those that take no word.
+_RUN_OPTIONS = _VALUE_OPTIONS | frozenset(
+    {
+        *("--all-extras", "--all-groups", "--all-packages", "--dev", "--exact", "--frozen"),
+        *("--isolated", "--locked", "--managed-python", "--module", "--no-cache", "--no-config"),
+        *("--no-default-groups", "--no-dev", "--no-editable", "--no-env-file"),
+        *("--no-managed-python", "--no-progress", "--no-project", "--no-sync", "--offline"),
+        *("--quiet", "--refresh", "--verbose", "-m", "-q", "-qq", "-v", "-vv"),
+    }
+)
 _IN_BIN = re.compile(r"(?:^|[/\\])(?:\.?bin|Scripts)[/\\]")
 #: Programs that change no script: they read, print, remove or set a shell up.
-_ONLY_READS = (_LEAVES_THE_TEXT - {"less", "more"}) | {"exit", "export", "popd", "set", "sleep"}
+_ONLY_READS = (_LEAVES_THE_TEXT - {"less", "more"}) | {
+    *("date", "exit", "export", "popd", "set", "sleep"),
+}
+#: What ``xargs`` may run and the command still bring in no text: what comes through the pipe only
+#: names what these read, print, remove, check or format, or what ``sed`` and ``git`` are given
+#: on the command line as well.
+_FED_BY_PIPE = (_ONLY_READS - {"uniq"}) | _FORMATTERS | {"git", "sed"}
 #: An option that says where a checker or a formatter writes.
 _OUTPUT_OPTION = re.compile(r"-o.*|--output(?:-file)?(?:=.*)?|--newfile(?:=.*)?")
 #: The options of git before its command that take the next word.
@@ -2493,14 +2562,16 @@ _GIT_VALUES = frozenset(
 #: The actions of ``find`` that run a program, and those that write a file.
 _FIND_RUNS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 _FIND_WRITES = frozenset({"-fls", "-fprint", "-fprint0", "-fprintf"})
-#: A write that adds to a file: ``>> a.py``, ``tee -a a.py``.
-_APPENDS = re.compile(r">>|\btee\b[^|;&\n]*\s-(?:[a-z]*a|-append)")
+#: A write that adds to a file, or leaves what stands behind it: ``>> a.py``, ``1<> a.py``,
+#: ``tee -a a.py``.
+_APPENDS = re.compile(r">>|<>|\btee\b[^|;&\n]*\s-(?:[a-z]*a|-append)")
 #: What a script of Python may import and still be known to write no script.
 _HARMLESS_MODULES = frozenset(
     {
         "__future__",
         "abc",
         "array",
+        "ast",
         "bisect",
         "collections",
         "copy",
@@ -2570,14 +2641,24 @@ def _keeps_own(
     that cannot be judged. ``place`` gives the whole path of a path, ``folder`` the folder that the
     command starts in (ADR-0498)."""
     try:
-        if depth > 2 or in_substitutions(command):
+        if depth > 2 or in_substitutions(command) or "$'" in command:  # which is not read
             return False
         filled = _FILLS_IN_TEXTS.search(command) is not None
         bare = without_texts(command)
+        if _RUNS_OTHER.search(bare):
+            return False
         unplain = "(" in bare or _SHELL_C.search(bare) is not None
         at = None if _FOLDER_OPTIONS.search(bare) else folder
         again: list[tuple[str, ...]] = []  # the later stages of a pipe, which come once more
         found = steps(command)
+        # What the command puts a whole other text into: a script of that name that it runs may
+        # hold another text by then than the one that is read here.
+        replaced = {
+            _basename_any(word)
+            for step in found
+            for words in [step.words, *map(list, step.into)]
+            for word in [*step.writes, *_tees(words), *_copy_operands(words)]
+        }
         for step in found:
             if again and tuple(step.words) == again[0]:
                 del again[0]
@@ -2588,18 +2669,34 @@ def _keeps_own(
             if program in ("cd", "popd", "pushd"):
                 at = _moved(at, step, unplain)
             shown = [*itertools.chain(*stages), *step.writes, *([step.reads] if filled else [])]
-            if program != "export" and _expands(command, shown):
+            # ``export``, or an ``echo`` that writes nowhere, changes no script by what it fills in.
+            printed = program in ("echo", "printf") and not (step.writes or step.into)
+            if program != "export" and not printed and _expands(command, shown):
                 return False
             targets = [*step.writes, *itertools.chain(*map(_tees, stages))]
-            if any(map(_is_runnable_target, targets)) and not _printed_only(step):
+            if any(map(_SHELL_FILLS.search, targets)):
+                return False  # the shell may write another file than the one named
+            # What a script file prints into a script is its own text, which may not be the turn's.
+            if any(map(_is_runnable_target, targets)) and (depth or not _printed_only(step)):
                 return False
             for number, words in enumerate(stages):
                 reads = step.reads if number == 0 else ""
-                if words and not _keeps_files(words, reads, at, place, depth):
+                if words and (
+                    any(_basename_any(path) in replaced for path in _run_files(words))
+                    or not _keeps_files(words, reads, at, place, depth)
+                ):
                     return False
         return bool(found)
     except (ValueError, RecursionError):  # no file can have the name, or wrappers thousands deep
         return False
+
+
+def _copy_operands(words: list[str]) -> list[str]:
+    """The files that a ``cp``, ``mv`` or ``install`` is given, those it writes among them."""
+    words = _behind_xargs(words)
+    if not words or _program(words[0]) not in ("cp", "install", "mv"):
+        return []
+    return [word for word in words[1:] if word[:1] != "-"]
 
 
 def _keeps_files(
@@ -2612,14 +2709,19 @@ def _keeps_files(
         return False
     if not behind:
         return True  # ``xargs`` alone prints
-    if behind != words and _program(behind[0]) in _INTERPRETERS:
-        return False  # the script or its words come through the pipe
+    if behind != words and _program(behind[0]) not in _FED_BY_PIPE:
+        return False  # the script, its words or where it writes come through the pipe
     words = behind
     program = _program(words[0])
-    if depth and program in ("cp", "install", "mv"):
-        return False  # a script copies what nothing here follows
+    if depth and (
+        program in ("cp", "install", "mv")
+        or (program == "sed" and _edits_in_place(words) and any(map(_is_runnable_target, words)))
+    ):
+        return False  # a script copies or changes what nothing here follows
     if program in _RUNNERS and words[1:2] == ["run"]:
         options, inner = _behind_options(words[2:])
+        if not all(o in _RUN_OPTIONS or "=" in o for o in options if o.startswith("-")):
+            return False  # an unknown one may take the next word for its value
         inner = ["python", "-m", *inner] if options[-1:] == ["-m"] else behind_the_front(inner)
         return bool(inner) and _keeps_files(inner, reads, at, place, depth)
     pathed = "/" in words[0] or "\\" in words[0]
@@ -2632,6 +2734,10 @@ def _keeps_files(
         return True
     if program in _PYTHONS:
         options, rest = _behind_options(_unglued(program, words[1:]))
+        if options[-1:] == ["-m"] and rest and at is not None:
+            module = os.path.join(at, rest[0].partition(".")[0])
+            if any(os.path.exists(place(path)) for path in (module, f"{module}.py")):
+                return False  # what stands beside by that name runs in its place
         if options[-1:] == ["-c"]:
             return _judged_code("".join(rest[:1]), at, place, depth)
         if options[-1:] != ["-m"]:
@@ -2678,13 +2784,18 @@ def _keeps_node(
         return False  # it runs another script first
     for number, word in enumerate(words[1:], 1):
         if word in ("-e", "--eval", "-p", "--print"):
-            return _JS_REACH.search("".join(words[number + 1 : number + 2])) is None
+            return _is_harmless_js("".join(words[number + 1 : number + 2]))
         if match := re.fullmatch(r"--(?:eval|print)=(.*)", word, re.DOTALL):
-            return _JS_REACH.search(match[1]) is None
+            return _is_harmless_js(match[1])
     options, behind = _behind_options(words[1:])
     if behind and options[-1:] != ["-"]:  # a script: behind ``-`` stand arguments
         return _judged_file(behind[0], at, place, depth, ".js")
-    return bool(reads) and _JS_REACH.search(reads) is None
+    return bool(reads) and _is_harmless_js(reads)
+
+
+def _is_harmless_js(code: str) -> bool:
+    """Whether code that a command gives node itself reaches no other code, file or network."""
+    return _JS_REACH.search(code) is None and _JS_GLOBALS.search(code) is None
 
 
 def _judged_code(code: str, at: str | None, place: Callable[[str], str], depth: int) -> bool:
@@ -2714,10 +2825,15 @@ def _judged_file(
     return kind in _SHELL_SCRIPTS and _keeps_own(text, place, at, depth + 1)
 
 
-def _is_harmless_python(code: str, folder: str, depth: int = 0) -> bool:
+def _is_harmless_python(
+    code: str, folder: str, depth: int = 0, judged: dict[tuple[str, int], bool] | None = None
+) -> bool:
     """Whether a script of Python in ``folder`` can write no script: it imports only modules that
     reach no other code, file or network (:data:`_HARMLESS_MODULES`, and those beside it that are
-    judged so), and every file that it opens to write has a name that is no script's."""
+    judged so), and every file that it opens to write has a name that is no script's.
+    ``judged`` keeps what was found of each module beside it, so one that many import is read
+    once."""
+    judged = {} if judged is None else judged
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
@@ -2736,7 +2852,7 @@ def _is_harmless_python(code: str, folder: str, depth: int = 0) -> bool:
             imported |= {alias.asname or alias.name for alias in node.names}
         elif isinstance(node, ast.Call):
             called.add(node.func)
-        if not all(_may_import(name, folder, depth) for name in modules):
+        if not all(_may_import(name, folder, depth, judged) for name in modules):
             return False
     return all(_is_harmless_node(node, imported, called) for node in ast.walk(tree))
 
@@ -2759,14 +2875,20 @@ def _is_harmless_node(node: ast.AST, imported: set[str], called: set[ast.expr]) 
     return not (node.attr.startswith("_") or node.attr in _ESCAPES)
 
 
-def _may_import(name: str, folder: str, depth: int) -> bool:
+def _may_import(name: str, folder: str, depth: int, judged: dict[tuple[str, int], bool]) -> bool:
     """Whether a script in ``folder`` may import ``name`` and stay harmless."""
     top = name.partition(".")[0]
     local = os.path.join(folder, top)
-    if os.path.isfile(f"{local}.py"):
-        text = _whole_text(f"{local}.py") if name == top and depth < 2 else None
-        return text is not None and _is_harmless_python(text, folder, depth + 1)
-    return not os.path.exists(local) and top in _HARMLESS_MODULES
+    if not os.path.isfile(f"{local}.py"):
+        return not os.path.exists(local) and top in _HARMLESS_MODULES
+    if name != top or depth >= 2:
+        return False
+    if (top, depth) not in judged:
+        text = _whole_text(f"{local}.py")
+        judged[top, depth] = text is not None and _is_harmless_python(
+            text, folder, depth + 1, judged
+        )
+    return judged[top, depth]
 
 
 def _writes_no_script(call: ast.Call) -> bool:
@@ -2795,38 +2917,65 @@ def _changes_only_its_own(words: list[str]) -> bool:
     program = _tool(words)
     if program == "rg":
         return not any(word == "--pre" or word.startswith("--pre=") for word in words)
-    if program == "uniq":
-        return len([word for word in words[1:] if word[:1] != "-"]) < 2  # the second is written
+    if program == "uniq":  # the second file that it is given is written
+        return len([word for word in words[1:] if word == "-" or word[:1] != "-"]) < 2
     if program in ("bandit", "flake8", "pylint") and any(map(_OUTPUT_OPTION.fullmatch, words)):
         return False
     if program == "sed":
         return _is_plain_sed(words)
     if program == "git":
         return _is_quiet_git(words)
+    if program == "sort":
+        return not any(map(_SORT_WRITES.fullmatch, words[1:]))
+    if program == "eslint" and _names_code_to_run(words):
+        return False
     # A copy is taken for the turn's only if it holds such a text, and tee by what it writes.
-    if program in _ONLY_READS or program in ("cp", "install", "mv", "tee"):
+    if program in ("cp", "install", "mv"):  # where the words tell what is copied to where
+        return not any(map(_TAKES_A_WORD.fullmatch, words)) and not any(
+            map(_SHELL_FILLS.search, words[1:])
+        )
+    if program in _ONLY_READS or program == "tee":
         return True
     if program in _FORMATTERS:
         written = program in ("dos2unix", "unix2dos") and "-n" in words
         return not written and not any(map(_OUTPUT_OPTION.fullmatch, words))
     if program in ("curl", "wget"):
+        if program == "curl" and any(
+            "%output{" in word
+            or word.startswith(("-w@", "--write-out=@"))
+            or (left in ("-w", "--write-out") and word.startswith("@"))
+            for left, word in itertools.pairwise(words)
+        ):
+            return False  # the format of what it prints can name a file to write
         saved, untold = _saved_by(words)
         named = [*saved, *(word for word in words[1:] if "://" not in word)]
         return not untold and not any(map(_is_runnable_target, named))
-    if program not in _TRANSFER_VALUES or _unpacks(words):
+    # ``python -m rsync`` is not rsync.
+    if program not in _TRANSFER_VALUES or program != _program(words[0]) or _unpacks(words):
         return False
     operands = _operands(words)
-    if program == "aws" and operands[:1] != ["s3"]:
+    if program == "aws" and "s3" not in operands:  # an option may stand before it
         return not any(map(_is_runnable_target, words[1:]))
     return bool(operands) and _FAR_PLACE.match(operands[-1]) is not None  # it sends away
+
+
+def _names_code_to_run(words: list[str]) -> bool:
+    """Whether an option of eslint names a file of code, which it runs: ``--format ./fmt.js``."""
+    stuck = ((word.partition("=")[0], word.partition("=")[2]) for word in words)
+    return any(
+        name in _ESLINT_LOADS and (_is_runnable_target(value) or "/" in value or "\\" in value)
+        for name, value in (*itertools.pairwise(words), *stuck)
+    )
 
 
 def _is_quiet_git(words: list[str]) -> bool:
     """Whether a ``git`` command writes no file of the work tree."""
     at = 1
     while at < len(words) and words[at].startswith("-"):
+        if words[at] == "-c" or words[at].startswith("--config-env"):
+            return False  # a setting may name a program that git runs
         at += 2 if words[at] in _GIT_VALUES else 1
-    if "".join(words[at : at + 1]) not in _LEAVES_IF["git"]:
+    if "".join(words[at : at + 1]) not in _LEAVES_IF["git"] | {"branch", "rev-parse"}:
         return False
     return not any(word.partition("=")[0] == "--output" for word in words[at:])
 
@@ -2846,6 +2995,15 @@ _SED_SPACE = re.compile(r"[ \t]*")
 def _is_plain_sed(words: list[str]) -> bool:
     """Whether a ``sed`` only changes the lines that it is given: no command of its script reads a
     file, writes one or runs a program."""
+    parts = _sed_parts(words)
+    return parts is not None and bool(parts[0]) and all(map(_is_plain_sed_script, parts[0]))
+
+
+def _sed_parts(words: list[str]) -> tuple[list[str], list[str]] | None:
+    """The scripts that a ``sed`` is given and its files, or None where an option may name a file
+    that it reads or writes."""
+    # BSD's ``sed -i '' script``: the empty word is the suffix of the backup, not a script.
+    words = [w for i, w in enumerate(words) if w or not re.fullmatch(r"-[Enrsz]*i", words[i - 1])]
     scripts: list[str] = []
     operands: list[str] = []
     given = iter(words[1:])
@@ -2857,9 +3015,8 @@ def _is_plain_sed(words: list[str]) -> bool:
         elif word == "-" or not word.startswith("-"):
             operands.append(word)
         elif not _SED_FLAGS.fullmatch(word):
-            return False  # ``-f``, or an in-place suffix that may name a script
-    scripts = scripts or operands[:1]
-    return bool(scripts) and all(map(_is_plain_sed_script, scripts))
+            return None  # ``-f``, or an in-place suffix that may name a script
+    return (scripts, operands) if scripts else (operands[:1], operands[1:])
 
 
 def _past(pattern: re.Pattern[str], text: str, at: int) -> int:
@@ -2876,6 +3033,25 @@ def _past_delimited(script: str, at: int, delimiter: str) -> int | None:
     return None
 
 
+#: A bracket expression in a regular expression of sed: ``[^]/[:space:]]``.
+_SED_BRACKET = re.compile(r"\[\^?\]?(?:\[[:.=][^\]\n]*[:.=]\]|[^\]\n])*\]")
+
+
+def _open_bracket(regex: str) -> bool:
+    """Whether a bracket expression is still open where ``regex`` ends: then the delimiter that
+    was taken to end it is a part of it, and sed reads on."""
+    at = 0
+    while at < len(regex):
+        if regex[at] == "[":
+            found = _SED_BRACKET.match(regex, at)
+            if found is None:
+                return True
+            at = found.end()
+        else:
+            at += 2 if regex[at] == "\\" else 1
+    return False
+
+
 def _past_address(script: str, at: int) -> int | None:
     """Behind the address at ``at``, which may be none, or None if it is not plain."""
     if line := _SED_LINE.match(script, at):
@@ -2887,6 +3063,8 @@ def _past_address(script: str, at: int) -> int | None:
     if delimiter in ("", "\n"):
         return None
     past = _past_delimited(script, start, delimiter)
+    if past is not None and _open_bracket(script[start : past - 1]):
+        return None
     while past is not None and script[past : past + 1] in ("I", "M"):
         past += 1
     return past
@@ -2936,6 +3114,8 @@ def _past_sed_command(script: str, at: int) -> int | None:
     if command in ("s", "y"):
         delimiter = script[at : at + 1]
         past = None if delimiter in ("", "\\", "\n") else _past_delimited(script, at + 1, delimiter)
+        if command == "s" and past is not None and _open_bracket(script[at + 1 : past - 1]):
+            return None
         past = None if past is None else _past_delimited(script, past, delimiter)
         if past is None:
             return None
@@ -3183,7 +3363,9 @@ class RecipeCursor:
                 }
                 places |= {p for sources, _ in self._copy_steps(command) or () for p in sources}
                 places = {place for place in places if not place.startswith("?/")}
-                self._held_before[call.id] = self._hold(places, watched, self._keeps(command))
+                # PowerShell runs what stands in parentheses, which the reading of sh drops.
+                keeps = self._keeps(command) and (call.name != "powershell" or "(" not in command)
+                self._held_before[call.id] = self._hold(places, watched, keeps)
         except (ValueError, RecursionError):  # no file can have the name, or wrappers thousands
             pass  # deep: then nothing is taken for the turn's
 
@@ -3347,8 +3529,9 @@ class RecipeCursor:
     def _vouch(self, command: str, before: _Before | None, places: Iterable[str]) -> None:
         """Take what a file holds now for the turn's (:attr:`_own`) where the command gives that
         text. A script is also taken where nothing that the command runs can have put another text
-        there (:func:`_keeps_own`), and it held such a text before or the command writes it anew
-        (:func:`_written_anew`). Of a copy, only one of a file that held such a text is taken
+        there (:func:`_keeps_own`) and nothing runs in the background, it held such a text before
+        or the command writes it anew (:func:`_written_anew`), and the command is seen to write it
+        or runs a formatter. Of a copy, only one of a file that held such a text is taken
         (:meth:`_copied_to`, ADR-0498)."""
         places = list(dict.fromkeys(places))
         for place in places:
@@ -3357,11 +3540,23 @@ class RecipeCursor:
         scripts = [place for place in places if _is_runnable_target(place)]
         if not scripts or (before and not before.keeps) or not self._keeps(command):
             return
+        if self._background:
+            return  # a command that runs in the background may write any of them at any time
         copied = self._copied_to(command, before)
+        # A change that nothing of the command is seen to make came from elsewhere: a write that is
+        # read otherwise than the shell does it, or a command that runs in the background.
+        seen = [
+            self._at(_starts_for(command, path), path)
+            for path in _written_by_steps(command)
+            if path
+        ]
         anew = {self._at(_starts_for(command, path), path) for path in _written_anew(command)}
+        # A formatter changes files that no word names.
+        formats = _formats_or_restores(command)
         for place in scripts:
             own = before is not None and place in before.own
-            if (own or place in anew) and not _is_under(place, copied):
+            made = _is_under(place, seen) or (own and formats)
+            if made and (own or place in anew) and not _is_under(place, copied):
                 self._own.add(_digest(place))
 
     def _copy_steps(self, command: str) -> list[tuple[list[str], str]] | None:
@@ -3385,7 +3580,8 @@ class RecipeCursor:
     def _copied_to(self, command: str, before: _Before | None) -> list[str] | None:
         """The whole paths that a command copies or moves something to which may not be the turn's
         text, or None if one of them cannot be told: what is not a file that held such a text
-        before, or one that the command writes itself."""
+        before, one that the command writes itself, or one that the command may have written
+        before it was copied (:func:`_brought`)."""
         copies = self._copy_steps(command)
         if copies is None:
             return None
@@ -3396,7 +3592,10 @@ class RecipeCursor:
             target
             for sources, target in copies
             if not sources
-            or any(p in written or held.get(p) is None or p not in own for p in sources)
+            or any(
+                p in written or p not in own or not _brought(held.get(p), p, target)
+                for p in sources
+            )
         ]
 
     def _note_failed(self, command: str, before: _Before | None) -> set[str]:

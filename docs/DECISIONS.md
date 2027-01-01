@@ -31955,13 +31955,17 @@ Context. The finish gate reads what a shell command writes where the shell shows
 patch that the command does not spell out. Such a script was neither run nor asked about, and a turn could end with it
 untried. Where such a command changed a script of the turn, the script still counted as the turn's own, and the
 harness ran whatever was there by then, also a download that the same command, or a script that it ran, had put there.
-A command that ended with an error hid what it had written.
+A command that ended with an error hid what it had written. Of the files that one `sed -i` changes, only the last was
+read as written.
 
 Seeing more writes does not settle whether a script may be run. Rules that read from the words of a command whether it
 may have brought a text into a script (which programs download, copy or unpack, and under which names) were written
 and reviewed three times, and each review found another command that put a text from elsewhere into a script which the
 harness then ran. The ways in which a text can arrive have no end. The commands that are known to leave the texts
-alone are few.
+alone are few. A list of those is not enough by itself either: a review of it found commands on the list that do put a
+text from elsewhere into a script, through a word that the shell or `xargs` fills in, an option that the list did not
+expect, or a write that the gate does not read. So the list is not trusted by itself: a text that a command leaves in a
+script is taken for the turn's only where the command is also seen to write it.
 
 Decision: the writes are seen. Before a shell command runs, the gate reads the scripts that it may write without
 showing it: those that its downloads name; where it writes a file from code, downloads, patches, changes a file in
@@ -31980,33 +31984,50 @@ the turn's where
 - a write tool wrote the file whole, or edited it; of two scripts that share a name, an edit counts only for one that
   held a text of the turn before, or that nothing had written since before the turn;
 - a command gives all of it, in a here-document say;
-- a command changed a script that held such a text, also one that was there before the turn and has not been written
-  since, or wrote it anew with `>` or `tee`, and nothing that the command runs can bring in a text.
+- a command changed a script, or wrote it, where nothing that the command runs can bring in a text, no command that the
+  turn started in the background is still running, and either the script held such a text before and the command is
+  seen to write it (a redirect, `tee`, `cp`, `mv`, `install`, `sed -i`) or runs a formatter, or the command writes
+  the script anew with `>` or `tee`.
 
-A copy or a move passes a text on only from a file that held one before the command, and that the command does not
-write itself.
+A script that was there before the turn and has not been written since holds such a text too. A copy or a move passes a
+text on only from a file that held one before the command and that the command does not write itself; where that file
+is no script, only while it, or the file where it went, still holds that text.
 
 That nothing which a command runs can bring in a text is read from a list of what is known to be harmless, judged
-before the command runs and after it (`_keeps_own`): programs that only read, print or remove, or change the mode or
-the owner of a file; checkers and formatters with no option that says where to write; a `sed` that reads and writes no
-other file; `git add`, `blame`, `commit`, `diff`, `log`, `ls-files`, `show` and `status`; `cp`, `mv`, `install` and
-`tee`, whose results are judged as above, where a redirect or `tee` into a script takes only what `echo`, `printf` or
-a here-document give; `curl` or `wget` that save nothing that may be a script; a copy to another host or to a store;
-and a script of Python, node or a shell whose text shows that it writes no script. A script of Python shows that where
-it imports only a few modules of the standard library, or others like it beside it, and opens for writing only names
-that are no script's. Anything else may bring in a text, also a program that nobody here knows, a `$(…)`, a name that
-the shell fills in, and a `cd` whose folder is not plain to see. Where Python or node reads its program from
-standard input (`python - x.py`), what stands behind the `-` are that program's arguments: the command does not run
-`x.py`, and the text that is judged is the one on standard input. `python - < x.py` runs `x.py`.
+before the command runs and after it (`_keeps_own`):
+- programs that only read, print or remove, or change the mode or the owner of a file, `date` and `sort`, and
+  checkers and formatters with no option that says where to write (`eslint` with none that names code to run);
+- a `sed` that reads and writes no other file;
+- `git add`, `blame`, `branch`, `commit`, `diff`, `log`, `ls-files`, `rev-parse`, `show` and `status`, with no `-c` or
+  `--config-env`;
+- `cp`, `mv` and `install` with names that the shell does not fill in and with no option that takes a word, and `tee`,
+  whose results are judged as above; a redirect or `tee` into a script takes only what `echo`, `printf` or a
+  here-document give;
+- `curl` and `wget` that save nothing that may be a script, with no output format that names a file;
+- a copy to another host or to a store, and an `aws` command other than `s3` where no word names a script;
+- a script of Python, node or a shell whose text shows that it puts nothing into a script, and code that node is given
+  on the command line or on standard input that names none of node's modules;
+- behind `xargs`, only what reads, removes, checks or formats, and `sed` and `git` as above.
+
+A script of Python shows that where it imports only a few modules of the standard library, or others like it beside
+it, and opens for writing only names that are no script's. Anything else may bring in a text: a program that nobody
+here knows, a `$(…)`, a name that the shell fills in (a variable, `~`, `{a,b}`, a glob), a `cd` whose folder is not
+plain to see, `python -m` where a file or folder of that name stands beside, a script that the command replaces and
+also runs, a setting that names a program or code (`LD_PRELOAD`, `NODE_OPTIONS`, `GIT_EXTERNAL_DIFF` and the like),
+a PowerShell line with parentheses, and `$'…'`. Where Python or node reads its program from standard input
+(`python - x.py`), what stands behind the `-` are that program's arguments: the command does not run `x.py`, and the
+text that is judged is the one on standard input. `python - < x.py` runs `x.py`.
 
 What it costs. The harness does not run a script where a command changes it and in the same line runs something that
-could bring in a text: a test runner, or a script or `python -c` that imports `os`, `pathlib` or `shutil` or reaches
-the network; `git pull`, `stash`, `checkout` or `restore`; a task runner; a `$(…)`; `xargs` into an interpreter; a
-download that saves a script, or under a name that no word tells; an archive; a copy from another host, or from a file
-that held no text of the turn. The model is asked, unless something else has shown that the script works, such as a
-test suite that ran green. So an edit beside a script that fetches is asked about, also where that script saves only
-data (`python fetch_data.py && sed -i … app.py`). A run that is missing costs a question, and a run that nobody wanted
-cannot be taken back (ADR-0470).
+could bring in a text: a test runner, or a script or `python -c` that imports `os`, `pathlib`, `shutil` or
+`importlib` or reaches the network; `git pull`, `stash`, `checkout` or `restore`; a task runner, `awk`, `perl` or
+`jq`; a `$(…)` or a `$PWD`; a download that saves a script, or under a name that no word tells; an archive; a copy
+from another host, or from a file that held no text of the turn. Nor does it run a script that a command changed under
+no name that it shows, through `xargs` or `find -exec`, or one that a tool changed which is neither the shell nor a
+write tool (an extension's tool, a sub-agent). The model is asked, unless something else has shown that the script
+works, such as a test suite that ran green. So an edit beside a script that fetches is asked about, also where that
+script saves only data (`python fetch_data.py && sed -i … app.py`). A run that is missing costs a question, and a run
+that nobody wanted cannot be taken back (ADR-0470).
 
 Not covered.
 - Only the script that the harness runs is checked, not what it imports or reads.
@@ -32016,18 +32037,22 @@ Not covered.
   of one name (ADR-0470: once the turn writes a text of its own over it, it is the turn's).
 - A write under a name that no word shows (code that builds it from parts, a patch from a pipe), and what another
   program writes by itself (another downloader, a code generator, a build tool), is not asked about. The harness does
-  not run a script of the turn that such a write replaced, because it holds no text of the turn.
-- The scripts that a command runs are read as ordinary code: the check is no sandbox against a script that is written
-  to get past it.
+  not run a script of the turn that such a write replaced, unless the same line also writes it in a way that the gate
+  sees and all that the line runs passes the check above.
+- The scripts that a command runs are read as ordinary code, and a setting that points a program at other programs or
+  modules (`PATH`, `PYTHONPATH`, `NODE_PATH`) is not read: the check is no sandbox against a command or a script that
+  is written to get past it.
+- A job that a command leaves behind with `&` or `nohup`, or a background command that started before the turn had
+  written a script, is not known to be running.
 - On Windows a file carries the time when it was made, not when it got its name, so there a file that a script moved
   into place can pass for one from before the turn.
 - A green test suite still verifies the turn, also where it ran before a write in the same command (unchanged).
 
-The proof. `tests/test_what_a_command_runs.py`, both turn loops. 274 behaviour cases fail on the code before this
+The proof. `tests/test_what_a_command_runs.py`, both turn loops. PROOF_N behaviour cases fail on the code before this
 change, among them each of the write shapes above, and texts from the network that downloads, patches, copies, archives
 and scripts put over a script. The other new cases test the new parts by themselves, or keep what that code already did,
-such as asking nothing where there is nothing to ask. 59 faults planted in the change one at a time each turned a test
-red.
+such as asking nothing where there is nothing to ask. PROOF_M faults planted in the change one at a time each turned a
+test red.
 
 ## ADR-0499: no model call starts after a hard stop
 
