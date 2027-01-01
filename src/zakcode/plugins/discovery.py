@@ -41,6 +41,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from zakcode.file_questions import is_dir
 from zakcode.plugins import Plugin, PluginManifest
 
 logger = logging.getLogger("zakcode.plugins.discovery")
@@ -101,10 +102,10 @@ def discover_dir_plugins(
     plugins: list[Plugin] = []
     errors: dict[str, str] = {}
     root = Path(plugins_dir)
-    if not root.is_dir():
+    if not is_dir(root):
         return plugins, errors
     for entry in sorted(root.iterdir()):
-        if not entry.is_dir():
+        if not is_dir(entry):
             continue
         manifest_path = entry / "plugin.json"
         try:

@@ -117,6 +117,7 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+from zakcode.file_questions import exists
 from zakcode.providers.base import QuotaExhausted
 
 logger = logging.getLogger(__name__)
@@ -446,7 +447,7 @@ class SpendGate:
     # ── the ledger ───────────────────────────────────────────────────────────────
 
     def _load(self) -> None:
-        if self._ledger is None or not self._ledger.exists():
+        if self._ledger is None or not exists(self._ledger):
             return
         try:
             data = json.loads(self._ledger.read_text(encoding="utf-8"))

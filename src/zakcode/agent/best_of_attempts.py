@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from zakcode._launch_env import child_environ
+from zakcode.file_questions import exists
 from zakcode.quality import best_attempt
 
 logger = logging.getLogger(__name__)
@@ -116,9 +117,9 @@ def _unchanged_since_snapshot(paths: list[Path], workspace: Path, snapshot: Path
     adoption against a TOCTOU clobber of a concurrent edit."""
     for rel in paths:
         live, snap = workspace / rel, snapshot / rel
-        if live.exists() != snap.exists():
+        if exists(live) != exists(snap):
             return False
-        if live.exists() and live.read_bytes() != snap.read_bytes():
+        if exists(live) and live.read_bytes() != snap.read_bytes():
             return False
     return True
 

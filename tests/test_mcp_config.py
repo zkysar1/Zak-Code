@@ -4,6 +4,7 @@ command allowlist (M5-3). All pure — nothing is spawned."""
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import ANY
 
@@ -146,15 +147,15 @@ def test_load_invalid_json_raises(tmp_path: Path, broken: bytes) -> None:
 def test_load_reports_a_file_it_cannot_even_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # In a directory the user cannot enter, Path.is_file() raises PermissionError (Python
-    # re-raises EACCES from stat). It must surface as the same named McpConfigError as a bad
+    # In a directory the user cannot enter, the look at the file raises PermissionError (EACCES
+    # from stat). It must surface as the same named McpConfigError as a bad
     # read, so discovery skips and reports it instead of the session failing to start.
     p = tmp_path / "mcp.json"
 
-    def denied(self: Path) -> bool:
+    def denied(self: Path, **kwargs: object) -> os.stat_result:
         raise PermissionError(13, "Permission denied", str(self))
 
-    monkeypatch.setattr(Path, "is_file", denied)
+    monkeypatch.setattr(Path, "stat", denied)
     with pytest.raises(McpConfigError) as info:
         load_mcp_config(p)
     assert str(p) in str(info.value)

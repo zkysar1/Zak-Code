@@ -27,6 +27,7 @@ import logging
 from pathlib import Path
 
 from zakcode._subprocess import resolve_executable, split_command
+from zakcode.file_questions import is_file
 from zakcode.hooks import (
     DEFAULT_HOOK_TIMEOUT,
     HookEvent,
@@ -140,9 +141,9 @@ def load_settings_hooks(
     for settings_path in _settings_candidates(workspace_root):
         try:
             # Inside the guard: in a directory the process can no longer enter, is_file() itself
-            # raises PermissionError (Python 3.11 to 3.13). Outside it, that escaped the refresh a
-            # running turn makes before every model call (ADR-0079) and ended the turn.
-            if not settings_path.is_file():
+            # raises PermissionError. Outside it, that escaped the refresh a running turn makes
+            # before every model call (ADR-0079) and ended the turn.
+            if not is_file(settings_path):
                 continue
             data = json.loads(settings_path.read_text(encoding="utf-8"))
         # A file that is not UTF-8 is unreadable the same way broken JSON is, so it is reported

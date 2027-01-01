@@ -37,6 +37,7 @@ import re
 from pathlib import Path
 
 from zakcode.config import Settings
+from zakcode.file_questions import exists
 from zakcode.tools.base import ToolSpec
 from zakcode.tools.builtins._ignore import load_ignore
 from zakcode.tools.builtins.update_plan import PLAN_ADVANCE, PLAN_SHORT_FORM
@@ -522,7 +523,7 @@ def _project_chain(root: Path) -> list[Path]:
     """
     chain = [root]
     current = root
-    while not any((current / marker).exists() for marker in _VCS_MARKERS):
+    while not any(exists(current / marker) for marker in _VCS_MARKERS):
         parent = current.parent
         if parent == current:  # reached the filesystem root without finding a project boundary
             return [root]  # not in a repo → scan only the workspace root, never out-of-project dirs
