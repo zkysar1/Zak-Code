@@ -1098,6 +1098,14 @@ def create_app(
     # restart the line opens a turn, and such a line is not tracked.
     program_line: str | None = None
 
+    def _takes_a_program_line(line: str) -> bool:
+        """Whether the line this turn opens came marked as a program's, without consuming the
+        mark. The loop's mid-turn delivery asks the same question about the SAME line right
+        after this door runs (ADR-0497), so the answer here cannot be the consuming one: the
+        Stop mark (ADR-0498 amendment) is held only for a person's own line, and a notice a
+        program sent must not lift it whether it opens the turn or lands inside it."""
+        return program_line is not None and program_line == line
+
     def _program_wrote(line: str) -> bool:
         """Whether the line just taken from the say inbox came marked as a program's."""
         nonlocal program_line
@@ -1719,10 +1727,14 @@ def create_app(
 
             def _say_taken(line: str) -> None:
                 nonlocal urgent_only_beat
-                urgent_only_beat = False  # somebody spoke in this turn, so it is activity
-                # Somebody spoke on this chat: the "only a person's Stop holds it" mark is
-                # cleared (ADR-0498 amendment) — the wait is over.
-                stop_pressed_chats.discard(session.id)
+                urgent_only_beat = False  # a line landed in this turn, so it is activity
+                # A line a program wrote is not the person speaking: the "only a person's Stop
+                # holds it" mark is NOT cleared for it (ADR-0498 amendment). The mark is read,
+                # not consumed here: the loop asks the consuming question about this SAME line
+                # right after this hook (ADR-0497), so consuming it would blind that check.
+                if not _takes_a_program_line(line):
+                    # Somebody spoke on this chat: the mark is cleared — the wait is over.
+                    stop_pressed_chats.discard(session.id)
                 _line_goes_to(session.id, line)
 
             loop.on_say_taken = _say_taken
@@ -3392,6 +3404,7 @@ def create_app(
         wakeup: bool = False,
         verbatim: bool = False,
         harness_line: bool = False,
+        program_line: bool = False,
         session: Session | None = None,
     ) -> None:
         nonlocal restart_carry, say_turn
@@ -3413,8 +3426,9 @@ def create_app(
         # (ADR-0498 amendment): the mark comes off here, at the turn's start, not only from
         # inside a running turn. The harness's own lines — a wake-up, a line set aside for a
         # restart, a task notification, the urgent event's line, the digest — do NOT lift it:
-        # they are not the person speaking.
-        if not (wakeup or verbatim or harness_line):
+        # they are not the person speaking. Nor does a line a program wrote and sent (ADR-0497):
+        # a notice for example opens its turn as a person's line does, and the mark must hold.
+        if not (wakeup or verbatim or harness_line or program_line):
             stop_pressed_chats.discard(session.id)
         _line_goes_to(session.id, text)
         # The turn's own Stop, which `POST /interrupt` naming this chat sets, as it sets a
@@ -3717,8 +3731,13 @@ def create_app(
             await _run_turn_for_say(line, verbatim=True, session=session)
             return True
         text = read_say(inbox)
+        # A program's line opens this turn too, but it is not the person speaking: the mark a
+        # person's Stop holds is NOT lifted for it. The flag is read WITHOUT consuming it here,
+        # handed on to the turn, and the mark consumed right after: it opened this turn, whose
+        # end answers it (ADR-0497).
+        program = text is not None and _takes_a_program_line(text)
         if text is not None:
-            _program_wrote(text)  # it opens a turn, whose end answers it: the mark is done with
+            _program_wrote(text)
         harness_line = False
         if text is None:
             if _nudge_pending():
@@ -3753,7 +3772,9 @@ def create_app(
                     return True
                 await _run_turn_for_say(fired, wakeup=True, session=session)
                 return True
-        await _run_turn_for_say(text, harness_line=harness_line, session=session)
+        await _run_turn_for_say(
+            text, harness_line=harness_line, program_line=program, session=session
+        )
         return True
 
     # ── bounded runs ─────────────────────────────────────────────────────────────

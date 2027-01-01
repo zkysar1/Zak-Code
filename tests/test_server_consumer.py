@@ -1619,9 +1619,7 @@ def _booted(tmp_path: Path, **settings: Any) -> tuple[Any, SessionStore]:
     """An app whose chat has had one turn. The urgent-event tests build with the
     setting ON (``urgent_event_turns=True``) — the door's trigger is opt-in since
     ADR-0498's amendment, and the default-off behaviour has its own test below."""
-    app, store = _build(
-        tmp_path, **({"urgent_event_turns": True} | settings)
-    )
+    app, store = _build(tmp_path, **({"urgent_event_turns": True} | settings))
     assert write_say(say_path(tmp_path), "hello")
     assert asyncio.run(app.state.consume_one_say()) is True
     return app, store
@@ -1960,6 +1958,100 @@ def test_after_a_real_stop_the_person_speaking_again_lifts_the_wait(
 
     asyncio.run(go())
     assert out["opened"] is (how != "none")
+
+
+async def _press_stop_on_a_say_turn(home: _Home) -> str:
+    """One say turn runs, and a person presses Stop on it through the page's door; the wait the
+    mark holds is on. Returns the session id."""
+    st = home.app.state
+    assert write_say(say_path(home.root), "hello")
+    turn = asyncio.create_task(st.consume_one_say())
+    await _until(lambda: home.model_calls >= 2)
+    sid = (home.root / ".current-session").read_text().strip()
+    assert await home.post("/interrupt", {"session_id": sid}) == {"requested": True}
+    await asyncio.wait_for(turn, 20)
+    assert sid in st.stop_pressed_chats
+    return sid
+
+
+@pytest.mark.parametrize("by", ["person", "program"])
+def test_a_say_that_opens_a_turn_lifts_the_wait_only_when_a_person_wrote_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, by: str
+) -> None:
+    """A line a program sent — a mail notice, say — opens its turn as a person's line does, but
+    it is not the person speaking: a person's Stop keeps holding the wait behind it (the ADR-0497
+    mark carried into the ADR-0498 amendment). The person's own line lifts it, as before."""
+    monkeypatch.setattr(_SERVER, "_URGENT_TURN_GAP_S", 0.0)
+    home = _Home(tmp_path / "one", urgent_event_turns=True)
+
+    async def go() -> bool:
+        sid = await _press_stop_on_a_say_turn(home)
+        home.brief = True
+        assert await home.post(
+            "/say", {"text": "You have mail.", "from_program": by == "program"}
+        ) == {"queued": True}
+        assert await home.app.state.consume_one_say() is True
+        # The mark REMAINS only where a program wrote the line; a person's line lifts it.
+        assert (sid in home.app.state.stop_pressed_chats) is (by == "program")
+        await home.urgent(1, "URGENT-WORD")
+        return bool(await home.app.state.consume_one_say())
+
+    assert asyncio.run(go()) is (by == "person")
+
+
+@pytest.mark.parametrize("by", ["nobody", "person", "program"])
+def test_a_line_heard_mid_turn_lifts_the_wait_only_when_a_person_wrote_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, by: str
+) -> None:
+    """A suggestion opens a harness turn on a stopped chat, and the harness's own turn lifts
+    nothing. A line heard mid-turn lifts the wait only when a person wrote it: a person's say
+    ends the wait and the next event opens a turn of its own; a program's notice, or no line at
+    all, leaves the event waiting behind the mark."""
+    monkeypatch.setattr(_SERVER, "_URGENT_TURN_GAP_S", 0.0)
+    home = _Home(tmp_path / "one", urgent_event_turns=True)
+
+    async def go() -> bool:
+        sid = await _press_stop_on_a_say_turn(home)
+        home.brief = False
+        await home.suggest("look around")
+        turn = asyncio.create_task(home.app.state.consume_one_say())
+        n = home.model_calls
+        await _until(lambda: home.model_calls >= n + 2)
+        assert sid in home.app.state.stop_pressed_chats  # the harness's own turn lifts nothing
+        if by != "nobody":
+            await home.post("/say", {"text": "one more", "from_program": by == "program"})
+            await _until(lambda: not say_path(home.root).exists())
+        home.brief = True
+        assert await asyncio.wait_for(turn, 30) is True
+        # The mark remains unless a PERSON spoke mid-turn: a program's notice, or no line, holds it.
+        assert (sid in home.app.state.stop_pressed_chats) is (by != "person")
+        await home.urgent(1, "URGENT-WORD")
+        return bool(await home.app.state.consume_one_say())
+
+    assert asyncio.run(go()) is (by == "person")
+
+
+def test_the_streaming_route_lifts_a_persons_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``POST /chat/stream`` is the person's own typed line on the terminal's door: it lifts the
+    wait a Stop holds, exactly as ``POST /chat`` does. Without this pin the streaming route's
+    clear site could be removed and every other test would stay green."""
+    monkeypatch.setattr(_SERVER, "_URGENT_TURN_GAP_S", 0.0)
+    home = _Home(tmp_path / "one", urgent_event_turns=True)
+
+    async def go() -> bool:
+        sid = await _press_stop_on_a_say_turn(home)
+        home.brief = True
+        transport = httpx.ASGITransport(app=home.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as client:
+            got = await client.post("/chat/stream", json={"session_id": sid, "message": "again"})
+        assert got.status_code == 200
+        assert sid not in home.app.state.stop_pressed_chats
+        await home.urgent(1, "URGENT-WORD")
+        return bool(await home.app.state.consume_one_say())
+
+    assert asyncio.run(go()) is True
 
 
 def test_a_stop_through_the_interrupt_file_also_holds_the_wait(

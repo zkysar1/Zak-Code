@@ -32249,6 +32249,10 @@ at a time, and each turned a test red.
    `test_after_a_real_stop_the_person_speaking_again_lifts_the_wait` (say, chat and mid-turn paths, with the
    no-speech control). Two faults planted one at a time turned a test red: the say-route clear site, and the
    file-route mark.
+5. A line a program wrote (`from_program`, ADR-0497) — a notice for example — opens its turn as a person's line
+   does, and it must NOT lift the mark, whether it opens the turn or arrives mid-turn: somebody presses Stop, mail
+   arrives, and events must not open paid turns again although nobody spoke. Only a person's own line lifts it.
+
 ## ADR-0499: no model call starts after a hard stop
 
 2026-12-31. Status: accepted. Goes on from ADR-0322 (a stop of the process interrupts the turn in flight) and stays
