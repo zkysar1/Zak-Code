@@ -32267,3 +32267,21 @@ ADR-0209. A healthy loop of more than about 14 rounds in one turn, or of long ro
 than 40 calls, with no hook to refuse its stop, is still ended.
 
 The proof. `tests/test_stuck_counts_by_lap.py`.
+
+## ADR-0504: the bench has no timer, because the nightly run never measured anything
+
+2027-01-01. Status: accepted. Amends ADR-0142 (a benchmark that did not run must not report success).
+
+Context. ADR-0142 gave the skipped bench a job of its own and left two things open: the run as a whole still shows
+`success`, and nothing measures the agent every day. The first is as it was. `agent-bench` ran 197 times up to 2026-12-31,
+195 times by its timer, and the suite ran in none of them: the repo holds no provider key, by choice. All 197 read `success`.
+
+The second is closed elsewhere. The ten frozen terminal tasks are played once a day outside GitHub, on a machine that has a
+key, on that day's build, and each play is a row of the series that `bench/README.md` names.
+
+Decision. `agent-bench` loses its `schedule`. It stays for a run that somebody starts, with its key gate as it was.
+
+What this takes away is a green line a day that said nothing. If a key is ever put on the repo, no nightly run begins by
+itself: whoever adds the key puts the timer back with it.
+
+The proof. `test_the_bench_starts_by_hand_and_on_no_timer` in `tests/test_ci_dev_channel_lane.py`.

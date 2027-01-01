@@ -7,7 +7,7 @@ workspace, then grades it with a **held-out oracle** (`verify.py`). Used to comp
 This harness is **excluded from the package gate** (`ruff` via `extend-exclude`, `pytest`
 via `testpaths = ["tests"]`, `mypy` via `packages = ["zakcode"]`) — it is experiment code,
 not shipped library code. The PR gate never runs it; run it manually (`uv run poe bench`) or via
-the scheduled, key-gated `agent-bench` CI workflow (see [In CI](#in-ci)).
+the key-gated `agent-bench` workflow, which somebody starts (see [In CI](#in-ci)).
 
 ## Layout
 
@@ -95,7 +95,7 @@ ZBENCH_DEEP_MODEL=llama-3.3-70b-versatile ZBENCH_DEEP_SOURCE=groq \
 
 ## A self-hosted endpoint, with no API key at all (ADR-0142)
 
-Every lane above needs a paid provider key, so the nightly CI bench is `skipped` on a repo that
+Every lane above needs a paid provider key, so the CI bench is `skipped` on a repo that
 has none — and the small models this harness exists to study are exactly the ones people self-host.
 Any OpenAI-compatible server (llama.cpp, vLLM, SGLang, a local gateway) benchmarks for free:
 
@@ -511,15 +511,18 @@ at run time, which is why they are deliberately not in this repository.
 ## In CI
 
 The PR gate (`ci.yml`) never runs the bench — quality is **measured, not enforced** (a noisy model
-regression must not block a merge). A separate scheduled workflow,
+regression must not block a merge). A separate workflow,
 `.github/workflows/bench.yml` (`agent-bench`), runs the whole suite against real models:
 
-- **Nightly**, and on demand via *Run workflow* (optional task filter, concurrency, and a `model`
-  override).
+- **On demand**, via *Run workflow* (optional task filter, concurrency, and a `model` override). It has
+  no timer: without a key its nightly run showed `success` and measured nothing (ADR-0504).
 - **Key-gated**: it runs only on the canonical repo and only when `OPENAI_API_KEY` / `GROQ_API_KEY`
   are configured as repo secrets — otherwise it no-ops, so it costs nothing until you opt in.
 - Publishes the pass-rate / $-per-task / per-model summary to the run's **job summary** and uploads
   `results/*.json` as a build artifact.
+
+The daily reading is taken outside GitHub, on a machine that has a key: the ten frozen terminal tasks,
+once a day, on that day's build. Each play is a row of the series below.
 
 To compare configurations — e.g. **N-small fan-out vs one big model** (the small-model bet) — dispatch
 the workflow twice with different `model` overrides (or run `poe bench` locally with different
