@@ -2435,14 +2435,16 @@ def create_app(
             logger.warning("could not record the cut (%s)", exc)
 
     def _cut_this_boot() -> bool:
-        """Whether this boot's run was cut. A marker of another boot, or of none, is removed."""
+        """Whether this boot's run was cut. A marker of another boot, or of none, is removed; one
+        that can't be read is kept and counts as a cut, the side on which nothing is spent."""
         path = _workspace_root / ".run-cut"
         try:
             stamped = path.read_text(encoding="utf-8", errors="replace").strip()
         except FileNotFoundError:
             return False
-        except OSError:
-            stamped = ""
+        except OSError as exc:
+            logger.warning("could not read the cut marker, so the run starts cut (%s)", exc)
+            return True
         boot = _boot_id()
         if boot is not None and stamped == boot:
             return True

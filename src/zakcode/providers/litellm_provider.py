@@ -390,6 +390,28 @@ def _watch_request_bodies() -> None:
 _watch_request_bodies()
 
 
+def _gate_resends_after_a_cut() -> None:
+    """Ask the host's cut before litellm posts a request a second time (ADR-0506).
+
+    On a dropped connection ``AsyncHTTPHandler.post`` sends the request again through
+    ``single_connection_post_request``, below the point where the spend gate was asked.
+    """
+    resend = AsyncHTTPHandler.single_connection_post_request
+    if getattr(resend, "_zakcode_gated", False):
+        return
+
+    @functools.wraps(resend)
+    async def gated(self: Any, *args: Any, **kwargs: Any) -> Any:
+        get_gate().refuse_if_cut()
+        return await resend(self, *args, **kwargs)
+
+    gated._zakcode_gated = True  # type: ignore[attr-defined]
+    setattr(AsyncHTTPHandler, "single_connection_post_request", gated)  # noqa: B010
+
+
+_gate_resends_after_a_cut()
+
+
 class _DropLoggingWorkerCancellation(logging.Filter):
     """Silence litellm's background LoggingWorker cancellation tracebacks.
 

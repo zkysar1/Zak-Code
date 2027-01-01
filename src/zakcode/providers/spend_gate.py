@@ -233,6 +233,11 @@ class SpendGate:
         """
         self._cut = True
 
+    def refuse_if_cut(self) -> None:
+        """Refuse a call after the host's cut, also where nothing else about the spend is asked."""
+        if self._cut:
+            raise HostCut("the host is deleting this machine, so the model call was not sent")
+
     def expect_push(self) -> None:
         """Mark this gate's process as one the vessel's push can reach: it serves ``POST /budget``.
 
@@ -280,8 +285,7 @@ class SpendGate:
 
     def admit(self) -> None:
         """Refuse the call about to be sent when this Mind has spent its cap, or after a cut."""
-        if self._cut:
-            raise HostCut("the host is deleting this machine, so the model call was not sent")
+        self.refuse_if_cut()
         with self._lock:
             if not self._armed:
                 return

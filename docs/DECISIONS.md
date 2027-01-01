@@ -32411,11 +32411,11 @@ last of them about two minutes after it, each answered with a connection error w
 Decision. `POST /run/cut` says that the machine is about to go. From its answer on no model call starts. The spend gate,
 which every provider call asks, refuses them all, armed or not: a turn's own, a side call such as the difficulty
 classifier or a judge, a sub-agent's and a completion's repair; a call held for the first budget push is released into
-that refusal. Every turn in flight is stopped, `/chat`, `/chat/stream` and `/complete` answer 503, the consumer takes no
+that refusal. A re-send inside the HTTP library, after the other end drops a connection, asks the cut again. Every turn in flight is stopped, `/chat`, `/chat/stream` and `/complete` answer 503, the consumer takes no
 more beats, a digest not yet begun is not begun, our own ending line leaves the inbox, and the run ends without
 `on_run_end`, for a process that left would only be started again before the machine takes it. A marker holding the boot
 id keeps the cut across a restart on the same boot. A host calls it just before it deletes, and deletes whether or not
-it was answered.
+it was answered. A marker that cannot be read counts as a cut.
 
 Rejected: ending the retries once the process is told to exit with a window open. It would take the save away from a
 machine that is only being restarted, and it could not stop a call that starts before the signal arrives. Rejected too:

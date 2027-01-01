@@ -641,3 +641,44 @@ def test_a_restart_on_the_same_boot_starts_cut(
         await rebooted.app.state.stop_consumer()
 
     asyncio.run(scenario())
+
+
+def test_a_cut_marker_that_cannot_be_read_starts_the_run_cut(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        (tmp_path / ".run-cut").mkdir()  # there, and reading it fails
+        run = _Run(tmp_path, cuts=0)
+        await run.app.state.start_consumer()
+        assert (await run.post("/chat", {"message": "hello"})).status_code == 503
+        with pytest.raises(HostCut):
+            get_gate().admit()
+        assert (tmp_path / ".run-cut").is_dir()  # kept
+        await run.app.state.stop_consumer()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cut_lands", [False, True], ids=["no-cut", "cut"])
+def test_a_dropped_connection_is_not_sent_again_after_a_cut(
+    monkeypatch: pytest.MonkeyPatch, cut_lands: bool
+) -> None:
+    """litellm posts a request again when the other end drops it; behind a cut it must not."""
+    sends: list[str] = []
+
+    async def dropped(self: httpx.AsyncClient, request: httpx.Request, **kwargs: Any) -> None:
+        sends.append(str(request.url))
+        if cut_lands:
+            get_gate().cut()
+        raise httpx.ConnectError("the other end closed")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", dropped)
+
+    async def scenario() -> None:
+        handler = lp.AsyncHTTPHandler()
+        try:
+            await handler.post("http://127.0.0.1:9/v1/messages", json={"model": "m"})
+        finally:
+            await handler.close()
+
+    with pytest.raises(HostCut if cut_lands else httpx.ConnectError):
+        asyncio.run(scenario())
+    assert len(sends) == (1 if cut_lands else 2)  # the control: uncut, it is sent twice
