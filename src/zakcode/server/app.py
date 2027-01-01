@@ -34,6 +34,7 @@ Endpoints (see ``docs/ARCHITECTURE.md`` — Server API surface):
 * ``GET  /workspace/summary``, ``/workspace/starters``, ``/sidecar/health`` — workspace state
 * ``GET  /knowledge/*``       — the workspace's projected knowledge bundle
 * ``POST /run/stop``, ``/budget``   — end the run gracefully; set its spend limit
+* ``POST /run/cut``           — the machine is about to be deleted: start no more model calls
 * ``GET  /schema/events``     — the event JSON Schema (``GET /`` is the bundled web page)
 
 A session runs one turn at a time: ``/chat`` and ``/chat/stream`` refuse a second one (HTTP 409)
@@ -42,17 +43,17 @@ the secret-bearing fields (``api_key``, ``auth_token``) excluded at the model le
 
 Past the constants, the helpers and :class:`SayInboxPrompter`, everything is inside
 ``create_app()``, in this order: auth; registries and helpers; meta, session, chat and watch
-routes; the sidecar surface with the ``.current-session`` and ``.run-stop-reason`` markers;
-``/nudge``, ``/say``, ``/observe``; the knowledge routes; the web page; the say consumer
+routes; the sidecar surface with the ``.current-session``, ``.run-stop-reason`` and ``.run-cut``
+markers; ``/nudge``, ``/say``, ``/observe``; the knowledge routes; the web page; the say consumer
 (``_run_turn_for_say``, ``_consume_one_say``); bounded runs and their ending
 (``_consolidate_run``, ``_watch_turn_deadline``, ``_consume_say_loop``); start and stop
-(``_start_consumer``, ``_stop_consumer``); ``/run/stop`` and ``/budget``.
+(``_start_consumer``, ``_stop_consumer``); ``/run/stop``, ``/run/cut`` and ``/budget``.
 
 Cross-repo: the env-server (the Java server that runs the world a Mind lives in) calls this
 server on the same machine, through its ``SidecarProxyVerticle`` (sessions, chat, watch, say,
-nudge, knowledge, summary, health, ``/run/stop``), ``BudgetMeterVerticle`` (``/sidecar/health``,
-``/sessions/{id}``, ``/run/stop``, ``/budget``) and ``PerceptionBridgeVerticle`` (``/observe``).
-Change a path, a field or a status code there too.
+nudge, knowledge, summary, health, ``/run/stop``, ``/run/cut``), ``BudgetMeterVerticle``
+(``/sidecar/health``, ``/sessions/{id}``, ``/run/stop``, ``/budget``) and
+``PerceptionBridgeVerticle`` (``/observe``). Change a path, a field or a status code there too.
 """
 
 from __future__ import annotations
@@ -1096,8 +1097,8 @@ def create_app(
     def _get_or_create_session(session_id: str | None, model: str | None) -> Session:
         """The session for a turn: the one with this id (404 if unknown), or a new one. 503 once the
         run has ended and the server is about to exit: it would wait for the turn, and nothing
-        would end that (ADR-0465)."""
-        if run_exits:
+        would end that (ADR-0465). 503 too once the host has cut the run (ADR-0506)."""
+        if run_exits or run_cut:
             raise HTTPException(
                 status_code=503,
                 detail="the run has ended and this server is shutting down: no new turn starts",
@@ -1975,6 +1976,10 @@ def create_app(
         one completion (ADR-0483); an unknown level is a 400 before any call.
         """
         _check_model(request.model)
+        if run_cut:
+            raise HTTPException(
+                status_code=503, detail="the host is deleting this machine: no model call starts"
+            )
         session_id = request.session_id
         if session_id is not None and session_id not in inflight:
             refusal = _turn_refusal(session_id, "ask again")
@@ -2420,6 +2425,31 @@ def create_app(
             path.unlink(missing_ok=True)
         except OSError as exc:
             logger.warning("could not clear a prior run's stop reason (%s)", exc)
+        return False
+
+    def _record_cut() -> None:
+        """Keep a cut across a restart on this boot: the marker holds the boot id (ADR-0506)."""
+        try:
+            (_workspace_root / ".run-cut").write_text(_boot_id() or "", encoding="utf-8")
+        except OSError as exc:
+            logger.warning("could not record the cut (%s)", exc)
+
+    def _cut_this_boot() -> bool:
+        """Whether this boot's run was cut. A marker of another boot, or of none, is removed; one
+        that can't be read is kept and counts as a cut, the side on which nothing is spent."""
+        path = _workspace_root / ".run-cut"
+        try:
+            stamped = path.read_text(encoding="utf-8", errors="replace").strip()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            logger.warning("could not read the cut marker, so the run starts cut (%s)", exc)
+            return True
+        boot = _boot_id()
+        if boot is not None and stamped == boot:
+            return True
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
         return False
 
     def _current_run_stop_reason() -> str | None:
@@ -3673,6 +3703,9 @@ def create_app(
     # shutdown begins: no turn takes the ending line then. It is retracted as the window closes, or
     # dropped at the next start.
     hard_stopped = False
+    # Whether the host said it is about to delete the machine (``POST /run/cut``, ADR-0506). No
+    # model call starts from then on, whatever the run was doing, and no digest follows.
+    run_cut = False
     # Whether the run's loop has left and ``on_run_end`` ends the process behind the digest.
     run_exits = False
     # ── the ending (run_stop_message) ───────────────────────────────────────────
@@ -3777,6 +3810,8 @@ def create_app(
                 logger.warning("consolidation skipped: no budget left (reason=%s)", run_stop_reason)
                 return ""
         await _stopped_turn_lets_go(budget)
+        if run_cut:
+            return ""  # cut while it waited
         if budget is not None:
             budget -= time.monotonic() - started
         logger.info(
@@ -3910,7 +3945,9 @@ def create_app(
         # may end the environment, and a terminate landing mid-digest would cost the
         # receipt — the one part of the bounded run that already works.
         _record_run_stop_reason(run_stop_reason or "stopped")
-        if on_run_end is not None:
+        # A cut run keeps its process: the machine is going, and a process that left would only be
+        # started again.
+        if on_run_end is not None and not run_cut:
             try:
                 await on_run_end(run_stop_reason or "stopped")
             # A caller's shutdown hook must not take the run down with it.
@@ -4224,8 +4261,10 @@ def create_app(
         once nothing is in flight, and the window ends it at all. A chat turn can start in the beat
         behind the DONE check, so ``inflight`` is read here too (ADR-0465). A wedged mind can never
         hold a paid vessel open, which is why the window is checked FIRST. With no window open the
-        consumer beats until a stop is requested.
+        consumer beats until a stop is requested. A cut run gets no more beats.
         """
+        if run_cut:
+            return False
         if run_ending_until is not None:
             if time.monotonic() >= run_ending_until:
                 return False
@@ -4473,7 +4512,7 @@ def create_app(
     consumer_tasks: list[asyncio.Task[None]] = []
 
     async def _start_consumer() -> None:
-        nonlocal run_stop_reason
+        nonlocal run_cut, run_stop_reason
         # Drop a PREVIOUS run's ending from this (EFS-persistent) workspace before the
         # health surface can serve it to the env-server. The one exception is a
         # duration_cap THIS boot recorded: this start is the supervisor's restart after the
@@ -4495,6 +4534,16 @@ def create_app(
                 "ZAKCODE_RUN_STOP_AGENT is no longer read, so this run has no ending "
                 "configured; set ZAKCODE_RUN_STOP_MESSAGE to the host's stop command"
             )
+        if _cut_this_boot():
+            # The host cut this boot's run and is deleting the machine (ADR-0506): this restart
+            # sends no call and opens no run.
+            run_cut = True
+            get_gate().cut()
+            run_stop_reason = "duration_cap" if kept_cap else "stopped"
+            run_ended.set()
+            _record_run_stop_reason(run_stop_reason)  # health says it ended, as before the restart
+            logger.info("the host cut this boot's run: starting ended, no new run")
+            return
         if kept_cap:
             # That run is over, and this process is its restart, not a new run. So it starts
             # ENDED: no say consumer, hence no fresh run clock, and /run/stop answers
@@ -4683,6 +4732,27 @@ def create_app(
             _begin_graceful_ending()
             run_stopping.set()
         return {"stopping": True, "reason": run_stop_reason}
+
+    @app.post("/run/cut")
+    async def cut_run() -> dict[str, Any]:
+        """The host is about to delete this machine: no model call starts from here on (ADR-0506).
+
+        A signal reaches this process only once the machine is shutting down, and a turn in an open
+        ending window keeps calling through it (ADR-0499). So a host that knows its stop is a hard
+        one says so first. The spend gate refuses every call from now on, side calls and
+        sub-agents among them, no chat turn or ``/complete`` is accepted, every turn in flight is
+        stopped, and the run ends without its digest, leaving the process up for the machine to
+        take. A restart on this boot starts cut. Idempotent, and bearer-gated by the server
+        middleware like every other route.
+        """
+        nonlocal run_cut
+        run_cut = True
+        get_gate().cut()
+        _record_cut()
+        run_stopping.set()
+        _abandon_run_ending()  # our line, if queued: nothing will take it now
+        _set_every_turn_stop()
+        return {"cut": True}
 
     # When this Mind's spend first reaches its cap less the reserve, the spend gate
     # starts the same ending a vessel's POST /run/stop would, with reason mind_budget_cap. The

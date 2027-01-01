@@ -32474,3 +32474,68 @@ s each time it runs, a line of 30 `cd` with 2,000 file names takes 6 s, and a he
 takes 12 s.
 
 The proof. The section "the files that a program writes" of `tests/test_what_a_command_runs.py`.
+
+## ADR-0506: a host that is about to delete the machine cuts the run first
+
+2027-01-01. Status: accepted. Amends ADR-0499 (no model call starts after a hard stop).
+
+Context. ADR-0499 ends a run's model calls once the process is told to exit with no ending window open. A hard stop that
+deletes the machine tells the process nothing until the machine is shutting down, and the calls in between are made. In an
+open window it tells it nothing at all, by design: that turn is the one that saves. On a served run a member stepped out
+and, 39 s later, before the ending had finished, stopped the machine. The Mind called seven more times after the stop, the
+last of them about two minutes after it, each answered with a connection error while the machine went down.
+
+Decision. `POST /run/cut` says that the machine is about to go. From its answer on no model call starts. The spend gate,
+which every provider call asks, refuses them all, armed or not: a turn's own, a side call such as the difficulty
+classifier or a judge, a sub-agent's and a completion's repair; a call held for the first budget push is released into
+that refusal. A re-send inside the HTTP library, after the other end drops a connection, asks the cut again. Every turn in flight is stopped, `/chat`, `/chat/stream` and `/complete` answer 503, the consumer takes no
+more beats, a digest not yet begun is not begun, our own ending line leaves the inbox, and the run ends without
+`on_run_end`, for a process that left would only be started again before the machine takes it. A marker holding the boot
+id keeps the cut across a restart on the same boot. A host calls it just before it deletes, and deletes whether or not
+it was answered. A marker that cannot be read counts as a cut.
+
+Rejected: ending the retries once the process is told to exit with a window open. It would take the save away from a
+machine that is only being restarted, and it could not stop a call that starts before the signal arrives. Rejected too:
+asking at each place that calls. Side calls and completions have paths of their own, and a new one would start without
+the question.
+
+Left open. A provider that does not ask the spend gate (the local BitNet and Claude Code ones) still calls, and so does
+a process the Mind starts itself. A host whose delete then fails keeps a cut run until the machine is restarted.
+
+The proof. `tests/test_a_hard_stop_starts_no_call.py`, `tests/test_spend_gate.py` and
+`tests/test_a_run_that_is_over_starts_no_turn.py`.
+
+## ADR-0507: a change of letters is named beside the message that brings it
+
+2027-01-01. Status: accepted. Amends ADR-0502 (a bare word keeps the language the person was writing in).
+
+Context. The frame of ADR-0502 was tried in a live run on gpt-6-luna with one person who wrote by turns in English and
+Chinese. Every Chinese line was answered in Chinese. Of the first six English lines after Chinese, three were answered in
+Chinese. Short replays of the same lines did not show it. Replayed with the steps the model had taken between
+the line and its answer, they did: after a few tool calls it goes on in the language it last used, and the frame, by then
+further back, is not enough.
+
+Decision. When a person's message is in other letters than their own message before it, one more sentence stands behind
+the frame and names both: "(The person wrote in Chinese characters before and writes in Latin letters now: answer in the
+language they write in now.)" Code tells the letters, no model is asked. A message with fewer than three words in the
+letters most of it is in tells nothing, and neither do paths, addresses and names from code. Nor does one with
+words in two scripts, such as "translate this:" with a Chinese text behind it. Most talks never change letters and never
+see the sentence. Lines of a program are not compared.
+
+Measured on 2027-01-01 with gpt-6-luna, on the situations of that run, with the recorded steps up to the answer.
+
+| Wording | English after Chinese | Chinese after English |
+|---|---|---|
+| ADR-0502 alone | 44 of 76 | 48 of 48 |
+| with the sentence, as decided | 74 of 74 | 54 of 54 |
+
+Rejected: comparing the message with the model's last answer. It mends the change as well, but somebody who asks in
+English to be answered in Chinese then gets English: in the plain form 2 of 34 kept the language they had asked for, where
+ADR-0502 alone keeps 27 of 34. Eight wordings with an exception for that were tried and none kept it as often as having no
+sentence. Compared with the person's own message, such a talk has no change and no sentence.
+
+Left open. Two languages in the same letters, such as English and Spanish, look alike here and have the frame alone. The
+letters before are those of a message sent into a running turn: one that opens a turn is not read, and a new process
+starts without any. Other models were not measured.
+
+The proof. `tests/test_letters_changed.py`.
