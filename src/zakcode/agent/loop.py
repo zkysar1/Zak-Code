@@ -192,7 +192,7 @@ from zakcode.agent.stuck import (
     lookup_rules,
 )
 from zakcode.agent.trace import TurnTrace
-from zakcode.agent.verify import VerificationGate, derive_verify_command
+from zakcode.agent.verify import VerificationGate, _Code, derive_verify_command
 from zakcode.background import BackgroundTasks, tasks_dir_for
 from zakcode.build_info import install_changed, running_build
 from zakcode.config import PermissionTier, Settings, load_settings, zakcode_home
@@ -316,6 +316,7 @@ from zakcode.tools.base import (
     ToolResult,
     ToolSpec,
 )
+from zakcode.tools.builtins._safety import resolve_path
 from zakcode.tools.builtins.read_rule import EDITED_HEAD, pinned_in_prompt, rule_text, would_point
 from zakcode.tools.builtins.update_plan import (
     PLAN_ADVANCE,
@@ -2585,11 +2586,14 @@ _VETO_LAP_WORK_CALLS = 3
 #: hook keeps Claude Code's unbounded contract.
 _VETO_STALL_THRESHOLD = 3
 
-#: How many times the ADR-0438 work-lap reset can start the fence over in one turn.
+#: How many times the ADR-0438 work-lap reset can start the fence over, counted from the turn's
+#: start, or from the model's last run of the loop skill a hook named that came after a change to a
+#: file (:meth:`AgentLoop._note_file_change`).
 #: Without a ceiling, a model that makes even one new call per lap resets ``_vetoes_without_skill``
 #: every time and the fence never trips: the probe at head 12d742522464 ran 60 iterations this way.
-#: Twelve resets per turn: a lap of work after the twelfth no longer starts the count over, so a
-#: model that runs no skill is ended three skill-naming vetoes later.
+#: Twelve resets: a lap of work after the twelfth no longer starts the count over, so a model that
+#: does not run its loop skill, or runs it and changes no file, is ended three skill-naming vetoes
+#: later. One that goes round and changes files is not ended by this fence (ADR-0438).
 _VETO_LAP_RESET_CEILING = 12
 
 #: How many stops of a rule-lookup loop a turn-end hook may send back, with no work call but
@@ -3870,8 +3874,13 @@ class AgentLoop:
         # turn had not made before, and the calls the turn has made (hashed). Per turn.
         self._lap_work_calls = 0
         self._lap_new_calls = 0
-        self._lap_resets = 0  # how many times the work-lap reset fired this turn
+        self._lap_resets = 0  # work-lap resets since the turn began, or the ceiling started over
         self._turn_calls_seen: set[int] = set()
+        # Whether a file changed since the loop skill last ran, which is what lets its next run
+        # start that ceiling over, and the contents seen so far (hashed), since a content that a
+        # file had before is no change. Per turn.
+        self._changed_a_file = False
+        self._turn_contents_seen: set[int | None] = set()
         #: Whether the last completion answered and then asked only to print (ADR-0217, amended).
         #: Read by the ephemeral tail of the very next call, which hands the print's result back;
         #: recomputed from each completion and cleared at each turn start, so it is stale by
@@ -6520,6 +6529,35 @@ class AgentLoop:
                 out.append((name, steps))
         return out
 
+    def _content_behind(
+        self, call: ToolCall, arguments: dict[str, Any], code: _Code | None
+    ) -> int | None:
+        """What ``call`` may change, hashed: the file of a write or an edit, and for a shell command
+        the names and sizes of the code files, where a project check has them read (``code``,
+        ADR-0458). Their times are left out: ``touch`` changes nothing. ``None`` if it cannot be
+        told."""
+        if call.name in _WRITE_TOOLS or call.name in _EDIT_TOOLS:
+            try:
+                path = resolve_path(
+                    arguments["path"], self.workspace_root, self.extra_workspace_roots
+                )
+                return hash((path, path.read_bytes())) if path.is_file() else None
+            except Exception:  # noqa: BLE001 — a path or a file that the tool refuses too
+                return None
+        if call.name in _SHELL_TOOLS and code is not None:
+            return hash(frozenset((path, size) for path, size, _ in code))
+        return None
+
+    def _note_file_change(self, before: int | None, after: int | None) -> None:
+        """A call that may change files has run (ADR-0438). It changed one if the content is now
+        another and the turn had not seen it: the same text written again is no change, and a file
+        put back and forth between two contents is one only the first time."""
+        if after is None:
+            return
+        if after != before and after not in self._turn_contents_seen:
+            self._changed_a_file = True
+        self._turn_contents_seen.update((before, after))
+
     def _skill_went_round(self, name: str, *, again: bool) -> None:
         """The model's own call for a skill ran: the ADR-0187 fence starts over, and a call for
         the skill a hook named as this session's loop is a lap — whether it was answered by the
@@ -6531,7 +6569,14 @@ class AgentLoop:
         if loop_skill:
             # ADR-0209: the skill a hook named as this session's loop, called by the model
             # itself: the loop went round.
-            self._loop_laps += loop_skill[0].lower() == name.lower()
+            if loop_skill[0].lower() == name.lower():
+                self._loop_laps += 1
+                # ADR-0438's ceiling is for a turn that gets nowhere. One that changed a file since
+                # this skill last ran does not, so it has all its resets again. Any other call can
+                # be made for ever, so a round without a change leaves the count as it is.
+                if self._changed_a_file:
+                    self._lap_resets = 0
+                    self._changed_a_file = False
         elif again and self._unnamed_laps < _UNNAMED_LAPS_PER_TURN:
             # A loop that never stops is never refused, so no hook names its skill: there the
             # second call for one, with work in between, says that it went round.
@@ -8327,6 +8372,7 @@ class AgentLoop:
             spec.required_permission is not PermissionTier.READ_ONLY or spec.name == "TaskOutput"
         )
         code = self._turn_checks.read_code() if may_change else None
+        content = self._content_behind(call, arguments, code)
 
         # 3. Execute (registry.execute wraps any failure into an error ToolResult).
         if self.session.open_batch is not None:
@@ -8365,7 +8411,8 @@ class AgentLoop:
                 ),
             )
         )
-        self._turn_checks.note_changes(call, code)
+        code = self._turn_checks.note_changes(call, code)
+        self._note_file_change(content, self._content_behind(call, arguments, code))
         # Clamp the tool's own text BEFORE hook notes and rails are appended, so guidance
         # can never be lost to the elision. Hooks above saw the full output (they are
         # subprocesses, not context). A verbatim result (a skill body, a rule — ADR-0065)
@@ -9986,7 +10033,8 @@ class AgentLoop:
         # ADR-0438: this refusal ends the lap; the next one is counted from here.
         self._lap_work_calls = 0
         self._lap_new_calls = 0
-        # NOTE: _lap_resets is NOT reset here — it is per-turn, not per-lap.
+        # NOTE: _lap_resets is NOT reset here — it is counted over the laps, not per lap
+        # (:data:`_VETO_LAP_RESET_CEILING`).
         # ADR-0205: the stop is refused and the turn goes on. If it was taken on a FINISHED plan,
         # remember which, so that plan's "answer now" line stays silent (see
         # :meth:`_plan_reminder`) for as long as the board holds exactly it. Any refusal counts,
@@ -10806,8 +10854,10 @@ class AgentLoop:
         self._vetoes_without_skill = 0  # the ADR-0187 fence's count; a skill call resets it
         self._lap_work_calls = 0  # ADR-0438: the fence's lap, and the calls the turn has made
         self._lap_new_calls = 0
-        self._lap_resets = 0  # ceiling on work-lap resets, per turn
+        self._lap_resets = 0  # the work-lap resets used: a new turn has the whole ceiling
         self._turn_calls_seen.clear()
+        self._changed_a_file = False
+        self._turn_contents_seen.clear()
         self._hook_governs_turn_end = False  # ADR-0208: every turn starts ungoverned
         self._veto_stall = False
         self._veto_stall_cause = ""
@@ -12683,8 +12733,10 @@ class AgentLoop:
             self._vetoes_without_skill = 0  # the ADR-0187 fence's count; a skill call resets it
             self._lap_work_calls = 0  # ADR-0438: the fence's lap, and the turn's calls
             self._lap_new_calls = 0
-            self._lap_resets = 0  # ceiling on work-lap resets, per turn
+            self._lap_resets = 0  # the work-lap resets used: a new turn has the whole ceiling
             self._turn_calls_seen.clear()
+            self._changed_a_file = False
+            self._turn_contents_seen.clear()
             self._hook_governs_turn_end = False  # ADR-0208: every turn starts ungoverned
             self._veto_stall = False
             self._veto_stall_cause = ""
