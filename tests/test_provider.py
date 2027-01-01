@@ -682,24 +682,6 @@ def test_error_mapping_an_outage_with_no_import_under_it_is_still_an_outage() ->
         assert isinstance(mapped, ProviderUnavailable), f"{exc!r} -> {type(mapped).__name__}"
 
 
-def test_litellm_is_declared_with_its_mcp_extra() -> None:
-    """zakcode's calls always carry tools, and a current litellm imports the mcp SDK for every
-    such call, so an install without it failed every call (ADR-0338). litellm's own mcp extra
-    names the mcp versions that litellm can import from; a bare mcp>=1.0 also admits 1.27.2,
-    which lacks a name a current litellm imports. The lock's litellm does not import mcp, so only
-    the declaration keeps an install made from the source whole."""
-    import tomllib
-    from pathlib import Path
-
-    from packaging.requirements import Requirement
-
-    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
-    declared = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["dependencies"]
-    litellm = [r for r in map(Requirement, declared) if r.name == "litellm"]
-    assert len(litellm) == 1
-    assert "mcp" in litellm[0].extras
-
-
 def test_error_mapping_groq_tool_use_failed_is_retryable() -> None:
     # Groq rejects a malformed model-emitted tool call with code "tool_use_failed".
     # It reaches us in two shapes; BOTH must map to the retryable ModelOutputRejected

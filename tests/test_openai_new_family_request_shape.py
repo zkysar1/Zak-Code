@@ -325,10 +325,10 @@ def test_the_declared_litellm_floor_knows_the_opt_in() -> None:
     and 1.66.0 through 1.70.0 do (read from the wheels, 2026-10-06). An older litellm does not
     consume the kwarg, so it rides into the request body, and OpenAI answers 400 "Unrecognized
     request argument supplied: allowed_openai_params" (live, same day) on every call that carries a
-    reasoning depth. So the floor this package declares must not admit one."""
+    reasoning depth. So what this package declares must not admit one."""
     pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     specs = [d for d in pyproject["project"]["dependencies"] if re.match(r"litellm\b", d)]
     assert len(specs) == 1, specs
-    floor = re.search(r">=\s*(\d+)\.(\d+)", specs[0])
+    floor = re.search(r"[>=]=\s*(\d+)\.(\d+)", specs[0])
     assert floor is not None, specs[0]
     assert (int(floor.group(1)), int(floor.group(2))) >= (1, 66), specs[0]

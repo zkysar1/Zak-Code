@@ -95,6 +95,19 @@ dependencies are not pinned. These pins fix versions, not bytes: `uv tool instal
 check a hash in a constraints file, so the constraints an update exports from `uv.lock` carry
 none.
 
+litellm is pinned too, to the release that `uv.lock` holds and the tests run with (ADR-0508). An
+install from the git URL does not read the lock and gets that release through `pyproject.toml`; its
+other dependencies are the newest that `pyproject.toml` allows. Python 3.15 is left out for now,
+because a library that litellm needs has no build for it. An update of an install that runs on 3.15
+stops and keeps the old install. This moves it to 3.14:
+
+```bash
+uv tool install --force --python 3.14 "zakcode[server] @ git+https://github.com/zkysar1/Zak-Code.git"
+```
+
+An install by pip needs Python 3.13 or older. That litellm names no newer one, and pip keeps to it;
+uv does not look at that.
+
 The reinstall runs in `~/.zakcode/update` and names its constraints file there without the
 folder, because uv before 0.13.0 splits a constraints path at a space and a profile folder can
 hold one (ADR-0301). An install built between ADR-0291 and this change passes the full path, so

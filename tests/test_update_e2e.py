@@ -8,7 +8,9 @@ dependency. This drives the real thing.
 
 It installs the project into a throwaway uv tool directory the way a user does (editable, from a
 local checkout, unpinned), pushes commits to a local remote, and runs ``zakcode update`` from the
-installed program. It needs uv and the network and takes minutes, so it is skipped unless
+installed program. Until that update the install holds the newest releases that ``pyproject.toml``
+allows, as every new install does and no other test, so the program also asks a stand-in model there
+(ADR-0508). It needs uv and the network and takes minutes, so it is skipped unless
 ``ZAKCODE_UPDATE_E2E=1``; the ``update-e2e`` CI job sets that, the offline suite does not.
 """
 
@@ -20,8 +22,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import tomllib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -225,6 +229,67 @@ def _wait_for_log(log: Path, markers: tuple[str, ...], seconds: int = 600) -> st
     raise AssertionError(f"none of {markers} in {log} after {seconds}s:\n{_read_log(log)}")
 
 
+#: What the stand-in model answers; nothing else prints it.
+_ANSWER = "the stand-in model answers"
+
+
+def _ask_a_model(zakcode: Path, env: dict[str, str], folder: Path) -> None:
+    """One streamed and one buffered call of the installed program, to a stand-in on loopback.
+
+    For seven weeks no install made without the lock could send a model call, and nothing here made
+    one (ADR-0508). The text protocol for tools is what makes the program ask without a stream.
+    """
+    streamed: list[bool] = []
+
+    class StandIn(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 - the http.server hook name
+            body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            stream = bool(body.get("stream"))
+            streamed.append(stream)
+            head = {"id": "stand-in", "created": 0, "model": "stand-in"}
+            said = {"role": "assistant", "content": _ANSWER}
+            done = {"index": 0, "finish_reason": "stop"}
+            if stream:
+                head["object"] = "chat.completion.chunk"
+                steps = [{"index": 0, "finish_reason": None, "delta": said}, {**done, "delta": {}}]
+                lines = [json.dumps({**head, "choices": [step]}) for step in steps]
+                text = "".join(f"data: {line}\n\n" for line in [*lines, "[DONE]"])
+            else:
+                head["object"] = "chat.completion"
+                text = json.dumps({**head, "choices": [{**done, "message": said}]})
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream" if stream else "application/json")
+            self.send_header("content-length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text.encode())
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    folder.mkdir()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StandIn)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    model = {
+        "ZAKCODE_DEFAULT_MODEL": "openai/gpt-4o-mini",
+        "ZAKCODE_API_BASE": f"http://127.0.0.1:{server.server_address[1]}/v1",
+        "ZAKCODE_API_KEY": "no-key-needed",
+    }
+    ask = [str(zakcode), "cli", "-p", "hello"]
+    try:
+        for mode in ("auto", "text"):
+            asking = {**env, **model, "ZAKCODE_TOOL_CALLING_MODE": mode}
+            try:
+                proc = _run(ask, cwd=folder, env=asking, timeout=240)
+            except subprocess.TimeoutExpired as late:
+                # A call that cannot be sent is tried again for 15 minutes, as in an outage.
+                pytest.fail(f"no answer in {late.timeout:.0f}s ({mode}): {late.stdout!r}")
+            assert proc.returncode == 0 and _ANSWER in proc.stdout, proc.stdout + proc.stderr
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert streamed == [True, False]
+
+
 def test_update_replaces_the_install_it_runs_from(tmp_path: Path) -> None:
     uv = shutil.which("uv")
     assert uv, "uv is not on PATH"
@@ -269,6 +334,7 @@ def test_update_replaces_the_install_it_runs_from(tmp_path: Path) -> None:
     )
     assert "editable" in (tool_env / "uv-receipt.toml").read_text(encoding="utf-8")
     assert _built_by(tool_python) == _PREVIOUS_BACKEND.replace("==", " ")
+    _ask_a_model(zakcode, env, base / "work")
 
     if WINDOWS:
         # ── 1. another process runs from this install: refuse before touching anything ──

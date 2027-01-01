@@ -123,7 +123,8 @@ Vertex AI (Gemini on Google Cloud) needs the optional `google` extra: install
 
 A workspace `.env` still overrides the user file per-project, and real environment
 variables override both — see [`docs/CONFIG.md`](docs/CONFIG.md) for the precedence
-table. Update with `zakcode update`, whichever way it was installed.
+table. Update with `zakcode update`, whichever way it was installed. An install on Python 3.15 has to
+move to 3.14 once: [`docs/DEPLOY.md`](docs/DEPLOY.md) has the command.
 
 ### Use it as a library (the API-first core)
 
