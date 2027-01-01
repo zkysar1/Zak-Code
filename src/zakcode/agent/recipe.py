@@ -2549,10 +2549,19 @@ _IN_BIN = re.compile(r"(?:^|[/\\])(?:\.?bin|Scripts)[/\\]")
 _ONLY_READS = (_LEAVES_THE_TEXT - {"less", "more"}) | {
     *("date", "exit", "export", "popd", "set", "sleep"),
 }
-#: What ``xargs`` may run and the command still bring in no text: what comes through the pipe only
-#: names what these read, print, remove, check or format, or what ``sed`` and ``git`` are given
-#: on the command line as well.
+#: What ``xargs`` may run and the command still bring in no text, where what comes through the pipe
+#: only names files: what these read, print, remove, check or format, and ``sed`` and ``git``.
 _FED_BY_PIPE = (_ONLY_READS - {"uniq"}) | _FORMATTERS | {"git", "sed"}
+#: An option of ``xargs`` that takes the words from a file in place of the pipe.
+_ARGS_FROM_FILE = re.compile(r"-[0oprtx]*a.*|--arg-file(?:=.*)?")
+#: Options of grep and rg that print only the names of files. A letter that takes a word (``-e``,
+#: ``-f``, and ``-r`` of rg) may not stand before the ``l``. ``rg -L`` follows links instead.
+_GREP_LISTS = re.compile(
+    r"-[EFGHIPRTUZabchinoqrsuvwxyz]*[lL][a-zA-Z]*|--files-with(?:out)?-match(?:es)?"
+)
+_RG_LISTS = re.compile(
+    r"-[FHILNPSUabchinopqsuvwxz.0]*l[a-zA-Z]*|--files(?:-with(?:out)?-match(?:es)?)?"
+)
 #: An option that says where a checker or a formatter writes.
 _OUTPUT_OPTION = re.compile(r"-o.*|--output(?:-file)?(?:=.*)?|--newfile(?:=.*)?")
 #: The options of git before its command that take the next word.
@@ -2618,7 +2627,8 @@ def _printed_only(step: Step) -> bool:
             continue
         if program == "cat" and not given:
             continue
-        if program == "tee" and (number > 0 or (step.reads and len(given) < 2)):
+        # In ``echo x | tee a.py < b.txt`` tee reads b.txt, which then stands behind a.py.
+        if program == "tee" and len(given) < 2 and (number > 0 or step.reads):
             continue
         return False
     return True
@@ -2679,11 +2689,14 @@ def _keeps_own(
             # What a script file prints into a script is its own text, which may not be the turn's.
             if any(map(_is_runnable_target, targets)) and (depth or not _printed_only(step)):
                 return False
+            # ``xargs`` may take what comes through the pipe for an option, so only names of files
+            # may come to it. An input from ``<`` would take the place of the pipe.
+            named = "<" not in bare and _names_files(step.words)
             for number, words in enumerate(stages):
                 reads = step.reads if number == 0 else ""
                 if words and (
                     any(_basename_any(path) in replaced for path in _run_files(words))
-                    or not _keeps_files(words, reads, at, place, depth)
+                    or not _keeps_files(words, reads, at, place, depth, named and number == 1)
                 ):
                     return False
         return bool(found)
@@ -2700,17 +2713,28 @@ def _copy_operands(words: list[str]) -> list[str]:
 
 
 def _keeps_files(
-    words: list[str], reads: str, at: str | None, place: Callable[[str], str], depth: int
+    words: list[str],
+    reads: str,
+    at: str | None,
+    place: Callable[[str], str],
+    depth: int,
+    named: bool = False,
 ) -> bool:
     """Whether one program of a command can put into a script no text that the command does not
-    give (:func:`_keeps_own`)."""
+    give (:func:`_keeps_own`). ``named``: what comes through the pipe to it only names files."""
     behind = _behind_xargs(words)
     if any(_program(word) == "find" for word in words) and not _finds_only(words):
         return False
     if not behind:
         return True  # ``xargs`` alone prints
-    if behind != words and _program(behind[0]) not in _FED_BY_PIPE:
-        return False  # the script, its words or where it writes come through the pipe
+    if behind != words:
+        if _program(behind[0]) not in _FED_BY_PIPE:
+            return False  # the script, its words or where it writes come through the pipe
+        front = words[: -len(behind)]
+        if "xargs" in map(_program, front) and (
+            not named or any(map(_ARGS_FROM_FILE.fullmatch, front))
+        ):
+            return False  # it may be given an option, as ``-e`` for ``sed``
     words = behind
     program = _program(words[0])
     if depth and (
@@ -2723,7 +2747,7 @@ def _keeps_files(
         if not all(o in _RUN_OPTIONS or "=" in o for o in options if o.startswith("-")):
             return False  # an unknown one may take the next word for its value
         inner = ["python", "-m", *inner] if options[-1:] == ["-m"] else behind_the_front(inner)
-        return bool(inner) and _keeps_files(inner, reads, at, place, depth)
+        return bool(inner) and _keeps_files(inner, reads, at, place, depth, named)
     pathed = "/" in words[0] or "\\" in words[0]
     if pathed and _ACTIVATES.search(words[0]):
         return True
@@ -2754,6 +2778,27 @@ def _keeps_files(
     elif _is_runnable_target(words[0]):
         return _judged_file(words[0], at, place, depth)
     return _changes_only_its_own(words)
+
+
+def _names_files(words: list[str]) -> bool:
+    """Whether what a command prints is made of names of files, and of what is told about them,
+    never of what they hold: ``ls``, ``find`` that runs nothing and prints no format of its own,
+    ``grep -l``, ``rg -l``, ``git ls-files`` and ``git diff --name-only``."""
+    program = words[0] if words else ""  # a path or a wrapper may stand for anything
+    if program == "ls":
+        return True
+    if program == "find":
+        return not {*words} & (_FIND_RUNS | {"-ls", "-printf"})
+    if program in ("egrep", "fgrep", "grep", "rg"):
+        lists = _RG_LISTS if program == "rg" else _GREP_LISTS
+        return any(map(lists.fullmatch, words[1:]))
+    if program != "git":
+        return False
+    at = _git_command(words)
+    command, given = "".join(words[at : at + 1]), words[at + 1 :]
+    if any(word.startswith("--format") for word in given):
+        return False
+    return command == "ls-files" or (command == "diff" and "--name-only" in given)
 
 
 def _finds_only(words: list[str]) -> bool:
@@ -2968,13 +3013,19 @@ def _names_code_to_run(words: list[str]) -> bool:
     )
 
 
-def _is_quiet_git(words: list[str]) -> bool:
-    """Whether a ``git`` command writes no file of the work tree."""
+def _git_command(words: list[str]) -> int:
+    """Where the command of a ``git`` line stands, behind the options of ``git`` itself."""
     at = 1
     while at < len(words) and words[at].startswith("-"):
-        if words[at] == "-c" or words[at].startswith("--config-env"):
-            return False  # a setting may name a program that git runs
         at += 2 if words[at] in _GIT_VALUES else 1
+    return at
+
+
+def _is_quiet_git(words: list[str]) -> bool:
+    """Whether a ``git`` command writes no file of the work tree."""
+    at = _git_command(words)
+    if any(word == "-c" or word.startswith("--config-env") for word in words[1:at]):
+        return False  # a setting may name a program that git runs
     if "".join(words[at : at + 1]) not in _LEAVES_IF["git"] | {"branch", "rev-parse"}:
         return False
     return not any(word.partition("=")[0] == "--output" for word in words[at:])
@@ -3405,14 +3456,11 @@ class RecipeCursor:
                 order |= dict.fromkeys(os.path.join(at, f) for f in _named_folders(step.words))
         folders = dict.fromkeys(["", *list(order)[-31:]])  # a line of many a ``cd`` costs a lot
         named: set[str] = set()
-        unseen = False
         for step in steps(command) + in_substitutions(command):
             words = _behind_xargs(step.words)
             if words and _program(words[0]) in ("curl", "dd", "wget"):
-                saved, untold = _saved_by(words)
-                named |= saved
-                unseen = unseen or untold
-        unseen = unseen or _may_write_unseen(command) or any(map(_is_runnable_target, named))
+                named |= _saved_by(words)[0]
+        unseen = _may_write_unseen(command)  # True for each download that saves, or may
         if unseen:
             named |= set(_SCRIPT_NAMED.findall(command))
             if _applies_patches(command):

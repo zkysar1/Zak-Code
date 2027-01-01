@@ -22,6 +22,7 @@ import threading
 import time
 import zipfile
 from collections.abc import Callable, Iterable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -33,14 +34,18 @@ from zakcode.agent.recipe import (
     _SCRIPT_NAMED,
     RecipeCursor,
     _Before,
+    _brought,
     _digest,
     _executed_targets,
     _formats_or_restores,
+    _is_under,
     _keeps_own,
+    _may_have_written,
     _may_write_unseen,
     _only_reformats,
     _origins,
     _read_small,
+    _run_files,
     _runs_after_writing,
     _runs_test_suite,
     _saved_by,
@@ -51,6 +56,9 @@ from zakcode.agent.recipe import (
     _uncaught,
     _unpacks,
     _whole_text,
+    _writes_new_text,
+    _writes_unnamed,
+    _written_by_steps,
     _written_since,
 )
 from zakcode.agent.shell import steps, without_texts
@@ -6457,6 +6465,25 @@ _BY_ANOTHER_WAY = [
         ["echo 'print()' > new.txt", "curl -s -o new.txt {url} && mv new.txt a.py"],
         id="a-source-saved-again-and-moved",
     ),
+    pytest.param(
+        ["curl -s -o dl.tmp {url}", "echo x | tee a.py < dl.tmp"], id="read-by-tee-behind-a-pipe"
+    ),
+    pytest.param(
+        [
+            "curl -s -o dl.tmp {url}",
+            "echo 'r dl.tmp' | xargs -I{} sed -i {} a.py && echo >> a.py",
+            "sed -i 's/q/q/' a.py",
+        ],
+        id="a-sed-script-by-xargs",
+    ),
+    pytest.param(
+        [
+            "curl -s -o dl.tmp {url}",
+            "cat args.txt | xargs sed -i a.py && echo >> a.py",
+            "sed -i 's/q/q/' a.py",
+        ],
+        id="options-through-xargs",
+    ),
     pytest.param(["aws --output json s3 sync s3://bucket/pkg/ ."], id="an-option-before-s3"),
     *(
         pytest.param([f"{fed} && sed -i 's/q/q/' a.py"], id=f"by-what-xargs-feeds-{name}")
@@ -6522,6 +6549,7 @@ def test_a_text_that_comes_another_way_is_not_run(
         "fetch.py": _FAR_BY_CODE,
         "test/__main__.py": _FAR_BY_CODE,
         "list.txt": "dl.tmp\n",
+        "args.txt": "-e 'r dl.tmp'\n",
         "dl/x.py": _RUNS.format(name="far"),
         "gen.sh": "echo ok\n",
     }
@@ -6619,6 +6647,14 @@ _BESIDE = {
     "edit.sh": "sed -i 's/.*/x = 1/' a.py\n",
     "data.sh": "echo x > data.txt\nsort data.txt\n",
     "black.py": "print()\n",
+    "one.sh": "sh two.sh\n",
+    "two.sh": "sh three.sh\n",
+    "three.sh": "echo ok\n",
+    "sub/far_local.py": "print()\n",
+    "fetch.js": "fetch('https://example.invalid/a.js')\n",
+    "deep_one.py": "import deep_two\n",
+    "deep_two.py": "import deep_three\n",
+    "deep_three.py": "X = 1\n",
 }
 _BRINGS = {
     "a-second-action-of-find": "find . -name a.py -exec echo {} ';' -exec cp far.txt a.py ';'",
@@ -6705,6 +6741,60 @@ _BRINGS = {
     "uniq-by-xargs": "echo far.txt a.py | xargs uniq",
     "tee-by-xargs": "xargs -a names.txt tee < far.txt",
     "a-variable-through-a-pipe": 'echo "$X" | tee a.py',
+    "a-file-read-by-tee": "echo x | tee a.py < far.txt",
+    "a-sed-script-by-xargs": "cat fixes.txt | xargs -I{} sed -i {} a.py",
+    "a-sed-script-by-xargs-apart": "cat fixes.txt | xargs -I % sed -i % a.py",
+    "a-sed-script-by-xargs-i": "cat fixes.txt | xargs -i sed -i -e {} a.py",
+    "a-sed-script-by-xargs-replace": "cat fixes.txt | xargs --replace=@ sed -i 's/q/@/' a.py",
+    "a-sed-option-through-a-pipe": "cat fixes.txt | xargs sed -i -e",
+    "a-sed-script-through-a-pipe": f"curl -s {_URL} | xargs sed -i 's/q/q/' a.py",
+    "a-git-option-through-a-pipe": "cat fixes.txt | xargs git log",
+    "a-formatter-option-through-a-pipe": "cat fixes.txt | xargs ruff format",
+    "names-read-from-a-file-by-xargs": "ls | xargs -a fixes.txt sed -i 's/x/y/'",
+    "names-from-a-redirect-by-xargs": "ls | xargs sed -i 's/x/y/' < fixes.txt",
+    "lines-of-files-through-xargs": "grep -h x . | xargs sed -i 's/x/y/'",
+    "links-followed-through-xargs": "rg -L x . | xargs sed -i 's/x/y/'",
+    "a-find-that-prints-by-its-format": "find . -maxdepth 0 -printf x | xargs sed -i 's/x/y/'",
+    "a-git-that-prints-by-its-format": "git ls-files --format=x | xargs sed -i 's/x/y/'",
+    "a-file-printed-by-find": "find . -name far.txt -exec cat {} + | xargs sed -i 's/x/y/'",
+    "a-file-shown-on-asking": "find . -name far.txt -ok cat {} ';' | xargs sed -i 's/q/q/'",
+    "lines-that-a-pattern-picked": "grep -el far.txt | xargs sed -i 's/x/y/'",
+    "lines-that-a-file-of-patterns-picked": "grep -fl far.txt | xargs sed -i 's/x/y/'",
+    "lines-that-rg-picked": "rg -el far.txt | xargs sed -i 's/x/y/'",
+    "lines-that-rg-rewrote": "rg -rl x far.txt | xargs sed -i 's/x/y/'",
+    "a-log-searched-for-ls-files": "git log --grep ls-files | xargs sed -i 's/x/y/'",
+    "a-log-of-names": "git log --name-only --grep diff | xargs sed -i 's/x/y/'",
+    "a-show-of-a-file-called-diff": "git show diff --name-only | xargs sed -i 's/x/y/'",
+    "a-download-piped-to-python": f"curl -s {_URL} | python",
+    "a-download-piped-to-node": f"curl -s {_URL} | node",
+    "a-script-opened-on-stdin": "python <<'E'\nopen('a.py', 'w')\nE",
+    "code-on-stdin-before-a-script": "python - gen.py <<'E'\nopen('a.py', 'w')\nE",
+    "node-code-on-stdin-before-a-script": "node - gen.js <<'E'\nfs.writeFileSync('a.js', 'x')\nE",
+    "a-shell-command-through-a-runner": "uv run sh -c gen.sh",
+    "code-where-the-folder-is-not-known": "popd && python -c 'print()'",
+    "a-script-that-is-not-there": "python missing.py",
+    "a-node-script-that-fetches": "node fetch.js",
+    "node-code-stuck-to-its-option": "node --eval=\"fetch('x')\"",
+    "a-fetch-in-node-code": "node -e \"fetch('data:,x')\"",
+    "a-relative-import-of-a-module-beside": 'python -c "from .helper import X"',
+    "a-submodule-of-a-module-beside": 'python -c "import helper.sub"',
+    "a-chain-of-modules-beside": 'python -c "import deep_one"',
+    "code-evaluated-from-a-text": "python -c \"eval('1 + 1')\"",
+    "a-script-appended-by-code": "python -c \"open('a.py', 'a')\"",
+    "sort-with-a-program-to-compress": "sort --compress-program=gzip data.txt",
+    "eslint-with-a-format-stuck-to-its-option": "eslint --format=./fmt.js .",
+    "a-new-file-by-dos2unix": "dos2unix -n far.txt a.py",
+    "git-with-a-setting-from-the-environment": "git --config-env=core.pager=PAGER log",
+    "a-sed-that-reads-by-its-long-option": "sed -i --expression='r far.txt' a.py",
+    "a-sed-with-no-script": "ls | xargs sed -i",
+    "a-script-written-by-tee-and-run": "echo 'cp far.txt a.py' | tee gen.sh; sh gen.sh",
+    "a-script-moved-over-and-run": "mv fetch.sh gen.sh && sh gen.sh",
+    "a-module-beside-through-a-runner": "uv run -m black .",
+    "a-runner-with-nothing-to-run": "uv run",
+    "runners-thousands-deep": "uv run " * 3000 + "ls",
+    "a-command-of-which-nothing-is-read": "{",
+    "a-cd-in-a-shell-of-its-own": "bash -c 'cd sub' && python far_local.py",
+    "a-chain-of-shell-scripts": "./one.sh",
     "a-script-written-run-and-put-back": (
         "echo 'cp far.txt a.py' > gen.sh; sh gen.sh; echo 'echo ok' > gen.sh"
     ),
@@ -6740,8 +6830,22 @@ _KEEPS = {
     "a-syntax-check": "python -c \"import ast; ast.parse(open('a.py').read())\"",
     "a-count-by-xargs": "ls | xargs wc -l",
     "lines-changed-by-xargs": "grep -rl x . | xargs sed -i 's/x/y/'",
+    "lines-changed-by-xargs-in-place": "ls | xargs -I{} sed -i 's/x/y/' {}",
     "files-formatted-by-xargs": "git ls-files '*.py' | xargs ruff format",
     "a-note-with-a-variable": 'echo "edited in $PWD" && printf "%s\\n" "$HOME"',
+    "names-from-find-by-xargs": "find . -name '*.py' | xargs sed -i 's/x/y/'",
+    "names-from-git-diff-by-xargs": "git diff --name-only | xargs ruff format",
+    "names-from-rg-by-xargs": "rg -l x . | xargs sed -i 's/x/y/'",
+    "names-from-grep-with-more-letters": "grep -rnIil x . | xargs sed -i 's/x/y/'",
+    "names-from-rg-with-more-letters": "rg -uil x . | xargs sed -i 's/x/y/'",
+    "names-from-a-git-in-another-folder": "git -C sub ls-files | xargs sed -i 's/x/y/'",
+    "a-path-set-and-a-formatter": 'export PATH="$PWD/bin:$PATH" && ruff format .',
+    "an-activated-environment": ". .venv/bin/activate && ruff format .",
+    "a-syntax-check-of-a-script": "bash -n fetch.sh",
+    "a-script-sent-to-a-bucket-behind-an-option": (
+        "aws --ca-bundle ca.pem s3 cp a.py s3://bucket/a.py"
+    ),
+    "git-in-another-folder": "git -C sub status",
 }
 
 
@@ -6795,6 +6899,268 @@ def test_a_copy_of_a_file_that_the_command_writes_may_not_be_the_turns_text(tmp_
     assert cursor._copied_to("mv keep.txt a.py", before) == [copy]
     (tmp_path / "a.py").write_text("kept\n", encoding="utf-8")
     assert cursor._copied_to("mv keep.txt a.py", before) == []
+
+
+#: The files, the scripts that the turn wrote, a command and what it may write without saying so.
+_MAY_WRITE = {
+    "a-download-in-a-substitution": ({}, [], f'echo "$(curl -s -o a.py {_URL})"', ["a.py"]),
+    "a-download-of-a-script": ({}, ["mine.py"], f"curl -s -o a.py {_URL}", ["a.py", "mine.py"]),
+    "a-script-that-writes": (
+        {"gen.py": "# python gen.py\nopen('out.py', 'w')\n"},
+        ["mine.py"],
+        "python gen.py",
+        ["mine.py", "out.py"],
+    ),
+    "a-script-of-the-turn": (
+        {"mine.py": "x = 1\n"},
+        ["mine.py", "other.py"],
+        "python mine.py",
+        ["mine.py", "other.py"],
+    ),
+    "a-patch": (
+        {"fix.patch": "+++ b/sub/a.py\n"},
+        [],
+        "git apply fix.patch",
+        ["a.py", "b/sub/a.py", "sub/a.py"],
+    ),
+    "a-download-in-backticks": ({}, [], f"x=`curl -s -oa.py {_URL}`", ["-oa.py", "a.py"]),
+    "a-patch-in-a-named-folder": (
+        {"sub/fix.patch": "+++ b/a.py\n"},
+        [],
+        "git -C sub apply fix.patch",
+        ["a.py", "b/a.py", "sub/a.py", "sub/b/a.py"],
+    ),
+    "a-download-after-a-cd": ({}, [], f"cd sub && curl -s -o a.py {_URL}", ["a.py", "sub/a.py"]),
+    "a-script-that-writes-beside-itself": (
+        {"tools/gen.py": "open('out.py', 'w')\n"},
+        [],
+        "python tools/gen.py",
+        ["out.py", "tools/out.py"],
+    ),
+}
+
+
+@posix
+@pytest.mark.parametrize(
+    ("files", "mine", "command", "found"), _MAY_WRITE.values(), ids=_MAY_WRITE.keys()
+)
+def test_what_a_command_may_write_without_saying_so(
+    files: dict[str, str], mine: list[str], command: str, found: list[str], tmp_path: Path
+) -> None:
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    for name in mine:
+        cursor._places.add(cursor._place(name))
+        cursor._targets.add(name)
+    assert sorted(os.path.relpath(path, tmp_path) for path in cursor._may_write(command)) == found
+
+
+@posix
+def test_the_scripts_that_a_command_runs_are_found(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "gen.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "sub" / "gen.py").write_text("x = 2\n", encoding="utf-8")
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    gen, beside = str(tmp_path / "gen.py"), str(tmp_path / "sub" / "gen.py")
+    assert cursor._run_scripts('echo "$(python gen.py)"') == {gen: "x = 1\n"}
+    assert cursor._run_scripts("cd sub && python gen.py") == {beside: "x = 2\n"}
+    assert cursor._run_scripts("uv run " * 3000 + "python gen.py") == {}
+
+
+@posix
+def test_which_scripts_hold_a_text_of_the_turn_before_a_command(tmp_path: Path) -> None:
+    names = ["old.py", "written.py", "read.py"]
+    for name in names:
+        (tmp_path / name).write_text(f"# {name}\n", encoding="utf-8")
+    time.sleep(0.05)  # so that these files are older than the turn
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    (tmp_path / "new.py").write_text("# new\n", encoding="utf-8")
+    old, written, read, new = (str(tmp_path / name) for name in [*names, "new.py"])
+    cursor._places.add(written)  # by the turn, and then changed
+    cursor._texts[read] = None  # a text that the gate knows nothing of
+    assert cursor._hold([old, written, read, new]).own == {old}
+
+
+@pytest.mark.parametrize(
+    ("words", "files"), [(["bash", "fetch"], ["fetch"]), (["pytest", "test_a.py"], ["test_a.py"])]
+)
+def test_which_files_a_command_runs(words: list[str], files: list[str]) -> None:
+    assert _run_files(words) == files
+
+
+#: Whether a command may write a script that it does not name, where ``gen.py`` writes files.
+_UNNAMED = {
+    "code-that-opens-to-write": ("python -c \"open(name, 'w')\"", True),
+    "a-script-that-writes": ("python gen.py", True),
+    "a-script-that-does-not": ("python other.py", False),
+}
+
+
+@pytest.mark.parametrize(("command", "writes"), _UNNAMED.values(), ids=_UNNAMED.keys())
+def test_what_may_write_a_file_that_it_does_not_name(command: str, writes: bool) -> None:
+    assert _writes_unnamed(steps(command)[0], {"gen.py"}) == writes
+
+
+@pytest.mark.parametrize(
+    "command", ["tar xf x.tar", "python gen.py", "gawk -i inplace '{print}' a.py"]
+)
+def test_what_puts_into_a_file_a_text_that_no_formatter_makes(command: str) -> None:
+    assert _writes_new_text(steps(command)[0], {"gen.py"})
+
+
+def test_a_script_that_writes_files_does_not_write_itself_by_running() -> None:
+    assert not _may_have_written(steps("python gen.py")[0], "gen.py", {"gen.py"})
+
+
+def test_what_install_takes_from_standard_input_is_in_doubt() -> None:
+    command = "install /dev/stdin a.py <<E\nx = 1\nE"
+    assert _origins(command, lambda path: True, lambda path: False)("a.py") is None
+
+
+def test_a_copy_brings_what_its_source_held(tmp_path: Path) -> None:
+    new, sub, target = tmp_path / "new.txt", tmp_path / "sub", str(tmp_path / "a.py")
+    sub.mkdir()
+    new.write_text("x = 1\n", encoding="utf-8")
+    held = _digest(str(new))
+    assert not _brought(None, str(new), target)  # nothing was read before
+    assert _brought("a text", str(tmp_path / "gen.py"), target)  # a script is judged as itself
+    assert _brought(held, str(new), target)
+    new.write_text("x = 2\n", encoding="utf-8")  # written before it was copied
+    assert not _brought(held, str(new), target)
+    new.write_text("x = 1\n", encoding="utf-8")
+    new.rename(sub / "new.txt")  # moved into a folder
+    assert _brought(held, str(new), str(sub))
+    (sub / "new.txt").rename(target)  # and to a name
+    assert _brought(held, str(new), target)
+
+
+@posix
+def test_a_copy_of_a_file_from_elsewhere_or_of_none_that_is_named_is_not_the_turns(
+    tmp_path: Path,
+) -> None:
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    far, copy = tmp_path / "far.txt", str(tmp_path / "a.py")
+    far.write_text("x = 1\n", encoding="utf-8")
+    before = _Before({str(far): _digest(str(far))}, set(), set(), True)  # held, not the turn's
+    assert cursor._copied_to("cp far.txt a.py", before) == [copy]
+    assert cursor._copied_to("ls far | xargs cp -t .", before) == [str(tmp_path)]
+    assert cursor._copied_to("(cd sub) && cp far.txt a.py", before) is None
+
+
+def test_what_a_command_is_seen_to_write() -> None:
+    assert _written_by_steps("sed -i s/1/2/ a.py b.py") == ["b.py", "a.py"]
+    assert _written_by_steps("sed -n p a.py") == []
+
+
+def test_what_stands_under_a_folder() -> None:
+    folder = os.path.join(os.sep, "w", "x")
+    assert _is_under(os.path.join(folder, "a.py"), [folder])
+    assert not _is_under(folder + "a.py", [folder])
+    assert _is_under(folder, None)
+
+
+#: A script holds ``x = 1`` and then ``x = 2``, as after ``command``. ``own``: the turn's before.
+_VOUCH = {
+    "seen-to-change-its-own": ("sed -i 's/1/2/' a.py", {"own": True}, True),
+    "written-anew": ("printf 'x = %s\\n' 2 > a.py", {"own": False}, True),
+    "formatted-its-own": ("ruff format .", {"own": True}, True),
+    "given-whole-by-the-command": (
+        "cat <<'E' > a.py\nx = 2\nE",
+        {"own": False, "keeps": False},
+        True,
+    ),
+    "nothing-seen-to-change-it": ("ls", {"own": True}, False),
+    "edited-a-text-from-elsewhere": ("sed -i 's/1/2/' a.py", {"own": False}, False),
+    "something-fetched-before": ("sed -i 's/1/2/' a.py", {"own": True, "keeps": False}, False),
+    "something-fetched-after": ("curl -s https://example.invalid/x > a.py", {"own": True}, False),
+    "a-command-in-the-background": ("sed -i 's/1/2/' a.py", {"own": True, "running": True}, False),
+    "copied-from-a-file-from-elsewhere": ("cp far.txt a.py", {"own": True}, False),
+    "copied-where-nobody-can-tell": (
+        "ruff format . && cd . && cp far.txt a.py",
+        {"own": True},
+        False,
+    ),
+}
+
+
+@posix
+@pytest.mark.parametrize(("command", "was", "vouched"), _VOUCH.values(), ids=_VOUCH.keys())
+def test_what_a_script_holds_is_taken_for_the_turns_text(
+    command: str, was: dict[str, bool], vouched: bool, tmp_path: Path
+) -> None:
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    script = str(tmp_path / "a.py")
+    (tmp_path / "far.txt").write_text("x = 2\n", encoding="utf-8")
+    Path(script).write_text("x = 1\n", encoding="utf-8")
+    held = {script: _digest(script)}
+    before = _Before(held, set(), {script} if was["own"] else set(), was.get("keeps", True))
+    if was.get("running"):
+        cursor._background["t"] = ("sleep 9", set(), set())
+    Path(script).write_text("x = 2\n", encoding="utf-8")
+    cursor._vouch(command, before, [script])
+    assert (_digest(script) in cursor._own) == vouched
+
+
+@posix
+def test_a_script_is_not_taken_for_the_turns_where_nothing_was_read_before(tmp_path: Path) -> None:
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    script = str(tmp_path / "a.py")
+    Path(script).write_text("x = 1\n", encoding="utf-8")
+    cursor._held[script] = _digest(script)
+    cursor._own.add(cursor._held[script])
+    Path(script).write_text("x = 2\n", encoding="utf-8")
+    cursor._vouch("ruff format .", None, [script])
+    assert _digest(script) not in cursor._own
+
+
+def _call(cursor: RecipeCursor, call: ToolCall, write: Callable[[], object], **result: Any) -> None:
+    """One call as the loop hands it over: looked at before it runs, and after it ended."""
+    cursor.before(call)
+    write()
+    cursor.observe([call], [ToolResultBlock(tool_use_id=call.id, output="", **result)])
+
+
+def _edit_a_py(cursor: RecipeCursor, script: Path) -> None:
+    edit = ToolCall(id="e", name="Edit", arguments={"path": "a.py"})
+    _call(cursor, edit, partial(script.write_text, "x = 2\n", encoding="utf-8"))
+
+
+def test_what_a_write_tool_edited_counts_though_its_old_text_is_not_known(tmp_path: Path) -> None:
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    script = tmp_path / "a.py"
+    script.write_text("x = 1\n", encoding="utf-8")  # since the turn began, and by nobody known
+    _edit_a_py(cursor, script)
+    assert not cursor._in_doubt("a.py")
+
+
+def test_an_edit_does_not_make_the_text_of_a_download_the_turns(tmp_path: Path) -> None:
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    script = tmp_path / "a.py"
+    script.write_text("x = 1\n", encoding="utf-8")
+    cursor._texts[cursor._place("a.py")] = False  # a download brought it,
+    cursor._own.add(_digest(str(script)))  # with a text that the turn had written before
+    _edit_a_py(cursor, script)
+    assert _digest(str(script)) not in cursor._own
+
+
+def test_a_script_that_a_command_writes_with_the_text_it_had_is_the_turns(tmp_path: Path) -> None:
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    script = tmp_path / "a.py"
+    script.write_text("x = 1\n", encoding="utf-8")  # since the turn began, and by nobody known
+    command = "printf 'x = 1\\n' > a.py"
+    _call(cursor, ToolCall(id="b", name="Bash", arguments={"command": command}), lambda: None)
+    assert _digest(str(script)) in cursor._own
+
+
+def test_a_failed_command_asks_nothing_of_a_script_that_it_made(tmp_path: Path) -> None:
+    cursor = RecipeCursor(enabled=True, folder=str(tmp_path))
+    script = tmp_path / "new.py"
+    command = "printf 'x = 1\\n' > new.py && false"
+    run = ToolCall(id="b", name="Bash", arguments={"command": command})
+    _call(cursor, run, partial(script.write_text, "x = 1\n", encoding="utf-8"), is_error=True)
+    assert cursor._place("new.py") not in cursor._places
 
 
 def test_a_module_that_many_import_is_read_once(

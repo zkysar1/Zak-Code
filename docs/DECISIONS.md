@@ -32134,11 +32134,12 @@ is no script, only while it, or the file where it went, still holds that text.
 
 That nothing which a command runs can bring in a text is read from a list of what is known to be harmless, judged
 before the command runs and after it (`_keeps_own`):
-- programs that only read, print or remove, or change the mode or the owner of a file, `date` and `sort`, and
-  checkers and formatters with no option that says where to write (`eslint` with none that names code to run);
+- programs that only read, print or remove, or change the mode or the owner of a file, `date`, `sort` with no
+  option that writes a file or runs a program, and checkers and formatters with no option that says where to write
+  (`eslint` with none that names code to run);
 - a `sed` that reads and writes no other file;
-- `git add`, `blame`, `branch`, `commit`, `diff`, `log`, `ls-files`, `rev-parse`, `show` and `status`, with no `-c` or
-  `--config-env`;
+- `git add`, `blame`, `branch`, `commit`, `diff`, `log`, `ls-files`, `rev-parse`, `show` and `status`, with no `-c`,
+  `--config-env` or `--output`;
 - `cp`, `mv` and `install` with names that the shell does not fill in and with no option that takes a word, and `tee`,
   whose results are judged as above; a redirect or `tee` into a script takes only what `echo`, `printf` or a
   here-document give;
@@ -32146,7 +32147,10 @@ before the command runs and after it (`_keeps_own`):
 - a copy to another host or to a store, and an `aws` command other than `s3` where no word names a script;
 - a script of Python, node or a shell whose text shows that it puts nothing into a script, and code that node is given
   on the command line or on standard input that names none of node's modules;
-- behind `xargs`, only what reads, removes, checks or formats, and `sed` and `git` as above.
+- behind `xargs`, only what reads, removes, checks or formats, and `sed` and `git` as above, and only where what
+  comes through the pipe names files: it comes from `ls`, `find` that runs and formats nothing, `grep -l`,
+  `rg -l`, `git ls-files` or `git diff --name-only`, with nothing between. What `xargs` is given can be an option as well as
+  a name (`cat options.txt | xargs sed -i a.py` with `-e 'r far.txt'` in the file).
 
 A script of Python shows that where it imports only a few modules of the standard library, or others like it beside
 it, and opens for writing only names that are no script's. Anything else may bring in a text: a program that nobody
@@ -32161,7 +32165,8 @@ What it costs. The harness does not run a script where a command changes it and 
 could bring in a text: a test runner, or a script or `python -c` that imports `os`, `pathlib`, `shutil` or
 `importlib` or reaches the network; `git pull`, `stash`, `checkout` or `restore`; a task runner, `awk`, `perl` or
 `jq`; a `$(…)` or a `$PWD`; a download that saves a script, or under a name that no word tells; an archive; a copy
-from another host, or from a file that held no text of the turn. Nor does it run a script that a command changed under
+from another host, or from a file that held no text of the turn; `xargs` behind any pipe that does not only name
+files, as `cat files.txt | xargs sed -i …` or `ls | grep py | xargs …`. Nor does it run a script that a command changed under
 no name that it shows, through `xargs` or `find -exec`, or one that a tool changed which is neither the shell nor a
 write tool (an extension's tool, a sub-agent). The model is asked, unless something else has shown that the script
 works, such as a test suite that ran green. So an edit beside a script that fetches is asked about, also where that
@@ -32180,7 +32185,8 @@ Not covered.
   sees and all that the line runs passes the check above.
 - The scripts that a command runs are read as ordinary code, and a setting that points a program at other programs or
   modules (`PATH`, `PYTHONPATH`, `NODE_PATH`) is not read: the check is no sandbox against a command or a script that
-  is written to get past it.
+  is written to get past it. Nor is read what a listed program runs by itself: a git hook at `commit`, a plugin or a
+  configuration file that a checker or formatter loads, the code of `pylint --init-hook`.
 - A job that a command leaves behind with `&` or `nohup`, or a background command that started before the turn had
   written a script, is not known to be running.
 - On Windows a file carries the time when it was made, not when it got its name, so there a file that a script moved
