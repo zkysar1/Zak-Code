@@ -96,6 +96,10 @@ enforce from one that is not spent.
 
 No estimate is made before a call. A call admitted just under the cap may still run, so the
 overshoot is at most the calls already in flight when the cap is reached.
+
+THE HOST'S CUT. :meth:`SpendGate.cut` (``POST /run/cut``, ADR-0506) refuses every call from then
+on, armed or not, with :class:`HostCut`, and releases a call held for the first push into that
+refusal. It is here because every provider call asks this gate.
 """
 
 from __future__ import annotations
@@ -140,6 +144,10 @@ _LEDGER_VERSION = 1
 
 class SpendCapReached(QuotaExhausted):
     """This Mind has spent its cap, so the model call was refused before it was sent."""
+
+
+class HostCut(QuotaExhausted):
+    """The host said it is about to delete the machine (ADR-0506), so no model call is sent."""
 
 
 #: Whether a refusal may be held for the vessel's first push in this context. True unless a
@@ -205,6 +213,7 @@ class SpendGate:
         self._first_push = threading.Event()  # set by the first push this process takes
         self._first_contact_ends: float | None = None  # monotonic end of the first-contact window
         self._on_soft_trip: Callable[[], None] | None = None
+        self._cut = False  # set by cut(): the host is deleting the machine
         self._load()
 
     # ── state ────────────────────────────────────────────────────────────────────
@@ -215,6 +224,14 @@ class SpendGate:
     def set_soft_trip_hook(self, hook: Callable[[], None] | None) -> None:
         """What to call, once, when spend first reaches ``cap - reserve``."""
         self._on_soft_trip = hook
+
+    def cut(self) -> None:
+        """Refuse every call from here on, armed or not: the host is deleting the machine.
+
+        Nothing lifts it in this process (ADR-0506). Every provider call asks this gate, so side
+        calls, ``POST /complete`` and sub-agents are covered with the turns' own calls.
+        """
+        self._cut = True
 
     def expect_push(self) -> None:
         """Mark this gate's process as one the vessel's push can reach: it serves ``POST /budget``.
@@ -262,7 +279,9 @@ class SpendGate:
         return snapshot
 
     def admit(self) -> None:
-        """Refuse the call about to be sent when this Mind has spent its cap."""
+        """Refuse the call about to be sent when this Mind has spent its cap, or after a cut."""
+        if self._cut:
+            raise HostCut("the host is deleting this machine, so the model call was not sent")
         with self._lock:
             if not self._armed:
                 return
@@ -302,8 +321,8 @@ class SpendGate:
         (:meth:`expect_push`). The first refusal that does wait opens the first-contact window;
         later ones get what is left.
         """
-        if not _HOLD_FOR_FIRST_PUSH.get():
-            return 0.0  # a request/response caller decides at once
+        if self._cut or not _HOLD_FOR_FIRST_PUSH.get():
+            return 0.0  # a cut call, or a request/response caller, is decided at once
         with self._lock:
             if not self._push_expected:
                 return 0.0  # no push can reach this process: nothing would end the wait
@@ -329,11 +348,13 @@ class SpendGate:
             held["cap_usd"],
         )
         deadline = started + bound_s
-        while not self._first_push.is_set():
+        while not (self._first_push.is_set() or self._cut):
             left = deadline - time.monotonic()
             if left <= 0:
                 break
             await asyncio.sleep(min(_FIRST_PUSH_POLL_S, left))
+        if self._cut:
+            return  # admit() refuses it
         waited = time.monotonic() - started
         if self._first_push.is_set():
             logger.info(

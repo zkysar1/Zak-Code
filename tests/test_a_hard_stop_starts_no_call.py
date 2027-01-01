@@ -12,21 +12,23 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
 import zakcode.agent.subagent as subagent_module
+import zakcode.providers.litellm_provider as lp
 import zakcode.server.app as app_module
 from zakcode.agent.budget import IterationBudget
 from zakcode.agent.loop import AgentLoop
 from zakcode.agent.subagent import GENERAL_PURPOSE, SubAgentManager, SubAgentRunner
 from zakcode.config import Settings, load_settings
 from zakcode.events import AgentEvent
-from zakcode.messages import ToolResultBlock
+from zakcode.messages import Message, ToolResultBlock
 from zakcode.providers.base import (
     Capabilities,
     LLMResult,
@@ -34,6 +36,8 @@ from zakcode.providers.base import (
     ProviderUnavailable,
     ToolCall,
 )
+from zakcode.providers.litellm_provider import LiteLLMProvider
+from zakcode.providers.spend_gate import HostCut, get_gate, reset_gate_for_tests
 from zakcode.server.app import create_app
 from zakcode.session.say_inbox import say_path, write_say
 from zakcode.session.store import Session, SessionStore
@@ -42,6 +46,13 @@ from zakcode.tools.builtins.task import TaskTool
 
 STOP_LINE = "/stop probe"
 DIGEST = "what was done?"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_gate() -> Iterator[None]:
+    """A cut holds for the life of the process's spend gate, so each test gets a new one after."""
+    yield
+    reset_gate_for_tests(None)
 
 
 class _Model(Provider):
@@ -503,9 +514,7 @@ def test_a_cut_stops_a_chat_turn_whose_call_hangs(tmp_path: Path, path: str) -> 
     asyncio.run(scenario())
 
 
-def test_behind_a_cut_nothing_calls_the_model_or_queues_the_ending(tmp_path: Path) -> None:
-    """A chat turn begins behind the run's end, where it is held to its own Stop without a cut."""
-
+def test_behind_a_cut_nothing_is_accepted_or_queued(tmp_path: Path) -> None:
     async def scenario() -> None:
         run = _Run(tmp_path, cuts=0, run_stop_message=STOP_LINE, run_consolidation_reserve=20.0)
         await run.app.state.start_consumer()
@@ -514,10 +523,121 @@ def test_behind_a_cut_nothing_calls_the_model_or_queues_the_ending(tmp_path: Pat
         assert not say_path(tmp_path).exists()
         assert write_say(say_path(tmp_path), "one more thing")
         await _ended_with(run, "stopped")
-        response = await run.post("/chat", {"message": "hello"})
-        assert response.json()["stop_reason"] == "interrupted"
+        for path, body in [
+            ("/chat", {"message": "hello"}),
+            ("/chat/stream", {"message": "hello"}),
+            ("/complete", {"prompt": "hello"}),
+        ]:
+            assert (await run.post(path, body)).status_code == 503, path
         assert run.model.asked == []
         assert say_path(tmp_path).exists()  # the message stays for the next run
         await run.app.state.stop_consumer()
+
+    asyncio.run(scenario())
+
+
+def _answer(text: str) -> SimpleNamespace:
+    """A buffered completion as ``litellm.acompletion`` returns one."""
+    message = SimpleNamespace(content=text, reasoning_content=None, tool_calls=None)
+    return SimpleNamespace(
+        model="route-a",
+        choices=[SimpleNamespace(message=message, finish_reason="stop")],
+        usage=SimpleNamespace(prompt_tokens=3, completion_tokens=1, total_tokens=4),
+        _hidden_params={"response_cost": 0.0},
+    )
+
+
+def _provider() -> LiteLLMProvider:
+    return LiteLLMProvider(
+        model="openai/route-a",
+        api_base="https://gateway.invalid/v1",
+        api_key="sk-test",
+        context_window=131_072,
+    )
+
+
+def test_a_cut_stops_a_completions_repair_and_every_providers_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A side call has its own path to a provider; the gate it asks is cut with the run."""
+    monkeypatch.setattr(lp, "_MIN_REQUEST_INTERVAL_S", 0.0)
+    calls: list[str] = []
+    release = asyncio.Event()
+
+    async def wire(**_kwargs: Any) -> SimpleNamespace:
+        calls.append("call")
+        await release.wait()
+        return _answer("no json here")
+
+    monkeypatch.setattr(lp.litellm, "acompletion", wire)
+    app = create_app(
+        settings=Settings(
+            default_model="scripted/test", context_window=8192, workspace_root=tmp_path
+        ),
+        store=SessionStore(base_dir=tmp_path / "sessions"),
+        provider_factory=lambda _model: _provider(),
+        agent_factory=lambda session, model, prompter: None,
+    )
+    schema = {"type": "object", "required": ["a"], "properties": {"a": {"type": "integer"}}}
+    body = {"prompt": "hello", "schema": schema}
+
+    async def scenario() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            release.set()
+            control = await client.post("/complete", json=body)
+            assert control.json()["detail"]["error"] == "schema_validation_failed", control.text
+            assert len(calls) == 2, "the control: an answer that misses the schema is repaired"
+            release.clear()
+            asked = asyncio.create_task(client.post("/complete", json=body))
+            await _until(lambda: len(calls) == 3)
+            await client.post("/run/cut")
+            release.set()
+            answer = await asyncio.wait_for(asked, 5.0)
+            assert answer.status_code == 502, answer.text
+            assert "deleting this machine" in answer.json()["detail"]["detail"]
+            with pytest.raises(HostCut):
+                await _provider().acomplete([Message.user("judge this")])
+            assert len(calls) == 3, "a call went out behind the cut"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("ending", ["stopped", "duration_cap"])
+def test_a_restart_on_the_same_boot_starts_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """The run ends as it ended before the restart: a cap that ran out first keeps its name."""
+    monkeypatch.setattr("zakcode.server.app._boot_id", lambda: "boot-A")
+
+    async def scenario() -> None:
+        first = _Run(tmp_path, cuts=0)
+        await first.app.state.start_consumer()
+        await first.post("/run/cut", {})
+        await first.app.state.stop_consumer()
+        reset_gate_for_tests(None)  # a new process starts with an uncut gate
+        if ending == "duration_cap":
+            marker = tmp_path / ".run-stop-reason"
+            session = marker.read_text(encoding="utf-8").splitlines()[0]
+            marker.write_text(f"{session}\n{ending}\nboot-A", encoding="utf-8")
+
+        restarted = _Run(tmp_path, cuts=0)
+        assert write_say(say_path(tmp_path), "hello")
+        await restarted.app.state.start_consumer()
+        assert (await restarted.post("/chat", {"message": "hello"})).status_code == 503
+        with pytest.raises(HostCut):
+            get_gate().admit()
+        await _ended_with(restarted, ending)
+        assert (await restarted.post("/run/stop", {})).json()["ended"] is True
+        await restarted.app.state.stop_consumer()
+        assert restarted.model.asked == []
+        reset_gate_for_tests(None)
+
+        monkeypatch.setattr("zakcode.server.app._boot_id", lambda: "boot-B")
+        rebooted = _Run(tmp_path, cuts=0)
+        await rebooted.app.state.start_consumer()
+        await _until(lambda: rebooted.model.asked == ["turn"])  # the waiting message is taken
+        assert not (tmp_path / ".run-cut").exists()
+        await rebooted.app.state.stop_consumer()
 
     asyncio.run(scenario())

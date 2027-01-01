@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -27,6 +27,7 @@ from zakcode.agent.loop import TurnResult
 from zakcode.config import Settings
 from zakcode.events import AgentDone, AgentEvent
 from zakcode.messages import Message
+from zakcode.providers.spend_gate import reset_gate_for_tests
 from zakcode.server.app import create_app
 from zakcode.session.say_inbox import say_path, write_say
 from zakcode.session.store import Session, SessionStore
@@ -35,6 +36,13 @@ from zakcode.usage import Usage
 #: How long a test waits for something that should come at once.
 PATIENCE = 5.0
 LINE, DIGEST = "wrap up", "sum it up"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_gate() -> Iterator[None]:
+    """A cut holds for the life of the process's spend gate, so each test gets a new one after."""
+    yield
+    reset_gate_for_tests(None)
 
 
 class _Agent:
@@ -258,6 +266,31 @@ async def test_the_digest_waits_some_time_for_a_stopped_turn(
 
     assert log == ["work", "work: cancelled", "what the turn had finished", DIGEST]
     assert ends == ["duration_cap"]
+
+
+async def test_a_cut_while_the_digest_waits_for_a_stopped_turn_starts_no_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host can cut inside that wait, and no digest turn begins behind it (ADR-0506)."""
+    monkeypatch.setattr("zakcode.server.app._STOPPED_TURN_SECONDS", 3600.0)
+    monkeypatch.setattr(_Finishes, "needs", 1.0)
+    log: list[str] = []
+    finish = asyncio.Event()
+    finish.set()
+    _, chat = _current_chat(tmp_path)
+    bounds = {"run_max_duration": 4.3, "run_consolidation_reserve": 4.0}
+    app, ends = _app(tmp_path, log, finish, agent=_Finishes, **bounds)
+
+    async with _running(app) as (client, run):
+        body = {"message": "work", "session_id": chat.id}
+        waits = asyncio.create_task(client.post("/chat", json=body))
+        await _until(lambda: "work: cancelled" in log)
+        await client.post("/run/cut")
+        await _soon(asyncio.shield(run))
+        await _soon(waits)
+
+    assert log == ["work", "work: cancelled"]  # no digest turn
+    assert ends == []  # the machine takes the process: it is not told to leave
 
 
 async def test_the_digest_does_not_wait_long_for_a_turn_that_does_not_let_go(

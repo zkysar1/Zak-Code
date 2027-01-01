@@ -32408,15 +32408,22 @@ open window it tells it nothing at all, by design: that turn is the one that sav
 and, 39 s later, before the ending had finished, stopped the machine. The Mind called seven more times after the stop, the
 last of them about two minutes after it, each answered with a connection error while the machine went down.
 
-Decision. `POST /run/cut` says that the machine is about to go. From its answer on no model call starts: every turn's
-Stop is set, and the loops' question of ADR-0499 answers yes for every turn that begins afterwards, the digest's and a
-chat's too. The consumer takes no more beats, our own ending line leaves the inbox, and the run ends: no digest and
-no `on_run_end`, for a process that left would only be started again before the machine takes it. A host calls it just
-before it deletes, and deletes whether or not it was answered.
+Decision. `POST /run/cut` says that the machine is about to go. From its answer on no model call starts. The spend gate,
+which every provider call asks, refuses them all, armed or not: a turn's own, a side call such as the difficulty
+classifier or a judge, a sub-agent's and a completion's repair; a call held for the first budget push is released into
+that refusal. Every turn in flight is stopped, `/chat`, `/chat/stream` and `/complete` answer 503, the consumer takes no
+more beats, a digest not yet begun is not begun, our own ending line leaves the inbox, and the run ends without
+`on_run_end`, for a process that left would only be started again before the machine takes it. A marker holding the boot
+id keeps the cut across a restart on the same boot. A host calls it just before it deletes, and deletes whether or not
+it was answered.
 
 Rejected: ending the retries once the process is told to exit with a window open. It would take the save away from a
-machine that is only being restarted, and it could not stop a call that starts before the signal arrives.
+machine that is only being restarted, and it could not stop a call that starts before the signal arrives. Rejected too:
+asking at each place that calls. Side calls and completions have paths of their own, and a new one would start without
+the question.
 
-Left open. `POST /complete` makes its one call for its client and does not ask.
+Left open. A provider that does not ask the spend gate (the local BitNet and Claude Code ones) still calls, and so does
+a process the Mind starts itself. A host whose delete then fails keeps a cut run until the machine is restarted.
 
-The proof. `tests/test_a_hard_stop_starts_no_call.py`.
+The proof. `tests/test_a_hard_stop_starts_no_call.py`, `tests/test_spend_gate.py` and
+`tests/test_a_run_that_is_over_starts_no_turn.py`.
