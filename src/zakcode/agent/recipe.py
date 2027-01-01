@@ -2587,8 +2587,9 @@ class RecipeCursor:
                 if isinstance(command, str):
                     if not _refused(result):
                         # It may have written before it failed. The files tell what it changed,
-                        # and its words may only take from what is known. A command without an
-                        # exit code may not have got to any write: then only the files can tell.
+                        # and its words give no file a text. Without an exit code it may not have
+                        # got to any write: then its words are read for none, save that a
+                        # ``sed -i`` of a file still counts as read (:meth:`_doubt_unseen`).
                         ran = (result.data or {}).get("exit_code") is not None
                         judged = self._judged(command)
                         targets = _shell_write_targets(command) if ran else []
@@ -2658,8 +2659,8 @@ class RecipeCursor:
                 # runs in one line (`cat > f.py <<EOF … EOF && python f.py`) arms and then
                 # verifies, in that order.
                 # Whose text the words give a file is read by the folder that the whole line tells
-                # (:func:`_starts_in`). What a first cd into the working folder shows on top of
-                # that (:meth:`_judged`) only takes trust away, save where a script is run from.
+                # (:func:`_starts_in`). The line without a first cd into the working folder
+                # (:meth:`_judged`) tells where it writes and runs, and notes no text as the turn's.
                 judged = self._judged(command)
                 targets = _shell_write_targets(command)
                 doubts = self._doubt_unseen(judged, targets)
