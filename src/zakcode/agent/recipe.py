@@ -1680,14 +1680,19 @@ def _starts_for(command: str, path: str) -> str | None:
     start = _starts_in(command)
     if start is not None:
         return start
-    moved = False
+    return None if path in _named_behind_a_move(command) else ""
+
+
+@lru_cache(maxsize=16)
+def _named_behind_a_move(command: str) -> frozenset[str]:
+    """What the steps of a command name from its first change of the folder on."""
+    moved, named = False, set[str]()
     for step in steps(command):
         moved = moved or _program(step.words[0]) in ("cd", "popd", "pushd")
-        # :func:`_folder_last` spells ``cp -t y a`` as ``cp a y/``, so look for that spelling too.
-        words = [*step.words, *_folder_last(step.words), *step.writes]
-        if moved and path in itertools.chain(words, *step.into):
-            return None
-    return ""
+        if moved:
+            # :func:`_folder_last` spells ``cp -t y a`` as ``cp a y/``, so take that spelling too.
+            named.update(step.words, _folder_last(step.words), step.writes, *step.into)
+    return frozenset(named)
 
 
 #: A ``sed`` script that only substitutes, deletes and puts in text of its own: no command of it
@@ -2547,7 +2552,8 @@ class RecipeCursor:
 
     def _judged(self, command: str) -> str:
         """``command`` without a first ``cd`` into the folder that it starts in anyway, which moves
-        nothing: a parenthesis behind it, in a commit message say, then hides no folder."""
+        nothing: a parenthesis behind it, in a commit message say, then hides no folder from what
+        the files tell (:meth:`_doubt_unseen`) or from where a script is run."""
         found = re.match(
             r"""[ \t\n]*cd[ \t]+(?:'([^'\n]*)'|"([^"$`\\\n]*)"|([^\s;&|<>()'"$`\\~*?\[{]+))"""
             r"""[ \t]*(?:&&|;|\n)""",
@@ -2580,8 +2586,10 @@ class RecipeCursor:
                         # exit code may not have got to any write: then only the files can tell.
                         ran = (result.data or {}).get("exit_code") is not None
                         judged = self._judged(command)
-                        targets = _shell_write_targets(judged) if ran else []
+                        targets = _shell_write_targets(command) if ran else []
                         doubts = self._doubt_unseen(judged, targets)
+                        # The words of a command that failed only take from what is known, so
+                        # they are read as the files are.
                         self._note_texts(judged, targets, doubts, failed=True)
                     self._note_changes(command, well=False)
                     self._note_runs(command, result)
@@ -2639,15 +2647,18 @@ class RecipeCursor:
                 # Writes are handled BEFORE the run credit below, so a command that writes AND
                 # runs in one line (`cat > f.py <<EOF … EOF && python f.py`) arms and then
                 # verifies, in that order.
+                # A first cd into the working folder moves nothing: what the files tell, and where
+                # a script is run from, are read without it. Whose text a file holds is read from
+                # the whole line, by the folder that it tells (:func:`_starts_in`).
                 judged = self._judged(command)
-                targets = _shell_write_targets(judged)
+                targets = _shell_write_targets(command)
                 doubts = self._doubt_unseen(judged, targets)
-                copies = _copies(judged, targets)
+                copies = _copies(command, targets)
                 copied: dict[str, _Copy] = {}
                 kept: set[str] = set()
                 doubted = set(self._doubtful)
-                origins = self._note_texts(judged, targets, doubts)
-                self._note_own(judged, origins)
+                origins = self._note_texts(command, targets, doubts)
+                self._note_own(command, origins)
                 for written, turns in origins.items():
                     if not _is_runnable_target(written):
                         continue
@@ -2873,7 +2884,7 @@ class RecipeCursor:
         found |= dict.fromkeys(changed, None)
         for path, turns in found.items():
             at = self._at(_starts_for(command, path), path)
-            if at in doubts or at in marked:
+            if at in doubts or at in marked or at in targets or _basename_any(path) in anywhere:
                 turns = found[path] = None
             if (
                 turns is True

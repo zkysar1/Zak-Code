@@ -30641,8 +30641,8 @@ of a command from its words, so a text that came in by a way it did not read pas
   substitution of it writes, copies or edits, is in doubt (`_WRITES_LATER`).
 - A command that failed may not have written. Its words only take from what is known of a text.
 - What `cp`, `mv` or `install` put into a folder is no write that can be read, and a change in place there is
-  one of a file from somewhere else, in a later command too where the folder can be told (`_filled_by`,
-  `_lands`).
+  one of a file from somewhere else, in a later command too where the folder can be told and the copy is
+  followed (`_filled_by`, `_lands`).
 - Where another text may stand, the words of a command do not make a file the turn's: the shell may not make
   the write that they name, as where a here-document cannot be filled in or does not end where it seems to, or
   where it overwrites no file. The file has to be there and hold a text that the command gives in full, or one
@@ -30652,21 +30652,24 @@ of a command from its words, so a text that came in by a way it did not read pas
   path means from the workspace holds a text that the command gives, written in this turn. The model's word
   does not settle it. Which folder a line's paths start in is told as before, so a parenthesis outside a
   here-document hides it, save where all that the line does is to change into a folder and give one file a text
-  in quotes (`_GIVES_ONE_TEXT`). A first `cd` into the folder that every command starts in moves nothing
-  (`_judged`). Where a substitution copies, it may do so from another folder, so a script that then holds a
-  text nobody gave is in doubt.
+  in quotes (`_GIVES_ONE_TEXT`). A first `cd` into the folder that every command starts in moves nothing, so
+  it hides no folder from what the files tell, from where a script is run, or from a command that failed.
+  Whose text the words of a command that did not fail give a file is still read by the folder that the whole
+  line tells (`_judged`). Where a substitution copies, it may do so from another folder, so a script that
+  then holds a text nobody gave is in doubt.
 - An empty word names no file.
 
 What it costs. A script that a formatter, a generator, a loop or another program of the turn rewrote may be
-asked about and not run, as may one that `sed -i` changes among files that a glob or a substitution names. So
-may one that a copy of files or of a folder reaches, until a command gives its whole text again or a file tool
-writes it; one that another text stood in and that is written and changed in one line; and one written only in
-a folder that cannot be told, which after a `cd` also means a line with a second `cd`, or with a parenthesis
-outside a here-document. A script that a file tool wrote is still run after such a line where the line gives
-its whole text, or where `sed` edits it in place, by a path from the folder every command starts in, on a line
-of that shape. A line that may leave something running costs more: what it writes in such a folder, or a
-substitution of it writes, copies or edits, is asked about whatever text it gives. The gate reads commands:
-what a program does by itself it learns from the files alone.
+asked about and not run, as may one that `sed -i` changes by a name that the shell fills in, as a glob, a
+substitution or a variable does. So may one that a copy of files or of a folder reaches, until a command gives
+its whole text again or a file tool writes it; one that another text stood in and that is written and changed
+in one line; and one written only in a folder that cannot be told, which after a `cd` into another folder also
+means a `cd` that `&&` does not follow, a second `cd`, or a parenthesis outside a here-document. A script
+that a file tool wrote is still run after such a line where the line gives its whole text, or where `sed` edits
+it in place, by a path from the folder every command starts in, on a line of that shape. A line that may leave
+something running costs more: what it writes in such a folder, or a substitution of it writes, copies or edits,
+is asked about whatever text it gives. The gate reads commands: what a program does by itself it learns from
+the files alone, and not every way in which a copy hands a text on is followed.
 
 ## ADR-0471: the spend gate counts the calls answered before its first push
 

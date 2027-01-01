@@ -5578,3 +5578,56 @@ def test_a_long_word_is_searched_for_a_substitution_in_a_moment() -> None:
         started = time.monotonic()
         _inner_redirects(command)
         assert time.monotonic() - started < 10
+
+
+def _source(root: Path) -> None:
+    """``kept/src.py``, a text that the turn did not write, which leaves a mark when it runs."""
+    (root / "kept").mkdir()
+    text = f"open({str(root / 'kept')!r} + '.log', 'a').write('x\\n')\n"
+    (root / "kept" / "src.py").write_text(text, encoding="utf-8")
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd {}\ntee y/run.py < kept/src.py",
+        "cd .\ntee y/run.py < kept/src.py",
+        "cd {}; tee y/run.py < kept/src.py",
+        "cd {} && tee y/run.py < kept/src.py || true",
+        "cd {} && tee y/run.py < kept/src.py; echo done",
+        "cd {} && echo 'new (v2)' && tee y/run.py < kept/src.py",
+        "cd {}; sort -o y/run.py kept/src.py && grep -c '>' y/run.py || true",
+    ],
+    ids=["a new line", "a dot", "a semicolon", "or true", "an echo behind", "( )", "a sort"],
+)
+def test_a_cd_that_would_hide_the_folder_lends_no_write_to_the_turn(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    (y,) = _namesakes(tmp_path, y="")
+    _source(tmp_path)
+    change = _bash(command.replace("{}", shlex.quote(str(tmp_path))))
+    assert _turn(tmp_path, streaming, y, change)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "kept") == 0
+
+
+@posix
+@BOTH
+def test_a_script_that_sed_wrote_under_a_new_name_is_not_started(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (y,) = _namesakes(tmp_path, y="")
+    _source(tmp_path)
+    change = _bash("echo 'x = 1' > y/new.py && sed -n 'w y/new.py' kept/src.py")
+    assert _turn(tmp_path, streaming, y, change)[0] == "recipe_stalled"
+    assert _marks(tmp_path, "kept") == 0
+
+
+def test_the_places_of_a_long_copy_are_told_in_a_moment(tmp_path: Path) -> None:
+    cursor = RecipeCursor(enabled=True, folder=tmp_path)
+    names = " ".join(f"f{n}" for n in range(1500))
+    call = ToolCall(id="b", name="Bash", arguments={"command": f"(cd y && cp {names} d/)"})
+    started = time.monotonic()
+    cursor.observe([call], [ToolResultBlock(tool_use_id="b", output="", data={"exit_code": 0})])
+    assert time.monotonic() - started < 5
