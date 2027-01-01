@@ -6151,6 +6151,21 @@ def test_code_that_writes_a_new_script_leaves_what_a_green_suite_covered(
     assert _marks(tmp_path, "cleanup") == 0
 
 
+@posix
+@BOTH
+def test_code_that_rewrites_a_script_leaves_what_a_green_suite_covered(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "version.py").write_text("V = 1\n", encoding="utf-8", newline="\n")
+    os.utime(tmp_path / "version.py", (1_600_000_000, 1_600_000_000))
+    cleanup = _wrote_it("cleanup", "cleanup.py").model_copy(update={"id": "c"})
+    later = "\"{python}\" -c \"open('version.py', 'a').write('# built')\""
+    suite = _bash("bin/pytest -q").model_copy(update={"id": "p"})
+    calls = (_project(tmp_path, good=True), cleanup, suite, _shell(tmp_path, later))
+    _turn(tmp_path, streaming, *calls)
+    assert _marks(tmp_path, "cleanup") == 0
+
+
 @BOTH
 def test_a_script_that_the_harness_s_own_run_wrote_is_asked_about(
     streaming: bool, tmp_path: Path
@@ -7048,6 +7063,42 @@ def test_a_look_at_the_network_that_keeps_nothing_leaves_the_harness_its_run(
         "cmd /c curl -o a.py http://x/a",
         "flock /tmp/l curl -o a.py http://x/a",
         "wsl git clone http://x/r",
+        'flock /tmp/l curl -s -o a.py "$u"',
+        'setsid -w curl -o a.py "$u"',
+        'proxychains curl -s -o a.py "$URL"',
+        "sshpass -p x scp h:a.py .",
+        "sshpass -p x ssh u@h cat a.py > a.py",
+        "sshpass -p x rsync -a u@h:d/ d/",
+        'tmux new -d "curl -o a.py http://h/a"',
+        'su bob -c "curl -o a.py http://h/a"',
+        'docker run alpine sh -c "wget -O /w/a.sh http://h/a"',
+        "w3m -dump_source http://h/a > a.py",
+        'lftp -c "get http://h/a.py"',
+        "socat -u TCP:h:80 CREATE:a.py",
+        "exec 3<>/dev/tcp/h/80; cat <&3 > a.py",
+        "curl u | awk '{print > \"a.py\"}'",
+        "curl u | openssl enc -d -out a.py",
+        "curl u | python -c \"import sys; open('a.py','w').write(sys.stdin.read())\"",
+        "curl u | python -",
+        'x=$(curl -s u); eval "$x"',
+        'x=$(curl -s u); bash -c "$x"',
+        'x=$(curl -s u); echo "$x" | sh',
+        'x=$(ssh h cat a.py); echo "$x" > a.py',
+        "git remote add up https://h/r && git fetch -q up && git checkout up/main -- a.py",
+        "git remote add -f up git@h:o/r",
+        "$s = Invoke-RestMethod u; $s | Set-Content a.ps1",
+        "(iwr u).Content | Out-File a.ps1",
+        "$s = irm u; iex $s",
+        "gh api repos/o/r/contents/a.py --jq .content | base64 -d > a.py",
+        "python -c \"import subprocess; subprocess.run(['git','clone',u])\"",
+        "node -e \"require('http').get(u, r => r.pipe(require('fs').createWriteStream('a.js')))\"",
+        "node -e \"require('axios').get(u).then(r => fs.writeFileSync('a.js', r.data))\"",
+        "python -c \"import urllib3; open('a.py','wb').write(urllib3.request('GET',u).data)\"",
+        "python -c \"from git import Repo; Repo.clone_from(u, 'd')\"",
+        "ruby -ropen-uri -e \"File.write('a.rb', URI.open(u).read)\"",
+        "ruby -rnet/http -e \"File.write('a.rb', Net::HTTP.get(u))\"",
+        "node -e \"require('superagent').get(u).then(r => fs.writeFileSync('a.js', r.text))\"",
+        "python -c \"import urllib.request as r; print(r.urlopen('u').read())\" | sh",
     ],
 )
 def test_what_may_keep_a_download(command: str) -> None:
@@ -7087,10 +7138,51 @@ def test_what_may_keep_a_download(command: str) -> None:
         "apt-get install -y curl wget",
         "docker exec c curl http://x/a",
         "echo see curl http://x/a",
+        "curl -s u | python -m json.tool",
+        'curl -s u | python -c "import json,sys; print(json.load(sys.stdin))"',
+        "curl -s u | perl -pe 's/a/b/'",
+        "curl -s u | node -e \"process.stdin.on('data', d => console.log(d.length))\"",
+        "curl -s u | awk '{print $1}'",
+        "curl -s -o NUL u",
+        "curl -s -o $null u",
+        "wget -q -O NUL u",
+        "python -c \"import subprocess; subprocess.run(['git','status'])\"",
+        "git remote add origin https://h/r && git push -u origin main",
+        "grep -c curl notes.txt",
     ],
 )
 def test_what_keeps_no_download(command: str) -> None:
     assert not _fetches(command)
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("a.py", "import subprocess\nsubprocess.run(['curl', '-sLo', 'got.py', URL])\n"),
+        ("a.py", "import subprocess\nsubprocess.check_call(['git', 'clone', URL, 'dep'])\n"),
+        ("a.py", "from git import Repo\nRepo.clone_from(URL, 'dep')\n"),
+        ("a.py", "import os\nos.system(f'wget -O got.py {URL}')\n"),
+        ("a.js", "require('axios').get(URL).then(r => fs.writeFileSync('got.js', r.data))\n"),
+        ("a.js", "require('https').get(URL, r => r.pipe(fs.createWriteStream('got.js')))\n"),
+        ("a.js", "require('child_process').execSync('curl -sLo got.js ' + URL)\n"),
+        ("a.sh", 'git clone "$URL" dep\n'),
+    ],
+    ids=["curl", "git-clone", "clone-from", "os-system", "axios", "require-https", "exec", "sh"],
+)
+def test_a_script_that_may_download_stops_the_harness_s_runs(
+    name: str, text: str, tmp_path: Path
+) -> None:
+    (tmp_path / name).write_text(text, encoding="utf-8", newline="\n")
+    program = {"py": "python", "js": "node", "sh": "bash"}[name.split(".")[1]]
+    cursor = RecipeCursor(enabled=True, folder=tmp_path)
+    assert cursor._fetches_from_afar(f"{program} {name}")
+
+
+def test_a_remote_that_the_turn_added_brings_what_a_later_fetch_gets(tmp_path: Path) -> None:
+    cursor = RecipeCursor(enabled=True, folder=tmp_path)
+    assert not cursor._fetches_from_afar("git fetch up")
+    assert not cursor._fetches_from_afar("git remote add up https://h/r")
+    assert cursor._fetches_from_afar("git fetch up && git checkout up/main -- a.py")
 
 
 @pytest.mark.parametrize(
@@ -7111,15 +7203,17 @@ def test_an_ampersand_beside_an_address_may_leave_something_running(command: str
     [
         "\"{python}\" -c \"open('got.py', 'w').write(open('src.txt').read()); "
         'raise SystemExit(1)"',
-        "cat > got.py <<'E'\n" + _RUNS.format(name="got") + "E\nfalse",
         '"{python}" gen.py got.py',
         "cat src.txt > got.py; false",
+        "printf '# x\\n' > got.py; cat src.txt >> got.py; false",
+        "printf 'x = 1\\n' > got.py && \"{python}\" gen.py got.py; false",
     ],
     ids=[
         "code-that-then-fails",
-        "here-document-that-then-fails",
         "generator-given-the-name",
         "redirect-that-then-fails",
+        "appended-from-elsewhere",
+        "written-over-by-a-generator",
     ],
 )
 def test_what_a_failed_command_or_a_generator_wrote_is_asked_about(
@@ -7132,4 +7226,87 @@ def test_what_a_failed_command_or_a_generator_wrote_is_asked_about(
     os.utime(gen, (1_600_000_000, 1_600_000_000))
     ended = _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
     assert (tmp_path / "got.py").exists()
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+#: A script that marks its run and fails, and the edit that mends it.
+_FAILS_ITSELF = "open('got.log', 'a').write('x\\n')\nraise SystemExit(1)\n"
+_MEND = _edit("got.py", "SystemExit(1)", "SystemExit(0)")
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat > got.py <<'E'\n" + _FAILS_ITSELF + 'E\n"{python}" got.py',
+        "cat > got.py <<'E' && \"{python}\" got.py\n" + _FAILS_ITSELF + "E",
+        "echo \"open('got.log', 'a').write('x '); raise SystemExit(1)\" > got.py"
+        ' && "{python}" got.py',
+        "printf \"open('got.log', 'a').write('x ')\\nraise SystemExit(1)\\n\" > got.py"
+        ' && "{python}" got.py',
+        "printf \"open('got.log', 'a').write('x ')\\n\" > got.py;"
+        ' printf "raise SystemExit(1)\\n" >> got.py; "{python}" got.py',
+    ],
+    ids=["here-document", "here-document-beside-its-run", "echo", "printf", "printf-in-two-parts"],
+)
+def test_a_script_of_the_turn_that_failed_gets_its_run_once_it_is_mended(
+    command: str, streaming: bool, tmp_path: Path
+) -> None:
+    calls = (_shell(tmp_path, command), _MEND)
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    # The command's own run, and the harness's of the mended script.
+    assert (ended, _marks(tmp_path, "got")) == ("completed", 2)
+
+
+@posix
+@BOTH
+def test_a_failed_command_that_adds_to_an_older_script_gets_no_run(
+    streaming: bool, tmp_path: Path
+) -> None:
+    (tmp_path / "got.py").write_text(_RUNS.format(name="got"), encoding="utf-8", newline="\n")
+    os.utime(tmp_path / "got.py", (1_600_000_000, 1_600_000_000))
+    command = "printf '# more\\n' >> got.py; false"
+    ended = _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+@posix
+@BOTH
+def test_a_script_of_the_turn_that_failed_is_not_run_again_unasked(
+    streaming: bool, tmp_path: Path
+) -> None:
+    command = "cat > got.py <<'E'\n" + _FAILS_ITSELF + 'E\n"{python}" got.py'
+    ended = _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 1)
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "then",
+    ["false", "ls /no-such-place-of-the-test", '"{python}" -c "raise SystemExit(1)"'],
+    ids=["false", "a-look-that-fails", "code-that-fails"],
+)
+def test_a_here_document_in_a_command_that_then_fails_gets_its_run(
+    then: str, streaming: bool, tmp_path: Path
+) -> None:
+    command = "cat > got.py <<'E'\n" + _RUNS.format(name="got") + "E\n" + then
+    ended = _turn(tmp_path, streaming, _shell(tmp_path, command))[0]
+    assert (ended, _marks(tmp_path, "got")) == ("completed", 1)
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    "taken", ["mv got.py tool.py", "cp got.py tool.py", "cat got.py > tool.py"]
+)
+def test_a_text_that_code_wrote_stays_unseen_where_a_later_command_takes_it(
+    taken: str, streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    write = "\"{python}\" -c \"open('got.py', 'w').write(open('src.txt').read())\""
+    later = _shell(tmp_path, taken).model_copy(update={"id": "m"})
+    calls = (_shell(tmp_path, write), later, _edit("tool.py"))
+    ended = _turn(tmp_path, streaming, *calls)[0]
     assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)

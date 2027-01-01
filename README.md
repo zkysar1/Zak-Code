@@ -275,7 +275,8 @@ write code, and capable cloud models are unaffected:
   it never runs a script that has already run since it was written: the script may change files,
   so the model is asked instead. Nor does it run a script that a command wrote without showing it
   (by code, a download or a patch): it is asked about. And once a command may have downloaded, or run,
-  something from the network, it runs nothing on its own for the rest of the turn.
+  something from the network, as the names of its programs and calls tell, it runs nothing on its own for the rest of
+  the turn.
 - **Acceptance compare.** When the request clearly states an expected output literal, the
   run's output must also contain it (catches "runs but prints the wrong thing"). Extraction
   is high-precision — any ambiguity falls back to exit-0-only, so it can never over-gate.
