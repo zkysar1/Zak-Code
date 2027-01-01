@@ -2661,8 +2661,8 @@ class RecipeCursor:
         self._suite_alive = False
         self.harness_runs = 0  # how many harness-issued verification runs were issued
         #: What the scripts that a running call may write held before it, by the call's id
-        #: (:meth:`before`).
-        self._before: dict[str, dict[str, str | None]] = {}
+        #: (:meth:`before`), and which of them a script that it runs may write.
+        self._before: dict[str, tuple[dict[str, str | None], set[str]]] = {}
         #: The scripts that a command wrote without showing it (:meth:`_arm_unshown`). Only a text
         #: that the turn wrote itself makes one of them a text of the turn again.
         self._unshown: set[str] = set()
@@ -2712,12 +2712,14 @@ class RecipeCursor:
         # No file can have a name with a NUL, and wrappers thousands deep end in a
         # RecursionError: then nothing is watched.
         with contextlib.suppress(ValueError, RecursionError):
-            self._before[call.id] = {place: _digest(place) for place in self._may_write(command)}
+            places, scripted = self._may_write(command)
+            self._before[call.id] = ({place: _digest(place) for place in places}, scripted)
 
-    def _may_write(self, command: str) -> set[str]:
+    def _may_write(self, command: str) -> tuple[set[str], set[str]]:
         """The scripts that a command may write unseen, by their whole paths: those that it names,
         those that a patch which it applies writes, and those that a script which it runs and which
-        writes names, in the folders that the line starts in or goes to."""
+        writes names, in the folders that the line starts in or goes to. And of them those that
+        such a script names."""
         order: dict[str, None] = {"": None}
         at = ""
         for step in steps(command):
@@ -2741,22 +2743,27 @@ class RecipeCursor:
                 patches = "\n".join([command, *map(_read_small, paths)])
                 for header in _PATCH_WRITES.findall(patches):
                     named |= {header, header.partition("/")[2]}
+        scripted: set[str] = set()
         for script, text in self._run_scripts(command).items():
             if _writes_files(script, text):
                 folders[os.path.dirname(script)] = None
                 # What it writes beside itself, not itself: a usage line names it.
-                named |= set(_SCRIPT_NAMED.findall(text)) - {_basename_any(script)}
+                beside = set(_SCRIPT_NAMED.findall(text)) - {_basename_any(script)}
+                named |= beside
+                scripted |= set(map(_basename_any, beside))
         named |= {_basename_any(name) for name in named}  # ``wget https://host/get.py``
-        return {
+        places = {
             self._place(os.path.join(f, name))
             for f in folders
             for name in named
             if _is_runnable_target(name)
         }
+        return places, {place for place in places if os.path.basename(place) in scripted}
 
     def _run_scripts(self, command: str) -> dict[str, str]:
-        """The text of each script that a command runs, the turn's or not, by its whole path."""
-        ran: dict[str, None] = {}  # by place
+        """The text of each script that a command runs, the turn's or not, by its whole path, and of
+        each that a shell script among them runs."""
+        ran: dict[str, str] = {}  # the folder where each runs, by place
         named: set[str] = set()  # by name, for the turn's: behind a ``cd "$d"``
         at = ""
         for step in steps(command) + in_substitutions(command):
@@ -2764,16 +2771,30 @@ class RecipeCursor:
                 at = os.path.join(at, step.words[1])
                 continue
             for path in _run_files(step.words):
-                ran[self._place(os.path.join(at, path))] = None
+                ran[self._place(os.path.join(at, path))] = at
                 named.add(_basename_any(path))
         for place in self._places:
             if not place.startswith("?/") and _basename_any(place) in named:
-                ran[place] = None
-        texts = {place: _read_small(place) for place in ran}
+                ran.setdefault(place, "")
+        texts: dict[str, str] = {}
+        waiting = list(ran.items())
+        while waiting:
+            place, folder = waiting.pop()
+            if place in texts:
+                continue
+            texts[place] = _read_small(place)
+            if os.path.splitext(place)[1].lower() in _SHELL_SCRIPTS:
+                for step in steps(texts[place]):
+                    inner = _run_files(step.words)
+                    waiting += [(self._place(os.path.join(folder, path)), folder) for path in inner]
         return {place: text for place, text in texts.items() if text}
 
-    def _unshown_of(self, command: str, written: list[str], held: Collection[str]) -> list[str]:
-        """The scripts of ``held`` (:meth:`before`) that a command does not show that it writes."""
+    def _unshown_of(
+        self, command: str, written: list[str], held: Collection[str], scripted: set[str]
+    ) -> list[str]:
+        """The scripts of ``held`` (:meth:`before`) that a command does not show that it writes. A
+        write that it shows does not tell what stands in a script of ``scripted``, which a script
+        that it runs may write too."""
         if not held:
             return []
         shown = set(written)
@@ -2789,7 +2810,11 @@ class RecipeCursor:
         }
         # Where the folder of a write cannot be told, every file of its path counts as shown.
         loose = tuple(os.sep + os.path.normpath(p[2:]) for p in places if p.startswith("?/"))
-        return [place for place in held if place not in places and not place.endswith(loose)]
+        return [
+            place
+            for place in held
+            if place in scripted or (place not in places and not place.endswith(loose))
+        ]
 
     def _new_text(self, place: str, before: str | None) -> bool:
         """Whether a script holds a text that it did not hold before, and none of the turn's. Other
@@ -2798,13 +2823,13 @@ class RecipeCursor:
         return now not in (before, None) and self._own.isdisjoint((now, _digest(place, lf=True)))
 
     def _arm_unshown(
-        self, command: str, written: list[str], held: dict[str, str | None]
+        self, command: str, written: list[str], held: dict[str, str | None], scripted: set[str]
     ) -> set[str]:
         """Take for written each watched script (:meth:`before`) that holds a new text, if the
         command did not show that write. Nobody can tell whose text it is (ADR-0470): the model is
         asked about it, and the harness does not run it. Return their paths."""
         armed: set[str] = set()
-        for place in self._unshown_of(command, written, held):
+        for place in self._unshown_of(command, written, held, scripted):
             if not self._new_text(place, held[place]):
                 continue
             base = os.path.basename(place)
@@ -2859,7 +2884,7 @@ class RecipeCursor:
             return
         by_id = {r.tool_use_id: r for r in results}
         for call in calls:
-            held = self._before.pop(call.id, {})
+            held, scripted = self._before.pop(call.id, ({}, set()))
             result = by_id.get(call.id)
             if result is None:
                 continue
@@ -2881,7 +2906,7 @@ class RecipeCursor:
                         # What it may have written unseen before it failed is never run.
                         self._unshown.update(
                             place
-                            for place in self._unshown_of(command, targets, held)
+                            for place in self._unshown_of(command, targets, held, scripted)
                             if self._new_text(place, held[place])
                         )
                     self._note_changes(command, well=False)
@@ -3030,7 +3055,7 @@ class RecipeCursor:
                         self._doubtful.add(base)
                     self._suite_verified = False  # ...and a prior green suite did not see it
                     self._suite_unscoped = False  # ADR-0141: scoped or not, it predates this
-                armed = self._arm_unshown(command, targets, held)
+                armed = self._arm_unshown(command, targets, held, scripted)
                 if (result.data or {}).get("background") or _WRITES_LATER.search(
                     without_texts(command)
                 ):
@@ -3038,7 +3063,7 @@ class RecipeCursor:
                     # stand where none of the turn's stands now.
                     self._unshown.update(
                         place
-                        for place in self._unshown_of(command, targets, held)
+                        for place in self._unshown_of(command, targets, held, scripted)
                         if (now := _digest(place)) is None or now not in self._own
                     )
                 if not self.wrote_runnable:

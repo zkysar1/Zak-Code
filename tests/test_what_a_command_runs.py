@@ -6512,3 +6512,63 @@ def test_a_copy_that_code_made_of_an_older_text_of_the_turn_is_not_asked_about(
     ended = _turn(tmp_path, streaming, *calls)[0]
     assert (tmp_path / "b.py").exists()
     assert (ended, _marks(tmp_path, "a")) == ("completed", 1)
+
+
+_GEN = "open('got.py', 'w').write(open('src.txt').read())\n"
+_GEN_SH = "cp src.txt got.py\n"
+
+
+@posix
+@BOTH
+@pytest.mark.parametrize(
+    ("name", "content", "command"),
+    [
+        pytest.param("gen.py", _GEN, '"{python}" gen.py && echo "# u" >> got.py', id="appended"),
+        pytest.param(
+            "gen.py", _GEN, '"{python}" gen.py && sed -i "s/^/ /;s/^ //" got.py', id="sed"
+        ),
+        pytest.param("gen.py", _GEN, 'echo "# u" >> got.py && "{python}" gen.py', id="before-it"),
+        pytest.param("gen.sh", _GEN_SH, 'bash gen.sh && echo "# u" >> got.py', id="shell"),
+        pytest.param("gen.sh", _GEN_SH, '. ./gen.sh; echo "# u" >> got.py', id="sourced"),
+    ],
+)
+def test_an_edit_that_the_command_shows_hides_no_write_of_a_script_that_it_runs(
+    name: str, content: str, command: str, streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    gen = ToolCall(id="g", name="Write", arguments={"file_path": name, "content": content})
+    ended = _turn(tmp_path, streaming, gen, _shell(tmp_path, command))[0]
+    assert (tmp_path / "got.py").exists()
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)
+
+
+@posix
+@BOTH
+def test_a_script_of_the_turn_that_its_generator_overwrites_is_not_run_after_an_edit(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    gen = ToolCall(
+        id="g",
+        name="Write",
+        arguments={"file_path": "gen.py", "content": _GEN.replace("got.py", "a.py")},
+    )
+    command = '"{python}" gen.py && sed -i "s/^/ /;s/^ //" a.py'
+    calls = (_wrote_it("a", "a.py"), gen, _shell(tmp_path, command))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert (ended, _marks(tmp_path, "a"), _marks(tmp_path, "got")) == ("recipe_stalled", 0, 0)
+
+
+@posix
+@BOTH
+def test_a_script_that_a_shell_script_of_the_turn_runs_writes_one_that_is_asked_about(
+    streaming: bool, tmp_path: Path
+) -> None:
+    _files(tmp_path)
+    gen = ToolCall(id="g", name="Write", arguments={"file_path": "gen.py", "content": _GEN})
+    run = f"{sys.executable} gen.py\n"
+    wrap = ToolCall(id="x", name="Write", arguments={"file_path": "wrap.sh", "content": run})
+    calls = (gen, wrap, _shell(tmp_path, 'bash wrap.sh && echo "# u" >> got.py'))
+    ended = _turn(tmp_path, streaming, *calls)[0]
+    assert (tmp_path / "got.py").exists()
+    assert (ended, _marks(tmp_path, "got")) == ("recipe_stalled", 0)

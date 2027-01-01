@@ -32411,7 +32411,8 @@ script of the turn changed. They did not tell of a script that the gate did not 
 
 Decision. Before a command runs, the loop reads what the scripts that it may write hold (`RecipeCursor.before`): those
 that the command names, those that a patch which it applies writes, and those that a script which it runs and which
-writes files names, in the folders that the line starts in or goes to. It looks only where a command may write unseen:
+writes files names, in the folders that the line starts in or goes to. A script that it runs may be one that a shell
+script runs for it. It looks only where a command may write unseen:
 it runs code that writes or starts a program, applies a patch, downloads, uses `dd`, edits in place, copies its input,
 writes a script and runs it, or runs a script that writes. A script that holds a new text after the call, none of the
 turn's own (other line endings make none), is taken for written by the turn (`_arm_unshown`):
@@ -32419,6 +32420,8 @@ turn's own (other line endings make none), is taken for written by the turn (`_a
 - The model is asked about it (ADR-0470), and may answer that it needs no run.
 - The harness does not run it. Only a whole text that the turn then gives, by a file tool or a command, makes it the
   turn's. An edit does not: most of the text is still what a program put there.
+- A write that the command shows does not tell what stands in a file that a script which it runs names, if that script
+  writes files: `python gen.py && echo '# done' >> out.py` leaves what `gen.py` wrote under the line.
 - A run on the same line counts only where a status speaks for it and nothing that may write comes after it.
   `python - a.py` runs no `a.py`.
 - A command that failed may have written before it failed, and one left running (`&`, a substitution of a process, the
@@ -32426,11 +32429,13 @@ turn's own (other line endings make none), is taken for written by the turn (`_a
   and of what is not there yet nobody is asked.
 
 Not seen: a name that the shell or the program builds (`-o "$F"`, a path joined from parts that are not in the text),
-a file taken out of an archive, a patch that comes through a pipe, what a program writes after its call has ended, and
-a download left running over a script of the turn that the turn then edits.
+a file taken out of an archive, a patch that comes through a pipe, what a program writes after its call has ended, a
+download left running over a script of the turn that the turn then edits, and a download that saves under names that
+only the server tells (`wget -r`, `wget -m`) over a file that the same line also edits.
 
 What it costs. A script that a program writes on purpose is asked about and not run: the model runs it or says in a
-sentence that it needs no run. So is one that a command names while something else changes it. A command that may write
+sentence that it needs no run. So is one that a command names while something else changes it, and one that a command
+edits while it runs a script that names it and writes files, a test that starts it say. A command that may write
 unseen reads, before it runs, each script that it runs (up to 200,000 bytes) and a hash of each file that it may write.
 
 The proof. The section "the files that a program writes" of `tests/test_what_a_command_runs.py`.
