@@ -30689,7 +30689,7 @@ What it costs. Of a copy of an older script, `cp old.py new.py`, the gate asks f
 changes the copy. A script that a generator of the turn writes is asked about and not run.
 So is a template that a command copies and then changes.
 
-Not seen, as before: a file that a program writes by itself.
+Not seen, as before: a file that a program writes by itself. ADR-0505 closes much of this.
 
 Amended 2026-12-31: what the files tell stands over what the words of a command say. The gate read the writes
 of a command from its words, so a text that came in by a way it did not read passed for the turn's own.
@@ -32397,3 +32397,40 @@ What this takes away is a green line a day that said nothing. If a key is ever p
 itself: whoever adds the key puts the timer back with it.
 
 The proof. `test_the_bench_starts_by_hand_and_on_no_timer` in `tests/test_ci_dev_channel_lane.py`.
+
+## ADR-0505: a script that a command writes without showing it is taken for written, and never run
+
+2027-01-01. Status: accepted. Amends ADR-0470 (the harness runs only what the turn wrote) and ADR-0140 (a shell command
+can be the write).
+
+Context. The gate reads the writes of a command from its words. Of a script that code writes (a Python here-document or
+`-c`, node's `writeFileSync`), that is downloaded (`curl -o`, `wget -O`), that `dd` or `install` from its input writes,
+that a patch writes whose command does not name it, or that a script of the turn writes, the words say nothing, and a
+turn could end with such a script neither run nor asked about. Since the amendment of ADR-0470 the files tell when a
+script of the turn changed. They did not tell of a script that the gate did not hold yet.
+
+Decision. Before a command runs, the loop reads what the scripts that it may write hold (`RecipeCursor.before`): those
+that the command names, those that a patch which it applies writes, and those that a script which it runs and which
+writes files names, in the folders that the line starts in or goes to. It looks only where a command may write unseen:
+it runs code that writes or starts a program, applies a patch, downloads, uses `dd`, edits in place, copies its input,
+writes a script and runs it, or runs a script that writes. A script that holds a new text after the call, none of the
+turn's own, is taken for written by the turn (`_arm_unshown`):
+
+- The model is asked about it (ADR-0470), and may answer that it needs no run.
+- The harness does not run it. Only a whole text that the turn then gives, by a file tool or a command, makes it the
+  turn's. An edit does not: most of the text is still what a program put there.
+- A run on the same line counts only where a status speaks for it and nothing that may write comes after it.
+  `python - a.py` runs no `a.py`.
+- A command that failed may have written before it failed, and one left running (`&`, a substitution of a process, the
+  background flag) may write after the files are read. What either may write is not run unless the turn gives it whole,
+  and of what is not there yet nobody is asked.
+
+Not seen: a name that the shell or the program builds (`-o "$F"`, a path joined from parts that are not in the text),
+a file taken out of an archive, a patch that comes through a pipe, what a program writes after its call has ended, and
+a download left running over a script of the turn that the turn then edits.
+
+What it costs. A script that a program writes on purpose is asked about and not run: the model runs it or says in a
+sentence that it needs no run. So is one that a command names while something else changes it. A command that may write
+unseen reads, before it runs, each script that it runs (up to 200,000 bytes) and a hash of each file that it may write.
+
+The proof. The section "the files that a program writes" of `tests/test_what_a_command_runs.py`.

@@ -273,7 +273,8 @@ write code, and capable cloud models are unaffected:
   run would auto-allow without a prompt** (allow mode or a prior `bash` grant); otherwise it
   falls back to nudging the model. It never auto-runs shell behind an uninitiated prompt, and
   it never runs a script that has already run since it was written: the script may change files,
-  so the model is asked instead.
+  so the model is asked instead. Nor does it run a script that a command wrote without showing it
+  (by code, a download or a patch): it is asked about.
 - **Acceptance compare.** When the request clearly states an expected output literal, the
   run's output must also contain it (catches "runs but prints the wrong thing"). Extraction
   is high-precision — any ambiguity falls back to exit-0-only, so it can never over-gate.

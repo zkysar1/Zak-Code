@@ -24,6 +24,7 @@ rules), and the harness only enforces that a real run happened.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
 import importlib.util
@@ -33,6 +34,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import stat
 import sys
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator
@@ -1674,6 +1676,140 @@ def _rewrites(command: str, base: str) -> bool:
     return False
 
 
+#: Code that may write a file under a name that the reader of shell writes
+#: (:func:`_shell_write_targets`) does not see: by itself or by a program that it starts.
+_WRITES_UNSEEN = re.compile(
+    _WRITES_A_FILE.pattern
+    + r"|\burlretrieve\b|\bwriteTextFile\b|\bappendFile|\bcreateWriteStream\b|\bcopyFile"
+    + r"|\brenameSync\b|\bextractall\(|\bopen\(.{0,200}?,\s*(?:mode\s*=\s*)?['\"][rb]*[wax+]"
+    + r"|\bsubprocess\b|\bos\.(?:system|popen)\b|\bchild_process\b|\bexecSync\b|\bspawn"
+    + r"|\b(?:Set-Content|Add-Content|Out-File|Invoke-(?:WebRequest|RestMethod)|DownloadFile)\b"
+)
+#: A script with one of these extensions, or with none, is read as commands.
+_SHELL_SCRIPTS = frozenset({"", ".bash", ".sh"})
+#: What may stand for a script in a command or in a text: ``open("src/a.py", "w")``, ``of=a.sh``.
+#: It starts where a word starts: to try every place in a long word takes too long.
+_SCRIPT_NAMED = re.compile(
+    r"(?<![\w.~+/\\-])[\w.~+/\\-]*\.(?:"
+    + "|".join(ext[1:] for ext in _INTERPRETER_BY_EXT)
+    + r")\b",
+    re.IGNORECASE,
+)
+#: The files that a patch writes.
+_PATCH_WRITES = re.compile(r"^\+\+\+ ([^\t\n]+)", re.MULTILINE)
+#: A name stuck to the option that saves it: ``curl -oa.py``, ``wget -qOa.py``.
+_STUCK_NAME = re.compile(r"-[a-zA-Z0-9#]*?[oO](.+)", re.DOTALL)
+#: What a command gives a program on its input, a here-document say, under a name to copy from.
+_STDIN = frozenset({"/dev/stdin", "/proc/self/fd/0"})
+#: A file that is read for the names in it, or for what a patch writes, is not larger than this.
+_READ_AT_MOST = 200_000
+
+
+def _applies_patches(command: str) -> bool:
+    """Whether a command changes files as a patch says: ``patch``, ``git apply``, ``git am``."""
+    for step in steps(command):
+        words = _behind_xargs(step.words)
+        program = _program(words[0]) if words else ""
+        if program in _PATCHES or (program == "git" and {"am", "apply"} & {*words}):
+            return True
+    return False
+
+
+def _piped_to(command: str) -> set[str]:
+    """The words of each ``cp`` or ``install`` that copies its input, as
+    ``install /dev/stdin a.sh`` does."""
+    found: set[str] = set()
+    for step in steps(command):
+        words = _behind_xargs(step.words)
+        if words and _program(words[0]) in ("cp", "install") and not _STDIN.isdisjoint(words):
+            found |= set(words[1:]) - _STDIN
+    return found
+
+
+def _may_write_unseen(command: str) -> bool:
+    """Whether a command may write a file in a way that the reader of shell writes does not see
+    (:func:`_shell_write_targets`): by code, a patch, a download, ``dd``, an edit in place or a
+    copy of its input."""
+    if _WRITES_UNSEEN.search(command) or _applies_patches(command) or _piped_to(command):
+        return True
+    for step in steps(command) + in_substitutions(command):
+        words = _behind_xargs(step.words)
+        program = _program(words[0]) if words else ""
+        if program in ("curl", "dd", "wget"):
+            return True
+        if program in ("awk", "gawk", "perl", "ruby", "sed") and _edits_in_place(words):
+            return True
+    return False
+
+
+def _writes_files(script: str, text: str) -> bool:
+    """Whether a script may write a file, as far as its text tells."""
+    if os.path.splitext(script)[1].lower() in _SHELL_SCRIPTS:
+        return bool(_shell_write_targets(text)) or _may_write_unseen(text)
+    return _WRITES_UNSEEN.search(text) is not None
+
+
+def _run_files(words: list[str]) -> list[str]:
+    """The files that one command runs, as it names them: ``python gen.py``, ``bash gen``,
+    ``python -m tools.gen``."""
+    words = _behind_xargs(words)
+    if not words:
+        return []
+    files = {_basename_any(word): word for word in words}
+    for module in [*words, *_IMPORTED_MODULES.findall(" ".join(words))]:
+        parts = module.split(".")
+        files.setdefault(parts[-1] + ".py", "/".join(parts) + ".py")
+    shell = _program(words[0]) in SHELLS
+    return [
+        files[base]
+        for base in _run_by(words, set(files))[0]
+        if _is_runnable_target(base) or (shell and files[base] != words[0])
+    ]
+
+
+def _given_behind_stdin(command: str, base: str) -> bool:
+    """Whether a program from stdin is given ``base`` as an argument: ``python - a.py`` runs no
+    a.py, whatever it does with it."""
+    for step in steps(command):
+        words = _behind_xargs(step.words)
+        if not words or _program(words[0]) not in _INTERPRETERS - SHELLS or "-" not in words:
+            continue
+        if any(_basename_any(word) == base for word in words[words.index("-") + 1 :]):
+            return True
+    return False
+
+
+def _unseen_after_its_run(command: str, base: str) -> bool:
+    """Whether a step behind the last run of ``base`` may write unseen: by code, a patch or a
+    download."""
+    ran = after = False
+    for step in steps(command):
+        if _run_by(step.words, {base})[0]:
+            ran, after = True, False
+        elif ran:
+            after = after or _may_write_unseen(" ".join([shlex.join(step.words), step.reads]))
+    return after
+
+
+def _named_folders(words: list[str]) -> list[str]:
+    """Where ``git -C sub apply``, ``git apply --directory=sub`` and ``patch -d sub`` write."""
+    flags = ("-d" if _program(words[0]) == "patch" else "-C", "--directory")
+    found = [after for flag, after in itertools.pairwise(words) if flag in flags]
+    return found + [word.partition("=")[2] for word in words if word.startswith("--directory=")]
+
+
+def _read_small(path: str) -> str:
+    """The text of a file that is not large, or nothing."""
+    try:
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _READ_AT_MOST:
+            return ""  # a pipe or a device: to read one can hang
+        with open(path, encoding="utf-8", errors="replace") as file:
+            return file.read()
+    except (OSError, ValueError):  # it is gone, or no file can have the name
+        return ""
+
+
 def _starts_for(command: str, path: str, *, quoted: bool = True) -> str | None:
     """:func:`_starts_in` for one file that a command writes: what it writes before its first
     ``cd`` starts where the command does."""
@@ -2266,9 +2402,11 @@ _HIDES_A_FOLDER = re.compile(r"\(|(?<!\S)(?:-C|--chdir|--directory)(?![\w-])")
 def _digest(path: str) -> str | None:
     """What stands for the text of a file, or None if it cannot be read."""
     try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None  # a pipe or a device: to read one can hang
         with open(path, "rb") as file:
             return hashlib.file_digest(file, "sha256").hexdigest()
-    except OSError:
+    except (OSError, ValueError):  # it is gone, or no file can have the name
         return None
 
 
@@ -2518,6 +2656,12 @@ class RecipeCursor:
         self._alive: set[str] = set()
         self._suite_alive = False
         self.harness_runs = 0  # how many harness-issued verification runs were issued
+        #: What the scripts that a running call may write held before it, by the call's id
+        #: (:meth:`before`).
+        self._before: dict[str, dict[str, str | None]] = {}
+        #: The scripts that a command wrote without showing it (:meth:`_arm_unshown`). Only a text
+        #: that the turn wrote itself makes one of them a text of the turn again.
+        self._unshown: set[str] = set()
         # A green run of a recognized test runner (pytest/unittest/jest/...) verifies the
         # written code THROUGH its tests — the modules are imported, never named as execution
         # tokens — so it satisfies the gate as a whole (see :func:`_runs_test_suite`). This is
@@ -2554,6 +2698,137 @@ class RecipeCursor:
             seen.setdefault(path, None)
         return list(seen)
 
+    def before(self, call: ToolCall) -> None:
+        """Read what the scripts that a command may write unseen hold before it runs. A text that is
+        new in one of them after it is a write that :meth:`observe` cannot read in the command: by
+        code, a patch, ``dd``, a download, or a script that it runs (ADR-0505)."""
+        command = call.arguments.get("command") if call.name in _RUN_TOOLS else None
+        if not self.enabled or not isinstance(command, str):
+            return
+        # No file can have a name with a NUL, and wrappers thousands deep end in a
+        # RecursionError: then nothing is watched.
+        with contextlib.suppress(ValueError, RecursionError):
+            self._before[call.id] = {place: _digest(place) for place in self._may_write(command)}
+
+    def _may_write(self, command: str) -> set[str]:
+        """The scripts that a command may write unseen, by their whole paths: those that it names,
+        those that a patch which it applies writes, and those that a script which it runs and which
+        writes names, in the folders that the line starts in or goes to."""
+        order: dict[str, None] = {"": None}
+        at = ""
+        for step in steps(command):
+            program = _program(step.words[0])
+            if program in ("cd", "pushd") and len(step.words) == 2:
+                at = os.path.join(at, step.words[1])
+                order[at] = None
+            elif program in ("git", "patch"):
+                order |= dict.fromkeys(os.path.join(at, f) for f in _named_folders(step.words))
+        folders = dict.fromkeys(["", *list(order)[-31:]])  # a line of many a ``cd`` costs a lot
+        named: set[str] = set()
+        # A script that the line writes and runs has no text yet to read: the line holds it.
+        run = {_basename_any(f) for step in steps(command) for f in _run_files(step.words)}
+        written = set(map(_basename_any, _shell_write_targets(command)))
+        if _may_write_unseen(command) or run & written:
+            named |= set(_SCRIPT_NAMED.findall(command))
+            given = {word for step in steps(command) for word in step.words[1:]}
+            named |= {match[1] for word in given if (match := _STUCK_NAME.fullmatch(word))}
+            if _applies_patches(command):
+                paths = {self._place(os.path.join(f, word)) for f in folders for word in given}
+                patches = "\n".join([command, *map(_read_small, paths)])
+                for header in _PATCH_WRITES.findall(patches):
+                    named |= {header, header.partition("/")[2]}
+        for script, text in self._run_scripts(command).items():
+            if _writes_files(script, text):
+                folders[os.path.dirname(script)] = None
+                # What it writes beside itself, not itself: a usage line names it.
+                named |= set(_SCRIPT_NAMED.findall(text)) - {_basename_any(script)}
+        named |= {_basename_any(name) for name in named}  # ``wget https://host/get.py``
+        return {
+            self._place(os.path.join(f, name))
+            for f in folders
+            for name in named
+            if _is_runnable_target(name)
+        }
+
+    def _run_scripts(self, command: str) -> dict[str, str]:
+        """The text of each script that a command runs, the turn's or not, by its whole path."""
+        ran: dict[str, None] = {}  # by place
+        named: set[str] = set()  # by name, for the turn's: behind a ``cd "$d"``
+        at = ""
+        for step in steps(command) + in_substitutions(command):
+            if _program(step.words[0]) in ("cd", "pushd") and len(step.words) == 2:
+                at = os.path.join(at, step.words[1])
+                continue
+            for path in _run_files(step.words):
+                ran[self._place(os.path.join(at, path))] = None
+                named.add(_basename_any(path))
+        for place in self._places:
+            if not place.startswith("?/") and _basename_any(place) in named:
+                ran[place] = None
+        texts = {place: _read_small(place) for place in ran}
+        return {place: text for place, text in texts.items() if text}
+
+    def _unshown_of(self, command: str, written: list[str], held: Collection[str]) -> list[str]:
+        """The scripts of ``held`` (:meth:`before`) that a command does not show that it writes."""
+        if not held:
+            return []
+        shown = set(written)
+        for step in steps(command):
+            if _program(step.words[0]) == "sed" and _edits_in_place(step.words):
+                shown |= set(_sed_files(step.words[1:]) or [])
+        shown -= _piped_to(command)  # what it copies from its input is read as from elsewhere
+        places = {self._same(self._at(_starts_for(command, path), path)) for path in shown}
+        places |= {
+            os.path.join(folder, name)
+            for folder, name, _ in self._filled_by(command)
+            if folder is not None and name
+        }
+        # Where the folder of a write cannot be told, every file of its path counts as shown.
+        loose = tuple(os.sep + os.path.normpath(p[2:]) for p in places if p.startswith("?/"))
+        return [place for place in held if place not in places and not place.endswith(loose)]
+
+    def _new_text(self, place: str, before: str | None) -> bool:
+        """Whether a script holds a text that it did not hold before, and none of the turn's."""
+        now = _digest(place)
+        return now not in (before, None) and now not in self._own
+
+    def _arm_unshown(
+        self, command: str, written: list[str], held: dict[str, str | None]
+    ) -> set[str]:
+        """Take for written each watched script (:meth:`before`) that holds a new text, if the
+        command did not show that write. Nobody can tell whose text it is (ADR-0470): the model is
+        asked about it, and the harness does not run it. Return their paths."""
+        armed: set[str] = set()
+        for place in self._unshown_of(command, written, held):
+            if not self._new_text(place, held[place]):
+                continue
+            base = os.path.basename(place)
+            self._texts[place] = None
+            self._unshown.add(place)
+            self._places.add(place)
+            self._open[place] = None
+            self.wrote_runnable = True
+            self._targets.add(base)
+            self._abs_targets.append(place)
+            # Where the name stands for this script alone, what ran of it ran an older text. A
+            # namesake keeps what is known of it: this one has its own entry in ``_open``.
+            if not self._apart(base):
+                self._forget_runs(base)
+            self._suite_verified = False
+            self._suite_unscoped = False
+            armed.add(place)
+        return armed
+
+    def _not_run_by_its_write(self, place: str) -> None:
+        """A command that wrote a script without showing it, and runs it nowhere, may seem to have
+        run it: ``wget https://host/a.py``. That is no run."""
+        self._open[place] = None
+        base = os.path.basename(place)
+        if not self._apart(base):
+            self._ran.pop(base, None)
+            self._counted_before.discard(base)
+            self._asked.discard(base)
+
     def _judged(self, command: str) -> str:
         """``command`` without a first ``cd`` into the folder that it starts in anyway, which moves
         nothing: a parenthesis behind it, in a commit message say, then hides no folder from what
@@ -2579,6 +2854,7 @@ class RecipeCursor:
             return
         by_id = {r.tool_use_id: r for r in results}
         for call in calls:
+            held = self._before.pop(call.id, {})
             result = by_id.get(call.id)
             if result is None:
                 continue
@@ -2597,6 +2873,12 @@ class RecipeCursor:
                         # The words of a command that failed only take from what is known, so
                         # they are read as the files are.
                         self._note_texts(judged, targets, doubts, failed=True)
+                        # What it may have written unseen before it failed is never run.
+                        self._unshown.update(
+                            place
+                            for place in self._unshown_of(command, targets, held)
+                            if self._new_text(place, held[place])
+                        )
                     self._note_changes(command, well=False)
                     self._note_runs(command, result)
                 # A failed run verifies nothing — EXCEPT a usage refusal: an
@@ -2631,7 +2913,11 @@ class RecipeCursor:
                     base = _basename_any(place)
                     namesake = any(p != place and _basename_any(p) == base for p in self._places)
                     before = self._held.get(place, "" if namesake else None)
-                    if whole or (not fetched and before in self._own):
+                    if whole:
+                        self._unshown.discard(place)
+                    # No edit makes a text the turn's that a command may have put there unseen.
+                    mine = before in self._own and place not in self._unshown
+                    if whole or (not fetched and mine):
                         self._own.add(_digest(place))
                 path = _runnable_path(call, result)
                 if path is not None:
@@ -2739,6 +3025,17 @@ class RecipeCursor:
                         self._doubtful.add(base)
                     self._suite_verified = False  # ...and a prior green suite did not see it
                     self._suite_unscoped = False  # ADR-0141: scoped or not, it predates this
+                armed = self._arm_unshown(command, targets, held)
+                if (result.data or {}).get("background") or _WRITES_LATER.search(
+                    without_texts(command)
+                ):
+                    # It may write after the files are read, and a text from elsewhere may come to
+                    # stand where none of the turn's stands now.
+                    self._unshown.update(
+                        place
+                        for place in self._unshown_of(command, targets, held)
+                        if (now := _digest(place)) is None or now not in self._own
+                    )
                 if not self.wrote_runnable:
                     continue
                 self._note_changes(command, well=True)
@@ -2751,9 +3048,24 @@ class RecipeCursor:
                 cut = bool(data.get("truncated"))
                 over = not data.get("background")
                 executed = _executed_targets(command, self._targets, output, cut=cut, over=over)
+                unrun = {os.path.basename(place) for place in armed}
+                if unrun:  # of what it wrote unseen, the line runs only what a status speaks for
+                    proven = _executed_targets(
+                        command, self._targets, output, cut=cut, over=over, seen=True
+                    )
+                    unrun -= {
+                        b
+                        for b in proven
+                        if not _given_behind_stdin(command, b)
+                        and not _unseen_after_its_run(command, b)
+                    }
+                    executed -= unrun
                 ran_before = set(self._ran)
                 executed &= self._note_runs(command, result)
                 self._count_as_before(command, output, over=over)
+                for place in armed:
+                    if os.path.basename(place) in unrun:
+                        self._not_run_by_its_write(place)
                 if not over:
                     # Answered before the command ended: judged when the turn wants to (ADR-0455).
                     first = executed - ran_before
@@ -3010,8 +3322,11 @@ class RecipeCursor:
 
     def _foreign(self, start: str | None, path: str) -> bool:
         """Whether this turn has put a text into ``path`` that is not known to be its own, or may
-        have, with a ``cp``, ``mv`` or ``install`` into its folder (:meth:`_filled_by`)."""
+        have, with a ``cp``, ``mv`` or ``install`` into its folder (:meth:`_filled_by`), or unseen
+        (:meth:`before`)."""
         at = self._at(start, path)
+        if at in self._unshown:
+            return True
         if at in self._texts:
             return self._texts[at] is not True
         return any(_lands(folder, given, at) for folder, given in self._filled)
@@ -3541,6 +3856,8 @@ class RecipeCursor:
         base, place = os.path.basename(path), self._place(path)
         if path in self._lost or self._texts.get(place, True) is not True:
             return True
+        if place in self._unshown and _digest(place) not in self._own:
+            return True  # an edit leaves most of a text that nobody can tell
         if place in self._apart(base) and _digest(place) not in self._own:
             return True
         return base in self._doubtful and place not in self._apart(base)
@@ -3597,6 +3914,7 @@ class RecipeCursor:
         self._lost.clear()
         self._owed.clear()
         self._open.clear()
+        self._unshown.clear()
         self.nudges = 0
         return released
 
