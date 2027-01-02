@@ -32,7 +32,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
         # One Windows cell (audit P2-4): the dev box is Windows and the 2026-06-08
         # hang incident was ubuntu-only — cross-platform signal matters both ways.
         include:
