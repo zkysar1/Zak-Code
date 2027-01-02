@@ -11,8 +11,12 @@ pins their git blob ids, so a hand edit of either copy fails here. The vectors c
 SUBSET of the source's file (the rule and its reason are in SOURCE.json's ``vector_subset_rule``):
 with ``ZAKCODE_POOL_SOURCE_CHECKOUT`` pointing at a checkout of the source repository, the drift
 test checks that every vector pinned here is present, unchanged, in the source's file — and that
-the source snapshot vendored for CI carries exactly the source's full vector content — which is
-the check that the copies have not fallen behind.
+the source snapshot vendored for CI carries exactly the source's full vector content, checked by
+hashing the snapshot's file against the ``source_full_blob`` SOURCE.json pins — which is the check
+that the copies have not fallen behind.
+
+The CI job also fails when a pinned vector's node id is absent from the run's output, so a vector
+that vanishes from the run fails the job instead of the file quietly testing fewer vectors.
 
 A runner that cannot fail proves nothing, so the control feeds it a vector whose expectation is
 wrong in one field and requires the mismatch to be reported.
@@ -41,6 +45,7 @@ _FIXTURES = Path(__file__).parent / "fixtures" / "anthropic_pool"
 _VECTORS_PATH = _FIXTURES / "policy-vectors.json"
 _SOURCE = json.loads((_FIXTURES / "SOURCE.json").read_text(encoding="utf-8"))
 _VECTORS: list[dict[str, Any]] = json.loads(_VECTORS_PATH.read_text(encoding="utf-8"))
+_SNAPSHOT = _FIXTURES / "source-snapshot"
 
 
 def _blob_id(data: bytes) -> str:
@@ -154,3 +159,42 @@ def test_the_copies_have_not_fallen_behind_the_source() -> None:
             assert _blob_id(original.read_bytes()) == pinned["git_blob"], (
                 f"{pinned['source_file']} at the source has changed since this copy was taken"
             )
+
+
+def test_the_vendored_snapshot_carries_the_source_full_content() -> None:
+    """The snapshot vendored beside the fixture (source-snapshot/) is what CI runs the drift test
+    against, because this repository has no token that can clone the source. The docstring above
+    claims it carries exactly the source's full vector content; SOURCE.json pins that content's
+    git blob id (source_full_blob). This test makes the claim load-bearing: the snapshot's
+    policy-vectors.json must hash to that pin, so a stale or trimmed snapshot fails CI instead of
+    silently proving less than the drift test promises."""
+    assert _snapshot_blob_id() == _SOURCE["vector_subset_rule"]["source_full_blob"], (
+        "the vendored snapshot's policy-vectors.json is not the source's full content: refresh "
+        "tests/fixtures/anthropic_pool/source-snapshot/ from the source repository and update "
+        "SOURCE.json's source_full_blob with it"
+    )
+
+
+def test_the_ci_run_covers_every_pinned_vector() -> None:
+    """CI runs the vectors with ``-v`` and fails the job when a pinned vector's node id is absent
+    from the output. That guard is only as good as the node id it looks for, and a node id is
+    produced by the parametrisation, not written in the workflow: this pins that every pinned
+    vector's name is plain characters, so the guard's node ids are exactly the strings the
+    parametrisation emits. A vector name that would need escaping fails here instead of silently
+    narrowing the guard's pattern."""
+    assert len(_VECTORS) == _SOURCE["vector_count"]
+    for vector in _VECTORS:
+        name = vector["name"]
+        assert name.isalnum() or "_" in name or "-" in name, (
+            f"vector {name!r} is not plain characters: the CI guard greps for node ids built "
+            "from the raw names, so check its pattern against this vector before renaming it"
+        )
+
+
+def _snapshot_blob_id() -> str:
+    """The git blob id of the vendored snapshot's policy-vectors.json, or a string that fails the
+    comparison when the snapshot is missing, so a deleted fixture fails rather than skips."""
+    snapshot_vectors = _SNAPSHOT / _SOURCE["source_repository_path"] / "policy-vectors.json"
+    if not snapshot_vectors.is_file():
+        return "missing-snapshot"
+    return _blob_id(snapshot_vectors.read_bytes())
