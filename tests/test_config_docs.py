@@ -41,6 +41,7 @@ def test_every_documented_env_var_matches_a_field() -> None:
     real = {name.upper() for name in Settings.model_fields}
     # Meta-vars resolved BEFORE Settings loads (so deliberately not fields):
     # HOME = the per-user config-home override (D20). Keep this list short.
-    meta = {"HOME"}
+    # OPENAI_ROUTE is read straight from the process environment (providers/resolve.py).
+    meta = {"HOME", "OPENAI_ROUTE"}
     ghosts = sorted(v for v in documented if v not in real | meta)
     assert not ghosts, f"docs/CONFIG.md documents nonexistent settings: {ghosts}"

@@ -300,6 +300,36 @@ VAULT_PROVIDER_KEY_NAMES: frozenset[str] = frozenset(
 #: non-empty and the revert was a no-op. Touch nothing you did not change.
 _OVERLAID_DISPLACED: dict[str, str | None] = {}
 
+#: Says where OpenAI calls go: ``relay`` means that ``OPENAI_BASE_URL`` is a relay and that
+#: ``OPENAI_API_KEY`` holds the relay's own token. Read from the process environment only: the name
+#: stands in ``folder_addresses._NEVER``, so a project's ``.env`` does not set it.
+_ROUTE_ENV = "ZAKCODE_OPENAI_ROUTE"
+#: The one vault key that is held back while the route is a relay.
+_RELAY_HELD_NAME = "OPENAI_API_KEY"
+
+
+def _relay_holds_openai_key() -> bool:
+    """Whether ``OPENAI_API_KEY`` in the environment is a relay's token.
+
+    A relay takes its own token and answers 401 to any other. A saved OpenAI key is a key for
+    OpenAI's own endpoint: laid over the token while ``OPENAI_BASE_URL`` still names the relay, it
+    would fail every model call until the next start. Only this one name is held back. Without the
+    marker, or with another value in it, the overlay works as before.
+
+    The marker counts only when it comes from the process environment
+    (:func:`zakcode.config.env_source`), not from a ``.env`` file.
+    """
+    if os.environ.get(_ROUTE_ENV) != "relay":
+        return False
+    try:
+        from zakcode.config import env_source
+
+        if env_source(_ROUTE_ENV) != "env":
+            return False
+    except Exception:  # noqa: BLE001 — where it came from is unknown: keep the token
+        return True
+    return _RELAY_HELD_NAME in VAULT_PROVIDER_KEY_NAMES
+
 
 def apply_vault_provider_keys(settings: object) -> list[str]:
     """Overlay member-supplied provider keys from the per-env vault into ``os.environ``.
@@ -325,6 +355,10 @@ def apply_vault_provider_keys(settings: object) -> list[str]:
     FEATURE-OFF IS TOTAL: no ``secrets_file``, no vault entry under a recognised name, or
     an unreadable/malformed file all leave the environment exactly as found. Every
     deployment without a vault is byte-identical to before this function existed.
+
+    THE RELAY EXCEPTION: while ``ZAKCODE_OPENAI_ROUTE=relay`` stands in the environment, a saved
+    ``OPENAI_API_KEY`` is not laid over the relay's token (:func:`_relay_holds_openai_key`). It
+    stays in the vault, and a build without the marker uses it.
     """
     secrets_file = getattr(settings, "secrets_file", None)
 
@@ -338,10 +372,16 @@ def apply_vault_provider_keys(settings: object) -> list[str]:
             logger.warning("vault provider-key overlay skipped (vault unreadable)")
             return []
 
+    relay = _relay_holds_openai_key()
+    held_relay_key = False
     applied: list[str] = []
     for name in sorted(VAULT_PROVIDER_KEY_NAMES):
         value = held.get(name)
         if value:
+            if relay and name == _RELAY_HELD_NAME:
+                # The token in the environment is the relay's: leave it and the vault's entry alone.
+                held_relay_key = True
+                continue
             if name not in _OVERLAID_DISPLACED:
                 _OVERLAID_DISPLACED[name] = os.environ.get(name)
             os.environ[name] = value
@@ -355,6 +395,12 @@ def apply_vault_provider_keys(settings: object) -> list[str]:
             else:
                 os.environ[name] = prior
         # else: never overlaid by us — leave the environment untouched.
+    if held_relay_key:
+        # Names only. A value must never reach a log line (GUARDRAILS §6).
+        logger.info(
+            "BYOK: member OpenAI key held back — this home is on the sidecar relay, "
+            "whose bearer must not be replaced"
+        )
     if applied:
         # Names only. A value must never reach a log line (GUARDRAILS §6).
         logger.info(
