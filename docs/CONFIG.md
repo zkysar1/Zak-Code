@@ -32,11 +32,12 @@ environment's, since that one is used.)
 - Headers that you set outside the workspace (`ZAKCODE_EXTRA_HEADERS`, `OPENAI_CUSTOM_HEADERS`) go out
   with every call and may hold a key, so while they are set no workspace address applies.
 - Never taken from a workspace `.env`: proxies and certificates (`HTTPS_PROXY`, `SSL_CERT_FILE` and
-  the like), `ZAKCODE_HOME`, `ZAKCODE_ANTHROPIC_POOL_REGISTRY`, `LITELLM_MODE`, the variables that say
-  where a login or a cloud's configuration lies (`AWS_CONFIG_FILE`, `HF_HOME`, `XDG_CACHE_HOME` and the
-  like), `AWS_ENDPOINT_URL` in all its forms and `AWS_STS_ENDPOINT` (a workspace names its Bedrock
-  address with `AWS_BEDROCK_RUNTIME_ENDPOINT`), and the addresses of Vertex AI, GitHub Copilot and
-  ChatGPT. Set these in `~/.zakcode/.env` or in the process environment.
+  the like), `ZAKCODE_HOME`, `ZAKCODE_ANTHROPIC_POOL_REGISTRY`, `ZAKCODE_OPENAI_ROUTE`, `LITELLM_MODE`,
+  the variables that say where a login or a cloud's configuration lies (`AWS_CONFIG_FILE`, `HF_HOME`,
+  `XDG_CACHE_HOME` and the like), `AWS_ENDPOINT_URL` in all its forms and `AWS_STS_ENDPOINT` (a
+  workspace names its Bedrock address with `AWS_BEDROCK_RUNTIME_ENDPOINT`), and the addresses of
+  Vertex AI, GitHub Copilot and ChatGPT. Set these in `~/.zakcode/.env` or in the process environment;
+  `ZAKCODE_OPENAI_ROUTE` counts in the process environment only.
 - A `${NAME}` in the workspace `.env` is filled as before, but a key that takes text from outside the
   file counts as a key from outside. An address or a header that does so is left out, and so is any
   other line that takes in a variable whose name says it is private (`…KEY`, `…TOKEN`, `…PASSWORD`).
@@ -404,7 +405,7 @@ The small-model fan-out engine (`src/zakcode/quality/`) wired into the loop (inc
 | `web_fetch_confirm` | `ZAKCODE_WEB_FETCH_CONFIRM` | `false` | Escalate every `WebFetch` to a confirmation prompt (denied outright in `deny`/`autonomous`). |
 | `egress_proxy` | `ZAKCODE_EGRESS_PROXY` | `false` | Route bash/powershell egress through a localhost domain-allowlisting proxy. |
 | `egress_allowed_domains` | `ZAKCODE_EGRESS_ALLOWED_DOMAINS` | `[]` | Domains the egress proxy permits; empty + proxy on = deny all subprocess egress. |
-| `secrets_file` | `ZAKCODE_SECRETS_FILE` | unset | JSON `name -> value` file backing `{{secret:NAME}}` substitution in `WebFetch` (see GUARDRAILS §6, "Named secrets"). Unset = feature off. |
+| `secrets_file` | `ZAKCODE_SECRETS_FILE` | unset | JSON `name -> value` file backing `{{secret:NAME}}` substitution in `WebFetch` (see GUARDRAILS §6, "Named secrets"). Unset = feature off. A provider's key kept there under its usual name (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, …) is used for that provider's model calls in place of the one in the environment. With `ZAKCODE_OPENAI_ROUTE=relay` in the process environment, `OPENAI_BASE_URL` is a relay and `OPENAI_API_KEY` is its token, so a saved OpenAI key is left aside. |
 | `secrets_usage_file` | `ZAKCODE_SECRETS_USAGE_FILE` | unset | JSONL file where names-only secret-usage events are appended (for "last used" surfacing by an orchestrator). |
 
 ## Settings ingestion (Claude Code `.claude/settings.json`)

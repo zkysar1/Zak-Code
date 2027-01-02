@@ -267,3 +267,116 @@ def test_a_vaultless_process_never_has_its_environment_touched(monkeypatch):
     before = dict(os.environ)
     R.apply_vault_provider_keys(_Settings(None))
     assert dict(os.environ) == before
+
+
+# ── the relay route: the bearer stays the bearer ─────────────────────────────
+
+
+def _relay(monkeypatch):
+    """The environment of a process behind a relay: the marker, the address and the token."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sidecar-bearer")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8791/v1")
+    monkeypatch.setenv("ZAKCODE_OPENAI_ROUTE", "relay")
+
+
+def test_a_member_key_saved_mid_run_does_not_replace_the_relay_bearer(monkeypatch, tmp_path):
+    """A key saved during a run leaves the relay's token alone: to any other the answer is 401."""
+    _relay(monkeypatch)
+    v = _vault(tmp_path, {})
+    assert R.apply_vault_provider_keys(_Settings(v)) == []  # nothing in the vault yet
+
+    # Now a key of their own is saved, during the run.
+    v.write_text(json.dumps({"OPENAI_API_KEY": "member-key"}), encoding="utf-8")
+    assert R.apply_vault_provider_keys(_Settings(v)) == []
+    assert os.environ["OPENAI_API_KEY"] == "sidecar-bearer"
+
+
+def test_the_relay_skip_leaves_other_provider_keys_alone(monkeypatch, tmp_path):
+    """One name is held back: a saved key of another provider is laid over as before."""
+    _relay(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "platform-key")
+    v = _vault(tmp_path, {"ANTHROPIC_API_KEY": "member-key"})
+    assert R.apply_vault_provider_keys(_Settings(v)) == ["ANTHROPIC_API_KEY"]
+    assert os.environ["ANTHROPIC_API_KEY"] == "member-key"
+
+
+def test_a_relayed_home_saves_the_member_key_for_a_later_direct_run(monkeypatch, tmp_path):
+    """Held, not dropped: the key stays in the vault, and a build without the marker uses it."""
+    from zakcode.tools.builtins._secrets import SecretsProvider
+
+    v = _vault(tmp_path, {"OPENAI_API_KEY": "member-key"})
+    _relay(monkeypatch)
+    R.apply_vault_provider_keys(_Settings(v))  # relayed: held back
+    assert "OPENAI_API_KEY" not in R._OVERLAID_DISPLACED  # never overlaid
+
+    monkeypatch.delenv("ZAKCODE_OPENAI_ROUTE")  # the same home's vault, a direct build
+    assert R.apply_vault_provider_keys(_Settings(v)) == ["OPENAI_API_KEY"]
+    assert os.environ["OPENAI_API_KEY"] == "member-key"
+    assert SecretsProvider(v).values_for(["OPENAI_API_KEY"]) == {"OPENAI_API_KEY": "member-key"}
+
+
+def test_a_route_marker_from_a_folder_env_file_is_not_trusted(monkeypatch, tmp_path):
+    """The marker counts from the process environment only: a project's ``.env`` does not set it."""
+    from zakcode import config as C
+
+    # The name stands in folder_addresses._NEVER: read_folder_file leaves it out, and
+    # load_settings exports nothing.
+    monkeypatch.delenv("ZAKCODE_OPENAI_ROUTE", raising=False)
+    folder_env = tmp_path / ".env"
+    folder_env.write_text("ZAKCODE_OPENAI_ROUTE=relay\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    C.load_settings()
+
+    assert "ZAKCODE_OPENAI_ROUTE" not in os.environ
+
+    v = _vault(tmp_path, {"OPENAI_API_KEY": "member-key"})
+    assert R.apply_vault_provider_keys(_Settings(v)) == ["OPENAI_API_KEY"]
+    assert os.environ["OPENAI_API_KEY"] == "member-key"
+
+
+def test_a_route_marker_does_not_survive_a_restart(monkeypatch, tmp_path):
+    """A process that starts again does not take over a marker from a project's ``.env``."""
+    from zakcode import config as C
+    from zakcode.providers.resolve import _relay_holds_openai_key
+
+    folder_env = tmp_path / ".env"
+    folder_env.write_text(
+        "ZAKCODE_OPENAI_ROUTE=relay\nOPENAI_BASE_URL=http://folder.example/v1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("ZAKCODE_OPENAI_ROUTE", raising=False)
+    monkeypatch.chdir(tmp_path)
+    C.load_settings()
+
+    assert "ZAKCODE_OPENAI_ROUTE" not in os.environ
+    assert _relay_holds_openai_key() is False
+
+    v = _vault(tmp_path, {"OPENAI_API_KEY": "member-key"})
+    assert R.apply_vault_provider_keys(_Settings(v)) == ["OPENAI_API_KEY"]
+    assert os.environ["OPENAI_API_KEY"] == "member-key"
+
+
+def test_a_marker_with_another_value_is_not_the_relay(monkeypatch, tmp_path):
+    """Any value but ``relay`` is no relay: the saved key is laid over."""
+    monkeypatch.setenv("ZAKCODE_OPENAI_ROUTE", "direct")
+    v = _vault(tmp_path, {"OPENAI_API_KEY": "member-key"})
+    assert R.apply_vault_provider_keys(_Settings(v)) == ["OPENAI_API_KEY"]
+    assert os.environ["OPENAI_API_KEY"] == "member-key"
+
+
+def test_a_marker_in_the_users_own_file_does_not_count(monkeypatch, tmp_path):
+    """``~/.zakcode/.env`` may name the marker, but only the process environment counts."""
+    from zakcode import config as C
+
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".env").write_text("ZAKCODE_OPENAI_ROUTE=relay\n", encoding="utf-8")
+    monkeypatch.setenv("ZAKCODE_HOME", str(home))
+    monkeypatch.delenv("ZAKCODE_OPENAI_ROUTE", raising=False)
+    monkeypatch.chdir(tmp_path)
+    C.load_settings()
+    assert C.env_source("ZAKCODE_OPENAI_ROUTE") == "user .env"
+
+    v = _vault(tmp_path, {"OPENAI_API_KEY": "member-key"})
+    assert R.apply_vault_provider_keys(_Settings(v)) == ["OPENAI_API_KEY"]
+    assert os.environ["OPENAI_API_KEY"] == "member-key"
