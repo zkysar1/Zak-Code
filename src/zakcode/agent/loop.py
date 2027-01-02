@@ -326,7 +326,7 @@ from zakcode.tools.builtins.update_plan import (
     authors_a_plan,
     finished_plan_pass,
 )
-from zakcode.usage import Usage
+from zakcode.usage import SUB_AGENT_SIDE_CALL, Usage
 from zakcode.wakeup import (
     DEFAULT_DELAY_SECONDS,
     LOOP_SENTINEL,
@@ -3339,6 +3339,11 @@ _UNNAMED_LAPS_PER_TURN = 13
 #: such round of the turn is not counted either. The twelve healthy rounds take 30.
 _UNNAMED_LAPS_CALLS = 40
 
+#: And no such round is counted once the turn has made this many model calls in all (ADR-0509), so
+#: a turn that goes nowhere cannot start its counts over late. A delegate's calls are among the
+#: turn's calls, in this bound and in the one above.
+_UNNAMED_LAPS_TURN_CALLS = 60
+
 #: Fresh-eyes plan review (ADR-0117): once per turn, when the plan the model authored has
 #: completed, the same independent critic reads the request against the answer AND the plan
 #: record (steps with their outcomes). A flagged gap is not only nudged — it is SEEDED as a
@@ -3909,8 +3914,9 @@ class AgentLoop:
         # Rounds of this turn begun by a skill asked for again, before a hook named the loop
         # (ADR-0503).
         self._unnamed_laps = 0
-        self._unnamed_laps_from = 0  # the model call the first of them began at
+        self._unnamed_laps_from = 0  # the turn's call the first of them began at
         self._turn_iterations = 0  # the turn's model calls so far
+        self._turn_usage_mark = 0  # the session's usage records before this turn
         # Repeated-outcome LAP (ADR-0209): how many times so far the session's loop skill
         # has been delivered AGAIN, by either door: the harness at a refused stop
         # (:meth:`_deliver_veto_skill`), or the BODY answering the model's own Skill call for
@@ -6569,6 +6575,15 @@ class AgentLoop:
             self._changed_a_file = True
         self._turn_contents_seen.update((before, after))
 
+    def _turn_calls(self) -> int:
+        """The turn's model calls so far, its delegates' among them (ADR-0509). A delegate's calls
+        reach the session when it returns (ADR-0451); its own side calls are left out."""
+        delegate = f"{SUB_AGENT_SIDE_CALL}:"
+        return self._turn_iterations + sum(
+            u.side_call.startswith(delegate) and "/" not in u.side_call
+            for u in self.session.usages[self._turn_usage_mark :]
+        )
+
     def _skill_went_round(self, name: str, *, again: bool) -> None:
         """The model's own call for a skill ran: the ADR-0187 fence starts over, and a call for
         the skill a hook named as this session's loop is a lap — whether it was answered by the
@@ -6591,9 +6606,11 @@ class AgentLoop:
         elif again and self._unnamed_laps < _UNNAMED_LAPS_PER_TURN:
             # A loop that never stops is never refused, so no hook names its skill: there the
             # second call for one, with work in between, says that it went round.
+            calls = self._turn_calls()
             if not self._unnamed_laps:
-                self._unnamed_laps_from = self._turn_iterations
-            if self._turn_iterations - self._unnamed_laps_from <= _UNNAMED_LAPS_CALLS:
+                self._unnamed_laps_from = calls
+            near = calls - self._unnamed_laps_from <= _UNNAMED_LAPS_CALLS
+            if near and calls < _UNNAMED_LAPS_TURN_CALLS:
                 self._unnamed_laps += 1
                 self._loop_laps += 1
 
@@ -10974,6 +10991,7 @@ class AgentLoop:
         self._turn_section_restores = {}  # dropped-section restores (ADR-0075): per-turn
         self._turn_edit_calls = 0  # repeated-outcome epoch (ADR-0038): per-turn
         self._unnamed_laps = 0  # rounds begun by a skill asked for again (ADR-0503): per-turn
+        self._turn_usage_mark = len(self.session.usages)  # a delegate's calls come after it
         self._turn_search_calls = 0  # missing-conclusion gate (ADR-0040): per-turn
         self._turn_silenced_cmd = None  # silenced-evidence gate (ADR-0144): per-turn
         self._turn_scripts_run = set()
@@ -12859,6 +12877,7 @@ class AgentLoop:
             self._turn_section_restores = {}  # dropped-section restores (ADR-0075): per-turn
             self._turn_edit_calls = 0  # repeated-outcome epoch (ADR-0038): per-turn
             self._unnamed_laps = 0  # rounds begun by a skill asked for again (ADR-0503): per-turn
+            self._turn_usage_mark = len(self.session.usages)  # a delegate's calls come after it
             self._turn_search_calls = 0  # missing-conclusion gate (ADR-0040): per-turn
             self._turn_silenced_cmd = None  # silenced-evidence gate (ADR-0144): per-turn
             self._turn_scripts_run = set()

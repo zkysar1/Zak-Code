@@ -11,6 +11,10 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+#: The ``Usage.side_call`` prefix of a sub-agent's calls as copied into the parent's session
+#: (ADR-0451): ``sub_agent:<type>``, or ``sub_agent:<type>/<kind>`` for the child's own side calls.
+SUB_AGENT_SIDE_CALL = "sub_agent"
+
 
 class Usage(BaseModel):
     """Token counts and cost for a single model call.

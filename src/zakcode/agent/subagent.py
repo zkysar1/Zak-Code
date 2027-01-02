@@ -41,7 +41,7 @@ from zakcode.providers.base import Provider
 from zakcode.session.status_file import get_writer as _status_writer
 from zakcode.session.store import Session
 from zakcode.tools.base import SkillResolver, ToolRegistry
-from zakcode.usage import Usage
+from zakcode.usage import SUB_AGENT_SIDE_CALL, Usage
 
 
 class SubAgentDefinition(BaseModel):
@@ -81,10 +81,6 @@ class SubAgentResult(BaseModel):
     iterations: int = 0
     usage: Usage = Field(default_factory=Usage)
 
-
-#: The ``Usage.side_call`` prefix of a sub-agent's calls as copied into the parent's session
-#: (ADR-0451): ``sub_agent:<type>``, or ``sub_agent:<type>/<kind>`` for the child's own side calls.
-SUB_AGENT_SIDE_CALL = "sub_agent"
 
 #: Appended to EVERY sub-agent's prompt (R6): the child's final message is the ONLY thing
 #: passed back to the parent (:meth:`SubAgentRunner._summarize`), so a lossy or context-assuming
