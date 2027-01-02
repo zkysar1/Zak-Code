@@ -30,7 +30,7 @@ uv run zakcode info        # sanity check
 
 ## Before you push
 
-CI runs these on Python 3.11–3.13; run them locally first:
+CI runs these on Python 3.11–3.14; run them locally first:
 
 ```bash
 uv run ruff check .          # lint
