@@ -582,7 +582,9 @@ async def test_a_run_that_is_over_leaves_no_interrupt_behind(
     app, _ = _app(
         tmp_path,
         lambda session, prompter: _Works(session, prompter, log, asks=False),
-        **({"run_max_duration": 0.6} if bound == "cap" else {"window": WINDOW}),
+        # The turn has to start before the cap ends the run, and a say waits for the next idle
+        # beat (_IDLE_BEAT_SECONDS). The cap leaves more than a second past it for a busy machine.
+        **({"run_max_duration": 2.0} if bound == "cap" else {"window": WINDOW}),
     )
 
     async with _running(app) as (client, run):
