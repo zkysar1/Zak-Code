@@ -43,6 +43,7 @@ from tests.test_refused_stop_silences_answer_now import (
     _say,
     _Scripted,
 )
+from zakcode.agent.budget import IterationBudget
 from zakcode.agent.loop import _UNOBSERVING_TOOLS, AgentLoop
 from zakcode.agent.stuck import (
     SIG_REPEATED_OUTCOME,
@@ -50,7 +51,8 @@ from zakcode.agent.stuck import (
     StuckTracker,
     outcome_signature,
 )
-from zakcode.config import PermissionTier
+from zakcode.agent.subagent import GENERAL_PURPOSE, SubAgentManager, SubAgentRunner
+from zakcode.config import PermissionTier, Settings
 from zakcode.messages import ToolResultBlock
 from zakcode.permissions import PermissionMode, PermissionPolicy
 from zakcode.providers.base import LLMResult, ToolCall
@@ -65,9 +67,11 @@ from zakcode.tools.base import (
     SkillLoad,
     Tool,
     ToolContext,
+    ToolRegistry,
     ToolResult,
     ToolSpec,
 )
+from zakcode.tools.builtins.task import TaskTool
 from zakcode.tools.builtins.update_plan import UpdatePlanTool
 from zakcode.tools.builtins.use_skill import UseSkillTool
 from zakcode.usage import Usage
@@ -637,6 +641,67 @@ async def test_rounds_of_many_calls_end_soon_after_forty(
     loop.max_iterations = 600
     assert await _run(loop, "run the loop", streamed=streamed) == "stuck"
     assert provider.calls == ended_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize(("size", "counted", "ended_at"), [(58, 1, 350), (59, 0, 297)])
+async def test_no_round_is_counted_once_the_turn_has_made_sixty_calls(
+    tmp_path: Path, size: int, counted: int, ended_at: int, streamed: bool
+) -> None:
+    """The bound for the turn as a whole (ADR-0509). With rounds of 58 calls the second Skill
+    call is the turn's 59th and counts; with rounds of 59 it is the 60th and does not."""
+    provider = _Scripted(_endless("one skill", files=size - 2))
+    loop = _served(provider, tmp_path, _Hook([]), first_is_a_load=True)
+    loop.max_iterations = 600
+    assert await _run(loop, "run the loop", streamed=streamed) == "stuck"
+    assert (loop._loop_laps, provider.calls) == (counted, ended_at)
+
+
+class _Delegate(_Scripted):
+    """A delegate of ``size`` model calls: ``size - 1`` pieces of work, then its answer."""
+
+    def __init__(self, size: int) -> None:
+        super().__init__([_say("unused")])
+        self._size = size
+
+    async def acomplete(self, messages: Any, *, system: Any = None, tools: Any = None, **kw: Any):  # type: ignore[override]
+        self.calls += 1
+        if self.calls % self._size:
+            return _call("work", self.calls)
+        return _say(f"looked, answer {self.calls // self._size}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+async def test_a_delegates_calls_count_into_the_forty(tmp_path: Path, streamed: bool) -> None:
+    """A round of a Skill call, the look and a delegate of 11 calls is 14 model calls, so only
+    three rounds begin within 40 calls of the first counted one (ADR-0509)."""
+    script: list[LLMResult] = []
+    for n in range(40):
+        script += [
+            _call("Skill", n, skill="cycle"),
+            _call("probe", n),
+            _call("Task", n, description="a look", prompt=f"go {n}"),
+        ]
+    provider, delegate = _Scripted(script), _Delegate(11)
+    loop = _served(provider, tmp_path, _Hook([]), first_is_a_load=True)
+    loop.max_iterations = 600
+    registry = ToolRegistry()
+    registry.register(_Work())
+    runner = SubAgentRunner(
+        provider=delegate,
+        registry=registry,
+        settings=Settings(default_model=MODEL, context_window=8192, workspace_root=tmp_path),
+        budget=IterationBudget(1000),
+        workspace_root=tmp_path,
+        permission_policy=PermissionPolicy(PermissionMode.ALLOW),
+        parent_session=loop.session,
+    )
+    loop.spawner = SubAgentManager(runner, [GENERAL_PURPOSE], default=GENERAL_PURPOSE.name)
+    loop.registry.register(TaskTool(), aliases=["Task"])
+    assert await _run(loop, "run the loop", streamed=streamed) == "stuck"
+    assert (loop._loop_laps, provider.calls + delegate.calls) == (3, 114)
 
 
 @pytest.mark.asyncio

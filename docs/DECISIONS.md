@@ -32417,6 +32417,9 @@ where 17 had ended it before. So a turn counts at most 13 such rounds, and none 
 after the first of them. After that the counts run on. A healthy loop of twelve rounds still finishes, in 37 calls. Both
 counts belong to the turn. Once a hook has refused the stop and named the skill, the rule for a named loop holds.
 
+**Amended by ADR-0509 (2027-01-02):** a delegate's calls count into the 40, and no such round is counted once the turn
+has made 60 calls.
+
 Endless loops of that kind, in model calls until the ladder ended the turn, with a scripted model:
 
 | a round | no such round counted | 13 rounds, 40 calls |
@@ -32571,3 +32574,42 @@ inside it. Constraints exported from the lock, which an update of a checkout has
 name them, and an install would have them only after the update that brings them.
 
 The proof. `tests/test_litellm_pin.py` and `tests/test_update_e2e.py`.
+
+## ADR-0509: a round the model begins itself counts a delegate's calls, and none is counted from the sixtieth call on
+
+2027-01-02. Status: accepted. Amends ADR-0503 (a skill asked for again after work is a round).
+
+Context. ADR-0503 counts up to 13 rounds that the model begins itself, none starting more than 40 of the turn's own
+model calls after the first. Its own measurements showed two gaps. A delegate's calls were not among the 40, so with a
+delegate of 11 calls in each round a turn that goes nowhere grew from 72 calls to 254. And the 40 run from the first
+counted round, so a turn could still be given a fresh ladder late, whenever that first one came late.
+
+Decision. A delegate's model calls are among the turn's, read from the records it leaves in the session when it
+returns (ADR-0451), its own side calls left out. Such a round is counted only within 40 calls of the first, and only
+while the turn has made fewer than 60.
+
+Measured with a scripted model, in model calls until the ladder ended the turn:
+
+| a turn that goes nowhere | no such round counted | ADR-0503 | with this change |
+|---|---|---|---|
+| 3 calls a round | 17 | 56 | 56 |
+| 9 calls a round, 4 of them the same look | 12 | 57 | 57 |
+| 11 calls a round | 57 | 101 | 101 |
+| 22 calls a round | 112 | 156 | 156 |
+| 40 calls a round | 202 | 282 | 242 |
+| 62 calls a round | 312 | 374 | 312 |
+| a first round with four looks at the same thing, then rounds of 62 | 73 | 321 | 321 |
+| 3 calls a round and a delegate of 11 calls in each | 72 | 254 | 114 |
+
+A healthy loop of twelve rounds of three calls still finishes, in 37 calls. One that also delegates 11 calls in each
+round was ended at 72 calls before ADR-0503, finished in 169 calls with it, and is now ended at 114.
+
+Left open. The two bounds say when a round may be counted, not how long the rounds after it are. A counted round
+clears the looks made so far, and the ladder then needs new ones, however long the rounds are by then: a first round
+of four looks and then rounds of 62 calls still takes 321 calls against 73, and with rounds of 100 calls 511 against
+111. A third rule was measured and is not taken here, so that it is decided on its own: count no round once the ladder
+has warned in the turn. With it those two turns end at 73 and 111, the turn of 9 calls a round ends at 12, the other
+rows are as above and the healthy loop of three-call rounds still finishes. Its price, not measured: a healthy loop
+that drew one warning early would have no round counted after it.
+
+The proof. `tests/test_stuck_counts_by_lap.py`.
