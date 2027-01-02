@@ -32434,9 +32434,9 @@ Endless loops of that kind, in model calls until the ladder ended the turn, with
 The table is of equal rounds, where the largest growth was 80 calls. Uneven rounds can grow a turn by more. The worst case
 measured grew by 248 calls, from 73 to 321: a first round with four looks at the same thing, then rounds of 62 calls. One
 counted round clears the looks made so far, and the ladder then needs up to six new ones, however long the rounds are by
-then. The 40 are the turn's own model calls, so a delegate's are not among them: with a delegate of 11 calls in each round
-a turn grew from 72 calls to 254, the delegate's counted. The highest total measured is 374. What always holds: no round
-is counted that begins more than 40 of the turn's own calls after the first counted one, and from there the ladder runs
+then. The 40 were the turn's own model calls then, so a delegate's were not among them: with a delegate of 11 calls in each
+round a turn grew from 72 calls to 254, the delegate's counted. The highest total measured is 374. What always holds: no
+round is counted that begins more than 40 of the turn's own calls after the first counted one, and from there the ladder runs
 as in a fresh turn.
 
 Left open. A loop that a hook has named and that shows something new each round is not caught by these counts, as since
@@ -32586,7 +32586,8 @@ counted round, so a turn could still be given a fresh ladder late, whenever that
 
 Decision. A delegate's model calls are among the turn's, read from the records it leaves in the session when it
 returns (ADR-0451), its own side calls left out. Such a round is counted only within 40 calls of the first, and only
-while the turn has made fewer than 60.
+while the turn has made fewer than 60. A delegate judges a round that it begins itself by its own calls, as before, so
+such a round can still be counted after the turn's sixtieth call.
 
 Measured with a scripted model, in model calls until the ladder ended the turn:
 
@@ -32601,8 +32602,11 @@ Measured with a scripted model, in model calls until the ladder ended the turn:
 | a first round with four looks at the same thing, then rounds of 62 | 73 | 321 | 321 |
 | 3 calls a round and a delegate of 11 calls in each | 72 | 254 | 114 |
 
-A healthy loop of twelve rounds of three calls still finishes, in 37 calls. One that also delegates 11 calls in each
-round was ended at 72 calls before ADR-0503, finished in 169 calls with it, and is now ended at 114.
+A healthy loop of twelve rounds of three calls still finishes, in 37 calls when it begins with the turn, and also
+after up to 37 calls of other work in the same turn, a delegate's among them. After 38 to 40 such calls it is ended in
+its twelfth round, and from 56 on in its sixth; with ADR-0503 it finished each time. One delegation of 60 calls before
+the loop is enough for the last. A healthy loop that also delegates 11 calls in each round was ended at 72 calls before
+ADR-0503, finished in 169 calls with it, and is now ended at 114.
 
 Left open. The two bounds say when a round may be counted, not how long the rounds after it are. A counted round
 clears the looks made so far, and the ladder then needs new ones, however long the rounds are by then: a first round

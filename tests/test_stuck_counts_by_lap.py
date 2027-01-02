@@ -1002,3 +1002,98 @@ def test_the_step_seeded_for_plan_churn_is_the_work_and_not_a_re_measurement(
     seeded = [step.title for step in loop._seed_investigation_steps(look.tracker)]
     assert seeded[0] == "Investigate: what the result you keep re-measuring already tells you"
     assert not any(title.startswith("Do:") for title in seeded)
+
+
+# ── the two bounds on a round the model begins itself: what the tests above leave open ───
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("files", "counted", "ended_at"), [(38, 2, 245), (39, 1, 210)])
+async def test_a_round_begun_forty_calls_after_the_first_is_the_last_one_counted(
+    tmp_path: Path, files: int, counted: int, ended_at: int
+) -> None:
+    """A round of three calls, then rounds of 40 or 41. The first counted one begins at the 4th
+    call, and the next at the 44th, which is counted, or at the 45th, which is not."""
+    script = _endless("one skill", rounds=1) + _endless("one skill", files=files)
+    provider = _Scripted(script)
+    loop = _served(provider, tmp_path, _Hook([]), first_is_a_load=True)
+    loop.max_iterations = 600
+    assert await _run(loop, "run the loop", streamed=False) == "stuck"
+    assert (loop._loop_laps, provider.calls) == (counted, ended_at)
+
+
+def _delegating(provider: _Scripted, root: Path, delegate: _Delegate) -> AgentLoop:
+    """A loop whose ``Task`` starts ``delegate``, with the delegate's records in its session."""
+    loop = _served(provider, root, _Hook([]), first_is_a_load=True)
+    loop.max_iterations = 600
+    registry = ToolRegistry()
+    registry.register(_Work())
+    runner = SubAgentRunner(
+        provider=delegate,
+        registry=registry,
+        settings=Settings(default_model=MODEL, context_window=8192, workspace_root=root),
+        budget=IterationBudget(1000),
+        workspace_root=root,
+        permission_policy=PermissionPolicy(PermissionMode.ALLOW),
+        parent_session=loop.session,
+    )
+    loop.spawner = SubAgentManager(runner, [GENERAL_PURPOSE], default=GENERAL_PURPOSE.name)
+    loop.registry.register(TaskTool(), aliases=["Task"])
+    return loop
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("size", "counted"), [(55, 1), (56, 0)])
+async def test_a_delegates_calls_count_into_the_sixty(
+    tmp_path: Path, size: int, counted: int
+) -> None:
+    """Three calls of the turn's own and one delegate. With a delegate of 55 calls the second
+    Skill call is the turn's 59th and counts; with one of 56 it is the 60th and does not."""
+    first = [_call("Skill", 0, skill="cycle"), _call("probe", 0)]
+    first += [_call("Task", 0, description="a look", prompt="go")]
+    script = first + [_call("Skill", 1, skill="cycle"), _call("probe", 1), _say("done")]
+    loop = _delegating(_Scripted(script), tmp_path, _Delegate(size))
+    assert await _run(loop, "run the loop", streamed=False) == "completed"
+    assert loop._loop_laps == counted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["buffered", "streaming"])
+async def test_a_delegate_of_an_earlier_turn_is_none_of_this_turns_calls(
+    tmp_path: Path, streamed: bool
+) -> None:
+    """A turn with a delegate of 60 calls, then a healthy loop of twelve rounds: it finishes."""
+    first = [_call("Task", 0, description="a look", prompt="go"), _say("done")]
+    loop = _delegating(_Scripted(first + _own_loads("cycle", 12)), tmp_path, _Delegate(60))
+    for ask, counted in (("have a look", 0), ("run the loop", 11)):
+        assert await _run(loop, ask, streamed=streamed) == "completed"
+        assert loop._loop_laps == counted
+    assert _stuck_notes(loop) == []
+
+
+def test_only_a_delegates_own_calls_are_added_to_the_turns(tmp_path: Path) -> None:
+    """Of the session's records the turn's own calls are left out, since the loop has counted
+    them, and so are side calls: the turn's critic, and a delegate's."""
+    loop = _served(_Scripted([_say("unused")]), tmp_path, _Hook([]))
+    for kind in ("", "critic", "sub_agent:plan", "sub_agent:plan/critic"):
+        loop.session.add_usage(Usage(total_tokens=1), side_call=kind)
+    assert loop._turn_calls() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("others", "stop", "counted", "asked"), [(37, "completed", 7, 38), (38, "stuck", 6, 36)]
+)
+async def test_a_healthy_loop_still_finishes_after_37_calls_of_other_work_and_not_after_38(
+    tmp_path: Path, others: int, stop: str, counted: int, asked: int
+) -> None:
+    """Twelve healthy rounds after ``others`` calls of the same turn: the call that starts a
+    delegate and the delegate's own. The turn's sixtieth call ends the counting (ADR-0509), so the
+    last rounds share one count of the look that repeats in them. After 37 calls it reaches five
+    and the loop still finishes; after 38 it reaches six and the turn is ended, in the twelfth
+    round."""
+    script = [_call("Task", 0, description="a look", prompt="go")] + _own_loads("cycle", 12)
+    provider = _Scripted(script)
+    loop = _delegating(provider, tmp_path, _Delegate(others - 1))
+    assert await _run(loop, "run the loop", streamed=False) == stop
+    assert (loop._loop_laps, provider.calls) == (counted, asked)
